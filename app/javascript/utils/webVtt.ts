@@ -11,6 +11,12 @@ const CUE_SETTINGS = "align:center position:50%";
 const TIMESTAMP = String.raw`(?:\d{1,2}:)?\d{1,2}:\d{1,2}[.,]\d{1,3}`;
 const TIMING_LINE = new RegExp(String.raw`^\s*(?<from>${TIMESTAMP})\s*-->\s*(?<to>${TIMESTAMP})(?<settings>.*)$`, "u");
 
+// A separator line that looks blank but holds a space or tab split nothing before this, so the two
+// cues merged into one block: in SRT the later cue kept its comma timestamps, which browsers reject.
+// Only a run of blank-looking lines followed by a timing line counts, so a whitespace-only line
+// inside a cue's text stays where it is. SubtitleToVttService's CUE_SEPARATOR is the same rule.
+const CUE_SEPARATOR = /\n(?:[ \t]*\n)+(?=(?:.*\n)?.*-->)/gu;
+
 const vttTimestamp = (timestamp: string) => {
   const [time = "", fraction = ""] = timestamp.trim().split(/[.,]/u);
   const components = time.split(":").map((component) => component.padStart(2, "0"));
@@ -36,7 +42,10 @@ const convertCue = (block: string, keepNonCueBlocks: boolean): string | null => 
 };
 
 export const toWebVtt = (content: string): string => {
-  const text = content.replace(/^\uFEFF/u, "").replace(/\r\n?/gu, "\n");
+  const text = content
+    .replace(/^\uFEFF/u, "")
+    .replace(/\r\n?/gu, "\n")
+    .replace(CUE_SEPARATOR, "\n\n");
   const blocks = text
     .split(/\n{2,}/u)
     .map((block) => block.trimEnd())
