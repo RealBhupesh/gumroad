@@ -5,13 +5,64 @@ module CurrencyHelper
   # Note: To reference a currency in code, use Currency::[3-char-ref].
   # e.g. Currency::USD, Currency::CAD
 
+  # RedisClient::Error is not a subclass of Redis::BaseError, so a connection-level failure
+  # raised by the underlying client escapes a Redis::BaseError-only rescue.
+  REDIS_TRANSPORT_ERRORS = [Redis::BaseError, RedisClient::Error].freeze
+
+  # The countries gem still lists the lev for Bulgaria, which adopted the euro on 2026-01-01.
+  # Without this, `buyer_currency_for_country` finds no supported currency for a Bulgarian buyer.
+  BUYER_CURRENCY_COUNTRY_OVERRIDES = { Compliance::Countries::BGR.alpha2 => Currency::EUR }.freeze
+
+  # Raised when a rate is needed, Redis cannot be read, and this process has never seen the
+  # currency's rate. Callers that price money turn it into a failed request rather than a
+  # substituted rate.
+  class RateUnavailable < StandardError
+    def initialize(currency_type)
+      super("No known #{currency_type} exchange rate and Redis could not be read; refusing to price with a substituted rate.")
+    end
+  end
+
+  # The last rate this process successfully read, per currency, with the monotonic instant it was
+  # read. Rates are money: during a Redis stall a stale-but-real rate is safe and an invented one
+  # is not. Held on the module rather than the helper instance because helpers are rebuilt on every
+  # request.
+  #
+  # Bounded in AGE as well as in size. `UpdateCurrenciesWorker` replaces every rate in Redis hourly
+  # (the `update_currencies` cron), so a remembered rate older than one refresh cycle is not "last
+  # known" any more — it is just stale, and the request should fail rather than price off it.
+  MAX_RATE_AGE = 1.hour
+  MAX_REMEMBERED_RATES = 1_000
+  LAST_KNOWN_RATES = {}
+  LAST_KNOWN_RATES_LOCK = Mutex.new
+
+  def self.remember_rate(formatted_currency, rate)
+    value = rate.to_s
+    return value unless value.to_f > 0
+    observed_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    LAST_KNOWN_RATES_LOCK.synchronize do
+      if LAST_KNOWN_RATES.size < MAX_REMEMBERED_RATES || LAST_KNOWN_RATES.key?(formatted_currency)
+        LAST_KNOWN_RATES[formatted_currency] = [value, observed_at]
+      end
+    end
+    value
+  end
+
+  def self.last_known_rate(formatted_currency)
+    remembered = LAST_KNOWN_RATES_LOCK.synchronize { LAST_KNOWN_RATES[formatted_currency] }
+    return nil if remembered.nil?
+
+    value, observed_at = remembered
+    return nil if Process.clock_gettime(Process::CLOCK_MONOTONIC) - observed_at > MAX_RATE_AGE.to_f
+
+    value if value.to_f > 0
+  end
+
   def currency_namespace
     Redis::Namespace.new(:currencies, redis: $redis)
   end
 
   def symbol_for(type = :usd)
-    currency = CURRENCY_CHOICES[type.to_sym] || CURRENCY_CHOICES[:usd]
-    currency[:symbol]
+    MoneyFormatter.symbol_for(type)
   end
 
   def min_price_for(type = :usd)
@@ -39,17 +90,22 @@ module CurrencyHelper
     currency_namespace.get(currency_type.to_s)
   end
 
+  # Rates are money, so a stalled Redis read must never invent one: serve the last rate this
+  # process really read for the currency, and if it has never read one, raise rather than
+  # price off a substituted value. The surcharge path turns that into a 503.
   def get_rate(currency_type)
     return "1.0" if currency_type.to_s == "usd" # Getting around an open exchange jankiness
     formatted_currency = currency_type.to_s.upcase
     rate = currency_namespace.get(formatted_currency.to_s)
     if rate && rate.to_f > 0
-      rate.to_f.to_s
+      CurrencyHelper.remember_rate(formatted_currency, rate).to_f.to_s
     else
       new_rate = query_rate(formatted_currency)
       currency_namespace.set(formatted_currency.to_s, new_rate)
-      new_rate.to_f.to_s
+      CurrencyHelper.remember_rate(formatted_currency, new_rate).to_f.to_s
     end
+  rescue *REDIS_TRANSPORT_ERRORS
+    CurrencyHelper.last_known_rate(formatted_currency) || raise(RateUnavailable.new(formatted_currency))
   end
 
   # Cache-only counterpart to get_rate: never falls through to a live
@@ -58,12 +114,17 @@ module CurrencyHelper
   # miss. Rates are kept warm by UpdateCurrenciesWorker.
   def cached_rate(currency_type)
     return "1.0" if currency_type.to_s == "usd"
-    rate = currency_namespace.get(currency_type.to_s.upcase)
-    rate.to_f > 0 ? rate.to_f.to_s : nil
+    formatted_currency = currency_type.to_s.upcase
+    rate = currency_namespace.get(formatted_currency)
+    rate.to_f > 0 ? CurrencyHelper.remember_rate(formatted_currency, rate).to_f.to_s : nil
+  rescue *REDIS_TRANSPORT_ERRORS
+    # Callers already treat "no rate" as "omit the price", so a stalled read degrades to the
+    # same omission instead of failing the product page.
+    nil
   end
 
   def buyer_currency_for_ip(ip)
-    buyer_currency_for_country(GeoIp.lookup(ip)&.country_code)
+    request_lookup(:buyer_currency_for_ip, ip) { buyer_currency_for_country(GeoIp.lookup(ip)&.country_code) }
   rescue StandardError
     nil
   end
@@ -93,7 +154,8 @@ module CurrencyHelper
   def buyer_currency_for_country(country_code)
     return if country_code.blank?
 
-    currency = ISO3166::Country.new(country_code.to_s.upcase)&.currency_code&.downcase
+    country_code = country_code.to_s.upcase
+    currency = BUYER_CURRENCY_COUNTRY_OVERRIDES[country_code] || ISO3166::Country.new(country_code)&.currency_code&.downcase
     # Only localize into currencies we support for both display and input (currencies.json);
     # buyers in other countries fall back to the seller's set price.
     currency if currency && CURRENCY_CHOICES.key?(currency)
@@ -128,10 +190,9 @@ module CurrencyHelper
     to_rate / from_rate
   end
 
-  def buyer_currency_display_props(product:, price_cents:, ip:, preferred_currency: nil)
+  def buyer_currency_display_props(product:, price_cents:, ip:, preferred_currency: nil, creator_opted_in: nil)
     product_currency = product.price_currency_type.to_s.downcase
-    creator_opted_in = !product.user.disable_buyer_local_currency? &&
-      Feature.active?(:buyer_local_currency, product.user)
+    creator_opted_in = !product.user.disable_buyer_local_currency? && Feature.active?(:buyer_local_currency, product.user) if creator_opted_in.nil?
 
     default_props = {
       product_id: product.external_id,
@@ -186,8 +247,8 @@ module CurrencyHelper
     # again (the original failure may have been in price_currency_type / product.user), so we
     # guard it independently and fall back to "usd" only as a last resort. Both
     # buyer_currency_shown and product_currency MUST be non-nil strings — the TS
-    # BuyerCurrencyDisplay type declares them non-nullable, and a nil here makes typia.assert
-    # throw on the checkout path, breaking checkout for that buyer.
+    # BuyerCurrencyDisplay type declares them non-nullable, and the checkout code uses them as
+    # strings, so a nil here breaks checkout for that buyer.
     safe_product_currency = begin
       product.price_currency_type.to_s.downcase.presence || Currency::USD
     rescue StandardError
@@ -217,7 +278,7 @@ module CurrencyHelper
   # only once the seller can actually charge in the buyer's currency, which is where a shown
   # local price becomes a promise.
   def buyer_currency_settleable?(seller:, buyer_currency:, product:, product_currency:)
-    return true unless Feature.active?(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, seller)
+    return true unless seller_feature_active?(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, seller)
     # A buyer whose own currency is USD is the one case where converting a non-USD-priced
     # product is safe, because USD is what the charge uses anyway: a plain card charge is
     # created in USD and the listed price is converted with the same cached rate this display
@@ -240,6 +301,12 @@ module CurrencyHelper
     merchant_account = buyer_currency_merchant_account(seller)
     return false if merchant_account.blank?
     return false unless merchant_account.stripe_charge_processor?
+    merchant_account = Checkout::BuyerCurrencyEligibility.eur_native_charging_merchant_account(
+      seller:,
+      merchant_account:,
+      buyer_currency:,
+      products: [product]
+    )
     return false unless Checkout::BuyerCurrencyEligibility.supported_merchant_account?(merchant_account, seller:)
     if product.is_recurring_billing?
       return false unless Checkout::BuyerCurrencyEligibility.indian_card_mandate_presentment_supported?(
@@ -251,7 +318,18 @@ module CurrencyHelper
 
     # Accounts that settle this currency in itself rather than USD reject the FX quote the
     # charge needs, so a local price shown for them always ends up charged in USD.
-    Checkout::BuyerCurrencyEligibility.usd_settling_merchant_account?(merchant_account, presentment_currency: buyer_currency, seller:)
+    return true if Checkout::BuyerCurrencyEligibility.usd_settling_merchant_account?(merchant_account, presentment_currency: buyer_currency, seller:)
+
+    # Native EUR charging (flag on, platform account, USD one-time product) skips the quote,
+    # so the mismatch marker must not hide EUR from the picker for that seller.
+    return false unless Checkout::BuyerCurrencyEligibility.eur_native_charging_shape?(
+      seller:,
+      merchant_account:,
+      buyer_currency:,
+      products: [product]
+    )
+
+    buyer_local_currency_rate(from_currency: buyer_currency, to_currency: Currency::USD).present?
   end
 
   # The product-shape half of the gate, kept in step with
@@ -424,11 +502,28 @@ module CurrencyHelper
   def cached_usd_rate(currency_type)
     return BigDecimal("1") if currency_type.to_s.casecmp?(Currency::USD)
 
-    cached = currency_namespace.get(currency_type.to_s.upcase)
-    return if cached.blank?
+    request_lookup(:cached_usd_rate, currency_type.to_s.downcase) do
+      cached = currency_namespace.get(currency_type.to_s.upcase)
+      next if cached.blank?
 
-    rate = cached.to_d
-    rate if rate.positive?
+      rate = cached.to_d
+      rate if rate.positive?
+    end
+  end
+
+  # Remembers a lookup for the rest of the request (Current is reset between requests). The
+  # buyer-currency display runs once per product card, and a storefront page has hundreds of
+  # cards that all ask the same questions: which currency is this IP, what is that currency's
+  # rate, is this flag on for this seller. Each is a GeoIP, Redis or memcached read.
+  def request_lookup(*key)
+    store = (Current.request_lookups ||= {})
+    return store[key] if store.key?(key)
+
+    store[key] = yield
+  end
+
+  def seller_feature_active?(feature_name, seller)
+    request_lookup(:seller_feature, feature_name, seller.id) { Feature.active?(feature_name, seller) }
   end
 
   def subunit_to_unit(currency_type)

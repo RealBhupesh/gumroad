@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { Discount } from "$app/parsers/checkout";
 
-import { getDiscountedPrice } from "$app/components/Checkout/cartState";
+import { cartItemsForRetry, getDiscountedPrice, hasFreeTrial } from "$app/components/Checkout/cartState";
 import type { CartItem, CartState, Product } from "$app/components/Checkout/cartState";
 
 const product: Product = {
@@ -30,6 +30,7 @@ const product: Product = {
   custom_fields: [],
   require_shipping: false,
   supports_paypal: null,
+  paypal_card_funding_disabled: false,
   has_offer_codes: true,
   has_tipping_enabled: false,
   analytics: { google_analytics_id: null, facebook_pixel_id: null, tiktok_pixel_id: null, free_sales: false },
@@ -75,6 +76,88 @@ const cartWith = (discount: Discount): CartState => ({
 });
 
 describe("getDiscountedPrice", () => {
+  it("uses the zero-month tier on gifts without replacing the owner's discount", () => {
+    const cart = cartWith({ type: "percent", percents: 100, gift_percents: 50, ...discountConditions });
+    expect(getDiscountedPrice({ ...cart, isGift: true }, item).price).toBe(1_000);
+    expect(getDiscountedPrice(cart, item).price).toBe(0);
+  });
+
+  it("ignores an owner-only cross-sell when choosing the best gift price", () => {
+    const cart = cartWith({ type: "percent", percents: 20, ...discountConditions });
+    const accepted = {
+      ...item,
+      accepted_offer: {
+        id: "offer",
+        discount: { type: "fixed", cents: 800, existing_customers_only: true, ...discountConditions },
+      },
+    } satisfies CartItem;
+    expect(getDiscountedPrice({ ...cart, items: [accepted], isGift: true }, accepted).price).toBe(1_600);
+  });
+
+  it("keeps the price when every scoped option has been deleted", () => {
+    const cart = cartWith({
+      type: "percent",
+      percents: 100,
+      ...discountConditions,
+      option_ids_by_product: { [product.id]: ["deleted-option"] },
+    });
+    const selectedItem = { ...item, option_id: "remaining-option" };
+    cart.items = [selectedItem];
+    expect(getDiscountedPrice(cart, selectedItem).price).toBe(2_000);
+    expect(getDiscountedPrice(cart, selectedItem).discount).toBeNull();
+  });
+
+  it("does not count ineligible options toward the minimum quantity", () => {
+    const cart = cartWith({
+      type: "percent",
+      percents: 100,
+      ...discountConditions,
+      minimum_quantity: 2,
+      option_ids_by_product: { [product.id]: ["basic"] },
+    });
+    const eligible = { ...item, quantity: 1, option_id: "basic" };
+    cart.items = [eligible, { ...item, quantity: 1, option_id: "team" }];
+    expect(getDiscountedPrice(cart, eligible).price).toBe(1_000);
+  });
+
+  it("does not count ineligible options toward the minimum amount", () => {
+    const cart = cartWith({
+      type: "percent",
+      percents: 100,
+      ...discountConditions,
+      minimum_amount_cents: 2_000,
+      option_ids_by_product: { [product.id]: ["basic"] },
+    });
+    const eligible = { ...item, quantity: 1, option_id: "basic" };
+    cart.items = [eligible, { ...item, quantity: 1, option_id: "team" }];
+    expect(getDiscountedPrice(cart, eligible).price).toBe(1_000);
+    expect(getDiscountedPrice(cart, eligible).discount).toBeNull();
+  });
+
+  it("does not count another creator's lines toward a universal code's minimum amount", () => {
+    const otherProduct: Product = {
+      ...product,
+      id: "other-product-id",
+      permalink: "other-product",
+      creator: { ...product.creator, id: "other-seller-id" },
+    };
+    const sellerLine = { ...item, price: 1_000, quantity: 1 };
+    const otherLine = { ...item, product: otherProduct, price: 5_000, quantity: 1 };
+    const universalDiscount = {
+      type: "percent" as const,
+      percents: 30,
+      ...discountConditions,
+      minimum_amount_cents: 4_100,
+    };
+    const cart: CartState = {
+      items: [sellerLine, otherLine],
+      discountCodes: [{ code: "SAVE", products: { product: universalDiscount }, fromUrl: false }],
+    };
+
+    expect(getDiscountedPrice(cart, sellerLine).discount).toBeNull();
+    expect(getDiscountedPrice(cart, sellerLine).price).toBe(1_000);
+  });
+
   it("allocates a cart discount in stable product order", () => {
     const firstItem = { ...item, price: 500, quantity: 1 };
     const secondProduct = { ...product, id: "second-product-id", permalink: "second-product" };
@@ -564,5 +647,103 @@ describe("getDiscountedPrice", () => {
     const copiedItem = { ...secondItem, option_id: "offered-option" };
 
     expect(getDiscountedPrice(cart, copiedItem, secondItem).price).toBe(1_900);
+  });
+});
+
+describe("cartItemsForRetry", () => {
+  const triggering: CartItem = {
+    ...item,
+    quantity: 1,
+    product: { ...product, id: "triggering", permalink: "triggering" },
+  };
+  const offered: CartItem = {
+    ...item,
+    quantity: 1,
+    product: { ...product, id: "offered", permalink: "offered" },
+    accepted_offer: { id: "cross-sell", original_product_id: "triggering" },
+  };
+  const refused = (error_code: string | null = null) => ({
+    success: false as const,
+    error_message: "Your card was declined.",
+    name: null,
+    formatted_price: null,
+    error_code,
+    is_tax_mismatch: false,
+    card_country: null,
+    ip_country: null,
+    updated_product: null,
+  });
+
+  it("keeps the accepted offer when the line that triggered it is retried too", () => {
+    const retried = cartItemsForRetry([
+      { item: triggering, result: refused() },
+      { item: offered, result: refused() },
+    ]);
+    expect(retried.map(({ accepted_offer }) => accepted_offer)).toEqual([null, offered.accepted_offer]);
+  });
+
+  it("keeps the accepted offer when the triggering product was not part of the payment", () => {
+    expect(cartItemsForRetry([{ item: offered, result: refused() }])[0]?.accepted_offer).toEqual(
+      offered.accepted_offer,
+    );
+  });
+
+  it("keeps a version upsell, whose triggering product is the retried line itself", () => {
+    const upgraded = { ...offered, accepted_offer: { id: "upsell", original_product_id: "offered" } };
+    expect(cartItemsForRetry([{ item: upgraded, result: refused() }])[0]?.accepted_offer).toEqual(
+      upgraded.accepted_offer,
+    );
+  });
+
+  it("keeps the accepted offer when the line that triggered it was charged, until the server refuses it", () => {
+    const retried = cartItemsForRetry([
+      { item: triggering, result: undefined },
+      { item: offered, result: refused() },
+    ]);
+    expect(retried).toEqual([
+      expect.objectContaining({ product: offered.product, accepted_offer: offered.accepted_offer }),
+    ]);
+  });
+
+  it("drops the accepted offer when the server refused the offer itself", () => {
+    const retried = cartItemsForRetry([
+      { item: triggering, result: refused() },
+      { item: offered, result: refused("accepted_offer_unavailable") },
+    ]);
+    expect(retried[1]?.accepted_offer).toBeNull();
+  });
+});
+
+describe("hasFreeTrial", () => {
+  const trialItem: CartItem = {
+    ...item,
+    product: { ...product, free_trial: { duration: { unit: "week", amount: 1 } } },
+  };
+
+  it("keeps the free trial for an eligible first-time buyer", () => {
+    expect(hasFreeTrial(trialItem, false)).toBe(true);
+  });
+
+  it("drops the free trial when the line restarts a lapsed membership", () => {
+    expect(
+      hasFreeTrial({ ...trialItem, product: { ...trialItem.product, restarts_lapsed_membership: true } }, false),
+    ).toBe(false);
+  });
+
+  it("keeps the free trial when the buyer explicitly starts a new subscription", () => {
+    expect(
+      hasFreeTrial(
+        {
+          ...trialItem,
+          force_new_subscription: true,
+          product: { ...trialItem.product, restarts_lapsed_membership: true },
+        },
+        false,
+      ),
+    ).toBe(true);
+  });
+
+  it("drops the free trial for a gift", () => {
+    expect(hasFreeTrial(trialItem, true)).toBe(false);
   });
 });

@@ -21,6 +21,71 @@ describe CreatorHomePresenter do
   end
 
   describe "#creator_home_props" do
+    describe "optional social connections" do
+      let(:pundit_user) { SellerContext.new(user: seller, seller:) }
+
+      before do
+        Feature.deactivate(:youtube_connect)
+        Feature.deactivate(:instagram_connect)
+        Feature.deactivate(:tiktok_connect)
+      end
+
+      it "offers X without offering gated providers" do
+        expect(presenter.creator_home_props[:social_connections]).to eq([{ name: "X", connected: false }])
+      end
+
+      it "uses the current X link, not a handle or retained verification" do
+        seller.update!(twitter_handle: "example_creator")
+        seller.social_connect_verifications.create!(platform: "twitter", uid: "example-social-id", last_verified_at: Time.current)
+        expect(presenter.creator_home_props[:social_connections]).to eq([{ name: "X", connected: false }])
+
+        seller.update!(twitter_user_id: "example-social-id")
+        expect(presenter.creator_home_props[:social_connections]).to eq([{ name: "X", connected: true }])
+
+        seller.update!(twitter_user_id: nil)
+        expect(presenter.creator_home_props[:social_connections]).to eq([{ name: "X", connected: false }])
+      end
+
+      it "offers providers enabled for this seller, not another seller" do
+        Feature.activate_user(:youtube_connect, admin_for_seller)
+        expect(presenter.creator_home_props[:social_connections]).to eq([{ name: "X", connected: false }])
+
+        Feature.activate_user(:youtube_connect, seller)
+        Feature.activate_user(:instagram_connect, seller)
+        Feature.activate_user(:tiktok_connect, seller)
+        expect(presenter.creator_home_props[:social_connections]).to eq([
+                                                                          { name: "X", connected: false }, { name: "YouTube", connected: false }, { name: "TikTok", connected: false }
+                                                                        ])
+      end
+
+      it "shows current identities even when new connections are gated and removes disconnected ones" do
+        seller.create_youtube_identity!(channel_id: "example-channel")
+        seller.create_instagram_identity!(instagram_user_id: "example-instagram")
+        seller.create_tiktok_identity!(tiktok_open_id: "example-tiktok")
+        expect(presenter.creator_home_props[:social_connections]).to eq([
+                                                                          { name: "X", connected: false }, { name: "YouTube", connected: true }, { name: "TikTok", connected: true }
+                                                                        ])
+
+        seller.youtube_identity.destroy!
+        seller.instagram_identity.destroy!
+        seller.tiktok_identity.destroy!
+        seller.reload
+        expect(presenter.creator_home_props[:social_connections]).to eq([{ name: "X", connected: false }])
+      end
+
+      it "omits the prompt after checklist dismissal" do
+        seller.update!(has_dismissed_getting_started_checklist: true)
+        expect(presenter.creator_home_props).not_to have_key(:social_connections)
+      end
+
+      it "omits the prompt for team members, including admins who can see the checklist" do
+        [admin_for_seller, marketing_for_seller, support_for_seller].each do |member|
+          props = described_class.new(SellerContext.new(user: member, seller:)).creator_home_props
+          expect(props).not_to have_key(:social_connections)
+        end
+      end
+    end
+
     it "deduces creator name from payout info" do
       expect(presenter.creator_home_props[:name]).to match("")
 
@@ -33,6 +98,196 @@ describe CreatorHomePresenter do
 
       create(:purchase, :from_seller, seller:)
       expect(presenter.creator_home_props[:has_sale]).to eq(true)
+    end
+
+    describe "new_seller_path" do
+      def make_sale
+        create(:purchase, link: create(:product, user: seller, price_cents: 0), price_cents: 0, purchase_state: "successful")
+      end
+
+      it "is nil before the first sale" do
+        expect(presenter.creator_home_props[:new_seller_path]).to be_nil
+      end
+
+      it "lists the four steps after the first sale, with the broadcast locked below $100" do
+        make_sale
+        steps = presenter.creator_home_props[:new_seller_path][:steps]
+        expect(steps.map { _1["key"] }).to eq(%w[thank_buyers follow_form new_purchase_workflow first_broadcast])
+        expect(steps.map { _1["done"] }).to eq([false, false, false, false])
+        expect(steps.last["locked"]).to eq(true)
+      end
+
+      it "marks the follow form step done once the seller has a follower" do
+        make_sale
+        create(:follower, user: seller)
+        steps = presenter.creator_home_props[:new_seller_path][:steps]
+        expect(steps.find { _1["key"] == "follow_form" }["done"]).to eq(true)
+      end
+
+      it "unlocks the broadcast once the seller can send emails" do
+        make_sale
+        allow(seller).to receive(:eligible_to_send_emails?).and_return(true)
+        expect(presenter.creator_home_props[:new_seller_path][:steps].last["locked"]).to eq(false)
+      end
+
+      it "keeps the broadcast locked at $100 in sales until a payout has cleared" do
+        make_sale
+        allow(seller).to receive(:sales_cents_total).and_return(100_00)
+        allow(seller).to receive(:eligible_to_send_emails?).and_return(false)
+        steps = presenter.creator_home_props[:new_seller_path][:steps]
+        expect(steps.last["locked"]).to eq(true)
+        expect(steps.last["description"]).to eq("Your $100 in sales is done — this unlocks once your first payout clears.")
+      end
+
+      it "says where the seller stands against the $100 while the broadcast is locked" do
+        make_sale
+        allow(seller).to receive(:sales_cents_total).and_return(42_00)
+        allow(seller).to receive(:eligible_to_send_emails?).and_return(false)
+        description = presenter.creator_home_props[:new_seller_path][:steps].last["description"]
+        expect(description).to eq("Unlocks once you have $100 in sales and your first payout has cleared. You're at $42 in sales so far.")
+      end
+    end
+
+    describe "relaunch_card" do
+      let(:pundit_user) { SellerContext.new(user: seller, seller:) }
+
+      def dormant_row(**attrs)
+        SellerLifecycleDaily.create!({
+          user_id: seller.id, state: "dormant", send_eligible: true,
+          reachable_audience_count: 412, last_sale_at: Time.utc(2021, 6, 1), computed_at: Time.current,
+        }.merge(attrs))
+      end
+
+      def open_relaunch_to(seller)
+        create(:marketing_holdout_assignment,
+               user: seller,
+               program: Marketing::HoldoutAssignment::RELAUNCH_V1,
+               prior_sales_bucket: "at_least_100",
+               gmv_band: "1k_10k",
+               dormancy_band: "lapsed_6_12m",
+               marketing_holdout: false)
+        Feature.activate_user(:relaunch, seller)
+      end
+
+      it "is nil for a seller with no lifecycle row" do
+        expect(presenter.creator_home_props[:relaunch_card]).to be_nil
+      end
+
+      it "is nil while the Relaunch flag does not reach the seller" do
+        dormant_row
+
+        expect(presenter.creator_home_props[:relaunch_card]).to be_nil
+      end
+
+      it "is nil for a seller still selling" do
+        dormant_row(state: "active")
+        open_relaunch_to(seller)
+
+        expect(presenter.creator_home_props[:relaunch_card]).to be_nil
+      end
+
+      it "is nil without an audience we can reach" do
+        dormant_row(reachable_audience_count: 0)
+        open_relaunch_to(seller)
+
+        expect(presenter.creator_home_props[:relaunch_card]).to be_nil
+      end
+
+      it "gives a dormant seller the audience count, the last sale and the composer" do
+        dormant_row
+        open_relaunch_to(seller)
+
+        expect(presenter.creator_home_props[:relaunch_card]).to eq(
+          audience_count: 412,
+          last_sale_at: Time.utc(2021, 6, 1).iso8601,
+          composer_path: Rails.application.routes.url_helpers.new_email_path
+        )
+      end
+    end
+
+    describe "setup_guide" do
+      let(:pundit_user) { SellerContext.new(user: seller, seller:) }
+
+      def make_sale
+        create(:purchase, link: create(:product, user: seller, price_cents: 0), price_cents: 0, purchase_state: "successful")
+      end
+
+      def steps_for(user = seller)
+        described_class.new(SellerContext.new(user:, seller:)).creator_home_props[:setup_guide]&.fetch(:steps)
+      end
+
+      before do
+        Feature.deactivate(:youtube_connect)
+        Feature.deactivate(:instagram_connect)
+        Feature.deactivate(:tiktok_connect)
+      end
+
+      it "goes to sellers on the trial, and is left out of everyone else's props" do
+        expect(presenter.creator_home_props).not_to have_key(:setup_guide)
+
+        Feature.activate_user(:dashboard_omnibar, seller)
+        expect(steps_for).to be_present
+      end
+
+      context "on the trial" do
+        before { Feature.activate_user(:dashboard_omnibar, seller) }
+
+        it "lists the four steps to a first sale, then the optional connections" do
+          steps = steps_for
+          expect(steps.map { _1["key"] }).to eq(%w[first_product profile payouts first_sale social ai])
+          expect(steps.map { _1["done"] }).to eq([false, false, true, false, false, false])
+          expect(steps.map { _1["optional"] }).to eq([false, false, false, false, true, true])
+          expect(steps.map { _1["locked"] }).to all(eq(false))
+          expect(steps.first).to include("title" => "Create your first product", "link" => "/products/new", "cta" => "New product")
+        end
+
+        it "marks each step done as the seller gets to it" do
+          create(:product, user: seller)
+          seller.update!(name: "Gumbo")
+          expect(steps_for.first(4).map { _1["done"] }).to eq([true, true, true, false])
+        end
+
+        it "adds the steps a first sale opens, each with its own action, and leaves the old path's payload alone" do
+          make_sale
+          props = presenter.creator_home_props
+          steps = props[:setup_guide][:steps]
+          expect(steps.map { _1["key"] }).to eq(%w[first_product profile payouts first_sale thank_buyers new_purchase_workflow first_broadcast social ai])
+          expect(steps.first(4).map { _1["done"] }).to eq([true, false, true, true])
+          expect(steps[4, 3].map { _1["cta"] }).to eq(["Write the email", "Create workflow", "Write the broadcast"])
+          expect(steps[4, 3].map { _1["optional"] }).to all(eq(false))
+          expect(steps[6]["locked"]).to eq(true)
+          expect(props[:new_seller_path][:steps].map(&:keys).uniq).to eq([%w[key title description link done locked]])
+        end
+
+        it "is nil once nothing required is left, whatever is still unconnected" do
+          seller.update!(name: "Gumbo")
+          make_sale
+          create_list(:published_installment, 2, seller:, link: seller.products.first)
+          create(:follower, user: seller)
+          create(:workflow, seller:)
+          expect(presenter.creator_home_props).to include(setup_guide: nil)
+        end
+
+        it "is nil after the seller hides the checklist" do
+          seller.update!(has_dismissed_getting_started_checklist: true)
+          expect(presenter.creator_home_props).to include(setup_guide: nil)
+        end
+
+        it "goes to the owner and admins, and offers the social connection to the owner alone" do
+          [admin_for_seller, marketing_for_seller, support_for_seller].each { Feature.activate_user(:dashboard_omnibar, _1) }
+          expect(steps_for(admin_for_seller).map { _1["key"] }).to eq(%w[first_product profile payouts first_sale ai])
+          expect(steps_for(marketing_for_seller)).to be_nil
+          expect(steps_for(support_for_seller)).to be_nil
+        end
+
+        it "drops a connection from the list once it is made" do
+          seller.update!(twitter_user_id: "example-social-id")
+          expect(steps_for.map { _1["key"] }).to eq(%w[first_product profile payouts first_sale ai])
+
+          seller.update!(has_used_cli: true)
+          expect(steps_for.map { _1["key"] }).to eq(%w[first_product profile payouts first_sale])
+        end
+      end
     end
 
     it "returns only first_product in getting started stats when checklist is dismissed" do
@@ -51,8 +306,52 @@ describe CreatorHomePresenter do
           "first_product" => false,
           "first_sale" => false,
           "used_cli" => false,
+          "connected_ai" => false,
         }
       )
+    end
+
+    describe "connected_ai" do
+      def mcp_token(owner: seller, path: "/claude/v1/mcp", revoked_at: nil)
+        create("doorkeeper/access_token",
+               application: create(:oauth_application, owner: create(:user)),
+               resource_owner_id: owner.id,
+               scopes: "view_sales",
+               resource: Mcp::DynamicClientOauth.resource_identifier(path),
+               revoked_at:)
+      end
+
+      def connected_ai = presenter.creator_home_props[:getting_started_stats]["connected_ai"]
+
+      it "is true when the seller has an active MCP token" do
+        mcp_token(path: "/chatgpt/v1/mcp")
+
+        expect(connected_ai).to eq(true)
+      end
+
+      it "is true for a Cursor token" do
+        mcp_token(path: "/cursor/v1/mcp")
+
+        expect(connected_ai).to eq(true)
+      end
+
+      it "is false when the seller's only MCP token is revoked" do
+        mcp_token(revoked_at: 1.day.ago)
+
+        expect(connected_ai).to eq(false)
+      end
+
+      it "is false when the MCP token belongs to another seller" do
+        mcp_token(owner: create(:user))
+
+        expect(connected_ai).to eq(false)
+      end
+
+      it "is false for a token that is not bound to an MCP resource" do
+        create("doorkeeper/access_token", application: create(:oauth_application, owner: create(:user)), resource_owner_id: seller.id, scopes: "view_sales")
+
+        expect(connected_ai).to eq(false)
+      end
     end
 
     it "doesn't consider workflow installments for first_email" do
@@ -81,129 +380,187 @@ describe CreatorHomePresenter do
           "first_product" => true,
           "first_sale" => true,
           "used_cli" => false,
+          "connected_ai" => false,
         }
       )
     end
 
-    it "includes product data", :sidekiq_inline, :elasticsearch_wait_for_refresh  do
-      recreate_model_index(Purchase)
+    describe "best selling products" do
+      it "includes product data", :sidekiq_inline, :elasticsearch_wait_for_refresh  do
+        recreate_model_index(Purchase)
 
-      product1 = create(:product, user: seller)
-      product2 = create(:product, user: seller)
+        product1 = create(:product, user: seller)
+        product2 = create(:product, user: seller)
 
-      create(:purchase, link: product1, price_cents: 100, created_at: 30.days.ago)
-      create(:purchase, link: product2, price_cents: 500, created_at: Time.current)
-      create(:purchase, link: product2, price_cents: 1500, created_at: 6.days.ago)
+        create(:purchase, link: product1, price_cents: 100, created_at: 30.days.ago)
+        create(:purchase, link: product2, price_cents: 500, created_at: Time.current)
+        create(:purchase, link: product2, price_cents: 1500, created_at: 6.days.ago)
 
-      expect(presenter.creator_home_props[:sales]).to match(
-        [
-          {
-            "id" => product2.unique_permalink,
-            "name" => "The Works of Edgar Gumstein",
-            "thumbnail" => nil,
-            "revenue" => 2000.0,
-            "sales" => 2,
-            "visits" => 0,
-            "today" => 500,
-            "last_7" => 2000,
-            "last_30" => 2000,
-          },
-          {
-            "id" => product1.unique_permalink,
-            "name" => "The Works of Edgar Gumstein",
-            "thumbnail" => nil,
-            "sales" => 1,
-            "revenue" => 100.0,
-            "visits" => 0,
-            "today" => 0,
-            "last_7" => 0,
-            "last_30" => 100,
-          },
-        ]
-      )
+        expect(presenter.creator_home_props[:sales]).to match(
+          [
+            {
+              "id" => product2.unique_permalink,
+              "name" => "The Works of Edgar Gumstein",
+              "thumbnail" => nil,
+              "revenue" => 2000.0,
+              "sales" => 2,
+              "visits" => 0,
+              "today" => 500,
+              "last_7" => 2000,
+              "last_30" => 2000,
+            },
+            {
+              "id" => product1.unique_permalink,
+              "name" => "The Works of Edgar Gumstein",
+              "thumbnail" => nil,
+              "sales" => 1,
+              "revenue" => 100.0,
+              "visits" => 0,
+              "today" => 0,
+              "last_7" => 0,
+              "last_30" => 100,
+            },
+          ]
+        )
+      end
+
+      it "excludes soft-deleted thumbnails from product data" do
+        # TODO(tech debt): Remove the top-level travel_to.
+        travel_back
+
+        product1 = create(:product, user: seller)
+        product2 = create(:product, user: seller)
+        thumbnail1 = create(:thumbnail, product: product1)
+        thumbnail2 = create(:thumbnail, product: product2)
+        thumbnail1.mark_deleted!
+
+        sales_data = presenter.creator_home_props[:sales]
+
+        product1_data = sales_data.find { |s| s["id"] == product1.unique_permalink }
+        product2_data = sales_data.find { |s| s["id"] == product2.unique_permalink }
+
+        expect(product1_data["thumbnail"]).to be_nil
+        expect(product2_data["thumbnail"]).to eq(thumbnail2.url)
+      end
+
+      it "excludes deleted products from the Best Selling section", :sidekiq_inline, :elasticsearch_wait_for_refresh do
+        active_product = create(:product, user: seller, price_cents: 1000)
+        deleted_product = create(:product, user: seller, price_cents: 2000)
+
+        create_list(:purchase, 3, link: active_product, price_cents: active_product.price_cents, created_at: 1.day.ago)
+        create_list(:purchase, 5, link: deleted_product, price_cents: deleted_product.price_cents, created_at: 2.days.ago)
+
+        deleted_product.update!(deleted_at: Time.current)
+
+        sales_data = presenter.creator_home_props[:sales]
+        expect(sales_data.map { |p| p["id"] }).to contain_exactly(active_product.unique_permalink)
+        expect(sales_data).not_to include(hash_including("id" => deleted_product.unique_permalink))
+      end
+
+      it "shows the 3 most sold products in past 30 days", :sidekiq_inline, :elasticsearch_wait_for_refresh do
+        product1 = create(:product, user: seller)
+        product2 = create(:product, user: seller)
+        product3 = create(:product, user: seller, price_cents: 1500)
+        product4 = create(:product, user: seller, price_cents: 99)
+
+        create_list(:purchase, 10, link: product1, price_cents: product1.price_cents, created_at: 31.days.ago)
+        create_list(:purchase, 5, link: product2, price_cents: product2.price_cents, created_at: 3.days.ago)
+        create_list(:purchase, 2, link: product3, price_cents: product3.price_cents, created_at: 6.days.ago)
+        create_list(:purchase, 7, link: product4, price_cents: product4.price_cents, created_at: 1.day.ago)
+
+        expect(presenter.creator_home_props[:sales]).to match(
+          [
+            {
+              "id" => product4.unique_permalink,
+              "name" => "The Works of Edgar Gumstein",
+              "thumbnail" => nil,
+              "sales" => 7,
+              "revenue" => 693.0,
+              "visits" => 0,
+              "today" => 0,
+              "last_7" => 693,
+              "last_30" => 693,
+            },
+            {
+              "id" => product2.unique_permalink,
+              "name" => "The Works of Edgar Gumstein",
+              "thumbnail" => nil,
+              "revenue" => 500.0,
+              "sales" => 5,
+              "visits" => 0,
+              "today" => 0,
+              "last_7" => 500,
+              "last_30" => 500,
+            },
+            {
+              "id" => product3.unique_permalink,
+              "name" => "The Works of Edgar Gumstein",
+              "thumbnail" => nil,
+              "sales" => 2,
+              "revenue" => 3000.0,
+              "visits" => 0,
+              "today" => 0,
+              "last_7" => 3000,
+              "last_30" => 3000,
+            },
+          ]
+        )
+      end
     end
 
-    it "excludes soft-deleted thumbnails from product data" do
-      # TODO(tech debt): Remove the top-level travel_to.
-      travel_back
+    context "when best sellers tie on sales" do
+      let(:tied_products) { create_list(:product, 6, user: seller) }
 
-      product1 = create(:product, user: seller)
-      product2 = create(:product, user: seller)
-      thumbnail1 = create(:thumbnail, product: product1)
-      thumbnail2 = create(:thumbnail, product: product2)
-      thumbnail1.mark_deleted!
+      before { tied_products.each { create(:purchase, link: _1, price_cents: _1.price_cents, created_at: 2.days.ago) } }
 
-      sales_data = presenter.creator_home_props[:sales]
+      it "keeps the newest products", :sidekiq_inline, :elasticsearch_wait_for_refresh do
+        tied_products.first(3).each { _1.update!(deleted_at: Time.current) }
 
-      product1_data = sales_data.find { |s| s["id"] == product1.unique_permalink }
-      product2_data = sales_data.find { |s| s["id"] == product2.unique_permalink }
-
-      expect(product1_data["thumbnail"]).to be_nil
-      expect(product2_data["thumbnail"]).to eq(thumbnail2.url)
+        expect(presenter.creator_home_props[:sales].map { _1["id"] }).to match_array(tied_products.last(3).map(&:unique_permalink))
+      end
     end
 
-    it "excludes deleted products from the Best Selling section", :sidekiq_inline, :elasticsearch_wait_for_refresh do
-      active_product = create(:product, user: seller, price_cents: 1000)
-      deleted_product = create(:product, user: seller, price_cents: 2000)
+    context "when the only product with sales is archived and sold over 31 days ago" do
+      let(:archived) { create(:product, user: seller, archived: true) }
 
-      create_list(:purchase, 3, link: active_product, price_cents: active_product.price_cents, created_at: 1.day.ago)
-      create_list(:purchase, 5, link: deleted_product, price_cents: deleted_product.price_cents, created_at: 2.days.ago)
+      before { create(:purchase, link: archived, price_cents: archived.price_cents, created_at: 40.days.ago) }
 
-      deleted_product.update!(deleted_at: Time.current)
-
-      sales_data = presenter.creator_home_props[:sales]
-      expect(sales_data.map { |p| p["id"] }).to contain_exactly(active_product.unique_permalink)
-      expect(sales_data).not_to include(hash_including("id" => deleted_product.unique_permalink))
+      it "still lists it", :sidekiq_inline, :elasticsearch_wait_for_refresh do
+        expect(presenter.creator_home_props[:sales].map { _1["id"] }).to eq([archived.unique_permalink])
+      end
     end
 
-    it "shows the 3 most sold products in past 30 days", :sidekiq_inline, :elasticsearch_wait_for_refresh do
-      product1 = create(:product, user: seller)
-      product2 = create(:product, user: seller)
-      product3 = create(:product, user: seller, price_cents: 1500)
-      product4 = create(:product, user: seller, price_cents: 99)
+    it "fills empty best-seller slots with the newest live products", :sidekiq_inline, :elasticsearch_wait_for_refresh do
+      sold = create(:product, user: seller)
+      older = create(:product, user: seller)
+      newer = create(:product, user: seller)
+      create(:product, user: seller, archived: true)
+      create(:product, user: seller, deleted_at: Time.current)
+      create(:purchase, link: sold, price_cents: sold.price_cents, created_at: 2.days.ago)
 
-      create_list(:purchase, 10, link: product1, price_cents: product1.price_cents, created_at: 31.days.ago)
-      create_list(:purchase, 5, link: product2, price_cents: product2.price_cents, created_at: 3.days.ago)
-      create_list(:purchase, 2, link: product3, price_cents: product3.price_cents, created_at: 6.days.ago)
-      create_list(:purchase, 7, link: product4, price_cents: product4.price_cents, created_at: 1.day.ago)
+      expect(presenter.creator_home_props[:sales].map { _1["id"] }).to eq([sold, newer, older].map(&:unique_permalink))
+    end
 
-      expect(presenter.creator_home_props[:sales]).to match(
-        [
-          {
-            "id" => product4.unique_permalink,
-            "name" => "The Works of Edgar Gumstein",
-            "thumbnail" => nil,
-            "sales" => 7,
-            "revenue" => 693.0,
-            "visits" => 0,
-            "today" => 0,
-            "last_7" => 693,
-            "last_30" => 693,
-          },
-          {
-            "id" => product2.unique_permalink,
-            "name" => "The Works of Edgar Gumstein",
-            "thumbnail" => nil,
-            "revenue" => 500.0,
-            "sales" => 5,
-            "visits" => 0,
-            "today" => 0,
-            "last_7" => 500,
-            "last_30" => 500,
-          },
-          {
-            "id" => product3.unique_permalink,
-            "name" => "The Works of Edgar Gumstein",
-            "thumbnail" => nil,
-            "sales" => 2,
-            "revenue" => 3000.0,
-            "visits" => 0,
-            "today" => 0,
-            "last_7" => 3000,
-            "last_30" => 3000,
-          },
-        ]
-      )
+    it "skips the page view aggregation the card never shows" do
+      expect(CreatorAnalytics::ProductPageViews).not_to receive(:new)
+
+      presenter.creator_home_props
+    end
+
+    it "runs the same number of queries however many products the seller has", :sidekiq_inline, :elasticsearch_wait_for_refresh do
+      # Both counts must come from the ranked path: a purchase not yet searchable would send the
+      # first count through the fill query instead.
+      create_list(:product, 3, user: seller).each { create(:purchase, link: _1, price_cents: _1.price_cents) }
+      index_model_records(Purchase)
+      described_class.new(pundit_user).creator_home_props # warm caches
+      few = count_queries { described_class.new(pundit_user).creator_home_props }
+
+      create_list(:product, 10, user: seller).each { create(:purchase, link: _1, price_cents: _1.price_cents) }
+      index_model_records(Purchase)
+      described_class.new(pundit_user).creator_home_props
+      many = count_queries { described_class.new(pundit_user).creator_home_props }
+
+      expect(many).to eq(few)
     end
 
     it "includes sorted interlaced activity items", :sidekiq_inline, :elasticsearch_wait_for_refresh do
@@ -293,8 +650,14 @@ describe CreatorHomePresenter do
           expect(props[:email_confirmation][:can_resend]).to eq(true)
         end
 
-        it "doesn't allow resending for non-owner team members" do
-          expect(presenter.creator_home_props[:email_confirmation][:can_resend]).to eq(false)
+        it "allows resending for an admin team member" do
+          expect(presenter.creator_home_props[:email_confirmation][:can_resend]).to eq(true)
+        end
+
+        it "doesn't allow resending for other team member roles" do
+          marketing_pundit_user = SellerContext.new(user: marketing_for_seller, seller:)
+          props = described_class.new(marketing_pundit_user).creator_home_props
+          expect(props[:email_confirmation][:can_resend]).to eq(false)
         end
       end
 
@@ -447,25 +810,6 @@ describe CreatorHomePresenter do
 
         expect(props[:tax_center_enabled]).to be(false)
       end
-    end
-
-    it "omits gumhead when the rollout flag is off" do
-      expect(presenter.creator_home_props).not_to have_key(:gumhead)
-    end
-
-    it "features gumhead when the rollout flag is on for the seller" do
-      Feature.activate_user(:gumhead, seller)
-
-      expect(presenter.creator_home_props[:gumhead]).to eq(
-        { download_url: CreatorHomePresenter::GUMHEAD_DOWNLOAD_URL }
-      )
-    end
-
-    it "omits gumhead when the seller has dismissed the promo" do
-      Feature.activate_user(:gumhead, seller)
-      seller.update!(has_dismissed_gumhead_promo: true)
-
-      expect(presenter.creator_home_props).not_to have_key(:gumhead)
     end
   end
 end

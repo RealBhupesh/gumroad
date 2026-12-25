@@ -2,11 +2,11 @@ import { ArrowUpRight } from "@boxicons/react";
 import { Head, usePage } from "@inertiajs/react";
 import { EditorContent } from "@tiptap/react";
 import * as React from "react";
-import typia from "typia";
 
 import { PaginatedComments } from "$app/data/comments";
 import { incrementPostViews } from "$app/data/view_event";
 import { CreatorProfile } from "$app/parsers/profile";
+import { cast } from "$app/utils/cast";
 import { formatPostDate } from "$app/utils/date";
 
 import { Button } from "$app/components/Button";
@@ -56,7 +56,7 @@ export default function PostsShow() {
     comments_max_allowed_depth,
     creator_profile,
     custom_styles,
-  } = typia.assert<PageProps>(usePage().props);
+  } = cast<PageProps>(usePage().props);
 
   const userAgentInfo = useUserAgentInfo();
   const [pageLoaded, setPageLoaded] = React.useState(false);
@@ -77,14 +77,16 @@ export default function PostsShow() {
         <style>{custom_styles}</style>
       </Head>
       <Layout creatorProfile={creator_profile}>
-        <header className="border-b border-border">
-          <div className="mx-auto grid max-w-6xl gap-2 px-4 py-8 lg:px-0">
+        <header className="border-b border-border px-4 py-8">
+          <div className="mx-auto grid max-w-6xl gap-2">
             <h1 className="text-4xl">{subject}</h1>
             <time>{publishedAtFormatted}</time>
           </div>
         </header>
-        <article className="border-b border-border">
-          <div className="mx-auto grid max-w-6xl gap-8 p-4 pt-8 text-lg lg:px-0 lg:pt-12 lg:pb-8">
+        <article className="border-b border-border px-4 pt-8 lg:pt-12">
+          {/* The bottom padding belongs here, not on the article: there it would land below the
+              call to action instead of between the body and it. */}
+          <div className="mx-auto grid max-w-6xl gap-8 pb-4 text-lg lg:pb-8">
             {pageLoaded ? null : <LoadingSpinner className="size-8" />}
             {/* dir="auto" gives the post a base direction from its first strong character;
                 per-block direction for mixed-language content is handled by the
@@ -93,7 +95,7 @@ export default function PostsShow() {
           </div>
 
           {call_to_action || download_url ? (
-            <div className="mx-auto mb-4 grid max-w-6xl px-4 lg:px-0">
+            <div className="mx-auto mb-4 grid max-w-6xl">
               {call_to_action ? (
                 <p>
                   <Button asChild color="accent">

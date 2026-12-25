@@ -21,13 +21,15 @@ class Checkout::FormPresenter
         tipping_enabled: seller.tipping_enabled?,
         ach_payments_enabled: seller.ach_payments_enabled?,
         gifting_disabled: seller.gifting_disabled?,
+        link_disabled: seller.link_disabled?,
+        paypal_card_funding_disabled: seller.paypal_card_funding_disabled?,
       },
       cart_item: cart_product.present? ? CheckoutPresenter.new(logged_in_user: nil, ip: nil).checkout_product(cart_product, cart_product.cart_item({}), {}).merge({ quantity: 1, url_parameters: {}, referrer: "" }) : nil,
       custom_fields: seller.custom_fields.not_is_post_purchase.map(&:as_json),
       card_product: cart_product.present? ? ProductPresenter.card_for_web(product: cart_product) : nil,
       products: products.map { |product| { id: product.external_id, name: product.name, archived: product.archived? } },
       paypal_connect:,
-      connect_account_fee_info_text:,
+      connect_account_fee_info:,
     }
   end
 
@@ -66,23 +68,16 @@ class Checkout::FormPresenter
         # Which payout method the seller should be pointed at if disconnecting would leave them
         # with none. Sellers in countries we can pay out to a local bank account only get the bank
         # account option; everyone else sets a PayPal payout email. This mirrors what payout
-        # settings will actually offer them (User#can_setup_bank_payouts? / #can_setup_paypal_payouts?).
-        payout_setup_method: seller.can_setup_bank_payouts? && !seller.can_setup_paypal_payouts? ? "bank_account" : "paypal_email",
+        # settings will offer them once Connect is gone (User#can_setup_bank_payouts? /
+        # #can_setup_paypal_payouts_without_paypal_connect?): the connected account itself makes
+        # PayPal available while it is connected, and this copy is read before a disconnect.
+        payout_setup_method: seller.can_setup_bank_payouts? && !seller.can_setup_paypal_payouts_without_paypal_connect? ? "bank_account" : "paypal_email",
+        adult_content_paypal_block: seller.store_adult_paypal_block,
       }
     end
 
-    def connect_account_fee_info_text
+    def connect_account_fee_info
       seller = pundit_user.seller
-      if seller.alive_user_compliance_info&.country_code == Compliance::Countries::BRA.alpha2
-        "All sales will incur a 0% Gumroad fee."
-      else
-        discover_fee_percent = (Purchase::GUMROAD_DISCOVER_FEE_PER_THOUSAND / 10.0).round(1)
-        discover_fee_percent = discover_fee_percent.to_i == discover_fee_percent ? discover_fee_percent.to_i : discover_fee_percent
-        direct_fee_percent = (seller.gumroad_fee_per_thousand / 10.0).round(1)
-        direct_fee_percent = direct_fee_percent.to_i == direct_fee_percent ? direct_fee_percent.to_i : direct_fee_percent
-        fixed_fee_cents = Purchase::GUMROAD_FIXED_FEE_CENTS
-
-        "All sales will incur fees based on how customers find your product:\n\n• Direct sales: #{direct_fee_percent}% + #{fixed_fee_cents}¢\n• Discover sales: #{discover_fee_percent}% flat\n"
-      end
+      FeeInfoPresenter.new(seller:, country_code: seller.alive_user_compliance_info&.country_code).connect_account_fee_info
     end
 end

@@ -915,6 +915,23 @@ class SalesTaxCalculatorTest < ActiveSupport::TestCase
             Feature.activate(:collect_tax_jp)
           end
 
+          test "stops the calculation when the tax flag is unavailable" do
+            product = create_product(user: @seller)
+            hgetall = $redis.method(:hgetall)
+            read_with_timeout = lambda do |key|
+              raise Redis::TimeoutError if key == "collect_tax_jp"
+
+              hgetall.call(key)
+            end
+            ErrorNotifier.stubs(:notify)
+
+            $redis.stub(:hgetall, read_with_timeout) do
+              assert_raises(Redis::TimeoutError) do
+                SalesTaxCalculator.new(product:, price_cents: 100, buyer_location: { country: "JP" }).calculate
+              end
+            end
+          end
+
           test "assesses CT in Japan" do
             product = create_product(user: @seller)
 
@@ -1900,6 +1917,19 @@ class SalesTaxCalculatorTest < ActiveSupport::TestCase
             expected_sales_tax = SalesTaxCalculation.new(price_cents: 100,
                                                          tax_cents: 8, # 7.5 rounded to whole cents at the calculation boundary
                                                          zip_tax_rate: standard_tax_rate)
+
+            actual_sales_tax = SalesTaxCalculator.new(product:,
+                                                      price_cents: 100,
+                                                      buyer_location: { country: "NG" }).calculate
+
+            compare_calculations(expected: expected_sales_tax, actual: actual_sales_tax)
+          end
+
+          test "does not assess VAT for epublication products" do
+            standard_tax_rate
+            product = create_product(user: @seller, is_epublication: true)
+
+            expected_sales_tax = SalesTaxCalculation.zero_tax(100)
 
             actual_sales_tax = SalesTaxCalculator.new(product:,
                                                       price_cents: 100,

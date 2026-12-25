@@ -7,7 +7,12 @@ class Order::PreparePaymentIntentService
 
   # The browser's resolved card country is more trustworthy than a client-supplied field.
   CARD_COUNTRY_SOURCE = "stripe"
+  # The direct-listed amount token fields compared exactly at prepare: what the buyer agreed to
+  # (price, tip) plus the deterministic shipping rate. Tax is deliberately absent; only the total
+  # it feeds is checked, and only for increases. See #direct_listed_allocations_match?.
+  DIRECT_LISTED_AMOUNT_COMPARED_FIELDS = %w[permalink price_cents tip_cents shipping_cents].freeze
   GENERIC_CHARGE_ERROR = "There is a temporary problem, please try again (your card was not charged)."
+  WALLET_UNAVAILABLE_MESSAGE = "Apple Pay and Google Pay aren't available for this purchase right now. Please pay with a card instead (you were not charged)."
   # A Klarna amount-window rejection is deterministic — retrying Klarna on the same cart can
   # never succeed — so it must not reuse the retry-oriented generic message above. Tell the
   # buyer the one action that works: pick a different payment method.
@@ -16,6 +21,9 @@ class Order::PreparePaymentIntentService
   # Same reasoning as the Klarna message above: a Pix amount-window rejection is deterministic for
   # this cart, so telling the buyer to try again would send them in a loop.
   PIX_AMOUNT_INELIGIBLE_MESSAGE = "This order's total is outside the amount Pix supports. Please choose a different payment method (you have not been charged)."
+  MULTIBANCO_AMOUNT_INELIGIBLE_MESSAGE = "This order's total is outside the amount Multibanco supports. Please choose a different payment method (you have not been charged)."
+  MULTIBANCO_LIMITED_INVENTORY_MESSAGE = "Multibanco is not available for limited-quantity products. Please choose a different payment method (you have not been charged)."
+  MB_WAY_AMOUNT_INELIGIBLE_MESSAGE = "This order's total is outside the amount MB WAY supports. Please choose a different payment method (you have not been charged)."
   UPI_AUTOPAY_AMOUNT_INELIGIBLE_MESSAGE = "This membership's maximum recurring total exceeds the INR 15,000 UPI Autopay limit. Please choose a card instead (you have not been charged)."
   UPI_MANDATE_DESCRIPTION = "Gumroad membership"
   # Cross-border Pix: Stripe's default (`never`) marks the buyer up 3.5%. `always` keeps the
@@ -50,6 +58,8 @@ class Order::PreparePaymentIntentService
     return responses if preview.nil?
 
     apply_previewed_card_country(preview)
+    return responses if block_tax_location_mismatch
+    return responses if block_chargeback_ring_signal
     return responses if block_unsupported_recurring_payment_method
     return responses if block_region_locked_payment_method_country_mismatch
     return responses if block_purchasing_power_parity_mismatches
@@ -206,6 +216,7 @@ class Order::PreparePaymentIntentService
       # a method-forced local method (iDEAL/Bancontact) changes the currency the deferred
       # intent must be created in (see client_confirm_presentment_for).
       @previewed_payment_method_type = preview[:type]
+      @previewed_wallet = preview[:card]&.[](:wallet).present?
       country = previewed_country(preview)
       purchases_to_charge.each do |purchase|
         purchase.card_country = country
@@ -266,6 +277,8 @@ class Order::PreparePaymentIntentService
       return Checkout::PaymentMethodResolver::US_ALPHA2 if Checkout::PaymentMethodResolver::US_LOCKED_PAYMENT_METHOD_TYPES.include?(method_type)
       return Checkout::PaymentMethodResolver::IN_ALPHA2 if Checkout::PaymentMethodResolver::IN_LOCKED_PAYMENT_METHOD_TYPES.include?(method_type)
       return Checkout::PaymentMethodResolver::BR_ALPHA2 if Checkout::PaymentMethodResolver::BR_LOCKED_PAYMENT_METHOD_TYPES.include?(method_type)
+      return Checkout::PaymentMethodResolver::PL_ALPHA2 if Checkout::PaymentMethodResolver::PL_LOCKED_PAYMENT_METHOD_TYPES.include?(method_type)
+      return Checkout::PaymentMethodResolver::PT_ALPHA2 if Checkout::PaymentMethodResolver::PT_LOCKED_PAYMENT_METHOD_TYPES.include?(method_type)
 
       nil
     end
@@ -356,6 +369,55 @@ class Order::PreparePaymentIntentService
         amount_cents <= Checkout::PaymentMethodResolver::PIX_MAX_USD_CHARGE_CENTS
     end
 
+    # The browser filters its displayed amount; the final EUR intent amount includes tax and fees.
+    def block_multibanco_amount_outside_window(presentment)
+      return false unless @previewed_payment_method_type == Checkout::PaymentMethodResolver::MULTIBANCO_PAYMENT_METHOD_TYPE
+
+      # The page left Multibanco off capped carts; this catches a stale page or a crafted token.
+      if limited_inventory_cart?
+        Rails.logger.info("Multibanco payment blocked for order #{order.id}: the cart has a capped product")
+        cleanup_prepare_time_presentment_records
+        fail_purchases_with(MULTIBANCO_LIMITED_INVENTORY_MESSAGE)
+        return true
+      end
+
+      if presentment.blank?
+        Rails.logger.error("Multibanco payment blocked for order #{order.id}: no EUR presentment record exists at prepare time")
+        cleanup_prepare_time_presentment_records
+        fail_purchases_with(GENERIC_CHARGE_ERROR)
+        return true
+      end
+
+      amount = presentment.presentment_total_cents
+      return false if amount.between?(Checkout::PaymentMethodResolver::MULTIBANCO_MIN_EUR_CHARGE_CENTS,
+                                      Checkout::PaymentMethodResolver::MULTIBANCO_MAX_EUR_CHARGE_CENTS)
+
+      Rails.logger.error("Multibanco payment blocked for order #{order.id}: #{amount} EUR cents is outside Stripe's window")
+      cleanup_prepare_time_presentment_records
+      fail_purchases_with(MULTIBANCO_AMOUNT_INELIGIBLE_MESSAGE)
+      true
+    end
+
+    def block_mb_way_amount_outside_window(presentment)
+      return false unless @previewed_payment_method_type == Checkout::PaymentMethodResolver::MB_WAY_PAYMENT_METHOD_TYPE
+
+      if presentment.blank?
+        Rails.logger.error("MB WAY payment blocked for order #{order.id}: no EUR presentment record exists at prepare time")
+        cleanup_prepare_time_presentment_records
+        fail_purchases_with(GENERIC_CHARGE_ERROR)
+        return true
+      end
+
+      amount = presentment.presentment_total_cents
+      return false if amount.between?(Checkout::PaymentMethodResolver::MB_WAY_MIN_EUR_CHARGE_CENTS,
+                                      Checkout::PaymentMethodResolver::MB_WAY_MAX_EUR_CHARGE_CENTS)
+
+      Rails.logger.error("MB WAY payment blocked for order #{order.id}: charged amount #{amount} EUR cents is outside Stripe's window")
+      cleanup_prepare_time_presentment_records
+      fail_purchases_with(MB_WAY_AMOUNT_INELIGIBLE_MESSAGE)
+      true
+    end
+
     # Apply UPI's cap to the renewal-aware maximum, not only today's discounted signup charge.
     # Card remains usable because prepare narrows its ConfirmationToken to a card-only intent.
     def block_upi_autopay_amount_outside_window(presentment)
@@ -413,7 +475,6 @@ class Order::PreparePaymentIntentService
             reference: StripeChargeProcessor::MANDATE_PREFIX + purchases_to_charge.first.external_id,
             amount_type: "maximum",
             amount: maximum_amount_cents,
-            currency: Currency::INR,
             start_date: Time.current.to_i,
             interval: "sporadic",
             supported_types: ["india"],
@@ -422,14 +483,40 @@ class Order::PreparePaymentIntentService
       }
     end
 
-    def deferred_payment_method_options(presentment)
+    def deferred_payment_method_options(presentment, method_types)
       [
         pix_payment_method_options,
         upi_payment_method_options(presentment),
         recurring_indian_card_payment_method_options(presentment),
+        card_three_d_secure_payment_method_options,
+        ach_payment_method_options(method_types),
       ].compact.reduce({}) do |options, method_options|
         options.deep_merge(method_options)
       end.presence
+    end
+
+    # ACH is a delayed-notification method: automatic (the Stripe default) lets the buyer fall
+    # back to manual account entry plus microdeposits, which finishes asynchronously DAYS later,
+    # while this intent's client-confirm lane has no pending state and no buyer-visible next step
+    # (see gumroad-private#2502). Require instant verification through Financial Connections so a
+    # buyer either links a verified bank account now or stays on card. Stripe rejects manual entry
+    # outright under this option ("Payment method data is not allowed when
+    # payment_method_options[us_bank_account][verification_method]=instant is used"), so there is
+    # no half-verified state left to leak. Only sent when the intent actually lists the method.
+    def ach_payment_method_options(method_types)
+      return nil unless method_types.include?(Checkout::PaymentMethodResolver::ACH_PAYMENT_METHOD_TYPE)
+
+      { us_bank_account: { verification_method: "instant" } }
+    end
+
+    # The buyer confirms this intent in the browser, so the Payment Element can run
+    # the challenge. Card-scoped: Stripe rejects card options on an intent that
+    # does not offer card.
+    def card_three_d_secure_payment_method_options
+      return unless @previewed_payment_method_type == "card"
+      return unless Checkout::ThreeDSecure.request?(seller)
+
+      Checkout::ThreeDSecure::REQUEST_PARAMS[:payment_method_options]
     end
 
     # Stripe rejects options for a method the intent doesn't list, so only when Pix was
@@ -453,6 +540,29 @@ class Order::PreparePaymentIntentService
     # the platform, outside Brazil.
     def pix_iof_applies?
       !merchant_account&.is_a_brazilian_stripe_connect_account?
+    end
+
+    def block_tax_location_mismatch
+      # wallet_payment is transient, so it is gone on the purchases reloaded for this request.
+      purchases_to_charge.each { _1.wallet_payment = wallet_payment? }
+      refused = purchases_to_charge.reject(&:verify_deferred_tax_location).first
+      return false if refused.nil?
+
+      purchases_to_charge.each { _1.error_code = PurchaseErrorCode::TAX_VALIDATION_FAILED }
+      fail_purchases_with(refused.errors.first.message)
+      true
+    end
+
+    # Server-confirm checkout refuses in Purchase#charge! / Charge::CreateService; here the browser
+    # confirms with Stripe directly, so this is the last check before money moves. Needs the
+    # previewed card_country, hence after apply_previewed_card_country.
+    def block_chargeback_ring_signal
+      refused = purchases_to_charge.find(&:refuse_charge_for_chargeback_ring_signal?)
+      return false if refused.nil?
+
+      purchases_to_charge.each { _1.error_code = PurchaseErrorCode::CHARGEBACK_RING_SIGNAL }
+      fail_purchases_with(refused.errors.first.message)
+      true
     end
 
     # Server-confirm checkout runs this at charge time; client-confirm combined charges skip it at
@@ -499,6 +609,8 @@ class Order::PreparePaymentIntentService
       # presentment knows the charged amount in. Any rows persisted above are cleaned up inside the
       # gate, since a blocked order never gets an intent for them to belong to.
       return if block_pix_amount_outside_window(presentment)
+      return if block_multibanco_amount_outside_window(presentment)
+      return if block_mb_way_amount_outside_window(presentment)
       return if block_upi_autopay_amount_outside_window(presentment)
       charge_intent = create_unconfirmed_intent(charge, presentment)
       if charge_intent.nil?
@@ -528,10 +640,26 @@ class Order::PreparePaymentIntentService
     # Single-seller (enforced above), so resolve the account once and reuse it across purchases.
     def resolve_merchant_account_and_fees
       first, *rest = purchases_to_charge
-      first.resolve_merchant_account_and_recompute_fees!(StripeChargeProcessor.charge_processor_id)
+      first.resolve_merchant_account_and_recompute_fees!(StripeChargeProcessor.charge_processor_id,
+                                                         merchant_account: eur_native_usd_transfer_merchant_account)
       rest.each do |purchase|
         purchase.resolve_merchant_account_and_recompute_fees!(StripeChargeProcessor.charge_processor_id, merchant_account: first.merchant_account)
       end
+    end
+
+    # The platform account when the signed native-EUR card quote moved this destination-charge
+    # seller onto it (gumroad-private#5481); nil keeps the seller's own account. A forced-currency
+    # method (iDEAL, …) keeps its own presentment path, so it never follows a card quote here.
+    def eur_native_usd_transfer_merchant_account
+      return if params[:buyer_currency_quote].blank?
+      return unless Checkout::BuyerCurrencyEligibility.eur_native_charging_payment_method?(@previewed_payment_method_type)
+
+      Checkout::BuyerCurrencyEligibility.eur_native_usd_transfer_merchant_account(
+        seller:,
+        merchant_account: seller.merchant_account(StripeChargeProcessor.charge_processor_id),
+        quote_token: params[:buyer_currency_quote],
+        purchases: purchases_to_charge
+      )
     end
 
     def block_unsupported_upi_recurring_charge_model
@@ -566,6 +694,13 @@ class Order::PreparePaymentIntentService
     # flags are off. A non-USD Element never falls back to USD after tokenization; the
     # caller turns a missing presentment into a synchronous failure.
     def client_confirm_presentment_for(charge)
+      # Eligibility gates wallets on the client's wallet_type. Stripe's preview is the record a
+      # client cannot leave out, so the buyer-currency wallet kill switch also holds without it.
+      if @previewed_wallet && !Checkout::BuyerCurrencyEligibility.wallets_enabled?(seller)
+        Rails.logger.info("Refusing client-confirm wallet payment for order #{order.id}: buyer-currency wallets off")
+        @client_confirm_presentment_failure_message = WALLET_UNAVAILABLE_MESSAGE
+        return nil
+      end
       return buyer_currency_quote_presentment_for(charge) if params[:buyer_currency_quote].present?
 
       method_type = @previewed_payment_method_type
@@ -598,7 +733,7 @@ class Order::PreparePaymentIntentService
       # total than the Element mounted.
       unless method_forced_listed_allocations_match?(charge, forced_currency)
         @direct_listed_amount_mismatch = true
-        Rails.logger.info("Direct-listed client-confirm amount changed before prepare for order #{order.id}; refusing the stale Payment Element amount")
+        Rails.logger.info("Direct-listed client-confirm amount changed before prepare for order #{order.id}; refusing the stale Payment Element amount; reason=#{@direct_listed_amount_rejection_reason}")
         return nil
       end
 
@@ -640,7 +775,7 @@ class Order::PreparePaymentIntentService
         setup_future_charges: false,
         off_session: false,
         client_confirm: true
-      ).decision
+      ).decision(payment_method: @previewed_payment_method_type)
     end
 
     def buyer_currency_quote_presentment_for(charge)
@@ -668,6 +803,16 @@ class Order::PreparePaymentIntentService
         end,
         later_charge_canonical_line_items: Purchase::FixLaterChargePresentmentService.canonical_line_items_for(purchases_to_charge)
       )
+      # Same guard as Charge::MethodForcedPresentment#quoted_result, which this token route never
+      # reaches: a native EUR token (cached rate, no Stripe FX quote id) is card/Link scope only.
+      # Eligibility cannot catch this — the USD-settling branch passes whenever the mismatch
+      # marker is absent — so check the verified token's shape before anything is persisted.
+      if Checkout::BuyerCurrencyEligibility.forced_currency_for(@previewed_payment_method_type).present? &&
+         locked_quote.stripe_fx_quote_id.blank?
+        Rails.logger.info("Client-confirm buyer currency quote rejected for order #{order.id}: #{@previewed_payment_method_type} cannot charge a #{decision.currency} quote with no Stripe FX quote")
+        return reject_client_confirm_buyer_currency_quote!
+      end
+
       orchestrator = Charge::PresentmentOrchestrator.new(
         charge:,
         merchant_account:,
@@ -709,7 +854,7 @@ class Order::PreparePaymentIntentService
 
       unless direct_listed_allocations_match?(direct_listed_presentment.allocations, decision.currency)
         @direct_listed_amount_mismatch = true
-        Rails.logger.info("Direct-listed client-confirm amount changed before prepare for order #{order.id}; refusing the stale Payment Element amount")
+        Rails.logger.info("Direct-listed client-confirm amount changed before prepare for order #{order.id}; refusing the stale Payment Element amount; reason=#{@direct_listed_amount_rejection_reason}")
         return nil
       end
       presentment = direct_listed_presentment.perform
@@ -736,8 +881,11 @@ class Order::PreparePaymentIntentService
       nil
     end
 
-    # Only a signed surcharge snapshot can prove what mounted the Element. The browser cannot
+    # Only a signed surcharge snapshot can prove what the buyer agreed to. The browser cannot
     # alter it to make a changed offer look current, and the snapshot never sets charge amounts.
+    # Tax is the server's own number and the same inputs can produce a different result seconds
+    # apart, so it is not compared field-for-field: a lower prepare-time tax flows into the
+    # charge, while a higher one fails closed so the client refreshes the quote and remounts.
     def method_forced_listed_allocations_match?(charge, currency)
       return true unless purchases_to_charge.all? { _1.link.price_currency_type.to_s.downcase == currency }
 
@@ -751,29 +899,58 @@ class Order::PreparePaymentIntentService
     end
 
     def direct_listed_allocations_match?(actual_allocations, currency)
+      @direct_listed_amount_rejection_reason = nil
       # A checkout tab opened before this snapshot shipped cannot send the token. Preserve the
       # pre-deploy server-computed behavior for those in-flight tabs; any client that sends a
       # token must still pass the exact comparison below.
-      return true if params[:direct_listed_amount_token].blank?
+      if params[:direct_listed_amount_token].blank?
+        @direct_listed_amount_rejection_reason = :wallet_without_token if wallet_payment?
+        return !wallet_payment?
+      end
 
       reported = Checkout::DirectListedAmountToken.verify(
         params[:direct_listed_amount_token],
         sellers: purchases_to_charge.map(&:seller),
         currency:
-      )
-      return false unless reported&.length == actual_allocations.length
+      ) { @direct_listed_amount_rejection_reason = _1 }
+      unless reported&.length == actual_allocations.length
+        @direct_listed_amount_rejection_reason ||= :allocation_count_mismatch
+        return false
+      end
 
       expected = actual_allocations.map do |allocation|
         {
           "permalink" => allocation.purchase.link.unique_permalink,
           "price_cents" => allocation.presentment_price_cents,
           "tip_cents" => allocation.presentment_tip_cents,
-          "tax_cents" => allocation.presentment_seller_tax_cents + allocation.presentment_gumroad_tax_cents,
           "shipping_cents" => allocation.presentment_shipping_cents,
-          "total_cents" => allocation.presentment_total_cents,
         }
       end
-      reported == expected
+      unless reported.map { _1.slice(*DIRECT_LISTED_AMOUNT_COMPARED_FIELDS) } == expected
+        @direct_listed_amount_rejection_reason = :component_mismatch
+        return false
+      end
+
+      # The token total is the amount the Element mounted with, so it is the most the buyer has
+      # reviewed. Never confirm above it; a lower prepare-time total is fine to charge.
+      reviewed_total_cents = reported.sum { _1["total_cents"] }
+      prepare_total_cents = actual_allocations.sum(&:presentment_total_cents)
+      if reviewed_total_cents != prepare_total_cents
+        Rails.logger.info("Direct-listed prepare total for order #{order.id} is #{prepare_total_cents} #{currency} cents against a reviewed #{reviewed_total_cents}")
+      end
+      # A wallet sheet showed the buyer exactly the reviewed total, so a wallet charge must equal it.
+      if wallet_payment? && prepare_total_cents != reviewed_total_cents
+        @direct_listed_amount_rejection_reason = :wallet_total_changed
+        return false
+      end
+      matches = prepare_total_cents <= reviewed_total_cents
+      @direct_listed_amount_rejection_reason = :above_reviewed_total unless matches
+      matches
+    end
+
+    # The ConfirmationToken preview is Stripe's record of a wallet; wallet_type is the client's.
+    def wallet_payment?
+      @previewed_wallet || params[:wallet_type].present?
     end
 
     # Legacy fallback for clients that did not report their Element's mount currency. It
@@ -890,6 +1067,7 @@ class Order::PreparePaymentIntentService
     end
 
     def create_unconfirmed_intent(charge, presentment = nil)
+      method_types = intent_payment_method_types(presentment)
       StripeDeferredPaymentIntent.create(
         merchant_account:,
         # A method-forced presentment intent is created directly in the presentment
@@ -910,11 +1088,11 @@ class Order::PreparePaymentIntentService
         # quote exists, charge external id + currency when the listed amount is charged directly)
         # so the key also changes whenever the presentment context does.
         idempotency_key: "#{presentment&.idempotency_key || "deferred_intent_#{charge.external_id}"}_#{confirmation_token}",
-        payment_method_types: intent_payment_method_types(presentment),
+        payment_method_types: method_types,
         currency: presentment&.presentment_currency || Checkout::StripePaymentPresenter::CLIENT_CONFIRM_CURRENCY,
         stripe_fx_quote_id: presentment&.stripe_fx_quote_id,
         metadata: deferred_intent_metadata(charge, presentment),
-        payment_method_options: deferred_payment_method_options(presentment),
+        payment_method_options: deferred_payment_method_options(presentment, method_types),
         setup_future_usage: ("off_session" if recurring_upi_registration?),
         customer_params: recurring_upi_customer_params,
         customer_idempotency_key: recurring_upi_customer_idempotency_key
@@ -930,6 +1108,8 @@ class Order::PreparePaymentIntentService
       end
       nil
     rescue ChargeProcessorError => e
+      return fail_intent_create_on_settlement_mismatch(e, presentment) if settlement_mismatch_at_intent_create?(e, presentment)
+
       Rails.logger.error("Error preparing client-confirm PaymentIntent for order #{order.id} charge #{charge.external_id}: #{e.class} => #{e.message} => #{e.backtrace&.first(15)&.join("\n")}")
       # Stamp the failure details on the purchases now, before the caller's generic
       # fail_purchases_with runs (it only fills error_code when blank). An invalid-request
@@ -939,13 +1119,44 @@ class Order::PreparePaymentIntentService
       # the one case that actually IS "Stripe unavailable", so it keeps that code.
       if e.is_a?(ChargeProcessorInvalidRequestError)
         purchases_to_charge.each do |purchase|
-          purchase.error_code = PurchaseErrorCode::PROCESSOR_INVALID_REQUEST if purchase.error_code.blank?
+          error_code = PurchaseErrorCode.for_processor_error(e.processor_error_code)
+          purchase.error_code = error_code if purchase.error_code.blank?
+          # The buyer's copy goes in here, before the caller's generic fill runs — it only
+          # fills `errors` when empty, so leaving this out would keep telling the buyer to
+          # retry a failure that a plain retry cannot fix.
+          message = PurchaseErrorCode.buyer_facing_message(error_code, e.processor_error_code)
+          purchase.errors.add(:base, message) unless message == PurchaseErrorCode::GENERIC_PROCESSOR_FAILURE_MESSAGE
           purchase.stripe_error_code = e.processor_error_code if purchase.stripe_error_code.blank?
         end
       elsif e.is_a?(ChargeProcessorUnavailableError)
         purchases_to_charge.each do |purchase|
           purchase.error_code = PurchaseErrorCode::STRIPE_UNAVAILABLE if purchase.error_code.blank?
         end
+      end
+      nil
+    end
+
+    def settlement_mismatch_at_intent_create?(error, presentment)
+      presentment&.stripe_fx_quote_id.present? &&
+        error.is_a?(ChargeProcessorInvalidRequestError) &&
+        error.message.to_s.match?(StripeFxQuote::SETTLEMENT_MISMATCH_MESSAGE)
+    end
+
+    # Stripe accepts the USD-settling FX quote but rejects it on the intent when the charged
+    # account settles the presentment currency in itself (a EUR intent on the platform account).
+    # Mirrors Charge::CreateService: learn the mismatch so the next quote falls back to canonical
+    # USD, and have the buyer review that total rather than charging a different amount silently.
+    def fail_intent_create_on_settlement_mismatch(error, presentment)
+      begin
+        Checkout::BuyerCurrencyEligibility.fx_quote_merchant_account(merchant_account)
+          &.record_settlement_currency_mismatch!(presentment.presentment_currency)
+      rescue StandardError => e
+        Rails.logger.warn("Failed to record settlement currency mismatch for merchant account #{merchant_account&.id}: #{e.class} #{e.message}")
+      end
+      Rails.logger.info("Buyer currency settlement mismatch at client-confirm intent create for order #{order.id}: #{error.message}")
+      purchases_to_charge.each do |purchase|
+        purchase.error_code = PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID
+        purchase.errors.add(:base, Charge::CreateService::BUYER_CURRENCY_QUOTE_INVALID_MESSAGE)
       end
       nil
     end
@@ -1065,6 +1276,37 @@ class Order::PreparePaymentIntentService
       # already failed the order closed).
       method_types -= [Checkout::PaymentMethodResolver::KLARNA_PAYMENT_METHOD_TYPE] unless klarna_final_amount_within_window?
 
+      # A card buyer may have seen Multibanco before tax changed the final EUR amount. Remove
+      # an out-of-window method from the intent so Stripe still creates the card payment.
+      if intent_currency == Currency::EUR &&
+          !presentment&.presentment_total_cents&.between?(
+            Checkout::PaymentMethodResolver::MULTIBANCO_MIN_EUR_CHARGE_CENTS,
+            Checkout::PaymentMethodResolver::MULTIBANCO_MAX_EUR_CHARGE_CENTS
+          )
+        method_types -= [Checkout::PaymentMethodResolver::MULTIBANCO_PAYMENT_METHOD_TYPE]
+      end
+      # A product gained a cap after the page loaded: keep card working without the voucher method.
+      if method_types.include?(Checkout::PaymentMethodResolver::MULTIBANCO_PAYMENT_METHOD_TYPE) && limited_inventory_cart?
+        method_types -= [Checkout::PaymentMethodResolver::MULTIBANCO_PAYMENT_METHOD_TYPE]
+      end
+      # A card buyer may have seen MB WAY before tax changed the final EUR amount. Remove an
+      # out-of-window method from the intent so Stripe still creates the card payment.
+      if intent_currency == Currency::EUR &&
+          !presentment&.presentment_total_cents&.between?(
+            Checkout::PaymentMethodResolver::MB_WAY_MIN_EUR_CHARGE_CENTS,
+            Checkout::PaymentMethodResolver::MB_WAY_MAX_EUR_CHARGE_CENTS
+          )
+        method_types -= [Checkout::PaymentMethodResolver::MB_WAY_PAYMENT_METHOD_TYPE]
+      end
+
+      # The signed INR list carries UPI regardless of amount, but an over-cap UPI listing fails
+      # CREATE for a card buyer too; the element already dropped UPI for this total.
+      if intent_currency == Currency::INR &&
+          @previewed_payment_method_type != Checkout::PaymentMethodResolver::UPI_PAYMENT_METHOD_TYPE &&
+          presentment.presentment_total_cents > Checkout::PaymentMethodResolver::UPI_MAX_INR_CENTS
+        method_types -= [Checkout::PaymentMethodResolver::UPI_PAYMENT_METHOD_TYPE]
+      end
+
       method_types
     end
 
@@ -1183,8 +1425,15 @@ class Order::PreparePaymentIntentService
         # Element, flag flips mid-checkout) is covered by the previewed-method append in
         # intent_payment_method_types, which runs on every lane including this USD one.
         cart_total_usd_cents: purchases_to_charge.all? { _1.link.price_currency_type.to_s.downcase == Currency::USD } ? purchases_to_charge.sum { klarna_window_price_cents(_1) } : nil,
-        recurring_upi_registration: recurring_upi_registration_shape?
+        recurring_upi_registration: recurring_upi_registration_shape?,
+        limited_inventory: limited_inventory_cart?
       ).resolve
+    end
+
+    def limited_inventory_cart?
+      return @limited_inventory_cart if defined?(@limited_inventory_cart)
+
+      @limited_inventory_cart = purchases_to_charge.any? { _1.link.inventory_limited? }
     end
 
     # Re-check the presenter shape against server-owned purchases; only prepare can detect gifts.
@@ -1349,20 +1598,24 @@ class Order::PreparePaymentIntentService
     # ConfirmationToken retrieve), classify the failure the same way StripeErrorHandler
     # would so the recorded code means the same thing everywhere: invalid request =
     # deterministic bug on our side, connection failure = Stripe actually unreachable.
-    # Runs before fail_purchases_with, which only fills error_code when blank.
+    # Runs before fail_purchases_with, which only fills error_code when blank and only
+    # writes a message when `errors` is empty.
     def stamp_stripe_error_details(error)
       error_code, stripe_error_code =
         case error
         when Stripe::InvalidRequestError
-          [PurchaseErrorCode::PROCESSOR_INVALID_REQUEST, error.code]
+          [PurchaseErrorCode.for_processor_error(error.code), error.code]
         when Stripe::APIConnectionError, Stripe::APIError
           [PurchaseErrorCode::STRIPE_UNAVAILABLE, nil]
         end
       return if error_code.nil?
 
+      message = PurchaseErrorCode.buyer_facing_message(error_code, stripe_error_code)
+
       purchases_to_charge.each do |purchase|
         purchase.error_code = error_code if purchase.error_code.blank?
         purchase.stripe_error_code = stripe_error_code if stripe_error_code.present? && purchase.stripe_error_code.blank?
+        purchase.errors.add(:base, message) unless message == PurchaseErrorCode::GENERIC_PROCESSOR_FAILURE_MESSAGE
       end
     end
 
@@ -1381,19 +1634,5 @@ class Order::PreparePaymentIntentService
 
     def gumroad_amount_cents
       @gumroad_amount_cents ||= purchases_to_charge.sum(&:total_transaction_amount_for_gumroad_cents)
-    end
-
-    def line_item_uid_for(purchase)
-      params[:line_items].find do |line_item|
-        purchase.link.unique_permalink == line_item[:permalink] &&
-          (line_item[:variants].blank? || purchase.variant_attributes.first&.external_id == line_item[:variants]&.first)
-      end&.dig(:uid) || cart_item_uid_for(purchase)
-    end
-
-    # Fallback when a purchase matches no line item in params (e.g. a bundle child): mirror the
-    # browser's getCartItemUid ("permalink variantId") and finalize's cart_item_uid so the response
-    # is never stored under a nil key, which silently drops it and collides across purchases.
-    def cart_item_uid_for(purchase)
-      "#{purchase.link.unique_permalink} #{purchase.variant_attributes.first&.external_id}"
     end
 end

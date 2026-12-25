@@ -69,7 +69,7 @@ module StripeGuardianManager
   # disagree about whether this guardian is usable.
   #
   # Returns the Stripe Person, or nil when there was nothing to sync.
-  def self.sync(user, stripe_account, passphrase:)
+  def self.sync(user, stripe_account)
     # Cheap pre-check so the overwhelming majority of sellers — no guardian requirement at all —
     # never take the lock. Authoritative only inside it: see the re-read below.
     return unless user.alive_user_compliance_info&.requires_legal_guardian?
@@ -112,7 +112,7 @@ module StripeGuardianManager
       # details back at Stripe with the erasure already finished and reporting success.
       return unless guardian&.has_completed_info?
 
-      attributes = person_hash(guardian, user_compliance_info, passphrase:)
+      attributes = person_hash(guardian, user_compliance_info)
       existing = existing_person(stripe_account, guardian)
 
       result =
@@ -441,7 +441,7 @@ module StripeGuardianManager
   # one mutable row mapping onto one Stripe Person, so there is no previous revision to diff
   # against — which also means none of the representative's dob-must-be-whole special casing
   # applies, since the dob is always sent in full.
-  def self.person_hash(guardian, user_compliance_info, passphrase:)
+  def self.person_hash(guardian, user_compliance_info)
     account_country_code = user_compliance_info.legal_entity_country_code
 
     hash = {
@@ -486,11 +486,12 @@ module StripeGuardianManager
       }
     end
 
-    apply_tax_id!(hash, guardian, account_country_code, passphrase)
+    apply_tax_id!(hash, guardian, account_country_code)
 
-    if StripeBeneficialOwnersManager::COUNTRIES_REQUIRING_NATIONALITY.include?(account_country_code)
-      hash[:nationality] = guardian.nationality
-    end
+    # has_completed_info? does not require nationality, so a complete guardian can have none. The key
+    # has to be absent rather than nil here: deep_values_strip! strips strings and leaves nils alone,
+    # so an unconditional assignment sends Stripe a null it rejects and stalls the sync.
+    hash[:nationality] = guardian.nationality if guardian.nationality.present?
 
     hash.deep_values_strip!
   end
@@ -503,8 +504,8 @@ module StripeGuardianManager
   # ssn_last_4 additionally requires the guardian to be US-resident, matching the representative:
   # a foreign guardian has no SSN, so a short foreign identifier must be withheld rather than
   # mislabelled as one.
-  def self.apply_tax_id!(hash, guardian, account_country_code, passphrase)
-    tax_id = guardian.individual_tax_id&.decrypt(passphrase)
+  def self.apply_tax_id!(hash, guardian, account_country_code)
+    tax_id = guardian.individual_tax_id
     return if tax_id.blank?
 
     if account_country_code == Compliance::Countries::USA.alpha2

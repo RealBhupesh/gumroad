@@ -26,6 +26,39 @@ describe PaypalMerchantAccountManager, :vcr do
         expect(@response[:error_message]).to eq("Please try again later.")
       end
     end
+
+    context "when the partner referral fails with a PayPal internal error" do
+      let(:paypal_response) { double(success?: false, parsed_response: { "name" => "INTERNAL_SERVER_ERROR" }, request: nil) }
+
+      before do
+        allow_any_instance_of(described_class).to receive(:authorization_header).and_return(" ")
+        allow_any_instance_of(PaypalIntegrationRestApi).to receive(:create_partner_referral).and_return(paypal_response)
+        allow(ErrorNotifier).to receive(:notify)
+      end
+
+      it "returns failure response data without notifying" do
+        response = described_class.new.create_partner_referral(user, "http://redirecturl.com")
+
+        expect(response[:success]).to eq(false)
+        expect(ErrorNotifier).not_to have_received(:notify)
+      end
+    end
+
+    context "when the partner referral fails with an unrecognised error name" do
+      let(:paypal_response) { double(success?: false, parsed_response: { "name" => "SOMETHING_NEW" }, request: nil) }
+
+      before do
+        allow_any_instance_of(described_class).to receive(:authorization_header).and_return(" ")
+        allow_any_instance_of(PaypalIntegrationRestApi).to receive(:create_partner_referral).and_return(paypal_response)
+        allow(ErrorNotifier).to receive(:notify)
+      end
+
+      it "notifies" do
+        described_class.new.create_partner_referral(user, "http://redirecturl.com")
+
+        expect(ErrorNotifier).to have_received(:notify).with("PayPal partner referral error", request: nil, response: paypal_response)
+      end
+    end
   end
 
   describe "handle_paypal_event" do
@@ -254,6 +287,68 @@ describe PaypalMerchantAccountManager, :vcr do
       end
     end
 
+    context "when PayPal reports the account cannot receive payments" do
+      let(:creator) { create(:user) }
+      let(:paypal_merchant_id) { "GSQ5PDPXZCWGW" }
+
+      before do
+        creator.mark_compliant!(author_name: "ContentModeration")
+        allow_any_instance_of(User).to receive(:sales_cents_total).and_return(100_00)
+        create(:payment_completed, user: creator)
+        allow_any_instance_of(MerchantAccount).to receive(:paypal_account_details).and_return(
+          "country" => "US",
+          "primary_currency" => "USD",
+          "primary_email_confirmed" => true,
+          "payments_receivable" => false,
+          "primary_email" => "seller@example.com",
+          "oauth_integrations" => [{
+            "integration_type" => "OAUTH_THIRD_PARTY",
+            "integration_method" => "PAYPAL",
+            "oauth_third_party" => [{ "partner_client_id" => PAYPAL_PARTNER_CLIENT_ID }]
+          }]
+        )
+      end
+
+      it "reports the PayPal-side restriction instead of blaming missing permissions" do
+        result = subject.update_merchant_account(user: creator, paypal_merchant_id:)
+
+        expect(result).to eq("PayPal reports that your account cannot receive payments right now. Please resolve the restriction or outstanding requirement on your PayPal account, then try connecting again.")
+        expect(creator.merchant_accounts.charge_processor_verified.paypal).to be_empty
+      end
+
+      it "reports the PayPal-side restriction even when our own grant is missing" do
+        allow_any_instance_of(MerchantAccount).to receive(:paypal_account_details).and_return(
+          "country" => "US",
+          "primary_currency" => "USD",
+          "primary_email_confirmed" => true,
+          "payments_receivable" => false,
+          "primary_email" => "seller@example.com"
+        )
+
+        result = subject.update_merchant_account(user: creator, paypal_merchant_id:)
+
+        expect(result).to eq("PayPal reports that your account cannot receive payments right now. Please resolve the restriction or outstanding requirement on your PayPal account, then try connecting again.")
+      end
+
+      it "keeps the permissions notice when PayPal omits the capability entirely" do
+        allow_any_instance_of(MerchantAccount).to receive(:paypal_account_details).and_return(
+          "country" => "US",
+          "primary_currency" => "USD",
+          "primary_email_confirmed" => true,
+          "primary_email" => "seller@example.com",
+          "oauth_integrations" => [{
+            "integration_type" => "OAUTH_THIRD_PARTY",
+            "integration_method" => "PAYPAL",
+            "oauth_third_party" => [{ "partner_client_id" => PAYPAL_PARTNER_CLIENT_ID }]
+          }]
+        )
+
+        result = subject.update_merchant_account(user: creator, paypal_merchant_id:)
+
+        expect(result).to eq("Your PayPal account connect with Gumroad is incomplete because of missing permissions. Please try connecting again and grant the requested permissions.")
+      end
+    end
+
     context "when the PayPal OAuth grant belongs to another partner" do
       let(:creator) { create(:user) }
       let(:paypal_merchant_id) { "GSQ5PDPXZCWGW" }
@@ -420,6 +515,36 @@ describe PaypalMerchantAccountManager, :vcr do
         subject.update_merchant_account(user: creator, paypal_merchant_id:)
 
         expect(creator.merchant_accounts.alive.paypal.charge_processor_verified.count).to eq(1)
+      end
+    end
+
+    describe "connecting a PayPal account that is already live on another seller" do
+      let(:creator) { create(:user) }
+      let(:paypal_merchant_id) { "GSQ5PDPXZCWGW" }
+
+      before do
+        creator.mark_compliant!(author_name: "ContentModeration")
+        allow_any_instance_of(User).to receive(:sales_cents_total).and_return(100_00)
+        create(:payment_completed, user: creator)
+      end
+
+      it "still connects it and records the share" do
+        other = create(:merchant_account_paypal, charge_processor_merchant_id: paypal_merchant_id)
+
+        expect(ErrorNotifier).to receive(:notify).with(
+          "PayPal account connected to more than one seller",
+          user_id: creator.id, paypal_merchant_id:, other_seller_ids: [other.user_id]
+        )
+
+        expect do
+          subject.update_merchant_account(user: creator, paypal_merchant_id:)
+        end.to change { creator.merchant_accounts.alive.paypal.count }.by(1)
+      end
+
+      it "records nothing when no other seller has it" do
+        expect(ErrorNotifier).not_to receive(:notify).with("PayPal account connected to more than one seller", anything)
+
+        subject.update_merchant_account(user: creator, paypal_merchant_id:)
       end
     end
 

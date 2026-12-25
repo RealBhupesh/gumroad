@@ -1,8 +1,8 @@
 import { Link, useForm, usePage } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
 
 import { SelfServeAffiliateProduct } from "$app/data/affiliates";
+import { cast } from "$app/utils/cast";
 import { isUrlValid } from "$app/utils/url";
 
 import { Button } from "$app/components/Button";
@@ -34,7 +34,7 @@ type Props = {
   creator_subdomain: string;
   products: SelfServeAffiliateProduct[];
   disable_global_affiliate: boolean;
-  global_affiliate_percentage: number;
+  global_affiliate_percentage: number | null;
   affiliates_disabled_reason: string | null;
 };
 
@@ -56,16 +56,16 @@ const validateProduct = (product: SelfServeAffiliateProduct): InvalidProductAttr
 const AffiliatesNavigation = () => (
   <Tabs>
     <Tab asChild isSelected={false}>
-      <Link href={typia.assert<string>(Routes.affiliates_path())}>Affiliates</Link>
+      <Link href={cast<string>(Routes.affiliates_path())}>Affiliates</Link>
     </Tab>
     <Tab asChild isSelected>
-      <Link href={typia.assert<string>(Routes.onboarding_affiliates_path())}>Affiliate Signup Form</Link>
+      <Link href={cast<string>(Routes.onboarding_affiliates_path())}>Affiliate Signup Form</Link>
     </Tab>
   </Tabs>
 );
 
 export default function AffiliatesOnboarding() {
-  const props = typia.assert<Props>(usePage().props);
+  const props = cast<Props>(usePage().props);
   const loggedInUser = useLoggedInUser();
 
   const { data, setData, patch, processing } = useForm({
@@ -111,7 +111,7 @@ export default function AffiliatesOnboarding() {
           <>
             <WithTooltip position="bottom" tip={props.affiliates_disabled_reason}>
               <NavigationButtonInertia
-                href={typia.assert<string>(Routes.new_affiliate_path())}
+                href={cast<string>(Routes.new_affiliate_path())}
                 disabled={!loggedInUser?.policies.direct_affiliate.create || props.affiliates_disabled_reason !== null}
               >
                 Add affiliate
@@ -222,7 +222,9 @@ export default function AffiliatesOnboarding() {
                 <h2>Gumroad Affiliate Program</h2>
                 <div>
                   Being part of Gumroad Affiliate Program enables other creators to share your products in exchange for
-                  a {props.global_affiliate_percentage}% commission.
+                  {props.global_affiliate_percentage === null
+                    ? " a commission."
+                    : ` a ${props.global_affiliate_percentage}% commission.`}
                 </div>
                 <a href="/help/article/249-affiliate-faq" target="_blank" rel="noreferrer">
                   Learn more
@@ -290,7 +292,7 @@ const ProductRow = ({ product, disabled, onChange }: ProductRowProps) => {
         <Fieldset state={invalidAttrs.has("destination_url") ? "danger" : undefined}>
           <Input
             type="text"
-            aria-label="destination_url"
+            aria-label={`Destination URL for ${product.name}`}
             disabled={disabled || !product.enabled}
             placeholder="https://link.com"
             value={product.destination_url || ""}

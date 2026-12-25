@@ -10,6 +10,17 @@ describe PagesController, type: :controller, inertia: true do
 
   include_context "with user signed in as admin for seller"
 
+  # Attach the seller's storefront share image the way a save does, from a
+  # direct-uploaded blob.
+  def attach_share_image(profile)
+    profile.share_image.attach(
+      io: File.open(Rails.root.join("spec", "support", "fixtures", "smilie.png")),
+      filename: "smilie.png",
+      content_type: "image/png"
+    )
+    profile.save!
+  end
+
   it_behaves_like "authorize called for controller", PagePolicy do
     let(:record) { :page }
     let(:request_params) { { slug: "about" } }
@@ -104,6 +115,28 @@ describe PagesController, type: :controller, inertia: true do
       expect(inertia.props[:is_profile]).to eq(true)
     end
 
+    it "passes the page's search fields and what a blank field falls back to" do
+      page.update!(seo_description: "Who I am.")
+
+      get :edit, params: { slug: "about" }
+
+      expect(inertia.props[:page]).to include(seo_title: "", seo_description: "Who I am.",
+                                              default_seo_title: "About — #{seller.name_or_username}", default_seo_description: nil)
+      expect(inertia.props[:seo_max_lengths]).to eq(title: Page::MAX_SEO_TITLE_LENGTH, description: Page::MAX_SEO_DESCRIPTION_LENGTH)
+    end
+
+    it "passes the home page's search fields from the seller profile" do
+      seller.update!(bio: "I make prints.")
+      seller.seller_profile.update!(seo_title: "Prints by Jane")
+      attach_share_image(seller.seller_profile)
+
+      get :edit, params: { slug: "profile" }
+
+      expect(inertia.props[:page]).to include(seo_title: "Prints by Jane", seo_description: "",
+                                              share_image_url: seller.seller_profile.share_image_url,
+                                              default_seo_title: seller.name_or_username, default_seo_description: "I make prints.")
+    end
+
     it "redirects to the list for an unknown slug" do
       get :edit, params: { slug: "nope" }
 
@@ -140,6 +173,21 @@ describe PagesController, type: :controller, inertia: true do
       expect(page.reload.content).to eq("<p>Old</p>")
     end
 
+    it "updates the search fields of a rich text page" do
+      patch :update, params: { slug: "about", title: "About", content: "<p>Old</p>", seo_title: "About Jane", seo_description: "Who I am." }
+
+      expect(page.reload).to have_attributes(seo_title: "About Jane", seo_description: "Who I am.")
+    end
+
+    it "updates only the search fields of a custom HTML page" do
+      page.update!(content: nil, custom_html: "<h1>Agent-built</h1>")
+
+      patch :update, params: { slug: "about", title: "Renamed", seo_title: "Agent-built page" }
+
+      expect(page.reload).to have_attributes(title: "About", seo_title: "Agent-built page")
+      expect(page.custom_html).to include("<h1>Agent-built</h1>")
+    end
+
     it "cannot update another seller's page" do
       other = create(:user_page, slug: "mine", title: "Not yours")
 
@@ -153,6 +201,110 @@ describe PagesController, type: :controller, inertia: true do
       patch :update, params: { slug: "profile", title: "Nope", content: "" }
 
       expect(response).to redirect_to(pages_path)
+    end
+
+    it "saves the home page's search fields to the seller profile" do
+      patch :update, params: { slug: "profile", seo_title: "Prints by Jane", seo_description: "Hand-lettered prints." }
+
+      expect(seller.seller_profile.reload).to have_attributes(seo_title: "Prints by Jane", seo_description: "Hand-lettered prints.")
+      expect(response).to redirect_to(edit_page_path("profile"))
+    end
+
+    it "rejects a home page search title over the limit" do
+      patch :update, params: { slug: "profile", seo_title: "a" * (Page::MAX_SEO_TITLE_LENGTH + 1) }
+
+      expect(SellerProfile.where(seller:).pluck(:seo_title)).to all(be_nil)
+      expect(response).to redirect_to(edit_page_path("profile"))
+    end
+
+    it "attaches the storefront share image from an uploaded blob" do
+      blob = ActiveStorage::Blob.create_and_upload!(
+        io: File.open(Rails.root.join("spec", "support", "fixtures", "smilie.png")),
+        filename: "smilie.png",
+        content_type: "image/png"
+      )
+
+      patch :update, params: { slug: "profile", share_image_signed_blob_id: blob.signed_id }
+
+      expect(seller.seller_profile.reload.share_image).to be_attached
+      expect(response).to redirect_to(edit_page_path("profile"))
+    end
+
+    it "removes the share image when the value is blank" do
+      attach_share_image(seller.seller_profile)
+
+      patch :update, params: { slug: "profile", share_image_signed_blob_id: "" }
+
+      expect(seller.reload.seller_profile.share_image).to_not be_attached
+      expect(response).to redirect_to(edit_page_path("profile"))
+    end
+
+    it "leaves the share image alone when the field is not submitted" do
+      attach_share_image(seller.seller_profile)
+
+      patch :update, params: { slug: "profile", seo_title: "Prints by Jane" }
+
+      expect(seller.seller_profile.reload.share_image).to be_attached
+    end
+
+    it "keeps the current share image when the search title in the same save is rejected" do
+      attach_share_image(seller.seller_profile)
+      current_blob = seller.seller_profile.share_image.blob
+      blob = ActiveStorage::Blob.create_and_upload!(
+        io: File.open(Rails.root.join("spec", "support", "fixtures", "smilie.png")),
+        filename: "replacement.png",
+        content_type: "image/png"
+      )
+
+      patch :update, params: { slug: "profile", seo_title: "a" * (Page::MAX_SEO_TITLE_LENGTH + 1), share_image_signed_blob_id: blob.signed_id }
+
+      expect(seller.seller_profile.reload.share_image.blob).to eq(current_blob)
+      expect(blob.attachments).to be_empty
+    end
+
+    it "reports a share image upload whose bytes never reached storage" do
+      blob = ActiveStorage::Blob.create_before_direct_upload!(
+        filename: "cover.png", byte_size: 6, checksum: Digest::MD5.base64digest("pixels"), content_type: "image/png"
+      )
+
+      patch :update, params: { slug: "profile", share_image_signed_blob_id: blob.signed_id }
+
+      expect(seller.reload.seller_profile.share_image).to_not be_attached
+      expect(response).to redirect_to(edit_page_path("profile"))
+    end
+
+    it "refuses a blob that is already attached elsewhere" do
+      other_user = create(:user)
+      other_user.avatar.attach(
+        io: File.open(Rails.root.join("spec", "support", "fixtures", "smilie.png")),
+        filename: "smilie.png",
+        content_type: "image/png"
+      )
+
+      patch :update, params: { slug: "profile", share_image_signed_blob_id: other_user.avatar.blob.signed_id }
+
+      expect(seller.reload.seller_profile.share_image).to_not be_attached
+      expect(response).to redirect_to(edit_page_path("profile"))
+    end
+
+    it "reports an unusable signed blob id instead of saving it" do
+      patch :update, params: { slug: "profile", share_image_signed_blob_id: "not-a-signed-blob" }
+
+      expect(seller.reload.seller_profile.share_image).to_not be_attached
+      expect(response).to redirect_to(edit_page_path("profile"))
+    end
+
+    it "rejects a share image that is not a JPG or PNG" do
+      blob = ActiveStorage::Blob.create_and_upload!(
+        io: File.open(Rails.root.join("spec", "support", "fixtures", "test.pdf")),
+        filename: "test.pdf",
+        content_type: "application/pdf"
+      )
+
+      patch :update, params: { slug: "profile", share_image_signed_blob_id: blob.signed_id }
+
+      expect(seller.reload.seller_profile.share_image).to_not be_attached
+      expect(response).to redirect_to(edit_page_path("profile"))
     end
 
     it "removes the profile's custom HTML takeover, restoring the default template" do
@@ -318,7 +470,7 @@ describe PagesController, type: :controller, inertia: true do
     # The seller lands here right after a save, so a replica read could serve a slice that
     # disagrees with the first page the preview just rendered.
     it "reads from the primary, like the public landing endpoints" do
-      expect(ActiveRecord::Base.connection).to receive(:stick_to_primary!)
+      expect(ApplicationRecord).to receive(:connected_to).with(role: :writing).and_call_original
 
       get :products, params: { slug: "profile", offset: 0, limit: 1 }
     end

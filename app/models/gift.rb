@@ -12,7 +12,8 @@ class Gift < ApplicationRecord
   validates :giftee_email, presence: true, email_format: true
   validates :gifter_email, presence: true, email_format: true
 
-  has_flags 1 => :is_recipient_hidden
+  has_flags 1 => :is_recipient_hidden,
+            2 => :is_gifter_hidden
 
   state_machine(:state, initial: :in_progress) do
     before_transition in_progress: :successful, do: :everything_successful?
@@ -26,8 +27,15 @@ class Gift < ApplicationRecord
 
   scope :successful, -> { where(state: "successful") }
 
-  private
-    def everything_successful?
-      gifter_purchase.present? && giftee_purchase.present? && gifter_purchase.successful? && giftee_purchase.gift_receiver_purchase_successful?
-    end
+  # Both legs have to be done for a gift to be successful, whatever state the row carries.
+  def everything_successful?
+    gifter_purchase.present? && giftee_purchase.present? && gifter_purchase.successful? && giftee_purchase.gift_receiver_purchase_successful?
+  end
+
+  # Promotes an in_progress gift whose own legs are already done; a no-op otherwise, including when
+  # a leg is still missing. Callers that build a Gift row from another row's attributes (a bundle's
+  # product-level gifts) need this: the copied state is the OTHER row's state at that moment.
+  def settle_from_legs!
+    mark_successful! if in_progress? && everything_successful?
+  end
 end

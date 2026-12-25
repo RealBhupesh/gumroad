@@ -18,7 +18,6 @@ import { EditorContent } from "@tiptap/react";
 import { debounce, isEqual, sortBy } from "lodash-es";
 import * as React from "react";
 import { ReactSortable as Sortable } from "react-sortablejs";
-import typia from "typia";
 
 import {
   Section as BaseSection,
@@ -33,6 +32,7 @@ import {
 import { SearchResults } from "$app/data/search";
 import { PROFILE_SORT_KEYS } from "$app/parsers/product";
 import { assertDefined } from "$app/utils/assert";
+import { cast } from "$app/utils/cast";
 import { classNames } from "$app/utils/classNames";
 import { ALLOWED_EXTENSIONS } from "$app/utils/file";
 import { assertResponseError, request, ResponseError } from "$app/utils/request";
@@ -97,7 +97,7 @@ const useSaveSection = (initialSection: Section) => {
         data: section,
         accept: "json",
       });
-      if (!response.ok) throw new ResponseError(typia.assert<{ error: string }>(await response.json()).error);
+      if (!response.ok) throw new ResponseError(cast<{ error: string }>(await response.json()).error);
       showAlert("Changes saved!", "success");
       setSavedSection(section);
     } catch (e) {
@@ -114,25 +114,34 @@ export const useSectionImageUploadSettings = () => {
       isUploading: imagesUploading.size > 0,
       onUpload: (file: File) => {
         setImagesUploading((prev) => new Set(prev).add(file));
+        // Stay uploading until the CDN URL resolves, not just until the blob lands: the editor keeps
+        // the local blob: preview until then, and the sanitizer drops blob: srcs — a save in that
+        // window persists the page without the image.
+        const settled = () =>
+          setImagesUploading((prev) => {
+            const updated = new Set(prev);
+            updated.delete(file);
+            return updated;
+          });
         return new Promise<string>((resolve, reject) => {
           const upload = new DirectUpload(file, Routes.rails_direct_uploads_path());
           upload.create((error, blob) => {
-            setImagesUploading((prev) => {
-              const updated = new Set(prev);
-              updated.delete(file);
-              return updated;
-            });
-
-            if (error) reject(error);
-            else
+            if (error) {
+              settled();
+              reject(error);
+            } else
               request({
                 method: "GET",
                 accept: "json",
                 url: Routes.s3_utility_cdn_url_for_blob_path({ key: blob.key }),
               })
                 .then((response) => response.json())
-                .then((data) => resolve(typia.assert<{ url: string }>(data).url))
+                .then((data) => {
+                  settled();
+                  resolve(cast<{ url: string }>(data).url);
+                })
                 .catch((e: unknown) => {
+                  settled();
                   assertResponseError(e);
                   reject(e);
                 });
@@ -398,6 +407,11 @@ const ProductsSettings = ({ section }: { section: ProductsSection }) => {
         onChange={() => updateSection({ add_new_products: !section.add_new_products })}
         label="Add new products by default"
       />
+      <Switch
+        checked={section.pagination === "scroll"}
+        onChange={() => updateSection({ pagination: section.pagination === "scroll" ? "button" : "scroll" })}
+        label="Load more products as the visitor scrolls"
+      />
       {products.length > 0 ? (
         <Sortable list={products} setList={setProducts} tag={ProductList} handle="[aria-grabbed]">
           {products.map((product) => {
@@ -454,6 +468,17 @@ const ProductsSectionView = ({ section, controls = true }: { section: ProductsSe
     () => searchDispatch({ type: "set-params", params }),
     [JSON.stringify(section.shown_products), section.default_product_sort],
   );
+  // A section created with the creator's catalog arrives with ids and no results fetched for them,
+  // and the handler above only fires on a change: fetch once for that selection or the grid renders
+  // the empty state until the seller touches it.
+  const paramsRef = useRefToLatest(params);
+  const fetchedInitialSelection = React.useRef(false);
+  React.useEffect(() => {
+    if (fetchedInitialSelection.current) return;
+    if (section.search_results.total !== 0 || section.shown_products.length === 0) return;
+    fetchedInitialSelection.current = true;
+    searchDispatch({ type: "set-params", params: paramsRef.current });
+  }, [section.search_results.total, section.shown_products.length, searchDispatch, paramsRef]);
   const selectedProductsCount = state.products.filter((product) => section.shown_products.includes(product.id)).length;
   const totalProductsCount = state.products.length;
 
@@ -491,6 +516,8 @@ const ProductsSectionView = ({ section, controls = true }: { section: ProductsSe
         currencyCode={state.currency_code}
         defaults={params}
         disableFilters
+        // Match the live section, so the preview pages the way the storefront will.
+        pagination={section.pagination ?? "button"}
       />
     </SectionLayout>
   );
@@ -501,7 +528,7 @@ const PostsSectionView = ({ section, controls = true }: { section: PostsSection;
 
   return (
     <SectionLayout section={section} controls={controls}>
-      <PostsView posts={state.posts.filter((post) => section.shown_posts.includes(post.id))} />
+      <PostsView posts={state.posts.filter((post) => section.shown_posts.includes(post.id))} layout={section.layout} />
     </SectionLayout>
   );
 };
@@ -671,10 +698,14 @@ export const AddSectionButton = ({ side, index }: { index: number; side?: "top" 
               return {
                 ...commonProps,
                 type,
-                shown_products: [],
+                // A new products section starts with the creator's current catalog: an empty
+                // list matches no product, so the public section read "No products found"
+                // until products were picked by hand.
+                shown_products: state.products.map(({ id }) => id),
                 default_product_sort: "page_layout" as const,
                 show_filters: false,
                 add_new_products: true,
+                pagination: "button" as const,
                 search_results: {
                   products: [],
                   total: 0,
@@ -684,7 +715,13 @@ export const AddSectionButton = ({ side, index }: { index: number; side?: "top" 
                 },
               };
             case "SellerProfilePostsSection":
-              return { ...commonProps, type, shown_posts: state.posts.map((post) => post.id) };
+              return {
+                ...commonProps,
+                type,
+                shown_posts: state.posts.map((post) => post.id),
+                add_new_posts: true,
+                layout: "list" as const,
+              };
             case "SellerProfileRichTextSection":
               return { ...commonProps, type, text: {} };
             case "SellerProfileSubscribeSection":
@@ -706,8 +743,8 @@ export const AddSectionButton = ({ side, index }: { index: number; side?: "top" 
           accept: "json",
         });
         const json: unknown = await response.json();
-        if (!response.ok) throw new ResponseError(typia.assert<{ error: string }>(json).error);
-        const { id } = typia.assert<{ id: string }>(json);
+        if (!response.ok) throw new ResponseError(cast<{ error: string }>(json).error);
+        const { id } = cast<{ id: string }>(json);
         return { ...section, id };
       } catch (e) {
         if (e instanceof ResponseError) showAlert(e.message, "error");

@@ -3,6 +3,8 @@
 require "spec_helper"
 
 describe Charge::Disputable, :vcr do
+  include_context "without the weekend window extension"
+
   let(:stripe_purchase) do
     create(:purchase,
            charge_processor_id: StripeChargeProcessor.charge_processor_id,
@@ -301,6 +303,33 @@ describe Charge::Disputable, :vcr do
     end
   end
 
+  describe "#formatted_processor_dispute_amount" do
+    it "is nil when the processor's amount is unrecorded or is the sale's own" do
+      expect(stripe_purchase.formatted_processor_dispute_amount).to be_nil
+
+      create(:dispute, purchase: stripe_purchase, processor_amount_cents: 10_00, processor_currency: Currency::USD)
+      expect(stripe_purchase.reload.formatted_processor_dispute_amount).to be_nil
+    end
+
+    it "returns the amount of a partial dispute" do
+      create(:dispute, purchase: stripe_purchase, processor_amount_cents: 4_00, processor_currency: Currency::USD)
+
+      expect(stripe_purchase.reload.formatted_processor_dispute_amount).to eq("$4")
+    end
+
+    it "leads with the presentment amount, like the sale's own" do
+      create(:purchase_presentment,
+             purchase: stripe_purchase,
+             presentment_currency: Currency::CAD,
+             presentment_price_cents: 13_50,
+             presentment_gumroad_tax_cents: 0,
+             presentment_total_cents: 13_50)
+      create(:dispute, purchase: stripe_purchase, processor_amount_cents: 6_75, processor_currency: Currency::CAD)
+
+      expect(stripe_purchase.reload.formatted_processor_dispute_amount).to eq("CAD$6.75 ($5)")
+    end
+  end
+
   describe "#customer_email" do
     it "returns the email of the Purchase" do
       expect(stripe_purchase.customer_email).to eq(stripe_purchase.email)
@@ -358,6 +387,14 @@ describe Charge::Disputable, :vcr do
         seller.reload
         expect(seller.unpaid_balance_cents).to eq initial_balance - purchase.payment_cents
         expect(FightDisputeJob).to have_enqueued_sidekiq_job(purchase.dispute.id)
+      end
+
+      it "records the amount the processor disputed, which need not be the sale's" do
+        event.flow_of_funds = FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -40)
+
+        Purchase.handle_charge_event(event)
+
+        expect(purchase.reload.dispute).to have_attributes(processor_amount_cents: 40, processor_currency: Currency::USD)
       end
 
       context "when the product is a subscription" do
@@ -430,10 +467,108 @@ describe Charge::Disputable, :vcr do
         expect(FightDisputeJob).to have_enqueued_sidekiq_job(purchase.dispute.id)
       end
 
-      it "calls pause_payouts_for_seller_based_on_chargeback_rate! for each purchase" do
+      it "does not enqueue the PayPal delivery record job for a Stripe dispute" do
+        Purchase.handle_charge_event(event)
+
+        expect(SubmitPaypalDisputeEvidenceJob.jobs).to be_empty
+      end
+
+      context "when the purchase was made with PayPal Connect" do
+        before { purchase.update_columns(charge_processor_id: PaypalChargeProcessor.charge_processor_id) }
+
+        it "records no processor amount" do
+          Purchase.handle_charge_event(event)
+
+          expect(purchase.reload.dispute.processor_amount_cents).to be_nil
+        end
+
+        it "enqueues the PayPal delivery record job 10 minutes and 7 days out, once per delivery" do
+          Purchase.handle_charge_event(event)
+
+          dispute_id = purchase.reload.dispute.id
+          expect(SubmitPaypalDisputeEvidenceJob.jobs.map { |j| j["args"] }).to eq([[dispute_id], [dispute_id]])
+          delays = SubmitPaypalDisputeEvidenceJob.jobs.map { |j| j["at"] - Time.current.to_f }
+          expect(delays).to contain_exactly(be_within(60).of(600), be_within(60).of(604_800))
+
+          Purchase.handle_charge_event(event)
+          expect(SubmitPaypalDisputeEvidenceJob.jobs.size).to eq 2
+        end
+      end
+
+      it "checks the seller's payout gate" do
         expect_any_instance_of(Purchase).to receive(:pause_payouts_for_seller_based_on_chargeback_rate!)
         Purchase.handle_charge_event(event)
         expect(FightDisputeJob).to have_enqueued_sidekiq_job(purchase.dispute.id)
+      end
+
+      context "when the charge covers several purchases" do
+        let!(:charge) do
+          charge = create(:charge,
+                          seller:,
+                          processor: StripeChargeProcessor.charge_processor_id,
+                          processor_transaction_id: "ch_zitkxbhds3zqlt",
+                          amount_cents: 10_00)
+          charge.purchases << create(:purchase, link: create(:product, user: seller), total_transaction_cents: 2_50)
+          charge.purchases << create(:purchase, link: create(:product, user: seller), total_transaction_cents: 5_00)
+          charge
+        end
+
+        before do
+          # The evidence receipt renders for whichever purchase the charge selects, not the
+          # outer stub's single purchase.
+          allow(DisputeEvidence::GenerateReceiptImageService).to receive(:perform)
+            .and_return(File.read(Rails.root.join("spec", "support", "fixtures", "test-small.jpg")))
+        end
+
+        it "checks the seller once, after the whole charge is marked charged back" do
+          marked_when_checked = []
+          # Below the pause threshold: an above-threshold rate pauses the seller, and a later
+          # check would short-circuit on the pause source instead of reading the ratio.
+          allow_any_instance_of(User).to receive(:lost_chargebacks_for_payout_gate) do
+            marked_when_checked << charge.purchases.reload.count { _1.chargeback_date.present? }
+            { volume: "0.5%", count: "0.5%" }
+          end
+
+          Purchase.handle_charge_event(event)
+
+          expect(marked_when_checked).to eq([2])
+        end
+
+        it "checks the seller once when a purchase's side effects raise partway" do
+          checks = 0
+          allow_any_instance_of(Purchase).to receive(:pause_payouts_for_seller_based_on_chargeback_rate!).and_wrap_original do |original|
+            checks += 1
+            original.call
+          end
+          allow_any_instance_of(User).to receive(:lost_chargebacks_for_payout_gate).and_return({ volume: "0.5%", count: "0.5%" })
+          allow_any_instance_of(Purchase).to receive(:mark_product_purchases_as_chargedback!).and_raise("marking failed")
+
+          expect { Purchase.handle_charge_event(event) }.to raise_error("marking failed")
+          expect(checks).to eq(1)
+        end
+
+        it "pauses payouts when a later purchase fails and does not repeat the pause on replay" do
+          checks = 0
+          allow_any_instance_of(User).to receive(:lost_chargebacks_for_payout_gate) do
+            checks += 1
+            { volume: "2.0%", count: "2.0%" }
+          end
+          blocks = 0
+          allow_any_instance_of(Purchase).to receive(:block_buyer_based_on_chargeback_count!) do
+            blocks += 1
+            raise "buyer-block failure" if blocks == 2
+          end
+
+          expect { Purchase.handle_charge_event(event) }.to raise_error("buyer-block failure")
+          expect(checks).to eq(1)
+          expect(seller.reload.payouts_paused_internally).to be(true)
+          expect(seller.comments.where(author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate]).count).to eq(1)
+          expect(charge.reload.dispute.formalized_side_effects_finished_at).to be_nil
+
+          Purchase.handle_charge_event(event)
+          expect(charge.reload.dispute.formalized_side_effects_finished_at).to be_present
+          expect(seller.comments.where(author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate]).count).to eq(1)
+        end
       end
 
       it "enqueues EnforceRefundPolicyForSellerJob for each purchase" do
@@ -469,6 +604,12 @@ describe Charge::Disputable, :vcr do
           expect(balance_transaction.issued_amount_currency).to eq(Currency::USD)
           expect(balance_transaction.issued_amount_gross_cents).to eq(-purchase.gross_amount_refundable_cents)
           expect(seller.reload.unpaid_balance_cents).to eq initial_balance - purchase.payment_cents
+        end
+
+        it "records the disputed amount in the currency the processor pulled it in" do
+          Purchase.handle_charge_event(event)
+
+          expect(purchase.reload.dispute).to have_attributes(processor_amount_cents: 135, processor_currency: Currency::CAD)
         end
 
         it "snapshots the canonical gross the debit booked so the dispute-won re-credit can reuse it" do
@@ -668,6 +809,237 @@ describe Charge::Disputable, :vcr do
         it "deducts only remaining balance" do
           Purchase.handle_charge_event(event)
           expect(seller.reload.unpaid_balance_cents).to eq initial_balance - purchase.reload.payment_cents
+        end
+      end
+
+      describe "the seller's notice against what formalization and a win actually book" do
+        let(:won_event) { build(:charge_event_dispute_won, charge_id: "ch_zitkxbhds3zqlt") }
+
+        # Formalizing records a $1 dispute, below FightDisputeJob's minimum; these examples cover a dispute we contest.
+        before { allow(FightDisputeJob).to receive(:below_contest_minimum?).and_return(false) }
+
+        def refund_before_dispute(refunded_purchase, amount_cents)
+          refunded_purchase.refund_purchase!(FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -amount_cents), seller.id)
+        end
+
+        def notice_body(disputable)
+          ContactingCreatorMailer.chargeback_notice(disputable.reload.dispute.id).body.encoded
+        end
+
+        it "claims the full debit and full re-credit it books for an unrefunded sale" do
+          Purchase.handle_charge_event(event)
+
+          expect(seller.reload.unpaid_balance_cents).to eq initial_balance - purchase.payment_cents
+          body = notice_body(purchase)
+          expect(body).to include "We have taken what you earned from this sale back out of your balance, and are looking into it for you."
+          expect(body).to include "If we succeed, we will automatically add what we deducted back to your balance."
+
+          Purchase.handle_charge_event(won_event)
+          expect(seller.reload.unpaid_balance_cents).to eq initial_balance
+        end
+
+        context "when the sale was refunded in full before the dispute" do
+          before { refund_before_dispute(purchase, purchase.total_transaction_cents) }
+
+          it "claims no debit or re-credit, and neither formalization nor the win books one" do
+            balance_after_refund = seller.reload.unpaid_balance_cents
+
+            Purchase.handle_charge_event(event)
+
+            expect(seller.reload.unpaid_balance_cents).to eq balance_after_refund
+            body = notice_body(purchase)
+            expect(body).to include "This sale was already refunded in full, so nothing has been deducted from your balance."
+            expect(body).to include "winning the dispute will not change your balance."
+            expect(body).not_to include "back out of your balance"
+            expect(body).not_to include "add what we deducted back"
+            # handle_event_dispute_won! sends no won email for a sale refunded in full.
+            expect(body).not_to include "another notification once we have won"
+
+            expect { Purchase.handle_charge_event(won_event) }.not_to change { seller.reload.unpaid_balance_cents }
+            expect(Credit.where(chargebacked_purchase_id: purchase.id)).to be_empty
+          end
+        end
+
+        context "when the sale was partially refunded before the dispute" do
+          before { refund_before_dispute(purchase, purchase.price_cents / 2) }
+
+          it "claims only the unrefunded part, which is what the win credits back" do
+            balance_before_dispute = seller.reload.unpaid_balance_cents
+
+            Purchase.handle_charge_event(event)
+
+            debited_cents = balance_before_dispute - seller.reload.unpaid_balance_cents
+            expect(debited_cents).to be_between(1, purchase.payment_cents - 1)
+            body = notice_body(purchase)
+            expect(body).to include "We have taken what you earned from the unrefunded part of this sale back out of your balance, and are looking into it for you."
+            expect(body).to include "If we succeed, we will automatically add what we deducted back to your balance."
+            expect(body).not_to include "what you earned from this sale"
+
+            Purchase.handle_charge_event(won_event)
+            expect(seller.reload.unpaid_balance_cents).to eq balance_before_dispute
+          end
+        end
+
+        context "when the sale was paid into a Stripe Connect account" do
+          before { purchase.update!(merchant_account: create(:merchant_account_stripe_connect, user: seller)) }
+
+          it "claims no Gumroad debit and says we fight it on the connected account, and neither event moves the balance" do
+            expect { Purchase.handle_charge_event(event) }.not_to change { seller.reload.unpaid_balance_cents }
+
+            body = notice_body(purchase)
+            expect(body).to include "This sale was paid into your connected Stripe account, so nothing has been deducted from your Gumroad balance."
+            expect(body).to include "We fight every dispute and submit the evidence through your connected Stripe account. If we win, the disputed amount is released back to that account."
+            expect(body).not_to include "already refunded"
+            expect(body).not_to include "back out of your balance"
+            expect(body).not_to include "add what we deducted back"
+            expect(FightDisputeJob).to have_enqueued_sidekiq_job(purchase.reload.dispute.id)
+
+            expect { Purchase.handle_charge_event(won_event) }.not_to change { seller.reload.unpaid_balance_cents }
+          end
+        end
+
+        context "when a refund that skipped the seller balance left the sale refunded in full" do
+          before do
+            purchase.refund_purchase!(FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -purchase.total_transaction_cents), seller.id, gumroad_funded: true)
+          end
+
+          it "claims the full debit it books but no re-credit, and the win credits nothing" do
+            balance_before_dispute = seller.reload.unpaid_balance_cents
+
+            Purchase.handle_charge_event(event)
+
+            expect(seller.reload.unpaid_balance_cents).to eq balance_before_dispute - purchase.payment_cents
+            body = notice_body(purchase)
+            expect(body).to include "We have taken what you earned from this sale back out of your balance, and are looking into it for you."
+            expect(body).not_to include "add what we deducted back"
+            expect(body).not_to include "another notification once we have won"
+
+            expect { Purchase.handle_charge_event(won_event) }.not_to change { seller.reload.unpaid_balance_cents }
+            expect(Credit.where(chargebacked_purchase_id: purchase.id)).to be_empty
+          end
+        end
+
+        context "when the purchase was made with PayPal Connect" do
+          before do
+            purchase.update!(charge_processor_id: PaypalChargeProcessor.charge_processor_id,
+                             merchant_account: create(:merchant_account_paypal, user: seller))
+          end
+
+          it "books no Gumroad debit and the notice claims none" do
+            expect { Purchase.handle_charge_event(event) }.not_to change { seller.reload.unpaid_balance_cents }
+
+            body = notice_body(purchase)
+            expect(body).to include "The dispute is handled in your PayPal account"
+            expect(body).not_to include "deducted"
+            expect(body).not_to include "add what we deducted back"
+          end
+        end
+
+        context "when a charge mixes unrefunded, partially refunded, and fully refunded sales" do
+          let!(:charge) do
+            charge = create(:charge, seller:, processor: StripeChargeProcessor.charge_processor_id,
+                                     processor_transaction_id: "ch_zitkxbhds3zqlt", amount_cents: 3_00)
+            3.times do
+              charge.purchases << create(:purchase, link: create(:product, user: seller), seller:, email: "buyer@example.com",
+                                                    price_cents: 100, total_transaction_cents: 100, fee_cents: 30)
+            end
+            charge
+          end
+
+          before do
+            allow(DisputeEvidence::GenerateReceiptImageService).to receive(:perform)
+              .and_return(File.read(Rails.root.join("spec", "support", "fixtures", "test-small.jpg")))
+            fully_refunded, partially_refunded, _unrefunded = charge.purchases.sort_by(&:id)
+            refund_before_dispute(fully_refunded, fully_refunded.total_transaction_cents)
+            refund_before_dispute(partially_refunded, partially_refunded.price_cents / 2)
+          end
+
+          it "claims only the unrefunded part, which is what the win credits back" do
+            balance_before_dispute = seller.reload.unpaid_balance_cents
+
+            Purchase.handle_charge_event(event)
+
+            expect(charge.purchases.reload.sort_by(&:id).map(&:purchase_chargeback_balance_id).map(&:present?)).to eq [false, true, true]
+            expect(seller.reload.unpaid_balance_cents).to be < balance_before_dispute
+            body = notice_body(charge)
+            expect(body).to include "We have taken what you earned from the unrefunded part of this sale back out of your balance, and are looking into it for you."
+            expect(body).to include "If we succeed, we will automatically add what we deducted back to your balance."
+            expect(body).not_to include "already refunded in full"
+
+            Purchase.handle_charge_event(won_event)
+            expect(seller.reload.unpaid_balance_cents).to eq balance_before_dispute
+          end
+        end
+
+        context "when a charge carries a free item from the same cart" do
+          let!(:charge) do
+            charge = create(:charge, seller:, processor: StripeChargeProcessor.charge_processor_id,
+                                     processor_transaction_id: "ch_zitkxbhds3zqlt", amount_cents: 1_00)
+            charge.purchases << create(:purchase, link: create(:product, user: seller), seller:, email: "buyer@example.com",
+                                                  price_cents: 100, total_transaction_cents: 100, fee_cents: 30)
+            charge.purchases << create(:free_purchase, link: create(:product, user: seller, price_cents: 0), seller:, email: "buyer@example.com")
+            charge
+          end
+
+          before do
+            allow(DisputeEvidence::GenerateReceiptImageService).to receive(:perform)
+              .and_return(File.read(Rails.root.join("spec", "support", "fixtures", "test-small.jpg")))
+          end
+
+          it "claims the full debit and re-credit it books for the paid item" do
+            balance_before_dispute = seller.reload.unpaid_balance_cents
+
+            Purchase.handle_charge_event(event)
+
+            expect(charge.purchases.reload.map { [_1.free_purchase?, _1.purchase_chargeback_balance_id.present?] }).to contain_exactly([false, true], [true, false])
+            body = notice_body(charge)
+            expect(body).to include "We have taken what you earned from this sale back out of your balance, and are looking into it for you."
+            expect(body).to include "If we succeed, we will automatically add what we deducted back to your balance."
+
+            Purchase.handle_charge_event(won_event)
+            expect(seller.reload.unpaid_balance_cents).to eq balance_before_dispute
+          end
+        end
+      end
+
+      context "when the close was handled before the withdrawal" do
+        # Discover takes the funds only when the dispute is lost, so Stripe sends the close and
+        # the withdrawal together and the close can be handled first.
+        before do
+          Purchase.handle_charge_event(build(:charge_event_dispute_lost, charge_id: "ch_zitkxbhds3zqlt"))
+          expect(purchase.reload.dispute).to be_lost
+          expect(seller.reload.unpaid_balance_cents).to eq(initial_balance)
+        end
+
+        it "still debits the seller and flags the sale" do
+          Purchase.handle_charge_event(event)
+
+          expect(seller.reload.unpaid_balance_cents).to eq(initial_balance - purchase.payment_cents)
+          purchase.reload
+          expect(purchase.chargeback_date).to be_present
+          expect(purchase.purchase_chargeback_balance).to be_present
+          dispute = purchase.dispute
+          expect(dispute).to be_lost
+          expect(dispute.formalized_at).to be_present
+          expect(dispute.formalized_side_effects_finished_at).to be_present
+        end
+
+        it "does not open evidence or contest a closed case" do
+          expect do
+            Purchase.handle_charge_event(event)
+          end.not_to have_enqueued_mail(ContactingCreatorMailer, :chargeback_notice)
+
+          expect(purchase.reload.dispute.dispute_evidence).to be_nil
+          expect(FightDisputeJob.jobs).to be_empty
+        end
+
+        it "debits once when the withdrawal is delivered again" do
+          Purchase.handle_charge_event(event)
+          balance_after_first_delivery = seller.reload.unpaid_balance_cents
+
+          Purchase.handle_charge_event(event)
+
+          expect(seller.reload.unpaid_balance_cents).to eq(balance_after_first_delivery)
         end
       end
 
@@ -878,9 +1250,9 @@ describe Charge::Disputable, :vcr do
           end
         end
 
-        # A dispute with no evidence surface at all (PayPal, Stripe Connect) never gets a window, and
-        # the plain notice is the only one it will ever receive — the notice gate must not require a
-        # stamp the way the ask does.
+        # A dispute with no evidence surface at all (PayPal) never gets a window, and the plain
+        # notice is the only one it will ever receive — the notice gate must not require a stamp the
+        # way the ask does.
         context "when the dispute has no evidence record at all" do
           before do
             allow_any_instance_of(Purchase).to receive(:create_dispute_evidence_if_needed!).and_return(nil)
@@ -2149,11 +2521,11 @@ describe Charge::Disputable, :vcr do
 
     context "when the purchase is made via a Stripe Connect account" do
       before do
-        expect_any_instance_of(MerchantAccount).to receive(:is_a_stripe_connect_account?).twice.and_return(true)
+        expect_any_instance_of(MerchantAccount).to receive(:is_a_stripe_connect_account?).at_least(:once).and_return(true)
       end
 
-      it "returns false" do
-        expect(purchase.eligible_for_dispute_evidence?).to be(false)
+      it "returns true" do
+        expect(purchase.eligible_for_dispute_evidence?).to be(true)
       end
     end
 
@@ -2185,9 +2557,10 @@ describe Charge::Disputable, :vcr do
       allow(DisputeEvidence::GenerateReceiptImageService).to receive(:perform).with(disputed_purchase).and_return(sample_image)
       disputed_purchase.create_dispute_evidence_if_needed!
 
-      expect(ChargeProcessor).to receive(:fight_chargeback) do |charge_processor_id, stripe_transaction_id, dispute_evidence|
+      expect(ChargeProcessor).to receive(:fight_chargeback) do |charge_processor_id, stripe_transaction_id, dispute_evidence, merchant_account:|
         expect(charge_processor_id).to eq disputed_purchase.charge_processor_id
         expect(stripe_transaction_id).to eq disputed_purchase.stripe_transaction_id
+        expect(merchant_account).to eq disputed_purchase.merchant_account
         expect(dispute_evidence.customer_purchase_ip).to eq disputed_purchase.ip_address
         expect(dispute_evidence.customer_email).to eq disputed_purchase.email
         expect(dispute_evidence.uncategorized_text).to eq "Sample uncategorized text"

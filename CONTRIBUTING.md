@@ -13,16 +13,16 @@ Your PR on your fork is held to the same bar as anything we write. Concretely, a
 - **Visual evidence** for anything a user can see, before/after, desktop + mobile, light + dark. Video preferred. This is the #1 rule below and it is not waived for forks. The one exception is the same one we give ourselves: a PR that only touches documentation or agent skill files needs no video, because the diff is the reviewable artifact.
 - **QA steps** someone else can actually follow to verify the change.
 - **Test results** — updated tests where appropriate, and the relevant commands/checks run. No screenshot of passing specs or terminal output is required.
-- **An AI disclosure** naming the specific model, after a `---` separator.
-- **A self-review** comment on your own diff, and a **What / Why / Before-After / Test Results** description.
+- **AI provenance**: the model, its provider and the prompts, as the last lines of the description (see [AI provenance](#ai-provenance)).
+- **A review summary** in the PR description, with any findings fixed, and a **What / Why / Before-After / Test Results** description. No separate self-review comment is needed.
 
-The rest of the guidelines below apply too, with the obvious substitutions for working outside this repo: attach your evidence with `gh --attach` (or drag-and-drop into the PR description — both upload to GitHub's asset storage) and skip the steps that depend on this repo's own infrastructure — preview-app deploys need org credentials you won't have, so we run those ourselves once we pull the change in. Substituting for those is expected; skipping the evidence itself is not.
+The rest of the guidelines below apply too, with the obvious substitutions for working outside this repo: publish your evidence as a pull request artifact if you can (see [PR description structure](#pr-description-structure) below), otherwise attach it with `gh --attach` (or drag-and-drop into the PR description — both upload to GitHub's asset storage) and skip the steps that depend on this repo's own infrastructure — preview-app deploys need org credentials you won't have, so we run those ourselves once we pull the change in. Substituting for those is expected; skipping the evidence itself is not.
 
 A fork PR that skips the evidence gets the same answer as one of ours that skips it: it isn't ready. If your change is good and documented well, the fork is not a barrier — it's just where the work lives until we pull it in.
 
-**Issues and bug reports are still welcome here.** This is about pull requests only — [file issues](https://github.com/antiwork/gumroad/issues) and bug reports on this repo as normal.
+**Bug reports and questions are still welcome** — [email support@gumroad.com](mailto:support@gumroad.com). The fork route above is for pull requests.
 
-Merged fork commits keep your authorship, so contributions show up under your name in the history. Emailing us a link to your fork PR counts as contributing under the [license terms](#license) at the bottom of this guide.
+Rather than merging your fork commits, we rebuild your change as one commit in this repo and credit you as its co-author: whoever implements it asks for your name and an email on your GitHub account (your noreply address works) and adds `Co-authored-by: Your Name <you@example.com>` to that commit. Only the final squash commit reaches `main`, so whoever merges must check that the same line ends the squash commit message, after a blank line, and add it if it's missing. Emailing us a link to your fork PR counts as contributing under the [license terms](#license) at the bottom of this guide.
 
 We read every submission, but we can't promise a reply to each one or a timeline for review.
 
@@ -41,12 +41,15 @@ Explain the reasoning behind your changes, not just the change itself. Describe 
 >
 > **Every PR that changes anything a user can see or experience MUST include before/after visual evidence — a video (preferred) or screenshots — covering desktop + mobile, light + dark where applicable.** This is the single most important requirement of a product PR, above code style, above everything. A "small" mobile/CSS/layout tweak is exactly the kind of change that needs a screenshot or clip — that is the whole point. Do NOT rationalize a visual change as too minor to capture. A product PR without media is not ready to review and should be sent back. Non-visual PRs still need a short walkthrough video (see below) — **except PRs that only modify documentation or agent skill files, where the diff itself is the reviewable artifact and no video is required.**
 
-- Include an AI disclosure
-- Self-review (comment) on your code
+- End the description with the [AI provenance](#ai-provenance) block: model, provider and prompts
+- For PRs opened in this repo, run the current-head review panel for code changes and put its findings and fixes in the description. Fork contributors describe their own review in the description.
+- Keep the review and merge ask on the PR itself. Do not open a companion issue just for that ask. A human assignee holds the PR until current-head approval or merge.
 - Break up big 1k+ line PRs into smaller PRs (100 loc)
 - **Must**: Include a video for every PR. For user-facing changes, show before/after with light/dark mode and mobile/desktop. For non-user-facing changes, record a short walkthrough of the relevant existing functionality to demonstrate understanding and confirm nothing broke. Exception: PRs that only touch documentation or agent skill files need no video — the diff is the reviewable artifact.
 - Include updates to any tests, especially end-to-end tests!
-- Deploy the app to a preview URL and include QA steps
+- Boot the branch locally and include QA steps with local-app evidence; preview deploys are optional. Exception: PRs that only touch documentation or agent skill files have nothing to boot — the diff is the QA evidence.
+- End the PR checklist at QA. After merge, open a growth issue for a seller or buyer feature only if no existing issue covers it.
+- **Verification marker**: one `Verification: verified @ <head-sha> (ran: <command or flow>; saw: <what it printed or showed>)` line in the description, pinned to the head commit, so evidence gathered at one commit cannot vouch for the next. Docs- and agent-skill-only diffs write `Verification: exempt (<reason>) @ <head-sha>` instead. `.github/workflows/verification-readiness.yml` surfaces it as the `verification/ready` check (`bin/verification-marker-check`): after a push it is pending while the marker names an earlier commit of the same pull request, and red once `ci/green` passes without an update; the standard is `.agents/skills/verify-pr`.
 
 ### PR description structure
 
@@ -57,16 +60,57 @@ Non-trivial PRs should follow this structure:
 - **Before/After** — Video is required for all PRs, except PRs that only touch documentation or agent skill files, where the diff itself is the reviewable artifact. For user-facing changes, show before/after with desktop and mobile, light and dark mode. For non-user-facing changes, include a short video walking through the relevant existing functionality.
 - **Test Results** — List the relevant test commands/checks run. No screenshot of passing specs or terminal output is required.
 
-Attach visual evidence (screenshots and videos) directly to the PR with the GitHub CLI's `--attach` flag (gh 2.99+) — do not commit media files to the repo:
+Publish visual evidence (screenshots and videos) as a [pull request artifact](https://docs.github.com/pull-requests/how-tos/review-pull-requests/adding-artifacts-to-a-pull-request) — one short Markdown report with the media attached, **and also put the before/after media directly in the PR description**. Artifacts do not show up in GitHub for iOS yet, which the team primarily uses and everyone on the team is expected to use. Do not commit media files to the repo:
+
+```bash
+gh extension install github/gh-pr-artifact   # once
+gh pr-artifact publish <number> evidence.md --name "Before and after" \
+  --attach './before.png#Checkout before' --attach './after.png#Checkout after' --attach './demo.mp4'
+```
+
+Reference an attachment inline in the report as `![alt](./before.png)` and the CLI rewrites it to the uploaded asset URL. An artifact is tied to the commit it was published for, so the reviewer can see whether the evidence is for the current head: after a push that changes what the evidence shows, publish it again (`gh pr-artifact publish` with the same `--name` adds a new version). After publishing, `gh pr-artifact view <number> <artifact number> --json body --jq .body` prints the uploaded asset URLs: embed them under Before/After in the description (dark mode can go in `<details>`), and update them when you publish a new version.
+
+Pull request artifacts are a GitHub preview: turn on **Pull Request Artifacts** under your avatar → Feature preview to see the Artifacts tab. If you cannot publish one (a fork without the preview, for example), attach the media to the PR instead with the GitHub CLI's `--attach` flag (gh 2.99+):
 
 ```bash
 gh pr create --title "..." --body-file body.md --attach './before.png#Checkout before' --attach './after.png#Checkout after'
 gh pr comment <number> --attach './demo.mp4'
 ```
 
-Reference an attachment inline in the body as `![alt](./before.png)` and the CLI rewrites it to the uploaded asset URL; unreferenced attachments are appended to the end. Drag-and-drop in the web UI does the same thing.
+End with the [AI provenance](#ai-provenance) block.
 
-End with an AI disclosure after a `---` separator. Name the specific model (e.g., "Claude Opus 4.6") and list the prompts given to the agent.
+## AI provenance
+
+Every commit says which model wrote it, who served that model, and what it was asked to do. When a change misbehaves months later, the prompt is the fastest way to learn what it was meant to do, and the model and provider say which system to hold to account.
+
+The record is three [git trailers](https://git-scm.com/docs/git-interpret-trailers), as the last lines of the commit message:
+
+```
+AI-Model: claude-opus-5-5
+AI-Provider: Anthropic
+AI-Prompt: Make the receipt preview stop restyling the product editor.
+AI-Prompt: Use an iframe, the way the cart recovery preview does.
+```
+
+- **`AI-Model`** must match the exact ID that the tool reports, such as `claude-opus-5-5`, `gpt-6.3-astra` or `gpt-6-sol`. The check rejects product names such as `Claude` or `Cursor` and family names such as `gpt-6`. For Codex, copy `model` from the session file under `~/.codex/sessions`. Use one ID per line. Repeat the line if more than one model wrote the change.
+- **`AI-Provider`** is who served the model: `Anthropic`, `OpenAI`, `Amazon Bedrock`, `Google Vertex AI` and so on.
+- **`AI-Prompt`** is one line per prompt, in the order given, in the words that were used. Keep every line of the block within 72 characters and continue a long prompt on lines that start with a space: GitHub wraps the squash commit at 72 columns without that space, and git then reads no trailers. List the prompts that shaped the change; "yes" and "continue" can be left out.
+- A change no model touched says `AI-Model: none` and nothing else.
+
+**Prompts are published with the commit, and this repository is public.** Before writing one down, replace with `[redacted]`:
+
+- names, email addresses, phone numbers, addresses and any other personal data, of customers, colleagues or anyone else;
+- secrets: keys, tokens, passwords, internal URLs that grant access;
+- customer, financial, legal or security detail that is not already public.
+
+If a prompt is mostly such detail, summarise what it asked for and start the line with `(summarised)`. Never drop a prompt silently to avoid redacting it.
+
+Where it goes:
+
+- **The pull request description ends with the block**: after everything else, one paragraph, no blank lines inside it. We squash-merge with the description as the commit message, so this is the copy that reaches `main`, where `git log --format='%(trailers:key=AI-Model)'` and `git log --grep='AI-Prompt:'` find it. A `Co-authored-by:` line for a fork contributor goes in the same block.
+- **Each commit on the branch carries it too**, with the prompts that led to that commit, so a branch can be read before it is squashed.
+- **Before the commit exists**: `git config --local core.hooksPath .githooks`, run once in a clone, turns on the `commit-msg` hook, which refuses a commit message without the block. Merge commits and `fixup!`/`squash!` commits are let through.
+- `.github/workflows/provenance-readiness.yml` checks the description's block as `provenance/ready` (`bin/ai-provenance-check`). The ruleset of `main` requires this check, so a pull request cannot merge while it fails. Editing the description runs it again. It also refuses a prompt holding an email address, a phone number or anything shaped like a credential.
 
 ## AI models
 
@@ -108,16 +152,12 @@ Working from a fork, `origin` is your fork — and your fork's `main` goes stale
 
 ### Before pushing
 
-Run **test-confidence** before every commit:
+Always run the relevant tests locally and confirm they pass before pushing:
 
 ```bash
-bin/test-confidence          # Run to 99%, stop
-bin/test-confidence --full   # Run to 100%
+# Run the specs affected by your changes
+bundle exec rspec spec/path/to/changed_spec.rb
 ```
-
-Requires `ANTHROPIC_API_KEY`. Opus 4.7 analyzes your diff in one call: decides the risk level, picks which tests to run, sets the order, and determines how many tests are needed for each confidence milestone. A comment-only change might need 2 tests for 99%. A payment model refactor might need 100. The AI decides the curve shape ad hoc per diff.
-
-The bar is yellow while running toward 99%, then turns green. At green, safe to commit. Also works as a Claude Code skill: `/test-confidence`
 
 Also lint before committing:
 
@@ -158,10 +198,9 @@ Do not push code with failing tests. CI is not a substitute for local verificati
 ### Code patterns
 
 - When creating financial records (receipts, sales), copy the specific values (amount, currency, percentage) at the time of purchase instead of referencing mutable data like a `DiscountCode` ID. This ensures historical records remain accurate if the original object is edited or deleted.
-- Do not use database-level foreign key constraints (`add_foreign_key`). Avoiding hard constraints simplifies data migration and sharding operations at scale.
-- **Number migrations with a real UTC timestamp** (`rails g migration` does this; `date -u +%Y%m%d%H%M%S` if you are writing the file by hand). Hand-picked `...000015`-style sequence numbers collide: two open PRs pick the same next number, git sees no conflict because the filenames differ, both merge, and `rake db:prepare` then aborts on `main` for everyone with `Duplicate migration <version>` (PR #6716). `bin/check-migration-versions` runs in CI and catches this; run it locally with no arguments before pushing.
-- **A migration whose version has already been deployed cannot be renumbered freely.** Rails keys completion on the version number alone, so a database that recorded the old version treats the renumbered migration as already applied. Make both directions safe: guard `up` on `table_exists?`/`column_exists?`, and have `down` leave the schema in place while the superseded version is still present in `schema_migrations`.
-- **Do not add, remove, or rename columns on the `users` or `purchases` tables.** These tables are too large for schema changes. Migrations that alter their schema will block deployments. If you need new data associated with users or purchases, create a new table and reference it. This also applies to adding or removing indexes on these tables.
+- Migrations may not add foreign keys or change the `users` or `purchases` tables (`spec/config/migration_rules_spec.rb` enforces it).
+- **Generate migrations with `rails g migration`, after rebasing onto `origin/main`.** Never hand-write the filename. The generator numbers a migration `max(now, highest existing version + 1)`, and in this repo the second term is the one that wins: our versions run months ahead of the wall clock (see `db/schema.rb`'s `define(version:)` line), so a hand-typed `date -u +%Y%m%d%H%M%S` lands *below* that ceiling. A fresh database loading `schema.rb` records every version at or below it as applied, so a migration numbered down there would silently never run on one, and `bin/check-migration-versions` rejects it in CI. The generator reads your local `db/migrate`, so a stale branch generates a number that has already been spent — rebase first, then generate. Hand-picked `...000015`-style numbers collide the same way: two open PRs pick the same next number, git sees no conflict because the filenames differ, both merge, and `rake db:prepare` then aborts on `main` for everyone with `Duplicate migration <version>` (PR #6716). Run `bin/check-migration-versions` locally with no arguments before pushing; it diffs the committed tree against `origin/main`, so commit first or it passes without ever seeing your migration.
+- **A migration whose version has already run somewhere cannot be renumbered freely.** Rails keys completion on the version number alone: the database still has a row for the old number and none for the new one, so the same DDL runs a second time against a schema that already has it. Preview-branch databases are where this bites, because they persist across every redeploy of the branch — renumbering mid-branch is what makes a preview deploy die on `Duplicate column name` (gumroad-private#2789). Rebasing before you generate is what avoids needing a renumber at all. If you are stuck renumbering one anyway, make both directions safe: guard `up` on `table_exists?`/`column_exists?`, and have `down` leave the schema in place while the superseded version is still present in `schema_migrations`.
 - Do not use dynamic string interpolation for Tailwind class names (e.g., `` `text-${color}` ``). Tailwind scanners cannot detect these during build. Use full class names or a lookup map.
 - Prefer re-using deprecated boolean flags (https://github.com/pboling/flag_shih_tzu) instead of creating new ones. Deprecated flags are named `DEPRECATED_<something>`. To re-use this flag you'll first need to reset the values for it on staging and production and then rename the flag to the new name. You can reset the flag like this:
   ```ruby
@@ -219,10 +258,6 @@ A great bug report includes:
 - What you expected would happen
 - What actually happens
 - Notes (possibly including why you think this might be happening, or stuff you tried that didn't work)
-
-## Help
-
-- Any issue with label `help wanted` is one we'd welcome a fix for - [view open issues](https://github.com/antiwork/gumroad/issues?q=state%3Aopen%20label%3A%22help%20wanted%22). Work it on your fork and email [support@gumroad.com](mailto:support@gumroad.com) with the link, per [the route at the top of this guide](#contributing-from-a-fork).
 
 ## When you're corrected, fix the docs
 

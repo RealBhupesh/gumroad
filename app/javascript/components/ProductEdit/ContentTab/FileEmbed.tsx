@@ -6,15 +6,17 @@ import { NodeSelection, Plugin } from "@tiptap/pm/state";
 import { NodeViewProps, NodeViewWrapper, ReactNodeViewRenderer } from "@tiptap/react";
 import cx from "classnames";
 import * as React from "react";
-import typia from "typia";
 
 import { cancelDropboxFileUpload } from "$app/data/dropbox_upload";
 import { assertDefined } from "$app/utils/assert";
+import { deployedAgo } from "$app/utils/date";
 import FileUtils from "$app/utils/file";
-import { createJWPlayer } from "$app/utils/jwPlayer";
+import { assertString } from "$app/utils/guards";
 import { getMimeType } from "$app/utils/mimetypes";
+import { canvasToBlob, drawToCanvas, loadImageElement } from "$app/utils/prepareImageForUpload";
 import { summarizeUploadProgress } from "$app/utils/summarizeUploadProgress";
-import { videoFrameIsPortrait, videoFrameStyle, videoPlayerAspectRatio } from "$app/utils/videoFrame";
+import { videoFrameIsPortrait, videoFrameStyle } from "$app/utils/videoFrame";
+import { createPlayer, type VideoPlayer } from "$app/utils/videoPlayer";
 
 import { AudioPlayer } from "$app/components/AudioPlayer";
 import { Button, buttonVariants, NavigationButton } from "$app/components/Button";
@@ -29,7 +31,8 @@ import {
   titleWithFallback,
   useFilesInGroup,
 } from "$app/components/ProductEdit/ContentTab/FileEmbedGroup";
-import { FileEntry, useProductEditContext } from "$app/components/ProductEdit/state";
+import { VersionHistoryButton } from "$app/components/ProductEdit/ContentTab/VersionHistoryButton";
+import { FileEntry, ThumbnailFile, useProductEditContext } from "$app/components/ProductEdit/state";
 import { useS3UploadConfig } from "$app/components/S3UploadConfig";
 import { Separator } from "$app/components/Separator";
 import { showAlert } from "$app/components/server-components/Alert";
@@ -42,6 +45,7 @@ import { Input } from "$app/components/ui/Input";
 import { Label } from "$app/components/ui/Label";
 import { LinkButton } from "$app/components/ui/LinkButton";
 import { Menu, MenuItem } from "$app/components/ui/Menu";
+import { Pill } from "$app/components/ui/Pill";
 import { Placeholder } from "$app/components/ui/Placeholder";
 import { Row, RowActions, RowContent, RowDetails } from "$app/components/ui/Rows";
 import { Switch } from "$app/components/ui/Switch";
@@ -57,12 +61,34 @@ export const getDownloadUrl = (productId: string, file: FileEntry) =>
       ? file.status.url
       : Routes.download_product_files_path(productId, { product_file_ids: [file.id] });
 
+// A saved PDF opens in the reader a buyer gets, so a seller can tell two files apart without downloading them.
+export const getViewUrl = (productId: string, file: FileEntry) =>
+  file.is_pdf && (file.status.type === "saved" || file.status.type === "existing")
+    ? Routes.read_product_file_path(productId, file.id)
+    : null;
+
 export const getDraggedFileEmbed = (editor: Editor) => {
   const draggedNode = editor.view.dragging?.slice.content.firstChild;
   return draggedNode?.type.name === FileEmbed.name ? draggedNode : null;
 };
 
 const DEFAULT_FILE_ROW_HEIGHT = 82;
+// Large enough for the buyer's row thumbnail on a 3x screen; View loads the original.
+const IMAGE_THUMBNAIL_MAX_SIDE = 384;
+// The load event only reads the header; drawImage decodes the pixels, so this check runs first.
+// Decoding a larger texture can exhaust the tab's memory; those rows keep the icon.
+const IMAGE_THUMBNAIL_MAX_SOURCE_PIXELS = 8192 * 8192;
+const PENDING_THUMBNAIL: ThumbnailFile = { url: "", signed_id: "", status: { type: "uploading" } };
+// One decode at a time, so dropping a folder of large textures does not decode them all at once.
+let imageThumbnailQueue: Promise<unknown> = Promise.resolve();
+const enqueueImageThumbnail = <T,>(task: () => Promise<T>) => {
+  const run = imageThumbnailQueue.then(task);
+  imageThumbnailQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+};
 
 const FileEmbedNodeView = ({
   node,
@@ -81,13 +107,30 @@ const FileEmbedNodeView = ({
   const [loadingVideo, setLoadingVideo] = React.useState(false);
   const [showingVideoPlayer, setShowingVideoPlayer] = React.useState(false);
   const [showingAudioDrawer, setShowingAudioDrawer] = React.useState(false);
+  const retryInputRef = React.useRef<HTMLInputElement>(null);
   const uploader = assertDefined(useEvaporateUploader());
   const s3UploadConfig = useS3UploadConfig();
 
-  const file = filesById.get(typia.assert<string>(node.attrs.id));
+  const file = filesById.get(assertString(node.attrs.id));
   const downloadUrl = file && getDownloadUrl(id, file);
+  const viewUrl = file && getViewUrl(id, file);
+  // The server answers this for a saved file; a file still uploading answers for itself, so the
+  // switch never appears where the backend would ignore it (ProductFile#can_disable_downloads?).
+  const canDisableDownloads = file
+    ? (file.can_disable_downloads ??
+      (file.is_streamable || FileUtils.isBrowserReadableDocument(file.extension, file.file_size)))
+    : false;
+  // A document the reader can't serve — an EPUB over the size limit — is the one case where the
+  // switch has nothing to offer, so it stays visible and disabled with the reason: hiding it for
+  // one document and not the next on the same product reads as a missing control.
+  const downloadsUnavailableForDocument = Boolean(
+    file && !canDisableDownloads && (file.is_pdf || file.extension === "EPUB"),
+  );
 
-  const playerRef = React.useRef<jwplayer.JWPlayer | null>(null);
+  // With downloads disabled, the switch controls only Kindle. See ProductFile#can_send_to_kindle?.
+  const canSendToKindle = file?.file_size != null && file.file_size < 15_500_000;
+
+  const playerRef = React.useRef<VideoPlayer | null>(null);
   const subtitleUploadSettled = React.useRef(new Map<string, () => void>());
   const uploadedSubtitleFiles =
     file?.subtitle_files.filter(
@@ -95,8 +138,7 @@ const FileEmbedNodeView = ({
     ) ?? [];
   React.useEffect(() => {
     if (!downloadUrl || !showingVideoPlayer) return;
-    void createJWPlayer(`${uid}-video`, {
-      ...videoPlayerAspectRatio(file),
+    void createPlayer(`${uid}-video`, {
       playlist: [
         {
           sources: [{ file: downloadUrl, type: file.extension?.toLowerCase() }],
@@ -147,7 +189,11 @@ const FileEmbedNodeView = ({
       canvas.toBlob(
         (blob) => {
           setLoadingVideo(false);
-          if (blob) uploadThumbnail(new File([blob], "thumbnail.jpg"));
+          if (blob)
+            uploadThumbnail(
+              new File([blob], "thumbnail.jpg"),
+              file.status.type === "unsaved" ? file.status.url : undefined,
+            );
           video.remove();
           canvas.remove();
         },
@@ -155,6 +201,34 @@ const FileEmbedNodeView = ({
         0.5,
       );
     };
+  };
+  // Without a thumbnail the row keeps its file icon, so a failure here needs no alert.
+  const generateImageThumbnail = (localFileUrl: string, extension: string) => {
+    // Pending from the start: a queued thumbnail must also hold Save.
+    setGeneratedThumbnail(localFileUrl, PENDING_THUMBNAIL);
+    // PNG keeps the alpha channel that UV maps and decals depend on.
+    const isJpeg = ["JPG", "JPEG"].includes(extension.toUpperCase());
+    const type = isJpeg ? "image/jpeg" : "image/png";
+    enqueueImageThumbnail(async () => {
+      const image = await loadImageElement(localFileUrl);
+      const { naturalWidth: width, naturalHeight: height } = image;
+      if (width * height > IMAGE_THUMBNAIL_MAX_SOURCE_PIXELS) return null;
+      const scale = Math.min(1, IMAGE_THUMBNAIL_MAX_SIDE / Math.max(width, height));
+      const canvas = drawToCanvas(
+        image,
+        Math.max(1, Math.round(width * scale)),
+        Math.max(1, Math.round(height * scale)),
+      );
+      // Drops the full-size decode now instead of at the next GC, before the next queued image.
+      image.src = "";
+      return canvasToBlob(canvas, type, 0.85);
+    })
+      .then((blob) =>
+        blob
+          ? uploadThumbnail(new File([blob], isJpeg ? "thumbnail.jpg" : "thumbnail.png", { type }), localFileUrl)
+          : setGeneratedThumbnail(localFileUrl, null),
+      )
+      .catch(() => setGeneratedThumbnail(localFileUrl, null));
   };
   // not using the built-in deleteNode here as that one does not delete empty parent nodes
   const deleteNode = () => {
@@ -169,10 +243,19 @@ const FileEmbedNodeView = ({
     });
   };
   const fileExists = file && file.status.type !== "removed";
+  const uploadFailed = file?.status.type === "unsaved" && file.status.uploadStatus.type === "failed";
+  // Its edits would be discarded, and it must not reopen by itself after "Upload again".
   React.useEffect(() => {
-    if (file?.is_streamable && file.status.type === "unsaved" && file.status.uploadStatus.type === "uploading")
-      generateThumbnail();
-  }, [file?.status.type]);
+    if (uploadFailed) setExpanded(false);
+  }, [uploadFailed]);
+  // "Upload again" keeps the status type but brings a new local file to thumbnail.
+  const localFileUrl = file?.status.type === "unsaved" ? file.status.url : null;
+  React.useEffect(() => {
+    if (file?.status.type !== "unsaved" || file.status.uploadStatus.type !== "uploading") return;
+    if (file.is_streamable) generateThumbnail();
+    else if (!file.thumbnail && file.extension && FileUtils.isBrowserRenderableImage(file.extension))
+      generateImageThumbnail(file.status.url, file.extension);
+  }, [file?.status.type, localFileUrl]);
 
   const pos = getPos();
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Tiptap types are wrong
@@ -185,7 +268,7 @@ const FileEmbedNodeView = ({
       findChildren(editor.state.doc, ({ type }) => type.name === FileEmbedGroup.name).flatMap(({ node: groupNode }) =>
         groupNode === parentNode
           ? []
-          : [{ uid: typia.assert<string>(groupNode.attrs.uid), name: titleWithFallback(groupNode.attrs.name) }],
+          : [{ uid: assertString(groupNode.attrs.uid), name: titleWithFallback(groupNode.attrs.name) }],
       ),
     [selected],
   );
@@ -202,25 +285,41 @@ const FileEmbedNodeView = ({
       product.files = product.files.map((existing) => (existing.id === file.id ? { ...existing, ...data } : existing));
     });
 
-  const uploadThumbnail = (thumbnail: File) => {
-    if (thumbnail.size > 5 * 1024 * 1024)
+  // A thumbnail generated from a failed attempt must not land on the file that "Upload again" brought in.
+  const setGeneratedThumbnail = (generatedFrom: string, thumbnail: ThumbnailFile | null) =>
+    updateProduct((product) => {
+      product.files = product.files.map((existing) =>
+        existing.id === file.id && existing.status.type === "unsaved" && existing.status.url === generatedFrom
+          ? { ...existing, thumbnail }
+          : existing,
+      );
+    });
+
+  const uploadThumbnail = (thumbnail: File, generatedFrom?: string) => {
+    if (thumbnail.size > 5 * 1024 * 1024) {
+      if (generatedFrom != null) setGeneratedThumbnail(generatedFrom, null);
       return showAlert(
         "Could not process your thumbnail, please upload an image with size smaller than 5 MB.",
         "error",
       );
+    }
 
     setLoadingVideo(true);
+    if (generatedFrom != null) setGeneratedThumbnail(generatedFrom, PENDING_THUMBNAIL);
     const upload = new DirectUpload(thumbnail, Routes.rails_direct_uploads_path());
     upload.create((error, blob) => {
-      if (error) return showAlert(error.message, "error");
-      updateFile({
-        thumbnail: {
-          url: Routes.s3_utility_cdn_url_for_blob_path({ key: blob.key }),
-          signed_id: blob.signed_id,
-          status: { type: "unsaved" },
-        },
-      });
       setLoadingVideo(false);
+      if (error) {
+        if (generatedFrom != null) setGeneratedThumbnail(generatedFrom, null);
+        return showAlert(error.message, "error");
+      }
+      const uploaded: FileEntry["thumbnail"] = {
+        url: Routes.s3_utility_cdn_url_for_blob_path({ key: blob.key }),
+        signed_id: blob.signed_id,
+        status: { type: "unsaved" },
+      };
+      if (generatedFrom == null) updateFile({ thumbnail: uploaded });
+      else setGeneratedThumbnail(generatedFrom, uploaded);
     });
   };
 
@@ -231,6 +330,11 @@ const FileEmbedNodeView = ({
       </NodeViewWrapper>
     );
 
+  const isFailedUpload = file.status.type === "unsaved" && file.status.uploadStatus.type === "failed";
+  // Product state outlives this node view, so a remount mid-upload still shows the spinner.
+  const isThumbnailLoading = loadingVideo || file.thumbnail?.status.type === "uploading";
+  const imageThumbnailUrl =
+    !isFailedUpload && FileUtils.isBrowserRenderableImage(file.extension) ? file.thumbnail?.url : null;
   const isComplete = !(
     (file.status.type === "unsaved" && file.status.uploadStatus.type === "uploading") ||
     (file.status.type === "dropbox" && file.status.uploadState === "in_progress")
@@ -373,7 +477,7 @@ const FileEmbedNodeView = ({
         {parentNode?.childCount === 1 ? null : (
           <MenuItem
             onClick={() =>
-              editor.commands.moveFileEmbedToGroup({ fileUid: typia.assert<string>(node.attrs.uid), groupUid: null })
+              editor.commands.moveFileEmbedToGroup({ fileUid: assertString(node.attrs.uid), groupUid: null })
             }
           >
             <FolderPlus className="size-5" />
@@ -384,9 +488,9 @@ const FileEmbedNodeView = ({
           <MenuItem
             key={uid}
             onClick={() => {
-              editor.commands.moveFileEmbedToGroup({ fileUid: typia.assert<string>(node.attrs.uid), groupUid: uid });
+              editor.commands.moveFileEmbedToGroup({ fileUid: assertString(node.attrs.uid), groupUid: uid });
 
-              const fileName = filesById.get(typia.assert<string>(node.attrs.id))?.display_name;
+              const fileName = filesById.get(assertString(node.attrs.id))?.display_name;
               if (fileName) showAlert(`Moved "${fileName}" to "${name}".`, "success");
             }}
           >
@@ -415,7 +519,7 @@ const FileEmbedNodeView = ({
           e.currentTarget.contains(e.relatedTarget);
         if (!isMovedToChild) setDragOver(false);
       }}
-      onDrop={() => {
+      onDrop={(event: DragEvent) => {
         setDragOver(false);
         const dragged = getDraggedFileEmbed(editor);
         if (!isDropZone || !dragged) return;
@@ -424,18 +528,25 @@ const FileEmbedNodeView = ({
         const range = doc.resolve(pos).blockRange(doc.resolve(pos + node.nodeSize));
         if (!range) return;
         const targetNode = assertDefined(editor.view.state.schema.nodes[FileEmbed.name]).create(node.attrs);
+        // These commands delete the dragged node and this row before the group is inserted, so
+        // the group's position has to be read from that same transaction. Read from the original
+        // one and it can land after, or inside, whatever moved into the row's place.
+        const insertion = { content: [targetNode, dragged], pos };
         editor
           .chain()
           .command(({ tr }) => {
             tr.deleteSelection();
-            tr.delete(tr.mapping.map(pos), tr.mapping.map(pos + node.nodeSize));
+            insertion.pos = tr.mapping.map(pos);
+            tr.delete(insertion.pos, insertion.pos + node.nodeSize);
             return true;
           })
-          .insertFileEmbedGroup({
-            content: [targetNode, dragged],
-            pos: editor.state.tr.doc.resolve(editor.state.tr.mapping.map(pos)).pos,
-          })
+          .insertFileEmbedGroup(insertion)
           .run();
+        // ProseMirror applies this drag again from its dragstart coordinates, against the
+        // document the commands above just changed, which can delete the row that shifted into
+        // the dragged node's old position. The drop is handled here.
+        event.preventDefault();
+        event.stopPropagation();
       }}
       className={cx({ "relative rounded-sm border border-dashed border-accent": isDropZone })}
       contentEditable={false}
@@ -445,9 +556,9 @@ const FileEmbedNodeView = ({
           className={cx("embed", { [connectedFileRowClassName(isLastInGroup)]: isConnectedRow })}
           role={isInGroup ? "treeitem" : undefined}
         >
-          {file.is_streamable && !node.attrs.collapsed ? (
+          {file.is_streamable && !node.attrs.collapsed && !isFailedUpload ? (
             <RowDetails asChild>
-              {loadingVideo ? (
+              {isThumbnailLoading ? (
                 <figure className="preview" style={frameStyle}>
                   <div style={{ position: "absolute", top: "50%", left: "50%", transform: "translate(-50%, -50%)" }}>
                     <LoadingSpinner className="size-16" />
@@ -523,12 +634,13 @@ const FileEmbedNodeView = ({
           ) : null}
           <NodeActionsMenu
             editor={editor}
+            getPos={getPos}
             actions={!isInGroup || fileEmbedGroups.length > 0 || parentNode.childCount > 1 ? [folderAction] : []}
           />
           <RowContent className="content">
-            {file.is_streamable && node.attrs.collapsed ? (
+            {!isFailedUpload && file.is_streamable && node.attrs.collapsed ? (
               <label className="thumbnail" aria-label="Upload a thumbnail">
-                {loadingVideo ? (
+                {isThumbnailLoading ? (
                   <div style={{ placeSelf: "center" }}>
                     <LoadingSpinner className="size-12" />
                   </div>
@@ -548,20 +660,34 @@ const FileEmbedNodeView = ({
               name={file.display_name}
               externalLinkUrl={file.url}
               isUploading={!isComplete}
-              hideIcon={file.is_streamable}
+              hideIcon={file.is_streamable ? !isFailedUpload : false}
+              thumbnailUrl={imageThumbnailUrl}
               details={
                 <>
+                  {/* A promoted web build's zip is not a hand-uploaded file: label it so the seller
+                      knows which row the deploy pipeline owns. */}
+                  {file.web_build ? (
+                    <li>
+                      <Pill size="small">Web app, version {file.web_build.number}</Pill>
+                    </li>
+                  ) : null}
+                  {file.web_build?.status === "live" ? <li>Added {deployedAgo(file.web_build.deployed_at)}</li> : null}
+
                   {file.extension ? <li>{file.extension}</li> : null}
 
-                  <li>
-                    {file.extension === "URL"
-                      ? file.url
-                      : uploadProgress != null
-                        ? summarizeUploadProgress(uploadProgress.percent, uploadProgress.bitrate, file.file_size ?? 0)
-                        : FileUtils.getFullFileSizeString(file.file_size ?? 0)}
-                  </li>
+                  {isFailedUpload ? (
+                    <li className="text-danger">Upload failed</li>
+                  ) : file.extension === "URL" ? (
+                    <li>{file.url}</li>
+                  ) : uploadProgress != null ? (
+                    <li>
+                      {summarizeUploadProgress(uploadProgress.percent, uploadProgress.bitrate, file.file_size ?? 0)}
+                    </li>
+                  ) : file.file_size != null ? (
+                    <li>{FileUtils.getFullFileSizeString(file.file_size)}</li>
+                  ) : null}
 
-                  {file.is_streamable && isComplete ? (
+                  {file.is_streamable && isComplete && !isFailedUpload ? (
                     <li>
                       <LinkButton onClick={() => setExpanded(!expanded)}>
                         {file.subtitle_files.length}{" "}
@@ -577,7 +703,13 @@ const FileEmbedNodeView = ({
           </RowContent>
 
           <RowActions>
-            {downloadUrl && !file.stream_only ? (
+            {file.web_build?.version_history ? <VersionHistoryButton /> : null}
+            {viewUrl && !isFailedUpload ? (
+              <NavigationButton href={viewUrl} target="_blank" rel="noopener noreferrer">
+                View
+              </NavigationButton>
+            ) : null}
+            {downloadUrl && !file.stream_only && !isFailedUpload ? (
               <NavigationButton
                 href={downloadUrl}
                 download={`${file.display_name}.${file.extension?.toLocaleLowerCase()}`}
@@ -586,7 +718,7 @@ const FileEmbedNodeView = ({
               </NavigationButton>
             ) : null}
 
-            {file.is_streamable ? (
+            {!isFailedUpload && file.is_streamable ? (
               <Popover>
                 <PopoverAnchor>
                   <PopoverTrigger aria-label="Thumbnail view" asChild>
@@ -641,7 +773,7 @@ const FileEmbedNodeView = ({
               </Popover>
             ) : null}
 
-            {!file.is_streamable || isComplete ? (
+            {!isFailedUpload && (!file.is_streamable || isComplete) ? (
               <Button
                 size="icon"
                 onClick={() => setExpanded(!expanded)}
@@ -657,13 +789,36 @@ const FileEmbedNodeView = ({
               </Button>
             ) : null}
 
-            {FileUtils.isAudioExtension(file.extension) ? (
+            {isFailedUpload ? (
+              <>
+                {/* Keyed per attempt so a re-pick of the same file still fires change; resetting
+                    the value instead can revoke a handle Evaporate is still reading. */}
+                <input
+                  ref={retryInputRef}
+                  key={localFileUrl}
+                  type="file"
+                  hidden
+                  onChange={(event) => {
+                    const picked = event.target.files?.[0];
+                    if (picked) config?.onRetryUpload?.(file.id, event.target);
+                  }}
+                />
+                <Button color="primary" onClick={() => retryInputRef.current?.click()}>
+                  Upload again
+                </Button>
+                <Button color="danger" outline onClick={onCancel} aria-label="Remove">
+                  Remove
+                </Button>
+              </>
+            ) : null}
+
+            {!isFailedUpload && FileUtils.isAudioExtension(file.extension) ? (
               <Button color="primary" onClick={() => setShowingAudioDrawer(!showingAudioDrawer)}>
                 {showingAudioDrawer ? "Close" : "Play"}
               </Button>
             ) : null}
 
-            {file.is_streamable && node.attrs.collapsed ? (
+            {!isFailedUpload && file.is_streamable && node.attrs.collapsed ? (
               <Button
                 color={showingVideoPlayer ? undefined : "primary"}
                 onClick={() => setShowingVideoPlayer(!showingVideoPlayer)}
@@ -685,7 +840,7 @@ const FileEmbedNodeView = ({
             </RowDetails>
           ) : null}
 
-          {expanded ? (
+          {expanded && !isFailedUpload ? (
             <RowDetails className="drawer flex flex-col gap-4">
               <Fieldset>
                 <FieldsetTitle>
@@ -729,7 +884,7 @@ const FileEmbedNodeView = ({
               {file.is_pdf ? (
                 <Switch
                   checked={file.pdf_stamp_enabled}
-                  onChange={(e) => updateFile({ pdf_stamp_enabled: e.target.checked })}
+                  onChange={(e) => updateFile({ pdf_stamp_enabled: e.target.checked, pdf_stamp_changed: true })}
                   label={
                     <>
                       Stamp this PDF with buyer information{" "}
@@ -741,47 +896,75 @@ const FileEmbedNodeView = ({
                 />
               ) : null}
 
-              {file.is_pdf || file.extension === "EPUB" ? (
+              {(file.is_pdf || file.extension === "EPUB") && (!file.stream_only || canSendToKindle) ? (
                 <Switch
                   checked={!file.hide_kindle_and_read_buttons}
                   onChange={(e) => updateFile({ hide_kindle_and_read_buttons: !e.target.checked })}
-                  label='Show "Send to Kindle" and "Read" buttons on the download page'
+                  label={
+                    // With downloads disabled, buyers always keep Read: it is their only way to open the file.
+                    file.stream_only
+                      ? 'Show "Send to Kindle" button on the download page'
+                      : 'Show "Send to Kindle" and "Read" buttons on the download page'
+                  }
                 />
               ) : null}
 
               {file.is_streamable ? (
-                <>
-                  <Fieldset>
-                    <FieldsetTitle>Subtitles</FieldsetTitle>
-                    <div className="flex flex-col gap-4">
-                      <SubtitleList
-                        subtitleFiles={file.subtitle_files}
-                        onRemoveSubtitle={removeSubtitle}
-                        onCancelSubtitleUpload={removeSubtitle}
-                        onChangeSubtitleLanguage={(url, language) =>
-                          updateFile({
-                            subtitle_files: file.subtitle_files.map((subtitle) =>
-                              subtitle.url === url ? { ...subtitle, language } : subtitle,
-                            ),
-                          })
-                        }
-                      />
-                      <SubtitleUploadBox onUploadFiles={uploadSubtitles} />
-                    </div>
-                  </Fieldset>
-                  <Switch
-                    checked={file.stream_only}
-                    onChange={(e) => updateFile({ stream_only: e.target.checked })}
-                    label={
+                <Fieldset>
+                  <FieldsetTitle>Subtitles</FieldsetTitle>
+                  <div className="flex flex-col gap-4">
+                    <SubtitleList
+                      subtitleFiles={file.subtitle_files}
+                      onRemoveSubtitle={removeSubtitle}
+                      onCancelSubtitleUpload={removeSubtitle}
+                      onChangeSubtitleLanguage={(url, language) =>
+                        updateFile({
+                          subtitle_files: file.subtitle_files.map((subtitle) =>
+                            subtitle.url === url ? { ...subtitle, language } : subtitle,
+                          ),
+                        })
+                      }
+                    />
+                    <SubtitleUploadBox onUploadFiles={uploadSubtitles} />
+                  </div>
+                </Fieldset>
+              ) : null}
+
+              {downloadsUnavailableForDocument ? (
+                // The explanation is the point of showing this switch, so dim the control only:
+                // Switch fades its whole label wrapper, which would hide the reason at 0.3 opacity.
+                <div className="flex flex-col">
+                  <div className="flex items-center gap-2">
+                    <Switch
+                      checked={file.stream_only}
+                      disabled
+                      onChange={(e) => updateFile({ stream_only: e.target.checked })}
+                      aria-label="Disable file downloads"
+                      aria-describedby={`${uid}downloads-disabled`}
+                    />
+                    <span>Disable file downloads</span>
+                  </div>
+                  <small id={`${uid}downloads-disabled`} className="block text-muted">
+                    This file is too large for the in-browser reader, so downloads can&apos;t be turned off
+                  </small>
+                </div>
+              ) : canDisableDownloads ? (
+                <Switch
+                  checked={file.stream_only}
+                  onChange={(e) => updateFile({ stream_only: e.target.checked })}
+                  label={
+                    file.is_streamable ? (
                       <>
                         Disable file downloads (stream only){" "}
                         <a href="/help/article/43-streaming-videos" target="_blank" rel="noreferrer">
                           Learn more
                         </a>
                       </>
-                    }
-                  />
-                </>
+                    ) : (
+                      "Disable file downloads (buyers read it in the browser instead)"
+                    )
+                  }
+                />
               ) : null}
             </RowDetails>
           ) : null}
@@ -805,6 +988,8 @@ export type FileEmbedConfig = {
   // Cancelling releases Evaporate's hold on the picked File; the content tab uses this
   // to know when the toolbar file input can be reset.
   onUploadCancelled?: (fileId: string) => void;
+  // Takes the input, not the File: an over-budget pick must keep its input alive (see snapshotPickedFiles).
+  onRetryUpload?: (fileId: string, input: HTMLInputElement) => void;
 };
 
 export const FileEmbed = TiptapNode.create<{ getConfig?: () => FileEmbedConfig }>({

@@ -169,7 +169,7 @@ describe("Bundle edit page", type: :system, js: true) do
     expect(bundle.price_cents).to eq(200)
 
     visit edit_bundle_product_path(bundle.external_id)
-    expect(page).to have_select("Currency", selected: "€", visible: :all)
+    expect(page).to have_select("Currency", selected: "€ (Euro)", visible: :all)
     in_preview { expect(page).to have_selector("[itemprop='price']", text: "€2") }
   end
 
@@ -189,6 +189,9 @@ describe("Bundle edit page", type: :system, js: true) do
       end
       select "7-day money back guarantee", from: "Refund period"
       find_field("Fine print (optional)", with: "This is a product-level refund policy").fill_in with: "I hate being small"
+      # The buyer preview opens on the textarea mouse-enter, so put the pointer on the field
+      # instead of relying on where the previous interaction left it.
+      find_field("Fine print (optional)").hover
       within "[role=dialog]" do
         expect(page).to have_selector("h2", text: "7-day money back guarantee")
         expect(page).to have_text("I hate being small")
@@ -373,6 +376,25 @@ describe("Bundle edit page", type: :system, js: true) do
       expect(page).to have_alert(text: "Bundles must have at least one product.")
     end
 
+    it "keeps selected products when the seller searches after selecting all" do
+      visit edit_bundle_content_path(bundle.external_id)
+      check "All products", unchecked: true
+      within "[aria-label='Bundle products']" do
+        expect(page).to have_section("Product 0")
+        expect(page).to have_section("Versioned product")
+      end
+
+      fill_in "Search products", with: "Versioned product"
+      within "[aria-label='Product selector']" do
+        expect(page).to have_section("Versioned product")
+        expect(page).not_to have_section("Product 0")
+      end
+      within "[aria-label='Bundle products']" do
+        expect(page).to have_section("Product 0")
+        expect(page).to have_section("Versioned product")
+      end
+    end
+
     context "when the bundle has no products" do
       let(:empty_bundle) { create(:product, :unpublished, user: seller, is_bundle: true) }
 
@@ -422,6 +444,7 @@ describe("Bundle edit page", type: :system, js: true) do
       end
 
       uncheck("Display your product's 1-5 star rating to prospective customers", checked: true)
+      check("Hide ratings of included products on this bundle page", checked: false)
       check("This product contains content meant only for adults, including the preview", checked: false)
 
       expect(page).to have_text "You currently have no sections in your profile to display this"
@@ -435,6 +458,7 @@ describe("Bundle edit page", type: :system, js: true) do
       expect(bundle.tags.first.name).to eq("test0")
       expect(bundle.tags.second.name).to eq("test1")
       expect(bundle.display_product_reviews?).to eq(false)
+      expect(bundle.hide_bundle_product_reviews?).to eq(true)
       expect(bundle.is_adult?).to eq(true)
       expect(bundle.discover_fee_per_thousand).to eq(100)
 
@@ -452,6 +476,7 @@ describe("Bundle edit page", type: :system, js: true) do
       end
 
       check("Display your product's 1-5 star rating to prospective customers", checked: false)
+      uncheck("Hide ratings of included products on this bundle page", checked: true)
       uncheck("This product contains content meant only for adults, including the preview", checked: true)
       check("Unnamed section", checked: false)
 
@@ -462,6 +487,7 @@ describe("Bundle edit page", type: :system, js: true) do
       expect(bundle.tags.size).to eq(1)
       expect(bundle.tags.first.name).to eq("test1")
       expect(bundle.display_product_reviews?).to eq(true)
+      expect(bundle.hide_bundle_product_reviews?).to eq(false)
       expect(bundle.is_adult?).to eq(false)
       expect(bundle.discover_fee_per_thousand).to eq(100)
       expect(section.reload.shown_products).to include bundle.id
@@ -507,6 +533,28 @@ describe("Bundle edit page", type: :system, js: true) do
     expect(page.current_path).to eq(edit_bundle_content_path(bundle.external_id))
   end
 
+  it "removes a file the bundle still carries without touching unsaved edits" do
+    file = create(:product_file, link: bundle, display_name: "Retained volume")
+    visit edit_bundle_product_path(bundle.external_id)
+
+    find_field("Name", with: "Bundle").fill_in with: "Unsaved name"
+    click_on "Remove Retained volume"
+    within_modal "Remove this file?" do
+      click_on "Remove"
+    end
+
+    within find("h2", text: "Files", exact_text: true).ancestor("section") do
+      expect(page).to have_text("Removed Retained volume.")
+      # The live region is display: contents, which Selenium never reports as visible.
+      expect(page).to have_selector("[role=status]", text: "Removed Retained volume.", visible: :all)
+    end
+    expect(page).not_to have_alert(text: /removed/i)
+    expect(page).not_to have_button("Remove Retained volume")
+    expect(page).to have_field("Name", with: "Unsaved name")
+    expect(file.reload).to be_deleted
+    expect(bundle.reload.name).to eq("Bundle")
+  end
+
   context "product is not a bundle" do
     let(:product) { create(:product, user: seller) }
 
@@ -531,19 +579,70 @@ describe("Bundle edit page", type: :system, js: true) do
   end
 
   context "bundle has purchases with outdated content" do
-    before { bundle.update!(has_outdated_purchases: true) }
+    before do
+      create(:purchase, link: bundle, is_bundle_purchase: true)
+      bundle.update!(has_outdated_purchases: true)
+    end
+
+    it "asks for confirmation before including customers from before the bundle" do
+      create(:purchase, link: bundle, created_at: 1.year.ago)
+
+      visit edit_bundle_content_path(bundle.external_id)
+      check "Also include customers who bought this product before it became a bundle"
+      click_on "Yes, update"
+
+      within_modal "Give earlier customers access?" do
+        expect(page).to have_text("This can't be undone.")
+        expect(page).to have_text("When you update customers' access in the future, they'll be included.")
+        click_on "Yes, give access"
+      end
+      expect(page).to have_alert(text: "We're giving your customers access. Until we finish, this page may still ask you to update. Check back later for anyone we couldn't include.")
+      expect(UpdateBundlePurchasesContentJob).to have_enqueued_sidekiq_job(bundle.id, true)
+    end
+
+    it "leaves customers from before the bundle out by default" do
+      create(:purchase, link: bundle, created_at: 1.year.ago)
+
+      visit edit_bundle_content_path(bundle.external_id)
+      expect(page).to have_unchecked_field("Also include customers who bought this product before it became a bundle")
+      click_on "Yes, update"
+
+      expect(page).to have_alert(text: "Queued an update to the content of all outdated purchases.")
+      expect(UpdateBundlePurchasesContentJob).to have_enqueued_sidekiq_job(bundle.id, false)
+    end
+
+    it "names the earlier customers the last update skipped, says why and what to do" do
+      skipped = create(:purchase, link: bundle, created_at: 1.year.ago, email: "skipped@example.com")
+      Bundle::SkippedPurchases.new(bundle).replace("shipping" => [skipped.id])
+
+      visit edit_bundle_content_path(bundle.external_id)
+
+      expect(page).to have_text("1 earlier customer didn't get the bundle's products")
+      expect(page).to have_text("No shipping address: skipped@example.com")
+      expect(page).to have_text("remove any product that needs a shipping address, save your changes, and update again")
+      expect(page).to have_link("skipped@example.com", href: customer_sale_path(skipped.external_id))
+
+      collaborator = create(:collaborator, seller: bundle.user, products: [bundle]).affiliate_user
+      login_as collaborator
+      visit edit_bundle_content_path(bundle.external_id)
+
+      expect(page).to have_text("1 earlier customer didn't get the bundle's products")
+      expect(page).to have_text("The seller can see who and why on this page.")
+      expect(page).not_to have_text("skipped@example.com")
+    end
 
     it "shows a notice from which the seller can update the purchases" do
       visit edit_bundle_content_path(bundle.external_id)
       expect(page).to have_text("Some of your customers don't have access to the latest content in your bundle.")
       expect(page).to have_text("Would you like to give them access and send them an email notification?")
+      expect(page).not_to have_text("before it became a bundle")
 
       click_on "Yes, update"
       expect(page).to have_alert(text: "Queued an update to the content of all outdated purchases.")
 
       expect(page).to_not have_text("Some of your customers don't have access to the latest content in your bundle.")
 
-      expect(UpdateBundlePurchasesContentJob).to have_enqueued_sidekiq_job(bundle.id)
+      expect(UpdateBundlePurchasesContentJob).to have_enqueued_sidekiq_job(bundle.id, false)
     end
   end
 

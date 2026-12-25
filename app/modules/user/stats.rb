@@ -97,8 +97,8 @@ module User::Stats
     nil
   end
 
-  def balance_formatted(via: :sql)
-    formatted_dollar_amount(unpaid_balance_cents(via:), with_currency: should_be_shown_currencies_always?)
+  def balance_formatted
+    formatted_dollar_amount(unpaid_balance_cents, with_currency: should_be_shown_currencies_always?)
   end
 
   def affiliate_credits_sum_for_credits_created_between(start_time, end_time)
@@ -245,6 +245,17 @@ module User::Stats
     chargeback_rates
   end
 
+  # Admin emails render inside a mail job, where the connection's five-minute session
+  # max_execution_time (config/database.yml) lets a lifetime aggregate over a million-purchase
+  # creator run until it takes the whole notification down with it. Bound it; nil = not computable.
+  LOST_CHARGEBACKS_BUDGET = 5.seconds
+
+  def lost_chargebacks_bounded
+    WithMaxExecutionTime.timeout_queries(seconds: LOST_CHARGEBACKS_BUDGET) { lost_chargebacks }
+  rescue WithMaxExecutionTime::QueryTimeoutError
+    nil
+  end
+
   # The payout gate's view of the same ratio, restricted to the trailing
   # PAYOUT_CHARGEBACK_RATE_WINDOW. Lifetime is the wrong measure for a hold a seller is supposed to
   # be able to work their way out of: on a long-lived account the denominator is so large that
@@ -254,33 +265,19 @@ module User::Stats
   end
 
   def chargeback_rates(created_on_or_after: nil) # returns `{ volume: String, count: String }`
-    search_params = {
-      seller: self,
-      state: "successful",
-      exclude_refunded: true,
-      exclude_bundle_product_purchases: true,
-      track_total_hits: true,
-      aggs: {
-        price_cents_total: { sum: { field: "price_cents" } },
-        unreversed_chargebacks: {
-          filter: {
-            bool: {
-              must: [{ exists: { field: "chargeback_date" } }],
-              must_not: [{ term: { "selected_flags" => "chargeback_reversed" } }]
-            }
-          },
-          aggs: {
-            price_cents_total: { sum: { field: "price_cents" } }
-          }
-        }
-      }
-    }
-    search_params[:created_on_or_after] = created_on_or_after if created_on_or_after
-    search_result = PurchaseSearchService.search(search_params)
-    count_denominator = search_result.response.hits.total.value.to_f
-    volume_denominator = search_result.aggregations["price_cents_total"]["value"]
-    count_numerator = search_result.aggregations["unreversed_chargebacks"]["doc_count"].to_f
-    volume_numerator = search_result.aggregations["unreversed_chargebacks"]["price_cents_total"]["value"]
+    # SQL rather than PurchaseSearchService: ES does not index charge_processor_id, and
+    # PayPal-processor sales must be out of both numerator and denominator.
+    scope = sales.successful.not_fully_refunded.not_is_bundle_product_purchase.excluding_paypal_processor
+    scope = scope.where("purchases.created_at >= ?", created_on_or_after) if created_on_or_after
+
+    reversed_bit = Purchase.flag_mapping["flags"][:chargeback_reversed]
+    lost = "purchases.chargeback_date IS NOT NULL AND purchases.flags & #{reversed_bit} = 0"
+    count_denominator, volume_denominator, count_numerator, volume_numerator = scope.reorder(nil).pick(
+      Arel.sql("COUNT(*)"),
+      Arel.sql("COALESCE(SUM(purchases.price_cents), 0)"),
+      Arel.sql("COUNT(CASE WHEN #{lost} THEN 1 END)"),
+      Arel.sql("COALESCE(SUM(CASE WHEN #{lost} THEN purchases.price_cents ELSE 0 END), 0)")
+    ).map(&:to_f)
     volume = volume_denominator > 0 ? format("%.1f%%", volume_numerator / volume_denominator * 100) : "NA"
     count = count_denominator > 0 ? format("%.1f%%", count_numerator / count_denominator * 100) : "NA"
     { volume:, count: }
@@ -311,11 +308,14 @@ module User::Stats
       .sum("amount_cents")
   end
 
+  # Automatic deductions keep amount_cents in the account's currency, so report the USD their
+  # applied transaction booked. Manual ones book amount_cents itself.
   def loan_repayment_cents_for_balances(balance_ids)
     credits
-      .where("financing_paydown_purchase_id IS NOT NULL OR json_data->>'$.stripe_loan_paydown_id' IS NOT NULL")
+      .where("credits.financing_paydown_purchase_id IS NOT NULL OR credits.json_data->>'$.stripe_loan_paydown_id' IS NOT NULL")
       .where(balance_id: balance_ids)
-      .sum("amount_cents")
+      .joins("LEFT JOIN balance_transactions ON balance_transactions.credit_id = credits.id AND balance_transactions.balance_id = credits.balance_id")
+      .sum("COALESCE(balance_transactions.issued_amount_net_cents, credits.amount_cents)")
   end
 
   def fees_cents_for_balances(balance_ids)
@@ -330,7 +330,9 @@ module User::Stats
     refunded_fee += refunded_sales_fee_not_waived.joins(:effective_refunds).sum("refunds.fee_cents - COALESCE(refunds.json_data->'$.retained_fee_cents', 0)")
     disputed_sales = sales.where("purchase_chargeback_balance_id IN (?)", balance_ids)
     disputed_fee = disputed_sales.sum(:fee_cents) - disputed_sales.joins(:effective_refunds).sum("refunds.fee_cents")
-    refunded_fee + disputed_fee
+    written_off_fee = BalanceTransaction.refund_fee_write_offs.where(user: self, balance_id: balance_ids)
+      .sum("balance_transactions.issued_amount_net_cents")
+    refunded_fee + disputed_fee + written_off_fee
   end
 
   def taxes_cents_for_balances(balance_ids)
@@ -799,7 +801,10 @@ module User::Stats
     refunded_fee += refunded_sales_fee_not_waived.joins(:effective_refunds).sum("refunds.fee_cents - COALESCE(refunds.json_data->'$.retained_fee_cents', 0)")
     disputed_sales = sales.was_discover_fee_charged.where("purchase_chargeback_balance_id IN (?)", balance_ids)
     disputed_fee = disputed_sales.sum(:fee_cents) - disputed_sales.joins(:effective_refunds).sum("refunds.fee_cents")
-    refunded_fee + disputed_fee
+    written_off_fee = BalanceTransaction.refund_fee_write_offs.where(user: self, balance_id: balance_ids)
+      .joins(credit: { fee_retention_refund: :purchase }).merge(Purchase.was_discover_fee_charged)
+      .sum("balance_transactions.issued_amount_net_cents")
+    refunded_fee + disputed_fee + written_off_fee
   end
 
   def direct_fees_cents_for_balances(balance_ids)
@@ -814,7 +819,10 @@ module User::Stats
     refunded_fee += refunded_sales_fee_not_waived.joins(:effective_refunds).sum("refunds.fee_cents - COALESCE(refunds.json_data->'$.retained_fee_cents', 0)")
     disputed_sales = sales.not_was_discover_fee_charged.where("purchase_chargeback_balance_id IN (?)", balance_ids)
     disputed_fee = disputed_sales.sum(:fee_cents) - disputed_sales.joins(:effective_refunds).sum("refunds.fee_cents")
-    refunded_fee + disputed_fee
+    written_off_fee = BalanceTransaction.refund_fee_write_offs.where(user: self, balance_id: balance_ids)
+      .joins(credit: { fee_retention_refund: :purchase }).merge(Purchase.not_was_discover_fee_charged)
+      .sum("balance_transactions.issued_amount_net_cents")
+    refunded_fee + disputed_fee + written_off_fee
   end
 
   def discover_sales_count_for_balances(balance_ids)
@@ -842,7 +850,9 @@ module User::Stats
           amount_refunded_cents_total: { sum: { field: "amount_refunded_cents" } },
           fee_refunded_cents_total: { sum: { field: "fee_refunded_cents" } },
           affiliate_credit_amount_cents_total: { sum: { field: "affiliate_credit_amount_cents" } },
-          affiliate_credit_amount_partially_refunded_cents_total: { sum: { field: "affiliate_credit_amount_partially_refunded_cents" } }
+          affiliate_credit_amount_partially_refunded_cents_total: { sum: { field: "affiliate_credit_amount_partially_refunded_cents" } },
+          direct_affiliate_credit_amount_cents_total: { sum: { field: "direct_affiliate_credit_amount_cents" } },
+          direct_affiliate_credit_amount_partially_refunded_cents_total: { sum: { field: "direct_affiliate_credit_amount_partially_refunded_cents" } }
         }
       }
 
@@ -854,6 +864,9 @@ module User::Stats
       total += result.aggregations.fee_refunded_cents_total.value
       total -= result.aggregations.affiliate_credit_amount_cents_total.value
       total += result.aggregations.affiliate_credit_amount_partially_refunded_cents_total.value
+      # A collab purchase can also credit a direct affiliate.
+      total -= result.aggregations.direct_affiliate_credit_amount_cents_total.value
+      total += result.aggregations.direct_affiliate_credit_amount_partially_refunded_cents_total.value
       total.to_i
     end
 
@@ -867,17 +880,13 @@ module User::Stats
         exclude_bundle_product_purchases: true,
         created_after: after,
         size: 0,
-        aggs: {
-          affiliate_credit_amount_cents_total: { sum: { field: "affiliate_credit_amount_cents" } },
-          affiliate_credit_amount_partially_refunded_cents_total: { sum: { field: "affiliate_credit_amount_partially_refunded_cents" } }
-        }
+        aggs: PurchaseSearchService.affiliate_credit_aggs_for_user(id)
       }
 
-      result = PurchaseSearchService.search(search_params)
-      total = 0
-      total += result.aggregations.affiliate_credit_amount_cents_total.value
-      total -= result.aggregations.affiliate_credit_amount_partially_refunded_cents_total.value
-      total.to_i
+      aggregations = PurchaseSearchService.search(search_params).aggregations
+      earned = PurchaseSearchService.own_affiliate_credit_cents(aggregations, "amount_cents")
+      refunded = PurchaseSearchService.own_affiliate_credit_cents(aggregations, "amount_partially_refunded_cents")
+      (earned - refunded).to_i
     end
 
     def page_basis_points_floor(page_number:, total_page_count:)

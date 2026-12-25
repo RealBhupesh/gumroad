@@ -6,13 +6,33 @@
 
 class User
   module FeatureStatus
+    # Per-seller rollout: a business routes Connect by its legal entity's country, the same country
+    # its Stripe account is opened in. Turning it on for a seller can move their card sales.
+    LEGAL_ENTITY_COUNTRY_ROUTING_FEATURE = :stripe_connect_routing_by_legal_entity_country
+
     def merchant_migration_enabled?
       check_merchant_account_is_linked || (Feature.active?(:merchant_migration, self) &&
-          StripeMerchantAccountManager::COUNTRIES_SUPPORTED_BY_STRIPE_CONNECT.include?(::Compliance::Countries.find_by_name(alive_user_compliance_info&.country)&.alpha2))
+          StripeMerchantAccountManager::COUNTRIES_SUPPORTED_BY_STRIPE_CONNECT.include?(stripe_connect_routing_country_code))
+    end
+
+    def stripe_connect_routing_country_code
+      compliance_info = alive_user_compliance_info
+      return if compliance_info.nil?
+
+      if Feature.active?(LEGAL_ENTITY_COUNTRY_ROUTING_FEATURE, self)
+        compliance_info.legal_entity_country_code
+      else
+        compliance_info.country_code
+      end
     end
 
     def paypal_connect_enabled?
-      alive_user_compliance_info.present? && PaypalMerchantAccountManager::COUNTRY_CODES_NOT_SUPPORTED_BY_PCP.exclude?(::Compliance::Countries.find_by_name(alive_user_compliance_info.country)&.alpha2)
+      return false if alive_user_compliance_info.blank?
+
+      country_code = ::Compliance::Countries.find_by_name(alive_user_compliance_info.country)&.alpha2
+      return true if PaypalMerchantAccountManager::COUNTRY_CODES_NOT_SUPPORTED_BY_PCP.exclude?(country_code)
+
+      PaypalMerchantAccountManager::COUNTRY_CODES_WITH_GRANDFATHERED_PCP.include?(country_code) && has_paypal_account_connected?
     end
 
     def paypal_connect_allowed?
@@ -60,10 +80,32 @@ class User
     end
 
     def can_setup_bank_payouts?
-      active_bank_account.present? || (native_payouts_supported? && !signed_up_from_india?) || signed_up_from_united_arab_emirates?
+      active_bank_account.present? || can_create_bank_payout_rail?
     end
 
+    # False for India: Stripe refuses new IND accounts, so an existing rail is the only one the
+    # seller will ever have.
+    def can_create_bank_payout_rail?
+      (native_payouts_supported? && !signed_up_from_india?) || signed_up_from_united_arab_emirates?
+    end
+
+    # A PayPal save deletes the bank rail; where it cannot be re-created the save is irreversible.
+    def paypal_switch_loses_bank_rail?
+      active_bank_account.present? && !active_bank_account.is_a?(CardBankAccount) && !can_create_bank_payout_rail?
+    end
+
+    # A connected PayPal account counts too: User#paypal_payout_email falls back to it, so such a
+    # seller is already paid by PayPal with no address on file. Without this leg, a native-bank
+    # country hides the PayPal form from them, so they can neither see nor change where their
+    # payouts go, and saving their own address grandfathers them like any other PayPal payee.
     def can_setup_paypal_payouts?
+      can_setup_paypal_payouts_without_paypal_connect? || has_paypal_account_connected?
+    end
+
+    # What can_setup_paypal_payouts? answers once PayPal Connect is disconnected. Anything that
+    # tells a seller what to set up after a disconnect must ask this, since the Connect leg goes
+    # away with it.
+    def can_setup_paypal_payouts_without_paypal_connect?
       # `invalidated_paypal_payout_address` grandfathers the same way `payment_address` does: these
       # sellers qualified only because they had an address on file, and we are the ones who took it
       # off (Payment#invalidate_paypal_payout_address). Without this, invalidating revokes the PayPal
@@ -83,6 +125,9 @@ class User
 
       country_code = alive_user_compliance_info&.legal_entity_country_code
       return false if country_code.blank?
+
+      # US outlying areas have no PayPal country of their own; residents register under the US.
+      country_code = "US" if ::Compliance::Countries::US_OUTLYING_AREA_ALPHA2.include?(country_code)
 
       !native_payouts_supported? &&
         PaypalPayoutProcessor::PAYOUT_RECEIVING_COUNTRY_CODES.exclude?(country_code)
@@ -104,6 +149,16 @@ class User
       merchant_migration_enabled? && stripe_connect_account.present?
     end
 
+    # Per-seller rollout: a stored Connect link that does not route card sales stops blocking a
+    # Gumroad-managed payout account, so the seller can add a bank account or debit card.
+    MANAGED_ACCOUNT_BESIDE_INACTIVE_CONNECT_FEATURE = :managed_stripe_account_beside_inactive_connect
+
+    def stripe_connect_blocks_managed_account?
+      return false if stripe_connect_account.blank?
+
+      has_stripe_account_connected? || Feature.inactive?(MANAGED_ACCOUNT_BESIDE_INACTIVE_CONNECT_FEATURE, self)
+    end
+
     def has_paypal_account_connected?
       paypal_connect_account.present?
     end
@@ -121,6 +176,34 @@ class User
 
       # If PayPal Connect is supported, check if user has connected a Merchant Account
       merchant_accounts.alive.charge_processor_alive.paypal.exists?
+    end
+
+    # Profile fields that count when deciding whether to hide PayPal on the seller's products.
+    # The bio is left out: it is free text about the seller, and one word in it would hide PayPal
+    # on every product of the store.
+    PAYPAL_ADULT_KEYWORD_PROFILE_FIELDS = %i[name username].freeze
+
+    # The first of the given profile fields that holds an adult keyword, with the keyword, or nil.
+    # With the default fields, one match rates every product of the seller as adult
+    # (Link#has_adult_keywords?).
+    def adult_keyword_profile_match(fields = %i[name username bio])
+      fields.each do |field|
+        keyword = AdultKeywordDetector.matched_keyword(public_send(field))
+        return { field:, keyword: } if keyword
+      end
+      nil
+    end
+
+    # Why checkout hides PayPal on every product of this seller because the store is rated as
+    # adult content, or nil. CheckoutPresenter#supports_paypal hides PayPal on a product where
+    # Link#hides_paypal_as_adult? is true while disable_nsfw_paypal_connect_sales is active, and
+    # these seller-level reasons make it true for every product.
+    def store_adult_paypal_block
+      return unless Feature.active?(:disable_nsfw_paypal_connect_sales)
+      return if Feature.active?(:disable_paypal_sales)
+      return { field: :all_adult_products, keyword: nil } if all_adult_products?
+
+      adult_keyword_profile_match(PAYPAL_ADULT_KEYWORD_PROFILE_FIELDS)
     end
 
     def pay_with_card_enabled?

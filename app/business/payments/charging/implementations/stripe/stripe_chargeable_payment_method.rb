@@ -5,7 +5,8 @@ class StripeChargeablePaymentMethod
 
   attr_accessor :validated_stripe_mandate_id
 
-  attr_reader :payment_method_id, :stripe_setup_intent_id, :stripe_payment_intent_id
+  attr_reader :payment_method_id, :stripe_payment_intent_id
+  attr_accessor :stripe_setup_intent_id
 
   def initialize(payment_method_id, customer_id: nil,
                  stripe_setup_intent_id: nil,
@@ -37,6 +38,31 @@ class StripeChargeablePaymentMethod
 
     prepare_for_direct_charge if @merchant_account&.is_a_stripe_connect_account?
 
+    true
+  end
+
+  # Order services call this after ownership-checked SetupIntent reuse. On Connect, bind the
+  # SI's payment method (and attach it to a Customer) instead of cloning a mandate-less copy.
+  def prepare_with_trusted_setup_intent!
+    return prepare! unless @merchant_account&.is_a_stripe_connect_account? && @stripe_setup_intent_id.present?
+
+    with_stripe_error_handler do
+      stripe_account = { stripe_account: @merchant_account.charge_processor_merchant_id }
+      setup_intent = Stripe::SetupIntent.retrieve(@stripe_setup_intent_id, stripe_account)
+      payment_method_id = setup_intent.payment_method
+      payment_method_id = payment_method_id.id if payment_method_id.respond_to?(:id)
+      return prepare! if payment_method_id.blank?
+
+      payment_method = Stripe::PaymentMethod.retrieve(payment_method_id, stripe_account)
+      if payment_method.customer.blank?
+        customer = Stripe::Customer.create({}, stripe_account)
+        payment_method = Stripe::PaymentMethod.attach(payment_method_id, { customer: customer.id }, stripe_account)
+      end
+      @payment_method_on_connect_account = payment_method
+      @payment_method_id_on_connect_account = payment_method_id
+      customer_id = payment_method.customer
+      @customer_id_on_connect_account = customer_id.respond_to?(:id) ? customer_id.id : customer_id
+    end
     true
   end
 
@@ -90,14 +116,24 @@ class StripeChargeablePaymentMethod
     card[:country].presence if card.present?
   end
 
+  # Stripe::PaymentMethod only exposes the attributes present in its payload; dot-syntax on an
+  # absent one raises NoMethodError, which safe navigation does not catch (the receiver exists).
+  # Hash access returns nil, which every caller of #card already guards for.
   def card
-    @merchant_account&.is_a_stripe_connect_account? ? @payment_method_on_connect_account&.card : @payment_method&.card
+    payment_method&.[](:card)
   end
 
-  # The Stripe::PaymentMethod backing this chargeable (fetched by #prepare!). Mirrors the
-  # connect-account selection in #card so both read the same object.
+  # The Stripe::PaymentMethod backing this chargeable (fetched by #prepare!), on the connect
+  # account when the charge is a direct charge.
   def payment_method
     @merchant_account&.is_a_stripe_connect_account? ? @payment_method_on_connect_account : @payment_method
+  end
+
+  # Only for charges that will never save the card, and before #prepare!. Stripe treats a platform
+  # PaymentMethod cloned without a Customer as single use, so a later #reusable_token! (save) or a
+  # second clone of the same PM is rejected.
+  def skip_platform_customer_on_clone!
+    @skip_platform_customer_on_clone = true
   end
 
   def reusable_token!(user)
@@ -116,7 +152,7 @@ class StripeChargeablePaymentMethod
 
   def stripe_charge_params
     if @merchant_account&.is_a_stripe_connect_account?
-      { payment_method: @payment_method_id_on_connect_account }
+      { payment_method: @payment_method_id_on_connect_account, customer: @customer_id_on_connect_account }.compact
     else
       { customer: @customer_id, payment_method: @payment_method_id }
     end
@@ -141,7 +177,8 @@ class StripeChargeablePaymentMethod
       return unless @merchant_account&.is_a_stripe_connect_account?
 
       with_stripe_error_handler do
-        @payment_method_on_connect_account = Stripe::PaymentMethod.create({ customer: reusable_token!(nil), payment_method: @payment_method_id },
+        customer_id = @skip_platform_customer_on_clone ? @customer_id : reusable_token!(nil)
+        @payment_method_on_connect_account = Stripe::PaymentMethod.create({ customer: customer_id, payment_method: @payment_method_id }.compact,
                                                                           { stripe_account: @merchant_account.charge_processor_merchant_id })
 
         @payment_method_id_on_connect_account = @payment_method_on_connect_account.id

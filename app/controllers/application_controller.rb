@@ -3,6 +3,11 @@
 class ApplicationController < ActionController::Base
   protect_from_forgery
 
+  # Rails builds the location of a relative redirect from the request's own Host, then refuses it
+  # when that Host is not a parseable hostname (a scanner sending `Host: evil.example\#@x`). Answer
+  # such a request as the malformed one it is instead of letting the raise become a 500.
+  rescue_from ActionController::Redirecting::OpenRedirectError, with: :render_bad_request
+
   include LoggedInUser
   include PunditAuthorization
   include AffiliateQueryParams
@@ -19,6 +24,8 @@ class ApplicationController < ActionController::Base
   include InertiaRendering
   include PromotesDashboardNavItems
   include PageMeta::Base, PageMeta::Analytics
+
+  MINTED_GUMROAD_GUID_ENV_KEY = "gumroad.minted_gumroad_guid"
 
   before_action :set_default_page_title
   before_action :set_csrf_meta_tags
@@ -71,7 +78,7 @@ class ApplicationController < ActionController::Base
     ua = request.user_agent
     return false if ua.nil?
 
-    BOT_MAP.include?(ua) || ["msnbot", "yahoo! slurp", "googlebot", "whatsapp"].any? { |bot| ua.downcase.include?(bot) } || params[:user_agent_bot].present?
+    BOT_MAP.include?(ua) || ["bytespider", "msnbot", "yahoo! slurp", "googlebot", "whatsapp"].any? { |bot| ua.downcase.include?(bot) } || params[:user_agent_bot].present?
   end
 
   def set_is_mobile
@@ -102,7 +109,13 @@ class ApplicationController < ActionController::Base
     unique_permalink = params[:link_id] || params[:id]
 
     @product = Link.fetch(unique_permalink)
-    e404 unless @product.present? && (@product.user == current_seller || logged_in_user.collaborator_for?(@product))
+    e404 unless product_accessible_by_current_user?(@product)
+  end
+
+  # Team members reach an owned product through the account switcher, which makes current_seller the
+  # owner; collaborators are not team members, so they have to be checked against the product itself.
+  def product_accessible_by_current_user?(product)
+    product.present? && (product.user == current_seller || logged_in_user&.collaborator_for?(product))
   end
 
   # Fetches a product identified by a unique permalink
@@ -146,6 +159,15 @@ class ApplicationController < ActionController::Base
     end
 
   private
+    # Tokens issued to dynamically registered MCP clients are bound to one resource; anywhere
+    # else they count as absent so Doorkeeper answers 401 as for any unknown token.
+    def doorkeeper_token
+      return @_bound_doorkeeper_token if defined?(@_bound_doorkeeper_token)
+
+      token = Mcp::DynamicClientOauth.token_for_request(super, request)
+      @_bound_doorkeeper_token = MobileAccountToken.valid?(token) ? token : nil
+    end
+
     def redirect_to_custom_subdomain
       redirect_url = SubdomainRedirectorService.new.redirect_url_for(request)
       redirect_to(redirect_url, allow_other_host: true) if redirect_url.present?
@@ -166,9 +188,12 @@ class ApplicationController < ActionController::Base
       end
     end
 
-    # Returns to redirect after successful login
+    # Returns to redirect after successful login. A `next` naming one of the seller's own hosts (a
+    # subdomain of ROOT_DOMAIN) keeps that host: a custom permalink only resolves under the seller's
+    # host, so the apex would answer 404 for it. Any other host still becomes a relative path, and
+    # the caller may therefore pass allow_other_host.
     def after_sign_in_path_for(_resource_or_scope)
-      request.env["omniauth.origin"] || safe_redirect_path(helpers.signed_in_user_home(logged_in_user, next_url: params[:next]), allow_subdomain_host: false)
+      safe_redirect_path(request.env["omniauth.origin"].presence || helpers.signed_in_user_home(logged_in_user, next_url: params[:next]))
     end
 
     def merge_guest_cart_with_user_cart
@@ -248,15 +273,19 @@ class ApplicationController < ActionController::Base
       end
     end
 
-    # Url to visit after logout is referrer or homepage
+    # Referrer after logout, homepage when it is another host. `url_from` runs the same host check
+    # as Rails' open-redirect protection, so a foreign referrer falls back instead of raising.
     def after_sign_out_path_for(_resource_or_scope)
-      ref = request.referrer
-      ref.nil? ? "/" : ref
+      url_from(request.referrer) || "/"
     end
 
     # 404 helper
     def e404
       raise ActionController::RoutingError, "Not Found"
+    end
+
+    def render_bad_request
+      head :bad_request
     end
 
     def e404_json
@@ -265,6 +294,13 @@ class ApplicationController < ActionController::Base
 
     def e404_xml
       render(xml: { success: false, error: "Not found" }.to_xml(root: "response"), status: :not_found)
+    end
+
+    # Endpoints that read back a record the same buyer's previous request just created cannot
+    # tolerate replica lag. Wired as an around_action so the before_actions declared after it
+    # are covered too — declare it below any filter that should stay on the replica.
+    def use_primary_database(&block)
+      ApplicationRecord.connected_to(role: :writing, &block)
     end
 
     def invalidate_session_if_necessary
@@ -327,6 +363,7 @@ class ApplicationController < ActionController::Base
     def set_gumroad_guid
       return unless cookies[:_gumroad_guid].nil?
 
+      request.env[MINTED_GUMROAD_GUID_ENV_KEY] = true
       cookies[:_gumroad_guid] = {
         value: SecureRandom.uuid,
         expires: 10.years.from_now,
@@ -339,6 +376,16 @@ class ApplicationController < ActionController::Base
       headers["X-Robots-Tag"] = "noindex"
     end
 
+    # Spam accounts create storefronts in bulk and Google flags the whole domain for them, so a
+    # seller's storefront responses stay out of search results until a human marks them compliant
+    # or they make a real (non-free) sale. A buyer with the link is unaffected.
+    def set_noindex_header_for_unproven_storefront
+      return if @user.compliant?
+      return if @user.sales.successful.non_free.exists?
+
+      set_noindex_header
+    end
+
     def info_for_paper_trail
       {
         remote_ip: request.remote_ip,
@@ -349,22 +396,34 @@ class ApplicationController < ActionController::Base
 
     def check_payment_details
       return unless current_seller
-      return unless $redis.sismember(RedisKey.user_ids_with_payment_requirements_key, current_seller.id)
+      return unless seller_has_payment_requirements?
 
       merchant_account = current_seller.merchant_accounts.alive.stripe.last
 
       return unless merchant_account
 
-      if current_seller.user_compliance_info_requests.requested.present?
-        redirect_to settings_payments_path, notice: "Urgent: We are required to collect more information from you to continue processing payments." and return
-      end
+      return redirect_to_payment_requirements if current_seller.user_compliance_info_requests.requested.present?
 
       stripe_account = Stripe::Account.retrieve(merchant_account.charge_processor_merchant_id)
       if (StripeMerchantAccountManager::REQUESTED_CAPABILITIES & stripe_account.capabilities.to_h.stringify_keys.select { |k, v| v == "active" }.keys).size == 2
         $redis.srem(RedisKey.user_ids_with_payment_requirements_key, current_seller.id)
       else
-        redirect_to settings_payments_path, notice: "Urgent: We are required to collect more information from you to continue processing payments." and return
+        redirect_to_payment_requirements
       end
+    end
+
+    # Keep only when redirecting: a kept flash on a page that renders would show again on the next one.
+    def redirect_to_payment_requirements
+      flash.keep
+      redirect_to settings_payments_path, notice: "Urgent: We are required to collect more information from you to continue processing payments."
+    end
+
+    # Fast-path gate in front of the compliance redirect. A stalled Redis read must not 500 the
+    # page for every seller, so degrade to "no requirements" and skip the informational redirect.
+    def seller_has_payment_requirements?
+      $redis.sismember(RedisKey.user_ids_with_payment_requirements_key, current_seller.id)
+    rescue Redis::BaseError, RedisClient::Error
+      false
     end
 
     def fetch_affiliate(product, product_params = nil)

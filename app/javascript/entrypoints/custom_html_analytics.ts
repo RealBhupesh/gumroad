@@ -1,7 +1,7 @@
-import typia from "typia";
-
 import { incrementProductViews } from "$app/data/view_event";
 import { AnalyticsData } from "$app/parsers/product";
+import { cast } from "$app/utils/cast";
+import { hasType } from "$app/utils/guards";
 import { defaults as requestDefaults } from "$app/utils/request";
 import { startTrackingForSeller, trackProductEvent, trackProfilePageView } from "$app/utils/user_analytics";
 
@@ -52,7 +52,7 @@ type ProfileProps = SharedProps & {
 // affordance, so there are no product or e-commerce events.
 const configElement = document.querySelector('meta[name="gr:custom-html-analytics"]');
 if (configElement) {
-  const props = typia.assert<ProductProps | ProfileProps>(JSON.parse(configElement.getAttribute("content") ?? ""));
+  const props = cast<ProductProps | ProfileProps>(JSON.parse(configElement.getAttribute("content") ?? ""));
   const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute("content");
   if (csrfToken) requestDefaults.headers = { ...requestDefaults.headers, "X-CSRF-Token": csrfToken };
 
@@ -82,8 +82,7 @@ if (configElement) {
     window.addEventListener("message", (event) => {
       if (event.source !== landingFrame?.contentWindow) return;
       const data: unknown = event.data;
-      const isCheckout =
-        data === "gumroad:checkout" || (typia.is<{ type: string }>(data) && data.type === "gumroad:checkout");
+      const isCheckout = data === "gumroad:checkout" || hasType(data, "gumroad:checkout");
       if (!isCheckout) return;
       if (!props.tracking_enabled) return;
       trackProductEvent(props.seller_id, { permalink: props.permalink, action: "iwantthis", product_name: props.name });

@@ -1,12 +1,12 @@
 import { Pencil } from "@boxicons/react";
 import * as React from "react";
 
-import { assertDefined } from "$app/utils/assert";
 import { classNames } from "$app/utils/classNames";
-import { assertResponseError, request, ResponseError } from "$app/utils/request";
+import { lazyWithRetry } from "$app/utils/lazy_chunk";
 
 import { NavigationButton } from "$app/components/Button";
 import { useAppDomain } from "$app/components/DomainSettings";
+import { FallbackOnError } from "$app/components/FallbackOnError";
 import {
   Product,
   ProductDiscount,
@@ -21,132 +21,48 @@ import {
   ConfigurationSelectorHandle,
   PriceSelection,
 } from "$app/components/Product/ConfigurationSelector";
-import { CtaButton } from "$app/components/Product/CtaButton";
 import { PriceTag } from "$app/components/Product/PriceTag";
 import { getBundleComparisonPriceCents } from "$app/components/Product/pricing";
-import {
-  Action,
-  AddSectionButton,
-  PageProps as EditSectionsProps,
-  EditSection,
-  Section as EditableSection,
-  ReducerContext as SectionReducerContext,
-  useSectionImageUploadSettings,
-} from "$app/components/Profile/EditSections";
-import { Section, SectionLayout, PageProps as SectionsProps } from "$app/components/Profile/Sections";
-import { ImageUploadSettingsContext } from "$app/components/RichTextEditor";
-import { showAlert } from "$app/components/server-components/Alert";
+import { PurchaseButton } from "$app/components/Product/PurchaseButton";
+import { needsOptionChoice } from "$app/components/Product/purchaseReadiness";
+import { useSelectionDiscounts } from "$app/components/Product/selectionDiscounts";
+import type { PageProps as EditSectionsProps } from "$app/components/Profile/EditSections";
+import { Section, PageProps as SectionsProps } from "$app/components/Profile/Sections";
 import { useIsAboveBreakpoint } from "$app/components/useIsAboveBreakpoint";
-import { useRefToLatest } from "$app/components/useRefToLatest";
 
 export type Props = ProductProps & { main_section_index: number } & (SectionsProps | EditSectionsProps);
 
-const SectionEditor = ({
-  props,
-  controls = true,
-  children,
-}: {
-  props: Extract<Props, EditSectionsProps>;
-  controls?: boolean;
-  children: React.ReactNode;
-}) => {
-  const { product } = props;
-  const [sections, setSections] = React.useState(() => {
-    const sections = [...props.sections];
-    // fake section (never rendered) to make things easier
-    sections.splice(props.main_section_index, 0, {
-      type: "SellerProfileFeaturedProductSection",
-      id: "",
-      featured_product_id: product.id,
-      header: "",
-      hide_header: true,
-    });
-    return sections;
-  });
-
-  const saveSections = async (sections: EditableSection[]) => {
-    setSections(sections);
-    const order = sections.map((section) => section.id);
-    const mainIndex = order.findIndex((id) => !id);
-    order.splice(mainIndex, 1);
-    try {
-      const response = await request({
-        method: "PUT",
-        url: Routes.sections_link_path(product.permalink),
-        accept: "json",
-        data: { sections: order, main_section_index: mainIndex },
-      });
-      if (!response.ok) throw new ResponseError();
-      showAlert("Changes saved!", "success");
-    } catch (e) {
-      assertResponseError(e);
-      showAlert(e.message, "error");
-    }
-  };
-
-  const sectionsRef = useRefToLatest(sections);
-  const dispatch = (action: Action) => {
-    const sections = sectionsRef.current;
-    switch (action.type) {
-      case "add-section": {
-        action.section.then((section) => {
-          const newSections = [...sections];
-          newSections.splice(action.index, 0, section);
-          void saveSections(newSections);
-        }, assertResponseError);
-        break;
-      }
-      case "update-section": {
-        setSections(sections.map((section) => (section.id === action.updated.id ? action.updated : section)));
-        break;
-      }
-      case "remove-section": {
-        void saveSections(sections.filter((section) => section.id !== action.id));
-        break;
-      }
-      case "move-section-up":
-      case "move-section-down": {
-        const index = sections.findIndex((section) => section.id === action.id);
-        const updatedSections = [...sections];
-        const [section] = updatedSections.splice(index, 1);
-        updatedSections.splice(index + (action.type === "move-section-up" ? -1 : 1), 0, assertDefined(section));
-        void saveSections(updatedSections);
-      }
-    }
-  };
-  const reducer = React.useMemo(() => [{ ...props, sections, product_id: product.id }, dispatch] as const, [sections]);
-  const imageUploadSettings = useSectionImageUploadSettings();
-
-  return (
-    <SectionReducerContext.Provider value={reducer}>
-      <ImageUploadSettingsContext.Provider value={imageUploadSettings}>
-        {sections.map((section, i) => (
-          <SectionLayout key={section.id} id={section.id}>
-            {controls ? <AddSectionButton index={i} /> : null}
-            {section.id ? (
-              <EditSection section={section} controls={controls} />
-            ) : (
-              <div className="mx-auto w-full max-w-6xl">{children}</div>
-            )}
-            {controls && i === sections.length - 1 ? <AddSectionButton index={i + 1} side="top" /> : null}
-          </SectionLayout>
-        ))}
-      </ImageUploadSettingsContext.Provider>
-    </SectionReducerContext.Provider>
-  );
-};
+// Only the seller viewing their own page gets the section editor; LoggedInUserLayout holds the page
+// until it arrives.
+const LazySectionEditor = lazyWithRetry(
+  () => import("$app/components/Product/SectionEditor"),
+  (module) => module.SectionEditor,
+);
 
 export const Layout = (
   props: Props & {
-    cart?: boolean;
     hasHero?: boolean;
     hideSellerByline?: boolean;
   },
 ) => {
-  const { product, purchase, discount_code: discountCode, cart, hasHero, wishlists, main_section_index } = props;
+  const {
+    product,
+    purchase,
+    discount_code: initialDiscountCode,
+    sale_label: initialSaleLabel,
+    hasHero,
+    wishlists,
+    main_section_index,
+  } = props;
   const [selection, setSelection] = useSelectionFromUrl(product);
+  const { discountCode, saleLabel, selectionDiscountCode, quote } = useSelectionDiscounts({
+    product,
+    discountCode: initialDiscountCode ?? null,
+    saleLabel: initialSaleLabel ?? null,
+    initial: props.selection_discounts,
+    selection,
+  });
   const ctaButtonRef = React.useRef<HTMLAnchorElement>(null);
-  const ctaLabel = cart ? "Add to cart" : undefined;
 
   const configurationSelectorRef = React.useRef<ConfigurationSelectorHandle>(null);
 
@@ -156,8 +72,10 @@ export const Layout = (
       <Product
         product={product}
         purchase={purchase}
-        discountCode={discountCode ?? null}
-        ctaLabel={ctaLabel}
+        discountCode={discountCode}
+        saleLabel={saleLabel}
+        selectionDiscountCode={selectionDiscountCode}
+        quote={quote}
         selection={selection}
         setSelection={setSelection}
         ctaButtonRef={ctaButtonRef}
@@ -186,22 +104,26 @@ export const Layout = (
       <CtaBar
         product={product}
         purchase={purchase}
-        discountCode={discountCode ?? null}
-        ctaLabel={ctaLabel}
+        discountCode={discountCode}
+        pricePending={quote.state !== "ready"}
+        priceLoading={quote.state === "loading"}
         selection={selection}
+        setSelection={setSelection}
         ctaButtonRef={ctaButtonRef}
         configurationSelectorRef={configurationSelectorRef}
         hasHero={!!hasHero}
       />
       {"products" in props ? (
-        <SectionEditor props={props} controls={false}>
-          {productView}
-        </SectionEditor>
+        <FallbackOnError fallback={mainSection}>
+          <LazySectionEditor props={props} controls={false}>
+            {productView}
+          </LazySectionEditor>
+        </FallbackOnError>
       ) : props.sections.length > 0 ? (
         props.sections.map((section, i) => (
           <React.Fragment key={section.id}>
             {i === main_section_index ? mainSection : null}
-            <Section section={section} {...props} />
+            <Section section={section} {...props} hideEmptyProductsSection />
             {main_section_index >= props.sections.length && i === props.sections.length - 1 ? mainSection : null}
           </React.Fragment>
         ))
@@ -216,31 +138,28 @@ const CtaBar = ({
   product,
   purchase,
   discountCode,
+  pricePending,
+  priceLoading,
   ctaButtonRef,
   configurationSelectorRef,
-  ctaLabel,
   selection,
+  setSelection,
   hasHero,
 }: {
   product: Product;
   purchase: Purchase | null;
   discountCode?: ProductDiscount | null;
+  pricePending: boolean;
+  priceLoading: boolean;
   ctaButtonRef: React.RefObject<HTMLAnchorElement>;
   configurationSelectorRef: React.RefObject<ConfigurationSelectorHandle>;
-  ctaLabel?: string | undefined;
   selection: PriceSelection;
+  setSelection: React.Dispatch<React.SetStateAction<PriceSelection>>;
   hasHero: boolean;
 }) => {
   const selectionAttributes = applySelection(product, discountCode?.valid ? discountCode.discount : null, selection);
   let { priceCents } = selectionAttributes;
-  const {
-    discountedPriceCents,
-    isPWYW,
-    hasRentOption,
-    hasMultipleRecurrences,
-    hasConfigurableQuantity,
-    selectedOption,
-  } = selectionAttributes;
+  const { discountedPriceCents, isPWYW, selectedOption } = selectionAttributes;
 
   const [visible, setVisible] = React.useState(false);
   const ref = React.useRef<null | HTMLDivElement>(null);
@@ -248,20 +167,41 @@ const CtaBar = ({
 
   React.useEffect(() => {
     if (!ctaButtonRef.current) return;
-    new IntersectionObserver(
+    const observer = new IntersectionObserver(
       ([entry]) => {
         if (!entry) return;
 
         setVisible(!entry.isIntersecting);
       },
       { threshold: 0.5 },
-    ).observe(ctaButtonRef.current);
-  }, [ctaButtonRef.current]);
+    );
+    observer.observe(ctaButtonRef.current);
+    return () => observer.disconnect();
+  }, [ctaButtonRef]);
 
-  const height = ref.current?.getBoundingClientRect().height ?? 0;
+  const [height, setHeight] = React.useState(0);
+  React.useEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const updateHeight = () => setHeight(element.getBoundingClientRect().height);
+    updateHeight();
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
 
-  // Same comparison rule as the main price tag: only a tier that adds nothing to
-  // the bundle's price can honestly be compared against the standalone sum.
+  // On mobile the bar is fixed to the bottom of the viewport, so the page has to reserve its height
+  // at the end of the document or the footer's links sit underneath it. Desktop has the bar at the
+  // top, so nothing is reserved there. The footer consumes this variable.
+  React.useEffect(() => {
+    const { style } = document.documentElement;
+    style.setProperty("--product-cta-bar-height", visible && !isDesktop ? `${height}px` : "0px");
+    return () => {
+      style.removeProperty("--product-cta-bar-height");
+    };
+  }, [isDesktop, visible, height]);
+
+  // Paid bundle tiers have no standalone price comparison.
   const bundleComparisonPriceCents = getBundleComparisonPriceCents(product, selectedOption);
   if (bundleComparisonPriceCents !== null) priceCents = bundleComparisonPriceCents;
 
@@ -290,63 +230,54 @@ const CtaBar = ({
     >
       <div
         ref={ref}
-        className="mx-auto flex max-w-product-page items-center justify-between gap-2 p-4 lg:gap-4 lg:px-8"
+        className="mx-auto flex max-w-product-page items-center justify-between gap-2 p-4 max-sm:flex-col max-sm:items-stretch lg:gap-4 lg:px-8"
         style={{
           transition: "var(--transition-duration)",
           marginTop: visible || !isDesktop ? undefined : -height,
         }}
       >
-        <PriceTag
-          currencyCode={product.currency_code}
-          oldPrice={discountedPriceCents < priceCents ? priceCents : undefined}
-          price={discountedPriceCents}
-          url={product.long_url}
-          recurrence={
-            product.recurrences
-              ? {
-                  id: selection.recurrence ?? product.recurrences.default,
-                  duration_in_months: product.duration_in_months,
-                }
-              : undefined
-          }
-          isPayWhatYouWant={isPWYW}
-          isSalesLimited={product.is_sales_limited}
-          creatorName={product.seller?.name}
-          buyerCurrency={product.buyer_currency}
-          buyerLocalCurrencyRate={product.buyer_local_currency_rate}
-          buyerLocalCurrencySubunitToUnit={product.buyer_local_currency_subunit_to_unit}
-          buyerLocalPriceCents={buyerLocalPriceCentsForSelection(
-            product.buyer_local_price_cents,
-            discountCode?.valid ? discountCode.discount : null,
-            selection.quantity,
-          )}
-          buyerLocalOriginalPriceCents={product.buyer_local_original_price_cents}
-        />
+        {needsOptionChoice(product, selection) ? null : (
+          <PriceTag
+            currencyCode={product.currency_code}
+            oldPrice={discountedPriceCents < priceCents ? priceCents : undefined}
+            price={discountedPriceCents}
+            url={product.long_url}
+            recurrence={
+              product.recurrences
+                ? {
+                    id: selection.recurrence ?? product.recurrences.default,
+                    duration_in_months: product.duration_in_months,
+                  }
+                : undefined
+            }
+            isPayWhatYouWant={isPWYW}
+            isSalesLimited={product.is_sales_limited}
+            creatorName={product.seller?.name}
+            buyerCurrency={product.buyer_currency}
+            buyerLocalCurrencyRate={product.buyer_local_currency_rate}
+            buyerLocalCurrencySubunitToUnit={product.buyer_local_currency_subunit_to_unit}
+            buyerLocalPriceCents={buyerLocalPriceCentsForSelection(
+              product.buyer_local_price_cents,
+              discountCode?.valid ? discountCode.discount : null,
+              selection.quantity,
+            )}
+            buyerLocalOriginalPriceCents={product.buyer_local_original_price_cents}
+          />
+        )}
         <h3 className="hidden flex-1 lg:block">{product.name}</h3>
         {product.ratings != null && product.ratings.count > 0 ? (
           <RatingsSummary className="hidden lg:flex" ratings={product.ratings} />
         ) : null}
-        <div className="flex items-center gap-2">
-          <CtaButton
+        <div className="flex shrink-0 items-center gap-2 max-sm:flex-col max-sm:items-stretch">
+          <PurchaseButton
             product={product}
             purchase={purchase}
             discountCode={discountCode ?? null}
+            pricePending={pricePending}
+            priceLoading={priceLoading}
             selection={selection}
-            label={ctaLabel}
-            onClick={(evt) => {
-              if (
-                isPWYW ||
-                product.options.length > 1 ||
-                hasRentOption ||
-                hasMultipleRecurrences ||
-                hasConfigurableQuantity
-              ) {
-                evt.preventDefault();
-                ctaButtonRef.current?.scrollIntoView(false);
-                configurationSelectorRef.current?.focusRequiredInput();
-                if (isPWYW && selection.price.value === null) showAlert("You must input an amount", "warning");
-              }
-            }}
+            setSelection={setSelection}
+            configurationSelectorRef={configurationSelectorRef}
           />
         </div>
       </div>

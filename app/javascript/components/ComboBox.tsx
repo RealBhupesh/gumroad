@@ -56,13 +56,17 @@ export const ComboBox = <Option extends unknown>({
 
   const moveCursor = (from: number, by: number) => {
     let i = from;
-    do {
-      i = (from + by) % options.length;
-      if (!itemRefs[i]?.inert) {
+    let remaining = options.length;
+    while (remaining > 0) {
+      remaining--;
+      i = (i + by + options.length) % options.length;
+      const item = itemRefs[i];
+      if (item && !item.inert) {
         setFocusedOptionIndex(i);
-        break;
+        return;
       }
-    } while (i !== from);
+    }
+    setFocusedOptionIndex(null);
   };
 
   useGlobalEventListener("keyup", (e) => {
@@ -102,7 +106,7 @@ export const ComboBox = <Option extends unknown>({
         "aria-expanded": open,
         "aria-controls": uid,
         inert: disabled,
-        "aria-activedescendant": focusedOptionIndex ? `${uid}-${focusedOptionIndex}` : undefined,
+        "aria-activedescendant": open && focusedOptionIndex !== null ? `${uid}-${focusedOptionIndex}` : undefined,
         ...(editable
           ? {
               onFocus: () => toggle(true),
@@ -116,7 +120,8 @@ export const ComboBox = <Option extends unknown>({
             }),
       })}
       <div className={classNames(!open && "hidden")} onMouseDown={(e) => e.preventDefault()}>
-        <datalist
+        <div
+          role="listbox"
           id={uid}
           onMouseOut={() => setFocusedOptionIndex(null)}
           aria-multiselectable={multiple}
@@ -147,7 +152,7 @@ export const ComboBox = <Option extends unknown>({
               )}
             </React.Fragment>
           ))}
-        </datalist>
+        </div>
       </div>
     </div>
   );

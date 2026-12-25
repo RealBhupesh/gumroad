@@ -25,6 +25,17 @@ RSpec.describe AudienceMember, :freeze_time do
     end
   end
 
+  describe "a persisted row whose details were cleared by GDPR erasure" do
+    it "is invalid instead of raising when validated" do
+      member = create(:audience_member, follower: { id: 1, created_at: 7.days.ago.iso8601 })
+      member.update_columns(details: nil)
+
+      reloaded = AudienceMember.find(member.id)
+      expect(reloaded).not_to be_valid
+      expect(reloaded.errors[:details]).to be_present
+    end
+  end
+
   describe "callbacks" do
     it "saving assigns derived columns" do
       member = create(:audience_member, details: { "follower" => { "id" => 1, "created_at" => 7.days.ago.iso8601 } })
@@ -93,6 +104,63 @@ RSpec.describe AudienceMember, :freeze_time do
     it "works with no params" do
       member = create_member(follower: {})
       expect(filtered).to eq([member])
+    end
+
+    it "drops rows created after as_of, with and without ids" do
+      original = create_member(follower: {})
+      original.update_column(:created_at, 2.days.ago)
+      later_joiner = create_member(follower: {})
+
+      expect(described_class.filter(seller_id:, as_of: 1.day.ago).order(:id).to_a).to eq([original])
+      expect(described_class.filter(seller_id:, with_ids: true, as_of: 1.day.ago).order(:id).to_a).to eq([original])
+      expect(described_class.filter(seller_id:, as_of: Time.current).order(:id).to_a).to eq([original, later_joiner])
+    end
+
+    it "requires the qualifying purchase to predate as_of, not only the row" do
+      early_buyer = create_member(purchases: [{ "product_id" => 1, "created_at" => 3.days.ago.iso8601 }])
+      # An old follower row that picked up its first purchase after as_of: the row predates
+      # the bound, the purchase that would qualify it does not.
+      late_buyer = create_member(follower: { "created_at" => 3.days.ago.iso8601 }, purchases: [{ "product_id" => 1, "created_at" => 1.hour.ago.iso8601 }])
+      create(:active_follower, user: seller, email: late_buyer.email, confirmed_at: 3.days.ago)
+      [early_buyer, late_buyer].each { _1.update_column(:created_at, 4.days.ago) }
+
+      expect(described_class.filter(seller_id:, params: { bought_product_ids: [1] }, with_ids: true, as_of: 1.day.ago).order(:id).to_a).to eq([early_buyer])
+      expect(described_class.filter(seller_id:, params: { type: "customer" }, with_ids: true, as_of: 1.day.ago).order(:id).to_a).to eq([early_buyer])
+      expect(described_class.filter(seller_id:, params: { type: "follower" }, with_ids: true, as_of: 1.day.ago).order(:id).to_a).to eq([late_buyer])
+    end
+
+    it "bounds the follow and the qualifying purchase separately for follower blasts" do
+      # Purchase predicates keep only purchase rows, on which the follower timestamp is NULL.
+      old_follower_old_buyer = create_member(follower: {}, purchases: [{ "product_id" => 1, "price_cents" => 200, "created_at" => 3.days.ago.iso8601 }])
+      new_follower_old_buyer = create_member(follower: {}, purchases: [{ "product_id" => 1, "price_cents" => 200, "created_at" => 3.days.ago.iso8601 }])
+      old_follower_new_buyer = create_member(follower: {}, purchases: [{ "product_id" => 1, "price_cents" => 200, "created_at" => 1.hour.ago.iso8601 }])
+      create(:active_follower, user: seller, email: old_follower_old_buyer.email, confirmed_at: 3.days.ago)
+      create(:active_follower, user: seller, email: new_follower_old_buyer.email, confirmed_at: 1.hour.ago)
+      create(:active_follower, user: seller, email: old_follower_new_buyer.email, confirmed_at: 3.days.ago)
+      described_class.where(seller_id:).update_all(created_at: 4.days.ago)
+
+      expect(described_class.filter(seller_id:, params: { type: "follower", paid_more_than_cents: 100 }, with_ids: true, as_of: 1.day.ago).order(:id).to_a).to eq([old_follower_old_buyer])
+      expect(described_class.filter(seller_id:, params: { type: "follower", bought_product_ids: [1] }, with_ids: true, as_of: 1.day.ago).order(:id).to_a).to eq([old_follower_old_buyer])
+      expect(described_class.filter(seller_id:, params: { type: "follower" }, with_ids: true, as_of: 1.day.ago).order(:id).to_a).to eq([old_follower_old_buyer, old_follower_new_buyer])
+    end
+
+    it "bounds follower eligibility by confirmation, not by the follow date" do
+      confirmed_late = create_member(follower: { "created_at" => 3.days.ago.iso8601 })
+      confirmed_early = create_member(follower: { "created_at" => 3.days.ago.iso8601 })
+      create(:active_follower, user: seller, email: confirmed_late.email, created_at: 3.days.ago, confirmed_at: 1.hour.ago)
+      create(:active_follower, user: seller, email: confirmed_early.email, created_at: 3.days.ago, confirmed_at: 2.days.ago)
+      described_class.where(seller_id:).update_all(created_at: 4.days.ago)
+
+      expect(described_class.filter(seller_id:, params: { type: "follower" }, with_ids: true, as_of: 1.day.ago).order(:id).to_a).to eq([confirmed_early])
+    end
+
+    it "bounds the qualifying purchase for affiliate blasts with a purchase filter" do
+      old_affiliate_old_buyer = create_member(affiliates: [{ "product_id" => 1, "created_at" => 3.days.ago.iso8601 }], purchases: [{ "product_id" => 2, "country" => "France", "created_at" => 3.days.ago.iso8601 }])
+      old_affiliate_new_buyer = create_member(affiliates: [{ "product_id" => 1, "created_at" => 3.days.ago.iso8601 }], purchases: [{ "product_id" => 2, "country" => "France", "created_at" => 1.hour.ago.iso8601 }])
+      described_class.where(seller_id:).update_all(created_at: 4.days.ago)
+
+      expect(described_class.filter(seller_id:, params: { type: "affiliate", affiliate_product_ids: [1], bought_from: "France" }, with_ids: true, as_of: 1.day.ago).order(:id).to_a).to eq([old_affiliate_old_buyer])
+      expect(described_class.filter(seller_id:, params: { type: "affiliate", affiliate_product_ids: [1] }, with_ids: true, as_of: 1.day.ago).order(:id).to_a).to eq([old_affiliate_old_buyer, old_affiliate_new_buyer])
     end
 
     it "filters by type" do
@@ -193,6 +261,34 @@ RSpec.describe AudienceMember, :freeze_time do
       expect(filtered(created_after: 4.days.ago.iso8601, created_before: 1.days.ago.iso8601, bought_product_ids: [6])).to eq([member3])
     end
 
+    it "excludes members who purchased at or after not_purchased_since and keeps never-buyers" do
+      follower_only = create_member(follower: { "created_at" => 1.hour.ago.iso8601 })
+      old_buyer = create_member(purchases: [{ "product_id" => 1, "created_at" => 3.days.ago.iso8601 }])
+      boundary_buyer = create_member(purchases: [{ "product_id" => 1, "created_at" => 2.days.ago.iso8601 }])
+      recent_buyer = create_member(purchases: [{ "product_id" => 1, "created_at" => 1.day.ago.iso8601 }])
+      mixed_buyer = create_member(
+        follower: { "created_at" => 9.days.ago.iso8601 },
+        purchases: [
+          { "product_id" => 1, "created_at" => 5.days.ago.iso8601 },
+          { "product_id" => 2, "created_at" => 1.hour.ago.iso8601 },
+        ]
+      )
+      since = 2.days.ago.iso8601
+
+      expect(filtered(not_purchased_since: since)).to eq([follower_only, old_buyer])
+      expect(filtered(type: "follower", not_purchased_since: since)).to eq([follower_only])
+      expect(filtered(not_purchased_since: since, created_before: 4.days.ago.iso8601)).to eq([])
+      expect(filtered_with_ids(not_purchased_since: since)).to eq([follower_only, old_buyer])
+      expect([boundary_buyer, recent_buyer, mixed_buyer]).to all(satisfy { !filtered(not_purchased_since: since).include?(_1) })
+    end
+
+    it "does not apply not_purchased_since to another seller's members" do
+      create(:audience_member, seller: create(:user), purchases: [{ "product_id" => 1, "created_at" => 1.day.ago.iso8601 }])
+      mine = create_member(purchases: [{ "product_id" => 1, "created_at" => 5.days.ago.iso8601 }])
+
+      expect(filtered(not_purchased_since: 2.days.ago.iso8601)).to eq([mine])
+    end
+
     it "filters by country" do
       member1 = create_member(purchases: [{ "product_id" => 1, "country" => "United States" }])
       member2 = create_member(purchases: [{ "product_id" => 1, "country" => "Canada" }])
@@ -268,6 +364,90 @@ RSpec.describe AudienceMember, :freeze_time do
       expect(filtered(affiliate_product_ids: [1, 2])).to eq([member1, member2, member3])
       expect(filtered(affiliate_product_ids: [1, 2], created_after: 2.day.ago)).to eq([])
       expect(filtered(affiliate_product_ids: [1, 2], created_after: 3.day.ago)).to eq([member3])
+    end
+
+    context "with purchase_ids" do
+      it "applies price, country, date and subscription constraints before selecting the highest allowed id" do
+        matching = { product_id: 42, price_cents: 100, country: "United States", created_at: 3.days.ago.iso8601 }
+        purchases = [
+          matching.merge(id: 1),
+          matching.merge(id: 2),
+          matching.merge(id: 3, price_cents: 25),
+          matching.merge(id: 4, price_cents: 200),
+          matching.merge(id: 5, country: "Canada"),
+          matching.merge(id: 6, created_at: 7.days.ago.iso8601),
+          matching.merge(id: 7, created_at: 1.hour.ago.iso8601),
+          matching.merge(id: 8, subscription_cancelled: true),
+          matching.merge(id: 9),
+        ]
+        member = create(:audience_member, seller:, email: "buyer@example.com", purchases:)
+        params = { type: "customer", bought_product_ids: [42], paid_more_than_cents: 50, paid_less_than_cents: 150,
+                   bought_from: "United States", created_after: 5.days.ago, created_before: 1.day.ago, active_customers_only: true }
+
+        result = described_class.filter(seller_id:, params:, with_ids: true, ids: [member.id], purchase_ids: (1..8).to_a).sole
+
+        expect(result.id).to eq(member.id)
+        expect(result.purchase_id).to eq(2)
+      end
+
+      it "retains product-or-variant matching within the allowed purchases" do
+        member = create(:audience_member, seller:, email: "buyer@example.com", purchases: [
+                          { id: 1, product_id: 42 },
+                          { id: 2, product_id: 43, variant_ids: [7] },
+                          { id: 3, product_id: 44 },
+                        ])
+        params = { bought_product_ids: [42], bought_variant_ids: [7] }
+
+        result = described_class.filter(seller_id:, params:, with_ids: true, purchase_ids: [1, 2, 3]).sole
+
+        expect(result.id).to eq(member.id)
+        expect(result.purchase_id).to eq(2)
+      end
+
+      it "retains negative-only targeting across the member's entire purchase history" do
+        member = create(:audience_member, seller:, email: "buyer@example.com", purchases: [{ id: 1, product_id: 42 }, { id: 2, product_id: 43 }])
+
+        expect(described_class.filter(seller_id:, params: { not_bought_product_ids: [44] }, with_ids: true, purchase_ids: [1]).sole.purchase_id).to eq(1)
+        expect(described_class.filter(seller_id:, params: { not_bought_product_ids: [43] }, with_ids: true, ids: [member.id], purchase_ids: [1])).to be_empty
+      end
+
+      it "requires an allowed qualifying purchase with and without identity columns" do
+        member = create(:audience_member, seller:, email: "buyer@example.com", purchases: [{ id: 1 }], follower: {})
+
+        [false, true].each do |with_ids|
+          expect(described_class.filter(seller_id:, with_ids:, purchase_ids: [1]).to_a).to eq([member])
+          expect(described_class.filter(seller_id:, with_ids:, purchase_ids: [])).to be_empty
+          expect(described_class.filter(seller_id:, with_ids:, purchase_ids: [2])).to be_empty
+        end
+      end
+
+      it "keeps the as_of cutoff when selecting an allowed purchase" do
+        member = create(:audience_member, seller:, email: "buyer@example.com", created_at: 3.days.ago, purchases: [
+                          { id: 1, created_at: 2.days.ago.iso8601 },
+                          { id: 2, created_at: 1.hour.ago.iso8601 },
+                        ])
+
+        result = described_class.filter(seller_id:, with_ids: true, ids: [member.id], purchase_ids: [1, 2], as_of: 1.day.ago).sole
+
+        expect(result.purchase_id).to eq(1)
+      end
+
+      it "applies current license uses to the allowed purchases" do
+        product = create(:product, user: seller, is_licensed: true)
+        purchases = [0, 3, 5].map do |uses|
+          create(:purchase, link: product, email: "buyer@example.com").tap do |purchase|
+            create(:license, purchase:, link: product, uses:)
+          end
+        end
+        params = { bought_product_ids: [product.id], minimum_license_uses: 2 }
+        purchase_ids = purchases.first(2).map(&:id)
+
+        expect(described_class.filter(seller_id:, params:, with_ids: true, purchase_ids:).sole.purchase_id).to eq(purchases.second.id)
+
+        purchases.second.license.update!(uses: 0)
+
+        expect(described_class.filter(seller_id:, params:, with_ids: true, purchase_ids:)).to be_empty
+      end
     end
 
     context "with_ids" do
@@ -347,6 +527,53 @@ RSpec.describe AudienceMember, :freeze_time do
         expect(results[0].follower_id).to eq(7)
         expect(results[0].purchase_id).to eq(10)
       end
+    end
+  end
+
+  describe ".filter by waitlisted products" do
+    let(:seller) { create(:user) }
+    let(:seller_id) { seller.id }
+    let(:product) { create(:product, user: seller) }
+    let(:other_product) { create(:product, user: seller) }
+
+    def join_waitlist(follower, waitlist_product = product)
+      create(:waitlist_entry, follower:, product: waitlist_product)
+      follower.user.audience_members.find_by!(email: follower.email)
+    end
+
+    it "matches confirmed followers on the waitlist of any listed product" do
+      on_list = join_waitlist(create(:active_follower, user: seller))
+      on_other_list = join_waitlist(create(:active_follower, user: seller), other_product)
+      create(:active_follower, user: seller)
+      join_waitlist(create(:active_follower, user: create(:user)), create(:product))
+
+      expect(filtered(type: "follower", waitlisted_product_ids: [product.id])).to eq([on_list])
+      expect(filtered(type: "follower", waitlisted_product_ids: [product.id, other_product.id])).to eq([on_list, on_other_list])
+      expect(filtered_with_ids(type: "follower", waitlisted_product_ids: [product.id]).map(&:follower_id)).to eq([on_list.details["follower"]["id"]])
+      expect(described_class.filter_count(seller_id:, params: { type: "follower", waitlisted_product_ids: [product.id] })).to eq(1)
+    end
+
+    it "skips a follower who unsubscribed but is still a buyer" do
+      follower = create(:active_follower, user: seller)
+      create(:purchase, :from_seller, seller:, link: create(:product, user: seller), email: follower.email)
+      join_waitlist(follower)
+      follower.mark_deleted!
+
+      expect(seller.audience_members.find_by(email: follower.email)).to be_present
+      expect(filtered(waitlisted_product_ids: [product.id])).to eq([])
+    end
+
+    it "keeps only signups that existed as of the given time" do
+      early = join_waitlist(create(:active_follower, user: seller))
+      late = join_waitlist(create(:active_follower, user: seller))
+      [early, late].each do |member|
+        member.update_column(:created_at, 2.days.ago)
+        Follower.find_by!(email: member.email).update_column(:confirmed_at, 2.days.ago)
+      end
+      WaitlistEntry.joins(:follower).find_by!(followers: { email: early.email }).update_column(:created_at, 2.days.ago)
+
+      as_of_yesterday = described_class.filter(seller_id:, params: { type: "follower", waitlisted_product_ids: [product.id] }, with_ids: true, as_of: 1.day.ago).to_a
+      expect(as_of_yesterday).to eq([early])
     end
   end
 

@@ -46,11 +46,49 @@ describe StripeChargeProcessor, :vcr do
       expect(described_class.indian_card_mandate_currency_supported?(Currency::INR)).to be(true)
       expect(described_class.indian_card_mandate_currency_supported?(Currency::USD)).to be(true)
       expect(described_class.indian_card_mandate_currency_supported?(Currency::CAD)).to be(true)
+      expect(described_class.indian_card_mandate_currency_supported?(Currency::AUD)).to be(true)
     end
 
     it "rejects other Stripe charge currencies" do
       expect(described_class.indian_card_mandate_currency_supported?(Currency::NZD)).to be(false)
       expect(described_class.indian_card_mandate_currency_supported?(Currency::BRL)).to be(false)
+    end
+  end
+
+  describe "#mandate_options_without_nested_currency" do
+    it "strips nested currency from string-keyed options without adding a symbol-keyed branch" do
+      options = {
+        "payment_method_options" => {
+          "card" => {
+            "mandate_options" => { "amount" => 100, "currency" => "inr", "interval" => "month" }
+          }
+        }
+      }
+
+      cleaned = subject.send(:mandate_options_without_nested_currency, options)
+
+      expect(cleaned.dig("payment_method_options", "card", "mandate_options")).to eq(
+        "amount" => 100,
+        "interval" => "month"
+      )
+      expect(cleaned).not_to have_key(:payment_method_options)
+    end
+
+    it "strips nested currency from symbol-keyed options" do
+      options = {
+        payment_method_options: {
+          card: {
+            mandate_options: { amount: 100, currency: "inr", interval: "month" }
+          }
+        }
+      }
+
+      cleaned = subject.send(:mandate_options_without_nested_currency, options)
+
+      expect(cleaned.dig(:payment_method_options, :card, :mandate_options)).to eq(
+        amount: 100,
+        interval: "month"
+      )
     end
   end
 
@@ -61,14 +99,42 @@ describe StripeChargeProcessor, :vcr do
       expect(described_class.charge_minor_units_compatible?("jpy")).to be(true)
     end
 
-    it "rejects KRW because Gumroad stores 1/100 won while Stripe charges whole won" do
-      expect(described_class.charge_minor_units_compatible?("krw")).to be(false)
-      expect(described_class.charge_minor_units_compatible?(Currency::KRW)).to be(false)
+    it "allows KRW by converting presentment amounts to Stripe's whole-won units" do
+      expect(described_class.charge_minor_units_compatible?("krw")).to be(true)
+      expect(described_class.charge_minor_units_compatible?(Currency::KRW)).to be(true)
+      expect(described_class.charge_subunit_to_unit("krw")).to eq(1)
+      expect(Money::Currency.new("krw").subunit_to_unit).to eq(100)
     end
 
-    it "rejects TWD because Stripe only accepts amounts evenly divisible by 100" do
-      expect(described_class.charge_minor_units_compatible?("twd")).to be(false)
-      expect(described_class.charge_minor_units_compatible?(Currency::TWD)).to be(false)
+    it "allows TWD by rounding presentment amounts to whole NT$" do
+      expect(described_class.charge_minor_units_compatible?("twd")).to be(true)
+      expect(described_class.charge_minor_units_compatible?(Currency::TWD)).to be(true)
+      expect(described_class.align_charge_amount_cents(32_258, "twd")).to eq(32_300)
+      expect(described_class.align_charge_amount_cents(50, "twd")).to eq(100)
+    end
+
+    it "quotes KRW in whole won and TWD in whole NT$ from a USD total" do
+      expect(described_class.presentment_cents_for(10_00, BigDecimal("0.00072"), "krw")).to eq(13_889)
+      expect(described_class.presentment_cents_for(10_00, BigDecimal("0.031"), "twd")).to eq(32_300)
+    end
+
+    it "formats KRW charge units through Money's 100-subunit scale" do
+      expect(described_class.money_subunits_from_charge_amount(13_889, "krw")).to eq(1_388_900)
+      expect(described_class.format_charge_presentment_amount(13_889, "krw")).to eq(
+        MoneyFormatter.format(1_388_900, :krw, no_cents_if_whole: true, symbol: true)
+      )
+      expect(described_class.format_charge_presentment_amount(13_889, "krw")).not_to eq(
+        MoneyFormatter.format(13_889, :krw, no_cents_if_whole: true, symbol: true)
+      )
+      expect(described_class.format_charge_presentment_amount(12_50, "cad")).to eq(
+        MoneyFormatter.format(12_50, :cad, no_cents_if_whole: true, symbol: true)
+      )
+      expect(described_class.listed_amount_matches_charge_units?("krw")).to be(false)
+      # Stripe rejects a TWD amount that is not a multiple of 100, and this lane charges the
+      # stored listed cents verbatim, so TWD has to quote on the FX lane instead.
+      expect(described_class.listed_amount_matches_charge_units?("twd")).to be(false)
+      expect(described_class.listed_amount_matches_charge_units?("cad")).to be(true)
+      expect(described_class.listed_amount_matches_charge_units?("jpy")).to be(true)
     end
 
     it "rejects blank currencies" do
@@ -81,6 +147,15 @@ describe StripeChargeProcessor, :vcr do
     describe "with invalid params" do
       it "returns nil" do
         expect(subject.get_chargeable_for_params({}, nil)).to be(nil)
+      end
+
+      # A forged request sends `stripe_token[]=x` (Array) or `product_permalink[a]=b` (Parameters),
+      # which used to reach `Stripe::Token.retrieve` / `Link.find_by` and raise TypeError.
+      it "ignores a non-scalar stripe_token, stripe_payment_method_id or product_permalink" do
+        expect(subject.get_chargeable_for_params({ stripe_token: ["tok_x"] }, nil)).to be(nil)
+        expect(subject.get_chargeable_for_params({ stripe_token: { "a" => "b" } }, nil)).to be(nil)
+        expect(subject.get_chargeable_for_params({ stripe_payment_method_id: ["pm_x"] }, nil)).to be(nil)
+        expect(subject.get_chargeable_for_params({ stripe_payment_method_id: "pm_x", product_permalink: { "a" => "b" } }, nil)).to be_a(StripeChargeablePaymentMethod)
       end
     end
 
@@ -587,22 +662,22 @@ describe StripeChargeProcessor, :vcr do
       expect(Stripe::Dispute).to receive(:update).with(
         stripe_charge.dispute,
         hash_including(evidence: hash_including({
-                                                  billing_address: dispute_evidence.billing_address,
-                                                  customer_email_address: dispute_evidence.customer_email,
-                                                  customer_name: dispute_evidence.customer_name,
-                                                  customer_purchase_ip: dispute_evidence.customer_purchase_ip,
-                                                  product_description: dispute_evidence.product_description,
-                                                  service_date: dispute_evidence.purchased_at.to_fs(:formatted_date_full_month),
-                                                  shipping_address: dispute_evidence.shipping_address,
-                                                  shipping_carrier: dispute_evidence.shipping_carrier,
-                                                  shipping_date: dispute_evidence.shipped_at&.to_fs(:formatted_date_full_month),
-                                                  shipping_tracking_number: dispute_evidence.shipping_tracking_number,
-                                                  uncategorized_text: expected_uncategorized_text,
-                                                  access_activity_log: dispute_evidence.access_activity_log,
-                                                  refund_policy_disclosure: dispute_evidence.refund_policy_disclosure,
-                                                  cancellation_rebuttal: dispute_evidence.cancellation_rebuttal,
-                                                  refund_refusal_explanation: dispute_evidence.refund_refusal_explanation
-                                                })),
+          billing_address: dispute_evidence.billing_address,
+          customer_email_address: dispute_evidence.customer_email,
+          customer_name: dispute_evidence.customer_name,
+          customer_purchase_ip: dispute_evidence.customer_purchase_ip,
+          product_description: dispute_evidence.product_description,
+          service_date: dispute_evidence.purchased_at.to_fs(:formatted_date_full_month),
+          shipping_address: dispute_evidence.shipping_address,
+          shipping_carrier: dispute_evidence.shipping_carrier,
+          shipping_date: dispute_evidence.shipped_at&.to_fs(:formatted_date_full_month),
+          shipping_tracking_number: dispute_evidence.shipping_tracking_number,
+          uncategorized_text: expected_uncategorized_text,
+          access_activity_log: dispute_evidence.access_activity_log,
+          refund_policy_disclosure: dispute_evidence.refund_policy_disclosure,
+          cancellation_rebuttal: dispute_evidence.cancellation_rebuttal,
+          refund_refusal_explanation: dispute_evidence.refund_refusal_explanation
+        }.compact_blank)),
         hash_including(:idempotency_key)
       ).and_call_original
       subject.fight_chargeback(charge_id, disputed_purchase.dispute.dispute_evidence)
@@ -673,6 +748,152 @@ describe StripeChargeProcessor, :vcr do
 
         subject.fight_chargeback(charge_id, disputed_purchase.dispute.dispute_evidence)
       end
+    end
+
+    context "with seller statement fields left blank" do
+      # Stripe treats an empty evidence string as "clear this field", which would wipe the refund
+      # line it drafts on a dispute filed after a refund, so blanks must not reach the request.
+      # A free purchase so the setup never charges: these assert the request body, not the charge.
+      let(:disputed_purchase) do
+        create(:free_purchase, link: create(:physical_product), full_name: "John Example",
+                               street_address: "123 Sample St", city: "San Francisco", state: "CA",
+                               country: "United States", zip_code: "12343")
+      end
+      let!(:stripe_charge) { nil }
+      let(:charge_id) { "ch_blank_fields" }
+      let(:dispute_evidence) { disputed_purchase.dispute.dispute_evidence }
+
+      before do
+        allow(Stripe::Charge).to receive(:retrieve).and_return(Stripe::Charge.construct_from(id: charge_id, dispute: "dp_blank_fields"))
+        allow(Stripe::File).to receive(:create).and_return(double(id: "file_blank_fields"))
+        stub_request(:post, "https://api.stripe.com/v1/disputes/dp_blank_fields")
+          .to_return(status: 200, body: { id: "dp_blank_fields", object: "dispute" }.to_json)
+      end
+
+      def request_body
+        subject.fight_chargeback(charge_id, dispute_evidence)
+        body = nil
+        expect(a_request(:post, "https://api.stripe.com/v1/disputes/dp_blank_fields").with { |req| body = req.body }).to have_been_made.once
+        Rack::Utils.parse_nested_query(body)
+      end
+
+      it "does not send blank text fields, so they cannot clear what Stripe drafted" do
+        # stripped_fields nilifies blanks on save, so write the raw empty strings past it.
+        dispute_evidence.update_columns(reason_for_winning: "", cancellation_rebuttal: "", refund_refusal_explanation: "", uncategorized_text: "")
+
+        body = request_body
+
+        expect(body["evidence"]).not_to have_key("refund_refusal_explanation")
+        expect(body["evidence"]).not_to have_key("cancellation_rebuttal")
+        expect(body["evidence"].values).not_to include("")
+        expect(body["evidence"]["product_description"]).to eq(dispute_evidence.product_description)
+      end
+
+      it "sends the text fields the seller filled in" do
+        dispute_evidence.update!(cancellation_rebuttal: "Cancelled after delivery.", refund_refusal_explanation: "Refunded in full on Nov 6.")
+
+        body = request_body
+
+        expect(body["evidence"]["refund_refusal_explanation"]).to eq("Refunded in full on Nov 6.")
+        expect(body["evidence"]["cancellation_rebuttal"]).to eq("Cancelled after delivery.")
+      end
+
+      it "leaves out the win headline when there is no reason for winning" do
+        dispute_evidence.update!(reason_for_winning: "", uncategorized_text: "Device location: GA, United States")
+
+        expect(request_body["evidence"]["uncategorized_text"]).to eq("Device location: GA, United States")
+      end
+
+      it "does not send uncategorized_text at all when it and the reason for winning are both blank" do
+        dispute_evidence.update!(reason_for_winning: nil, uncategorized_text: nil)
+
+        expect(request_body["evidence"]).not_to have_key("uncategorized_text")
+      end
+
+      it "keeps the win headline above the reason when there is one" do
+        dispute_evidence.update!(reason_for_winning: "The buyer downloaded the file.", uncategorized_text: "Device location: GA, United States")
+
+        expect(request_body["evidence"]["uncategorized_text"]).to eq(
+          "The merchant should win the dispute because:\nThe buyer downloaded the file.\n\nDevice location: GA, United States"
+        )
+      end
+    end
+  end
+
+  describe "#fight_chargeback with a Stripe Connect merchant account" do
+    subject { described_class.new }
+
+    let(:stripe_account_id) { "acct_1ConnectDispute" }
+    let(:merchant_account) { double("MerchantAccount", is_a_stripe_connect_account?: true, charge_processor_merchant_id: stripe_account_id) }
+    let(:dispute_evidence) do
+      instance_double(
+        DisputeEvidence,
+        external_id: "de_connect",
+        billing_address: nil,
+        customer_email: "buyer@example.com",
+        customer_name: "Buyer",
+        customer_purchase_ip: "203.0.113.7",
+        product_description: "Product description",
+        receipt_image: nil,
+        purchased_at: Time.current,
+        shipping_address: nil,
+        shipping_carrier: nil,
+        shipped_at: nil,
+        shipping_tracking_number: nil,
+        reason_for_winning: "Access log shows the buyer downloaded the file",
+        uncategorized_text: "Uncategorized",
+        access_activity_log: "Downloaded 3 times",
+        cancellation_policy_image: nil,
+        cancellation_policy_disclosure: nil,
+        refund_policy_image: nil,
+        refund_policy_disclosure: nil,
+        cancellation_rebuttal: nil,
+        refund_refusal_explanation: nil,
+        customer_communication_file: nil
+      )
+    end
+
+    before do
+      allow(Stripe::Charge).to receive(:retrieve).and_return(double(dispute: "dp_connect"))
+      allow(Stripe::Dispute).to receive(:update).and_return(double(id: "dp_connect"))
+      allow(subject).to receive(:create_dispute_evidence_stripe_file).and_return("file_connect")
+    end
+
+    it "reads the charge and submits the evidence on the connected account" do
+      expect(subject).to receive(:create_dispute_evidence_stripe_file)
+        .with(anything, request_options: { stripe_account: stripe_account_id })
+        .at_least(:once)
+        .and_return("file_connect")
+
+      subject.fight_chargeback("ch_connect", dispute_evidence, merchant_account:)
+
+      expect(Stripe::Charge).to have_received(:retrieve).with("ch_connect", { stripe_account: stripe_account_id })
+      expect(Stripe::Dispute).to have_received(:update).with(
+        "dp_connect",
+        { evidence: hash_including(receipt: "file_connect") },
+        hash_including(stripe_account: stripe_account_id, idempotency_key: kind_of(String))
+      )
+    end
+
+    it "uploads the evidence file on the connected account" do
+      allow(subject).to receive(:create_dispute_evidence_stripe_file).and_call_original
+      blob = double(attached?: true, filename: double(to_s: "receipt.png"), download: "bytes", id: 1)
+      expect(Stripe::File).to receive(:create)
+        .with({ file: kind_of(Tempfile), purpose: described_class::STRIPE_FILE_PURPOSE_DISPUTE_EVIDENCE }, { stripe_account: stripe_account_id })
+        .and_return(double(id: "file_connect"))
+
+      expect(subject.send(:create_dispute_evidence_stripe_file, blob, request_options: { stripe_account: stripe_account_id })).to eq("file_connect")
+    end
+
+    it "keeps the platform-account submission unchanged" do
+      subject.fight_chargeback("ch_platform", dispute_evidence)
+
+      expect(Stripe::Charge).to have_received(:retrieve).with("ch_platform")
+      expect(Stripe::Dispute).to have_received(:update).with(
+        "dp_connect",
+        { evidence: kind_of(Hash) },
+        { idempotency_key: kind_of(String) }
+      )
     end
   end
 
@@ -833,6 +1054,106 @@ describe StripeChargeProcessor, :vcr do
     it "passes on the description" do
       expect(Stripe::PaymentIntent).to receive(:create).with(hash_including(description: "test description")).and_call_original
       subject.create_payment_intent_or_charge!(merchant_account, chargeable, 1_00, 30, "reference", "test description")
+    end
+
+    it "strips nested currency from mandate_options on the PaymentIntent.create payload" do
+      stubbed_chargeable = instance_double(
+        StripeChargeablePaymentMethod,
+        requires_mandate?: false,
+        stripe_charge_params: { customer: "cus_mandate_currency", payment_method: "pm_mandate_currency" }
+      )
+      payment_intent = Stripe::PaymentIntent.construct_from(
+        id: "pi_mandate_currency_strip",
+        status: StripeIntentStatus::PROCESSING,
+        client_secret: "secret"
+      )
+      mandate_options = {
+        payment_method_options: {
+          card: {
+            mandate_options: {
+              amount: 1_00,
+              currency: "inr",
+              interval: "sporadic",
+              amount_type: "maximum"
+            }
+          }
+        }
+      }
+
+      expect(Stripe::PaymentIntent).to receive(:create) do |stripe_params|
+        nested = stripe_params.dig(:payment_method_options, :card, :mandate_options)
+        expect(nested).to include(amount: 1_00)
+        expect(nested).not_to have_key(:currency)
+        payment_intent
+      end
+      expect(payment_intent).not_to receive(:confirm)
+
+      subject.create_payment_intent_or_charge!(
+        merchant_account,
+        stubbed_chargeable,
+        1_00,
+        30,
+        "reference",
+        "test description",
+        off_session: false,
+        mandate_options:
+      )
+    end
+
+    context "when the India card's checkout mandate is not active yet" do
+      let(:india_chargeable) do
+        instance_double(
+          StripeChargeablePaymentMethod,
+          requires_mandate?: true,
+          stripe_setup_intent_id: "seti_india",
+          stripe_charge_params: { customer: "cus_india", payment_method: "pm_india" }
+        )
+      end
+      let(:payment_intent) { Stripe::PaymentIntent.construct_from(id: "pi_india", status: StripeIntentStatus::PROCESSING, client_secret: "s") }
+
+      before do
+        allow(india_chargeable).to receive(:validated_stripe_mandate_id).and_return(nil)
+        allow(Stripe::SetupIntent).to receive(:retrieve).with("seti_india").and_return(double(mandate: "mandate_india"))
+      end
+
+      def create_charge(**options)
+        subject.create_payment_intent_or_charge!(merchant_account, india_chargeable, 1_00, 30, "reference", "desc", off_session: true, **options)
+      end
+
+      it "rejects a pending mandate before submitting the PaymentIntent" do
+        allow(Stripe::Mandate).to receive(:retrieve).with("mandate_india").and_return(double(status: "pending"))
+        expect(Stripe::PaymentIntent).not_to receive(:create)
+        expect(ErrorNotifier).to receive(:notify).with(anything, hash_including(reference: "reference", mandate_id: "mandate_india"))
+
+        expect { create_charge }.to raise_error(ChargeProcessorCardError) do |error|
+          expect(error.error_code).to eq(PurchaseErrorCode::INDIA_CARD_MANDATE_PENDING)
+          expect(error.message).to include("buy from one creator at a time")
+        end
+      end
+
+      %w[active inactive].each do |status|
+        it "submits the PaymentIntent with an #{status} mandate" do
+          allow(Stripe::Mandate).to receive(:retrieve).with("mandate_india").and_return(double(status:))
+          expect(Stripe::PaymentIntent).to receive(:create).with(hash_including(mandate: "mandate_india")).and_return(payment_intent)
+
+          create_charge
+        end
+      end
+
+      it "submits the PaymentIntent with the resolved mandate when the mandate lookup fails" do
+        allow(Stripe::Mandate).to receive(:retrieve).with("mandate_india").and_raise(Stripe::APIConnectionError.new("timeout"))
+        expect(ErrorNotifier).to receive(:notify).with(instance_of(ChargeProcessorUnavailableError), hash_including(mandate_id: "mandate_india"))
+        expect(Stripe::PaymentIntent).to receive(:create).with(hash_including(mandate: "mandate_india")).and_return(payment_intent)
+
+        create_charge
+      end
+
+      it "does not check the mandate of a saved-card rebill" do
+        expect(Stripe::Mandate).not_to receive(:retrieve)
+        expect(Stripe::PaymentIntent).to receive(:create).with(hash_including(mandate: "mandate_india")).and_return(payment_intent)
+
+        create_charge(mandate_expected: true)
+      end
     end
 
     context "with a saved UPI Autopay instrument" do
@@ -1093,6 +1414,110 @@ describe StripeChargeProcessor, :vcr do
       end
     end
 
+    describe "3DS challenge on customer-present charges" do
+      let(:chargeable) do
+        instance_double(
+          StripeChargeablePaymentMethod,
+          prepare!: true,
+          country: "US",
+          requires_mandate?: false,
+          stripe_charge_params: { payment_method: "pm_3ds" }
+        )
+      end
+
+      # The flag is scoped per seller, and the merchant account a seller charges through has no user
+      # when it is the shared Gumroad account, so the seller arrives as an argument on both paths.
+      let(:flagged_seller) { create(:user) }
+
+      after do
+        Feature.deactivate(:card_3ds_challenge)
+        Feature.deactivate_user(:card_3ds_challenge, flagged_seller)
+      end
+
+      def captured_intent_params(off_session:, seller: nil)
+        params = nil
+        allow(Stripe::PaymentIntent).to receive(:create) do |stripe_params, _options = {}|
+          params = stripe_params
+          raise "stop after capture"
+        end
+
+        expect do
+          subject.create_payment_intent_or_charge!(merchant_account, chargeable, 1_00, 30, "reference", "test description", off_session:, seller:)
+        end.to raise_error(RuntimeError, "stop after capture")
+        params
+      end
+
+      it "requests authentication when the flag is on and the buyer is present" do
+        Feature.activate(:card_3ds_challenge)
+
+        params = captured_intent_params(off_session: false)
+
+        expect(params.dig(:payment_method_options, :card, :request_three_d_secure)).to eq("any")
+      end
+
+      it "reads the flag off the seller, so a seller on the shared Gumroad merchant account still gets the request" do
+        expect(merchant_account.user).to be_nil
+        Feature.activate_user(:card_3ds_challenge, flagged_seller)
+
+        params = captured_intent_params(off_session: false, seller: flagged_seller)
+
+        expect(params.dig(:payment_method_options, :card, :request_three_d_secure)).to eq("any")
+      end
+
+      it "leaves a seller the flag is off for alone while another seller is on" do
+        Feature.activate_user(:card_3ds_challenge, flagged_seller)
+
+        params = captured_intent_params(off_session: false, seller: create(:user))
+
+        expect(params.dig(:payment_method_options, :card)).to be_nil
+      end
+
+      it "reads the card-save request off the seller too" do
+        Feature.activate_user(:card_3ds_challenge, flagged_seller)
+        params = nil
+        allow(Stripe::SetupIntent).to receive(:create) do |setup_params, _options = {}|
+          params = setup_params
+          raise "stop after capture"
+        end
+
+        expect do
+          subject.setup_future_charges!(merchant_account, chargeable, seller: flagged_seller)
+        end.to raise_error(RuntimeError, "stop after capture")
+
+        expect(params.dig(:payment_method_options, :card, :request_three_d_secure)).to eq("any")
+      end
+
+      it "adds no authentication request on an off-session charge, where there is no buyer to authenticate" do
+        Feature.activate(:card_3ds_challenge)
+
+        params = captured_intent_params(off_session: true)
+
+        expect(params.dig(:payment_method_options, :card)).to be_nil
+      end
+
+      it "leaves the decision to Stripe when the flag is off" do
+        params = captured_intent_params(off_session: false)
+
+        expect(params.dig(:payment_method_options, :card)).to be_nil
+      end
+
+      it "requests authentication at card save too, so a saved card is verified before it is ever charged off-session" do
+        Feature.activate(:card_3ds_challenge)
+        params = nil
+        allow(Stripe::SetupIntent).to receive(:create) do |setup_params, _options = {}|
+          params = setup_params
+          raise "stop after capture"
+        end
+
+        expect do
+          subject.setup_future_charges!(merchant_account, chargeable)
+        end.to raise_error(RuntimeError, "stop after capture")
+
+        expect(params.dig(:payment_method_options, :card, :request_three_d_secure)).to eq("any")
+      end
+    end
+
+
     # https://support.stripe.com/questions/faqs-for-setup-intents-and-payment-intents-api-recurring-charges-from-indian-cardholders
     describe "Support for RBI regulations for Indian cards" do
       before do
@@ -1114,6 +1539,7 @@ describe StripeChargeProcessor, :vcr do
           context "when the saved card has a registered e-mandate" do
             it "references the mandate on the payment intent" do
               allow(subject).to receive(:get_mandate_id_from_chargeable).with(chargeable, merchant_account).and_return("mandate_123")
+              allow(subject).to receive(:get_mandate).and_return(double(status: "active"))
               payment_intent = Stripe::PaymentIntent.construct_from(id: "pi_india_renewal", status: StripeIntentStatus::PROCESSING, client_secret: "secret")
 
               expect(Stripe::PaymentIntent).to receive(:create).with(hash_including(mandate: "mandate_123")).and_return(payment_intent)
@@ -1154,6 +1580,7 @@ describe StripeChargeProcessor, :vcr do
             it "reuses the mandate authenticated for the current checkout",
                vcr: { cassette_name: "StripeChargeProcessor/_create_payment_intent_or_charge_/Support_for_RBI_regulations_for_Indian_cards/when_off-session/for_an_Indian_card_with_SCA_support/when_the_saved_card_has_a_registered_e-mandate/references_the_mandate_on_the_payment_intent" } do
               allow(subject).to receive(:get_mandate_id_from_chargeable).with(chargeable, merchant_account).and_return("mandate_checkout")
+              allow(subject).to receive(:get_mandate).and_return(double(status: "active"))
               payment_intent = Stripe::PaymentIntent.construct_from(id: "pi_india_checkout", status: StripeIntentStatus::PROCESSING, client_secret: "secret")
               mandate_options = { payment_method_options: { card: { mandate_options: { amount: 1_00 } } } }
 
@@ -1179,6 +1606,7 @@ describe StripeChargeProcessor, :vcr do
                vcr: { cassette_name: "StripeChargeProcessor/_create_payment_intent_or_charge_/Support_for_RBI_regulations_for_Indian_cards/when_off-session/for_an_Indian_card_with_SCA_support/when_the_saved_card_has_a_registered_e-mandate/references_the_mandate_on_the_payment_intent" } do
               chargeable.validated_stripe_mandate_id = "mandate_subscription"
               expect(subject).not_to receive(:get_mandate_id_from_chargeable)
+              expect(Stripe::Mandate).not_to receive(:retrieve)
               payment_intent = Stripe::PaymentIntent.construct_from(id: "pi_india_renewal", status: StripeIntentStatus::PROCESSING, client_secret: "secret")
               mandate_options = { payment_method_options: { card: { mandate_options: { amount: 1_00 } } } }
 
@@ -1679,6 +2107,88 @@ describe StripeChargeProcessor, :vcr do
     end
   end
 
+  describe "#get_refund" do
+    def stripe(**attrs)
+      Stripe::StripeObject.construct_from(attrs)
+    end
+
+    it "pairs the destination refund when the seller charge has no fee refund" do
+      fee = stripe(id: "fee_test", refunds: { object: "list", data: [stripe(id: "fr_new", amount: 30, balance_transaction: stripe(amount: -30, currency: "usd"))], has_more: false, url: "/v1/application_fees/fee_test/refunds" })
+      refund = stripe(id: "re_old", charge: "ch_test", amount: 200, currency: "usd", transfer_reversal: "trr_old", balance_transaction: stripe(amount: -200, currency: "usd"))
+      charge = stripe(id: "ch_test", destination: "acct_test", transfer: "tr_test", application_fee: fee, on_behalf_of: nil)
+      transfer = stripe(id: "tr_test", destination: "acct_test", destination_payment: "py_test",
+                        reversals: [stripe(id: "trr_old", destination_payment_refund: "pyr_old")])
+      destination_new = stripe(id: "pyr_new", amount: 300, balance_transaction: stripe(amount: -300, currency: "usd"))
+      destination_old = stripe(id: "pyr_old", amount: 200, balance_transaction: stripe(amount: -200, currency: "usd"))
+      payment = stripe(id: "py_test", refunds: [destination_new, destination_old], application_fee: nil, balance_transaction: "txn_credit")
+      allow(Stripe::Refund).to receive(:retrieve).with(id: "re_old", expand: %w[balance_transaction]).and_return(refund)
+      allow(Stripe::Charge).to receive(:retrieve).with(id: "ch_test", expand: %w[balance_transaction application_fee.refunds.data.balance_transaction]).and_return(charge)
+      allow(Stripe::Transfer).to receive(:retrieve).with(id: "tr_test").and_return(transfer)
+      allow(Stripe::Charge).to receive(:retrieve).with({ id: "py_test", expand: %w[refunds.data.balance_transaction application_fee.refunds] }, { stripe_account: "acct_test" }).and_return(payment)
+
+      result = StripeChargeProcessor.new.get_refund("re_old")
+
+      expect(result.destination_payment_refund.id).to eq("pyr_old")
+      expect(result.flow_of_funds.merchant_account_gross_amount.cents).to eq(-200)
+      expect(result.flow_of_funds.merchant_account_net_amount.cents).to eq(-200)
+      expect(result.flow_of_funds.gumroad_amount.cents).to eq(0)
+    end
+
+    it "keeps both legs on the newest refunds when both fee refunds are used" do
+      fee = stripe(id: "fee_test", refunds: { object: "list", data: [
+                     stripe(id: "fr_new", amount: 30, balance_transaction: stripe(amount: -30, currency: "usd")),
+                     stripe(id: "fr_old", amount: 50, balance_transaction: stripe(amount: -50, currency: "usd"))
+                   ], has_more: false, url: "/v1/application_fees/fee_test/refunds" })
+      seller_fee = stripe(id: "fee_seller", refunds: { object: "list", data: [
+                            stripe(id: "sfr_new", amount: 30, currency: "usd"),
+                            stripe(id: "sfr_old", amount: 50, currency: "usd")
+                          ], has_more: false, url: "/v1/application_fees/fee_seller/refunds" })
+      refund = stripe(id: "re_old", charge: "ch_test", amount: 200, currency: "usd", transfer_reversal: "trr_old", balance_transaction: stripe(amount: -200, currency: "usd"))
+      charge = stripe(id: "ch_test", destination: "acct_test", transfer: "tr_test", application_fee: fee, on_behalf_of: nil)
+      transfer = stripe(id: "tr_test", destination: "acct_test", destination_payment: "py_test",
+                        reversals: [stripe(id: "trr_old", destination_payment_refund: "pyr_old")])
+      destination_new = stripe(id: "pyr_new", amount: 300, balance_transaction: stripe(amount: -300, currency: "usd"))
+      destination_old = stripe(id: "pyr_old", amount: 200, balance_transaction: stripe(amount: -200, currency: "usd"))
+      payment = stripe(id: "py_test", refunds: [destination_new, destination_old], application_fee: seller_fee, balance_transaction: "txn_credit")
+      allow(Stripe::Refund).to receive(:retrieve).with(id: "re_old", expand: %w[balance_transaction]).and_return(refund)
+      allow(Stripe::Charge).to receive(:retrieve).with(id: "ch_test", expand: %w[balance_transaction application_fee.refunds.data.balance_transaction]).and_return(charge)
+      allow(Stripe::Transfer).to receive(:retrieve).with(id: "tr_test").and_return(transfer)
+      allow(Stripe::Charge).to receive(:retrieve).with({ id: "py_test", expand: %w[refunds.data.balance_transaction application_fee.refunds] }, { stripe_account: "acct_test" }).and_return(payment)
+
+      result = StripeChargeProcessor.new.get_refund("re_old")
+
+      expect(result.destination_payment_refund.id).to eq("pyr_new")
+      expect(result.flow_of_funds.gumroad_amount.cents).to eq(-30)
+      expect(result.flow_of_funds.merchant_account_gross_amount.cents).to eq(-300)
+      expect(result.flow_of_funds.merchant_account_net_amount.cents).to eq(-270)
+    end
+
+    [false, true].product([false, true]).each do |paginated, expanded|
+      it "reads the exact older destination refund (paginated: #{paginated}, expanded: #{expanded})" do
+        refund = stripe(id: "re_old", charge: "ch_test", amount: 200, currency: "usd", transfer_reversal: expanded ? stripe(id: "trr_old") : "trr_old", balance_transaction: stripe(amount: -200, currency: "usd"))
+        charge = stripe(id: "ch_test", destination: "acct_test", transfer: "tr_test", application_fee: nil, on_behalf_of: nil)
+        reversal = stripe(id: "trr_old", destination_payment_refund: expanded ? stripe(id: "pyr_old") : "pyr_old")
+        transfer = stripe(id: "tr_test", destination: "acct_test", destination_payment: "py_test", reversals: paginated ? [] : [reversal])
+        destination_old = stripe(id: "pyr_old", amount: 200, balance_transaction: stripe(amount: -200, currency: "usd"))
+        destination_new = stripe(id: "pyr_new", amount: 300, balance_transaction: stripe(amount: -300, currency: "usd"))
+        payment = stripe(id: "py_test", refunds: paginated ? [destination_new] : [destination_new, destination_old], application_fee: nil, balance_transaction: "txn_credit")
+        allow(Stripe::Refund).to receive(:retrieve).with(id: "re_old", expand: %w[balance_transaction]).and_return(refund)
+        allow(Stripe::Charge).to receive(:retrieve).with(id: "ch_test", expand: %w[balance_transaction application_fee.refunds.data.balance_transaction]).and_return(charge)
+        allow(Stripe::Transfer).to receive(:retrieve).with(id: "tr_test").and_return(transfer)
+        allow(Stripe::Charge).to receive(:retrieve).with({ id: "py_test", expand: %w[refunds.data.balance_transaction application_fee.refunds] }, { stripe_account: "acct_test" }).and_return(payment)
+        if paginated
+          expect(Stripe::Transfer).to receive(:retrieve_reversal).with("tr_test", "trr_old").and_return(reversal)
+          expect(Stripe::Refund).to receive(:retrieve).with({ id: "pyr_old", expand: %w[balance_transaction] }, { stripe_account: "acct_test" }).and_return(destination_old)
+        else
+          expect(Stripe::Transfer).not_to receive(:retrieve_reversal)
+        end
+        result = StripeChargeProcessor.new.get_refund("re_old")
+        expect(result.destination_payment_refund.id).to eq("pyr_old")
+        expect(result.flow_of_funds.merchant_account_net_amount.cents).to eq(-200)
+      end
+    end
+  end
+
   describe "#refund!" do
     let(:currency) { Currency::USD }
     let(:amount_cents) { 10_00 }
@@ -1692,9 +2202,28 @@ describe StripeChargeProcessor, :vcr do
         subject.refund!(charge_id)
       end
 
-      it "calls refund with reason if refund is for fraud" do
-        expect(Stripe::Refund).to receive(:create).with({ charge: charge_id, reason: StripeChargeProcessor::REFUND_REASON_FRAUDULENT }).and_call_original
-        subject.refund!(charge_id, is_for_fraud: true)
+      it "reports fraudulent refunds for live charges" do
+        charge = Stripe::Charge.construct_from(id: "ch_live", livemode: true, destination: nil)
+        refund = Stripe::Refund.construct_from(id: "re_live")
+        allow(Stripe::Charge).to receive(:retrieve).with(charge.id).and_return(charge)
+        allow(subject).to receive(:get_refund).with(refund.id, merchant_account: nil).and_return(refund)
+
+        # Keep fraud reporting off the network even when VCR records new interactions.
+        expect(Stripe::Refund).to receive(:create)
+          .with({ charge: charge.id, reason: StripeChargeProcessor::REFUND_REASON_FRAUDULENT }).and_return(refund)
+
+        expect(subject.refund!(charge.id, is_for_fraud: true)).to eq(refund)
+      end
+
+      it "omits the fraud reason for test charges" do
+        charge = create_stripe_charge(payment_method_id, amount: amount_cents, currency:, confirm: true)
+
+        expect(charge.livemode).to be(false)
+        expect(Stripe::Refund).to receive(:create).with({ charge: charge.id }).and_call_original
+
+        refund = subject.refund!(charge.id, is_for_fraud: true)
+        expect(refund.refund.status).to eq("succeeded")
+        expect(refund.refund.reason).to be_nil
       end
 
       describe "return value" do
@@ -1813,6 +2342,18 @@ describe StripeChargeProcessor, :vcr do
             subject.refund!(charge_id)
             stripe_charge = Stripe::Charge.retrieve(id: charge_id, expand: %w[transfer])
             expect(stripe_charge.transfer.reversed).to eq(true)
+          end
+
+          it "reads an earlier partial refund with its own destination refund after a later refund" do
+            charge_id = create_stripe_charge(payment_method_id, amount: amount_cents, currency:, confirm: true,
+                                                                transfer_data: { destination: stripe_account }, on_behalf_of: stripe_account).id
+            first_refund = subject.refund!(charge_id, amount_cents: 3_00)
+            subject.refund!(charge_id, amount_cents: 5_00)
+
+            reread = subject.get_refund(first_refund.id)
+
+            expect(reread.flow_of_funds.merchant_account_gross_amount.cents).to eq(first_refund.flow_of_funds.merchant_account_gross_amount.cents)
+            expect(reread.flow_of_funds.merchant_account_net_amount.cents).to eq(first_refund.flow_of_funds.merchant_account_net_amount.cents)
           end
 
           describe "return value" do
@@ -2546,24 +3087,38 @@ describe StripeChargeProcessor, :vcr do
         end
 
         it "refunds the purchases corresponding to the Stripe charge in case of combined charge" do
+          stripe_account = create_verified_stripe_account(country: "CA")
+          merchant_account = create(:merchant_account, charge_processor_merchant_id: stripe_account.id)
+          stripe_charge = create_stripe_charge(StripePaymentMethodHelper.build(token: "tok_mastercard").to_stripejs_payment_method_id,
+                                               amount: 17_00, currency: "usd", confirm: true,
+                                               transfer_data: { destination: stripe_account.id, amount: 15_00 })
+          # Made outside the app, as a Dashboard refund with "reverse transfer" would be. The reason is set
+          # only on the event: a live fraudulent refund puts the test card on the account's Radar block list.
+          stripe_refund = Stripe::Refund.create(charge: stripe_charge.id, reverse_transfer: true)
+          stripe_event["data"]["object"] = stripe_refund.to_hash.deep_stringify_keys.merge("reason" => "fraudulent")
           expect(ChargeProcessor).to(receive(:handle_event)).with(an_instance_of(ChargeEvent)).and_call_original
 
           purchase = create(:purchase,
+                            link: create(:product, user: merchant_account.user),
+                            merchant_account:,
                             price_cents: 1000,
                             total_transaction_cents: 1000,
                             is_part_of_combined_charge: true,
-                            stripe_transaction_id: "ch_2Q7bRK9e1RjUNIyY1SMUhNqu")
+                            stripe_transaction_id: stripe_charge.id)
           purchase_2 = create(:purchase,
+                              link: create(:product, user: merchant_account.user),
+                              merchant_account:,
                               price_cents: 700,
                               total_transaction_cents: 700,
                               is_part_of_combined_charge: true,
-                              stripe_transaction_id: "ch_2Q7bRK9e1RjUNIyY1SMUhNqu")
-          charge = create(:charge, amount_cents: 1700, processor_transaction_id: "ch_2Q7bRK9e1RjUNIyY1SMUhNqu")
+                              stripe_transaction_id: stripe_charge.id)
+          charge = create(:charge, amount_cents: 1700, processor_transaction_id: stripe_charge.id, merchant_account:)
           charge.purchases << purchase
           charge.purchases << purchase_2
           # Refund events on a combined charge resolve to the canonical Charge, not an
           # arbitrary member purchase (see Charge::Chargeable.find_by_stripe_event).
           expect_any_instance_of(Charge).to receive(:handle_event_refund_updated!).and_call_original
+          expect(Stripe::Transfer).not_to receive(:create_reversal)
 
           expect do
             StripeChargeProcessor.handle_stripe_event(stripe_event)
@@ -2579,6 +3134,7 @@ describe StripeChargeProcessor, :vcr do
           expect(purchase_2.refunds.count).to eq 1
           expect(purchase_2.refunds.last.amount_cents).to eq 700
           expect(purchase_2.refunds.last.total_transaction_cents).to eq 700
+          expect(purchase.refunds.last.gumroad_funded).to be_nil
         end
 
         it "updates the corresponding refund statuses if purchases are already refunded" do
@@ -3409,7 +3965,8 @@ describe StripeChargeProcessor, :vcr do
               stripe_account_id: stripe_managed_account.charge_processor_merchant_id,
               currency: "usd",
               amount_cents: (purchase.total_transaction_cents - purchase.total_transaction_amount_for_gumroad_cents),
-              related_charge_id: stripe_charge_id
+              related_charge_id: stripe_charge_id,
+              idempotency_key: "dispute_funds_reinstated_transfer_#{stripe_dispute_id}"
             ).and_call_original
             StripeChargeProcessor.handle_stripe_event(stripe_event)
           end
@@ -3504,7 +4061,8 @@ describe StripeChargeProcessor, :vcr do
               stripe_account_id: stripe_managed_account.charge_processor_merchant_id,
               currency: "usd",
               amount_cents: (purchase.total_transaction_cents - purchase.total_transaction_amount_for_gumroad_cents),
-              related_charge_id: stripe_charge_id
+              related_charge_id: stripe_charge_id,
+              idempotency_key: "dispute_funds_reinstated_transfer_#{stripe_dispute_id}"
             ).and_call_original
             StripeChargeProcessor.handle_stripe_event(stripe_event)
           end
@@ -3544,6 +4102,359 @@ describe StripeChargeProcessor, :vcr do
             end
             StripeChargeProcessor.handle_stripe_event(stripe_event)
           end
+        end
+      end
+
+      describe "event dispute funds reinstated for a fee-only reversal" do
+        let(:stripe_event_type) { "charge.dispute.funds_reinstated" }
+
+        # Stripe fires funds_reinstated for a dispute it closed lost when it reverses only the fee.
+        let(:stripe_charge) do
+          Stripe::Charge.construct_from(
+            id: "ch_fee_only_reinstated",
+            destination: "acct_fee_only_reinstated",
+            currency: "usd",
+            amount: 10_00,
+            application_fee: Stripe::ApplicationFee.construct_from(id: "fee_fee_only_reinstated", currency: "usd", amount_refunded: 1_00),
+            metadata: {}
+          )
+        end
+
+        let(:stripe_dispute) do
+          Stripe::Dispute.construct_from(
+            id: "du_fee_only_reinstated",
+            object: "dispute",
+            charge: stripe_charge.id,
+            status: "lost",
+            currency: "usd",
+            amount: 10_00,
+            balance_transactions: [
+              { id: "txn_dispute", amount: -10_00, currency: "usd", description: "Chargeback" },
+              { id: "txn_fee_reversal", amount: 32, currency: "usd", description: nil, fee: -15_00 }
+            ]
+          )
+        end
+
+        let(:stripe_event_object) { stripe_dispute }
+        let(:chargeable) { double(charged_amount_cents: 10_00, charged_gumroad_amount_cents: 1_00) }
+
+        before do
+          allow(Stripe::Dispute).to receive(:retrieve).and_return(stripe_dispute)
+          allow(Stripe::Charge).to receive(:retrieve).and_return(stripe_charge)
+          allow(Charge::Chargeable).to receive(:find_by_processor_transaction_id!).and_return(chargeable)
+        end
+
+        it "keeps the fee refund informational but alerts about the nonzero gross credit" do
+          expect(StripeTransferInternallyToCreator).not_to receive(:transfer_funds_to_account)
+          expect(ErrorNotifier).to receive(:notify).with(/Dispute du_fee_only_reinstated/, hash_including(balance_transactions: array_including(hash_including(amount: 32, fee: -15_00))))
+          expect(ChargeProcessor).to receive(:handle_event) do |charge_event|
+            expect(charge_event.type).to eq(ChargeEvent::TYPE_INFORMATIONAL)
+          end
+          StripeChargeProcessor.handle_stripe_event(stripe_event)
+        end
+      end
+
+      describe "event dispute funds reinstated with ambiguous balance transactions" do
+        let(:stripe_event_type) { "charge.dispute.funds_reinstated" }
+        let(:stripe_charge) do
+          Stripe::Charge.construct_from(id: "ch_ambiguous", destination: "acct_ambiguous", metadata: {})
+        end
+        let(:withdrawal) { { id: "txn_withdrawal", amount: -10_00, currency: "usd", description: "Chargeback withdrawal for ch_ambiguous", fee: 15_00 } }
+        let(:fee_refund) { { id: "txn_fee", amount: 0, currency: "usd", description: nil, fee: -15_00 } }
+        let(:balance_transactions) { [withdrawal, fee_refund] }
+        let(:stripe_event_object) do
+          Stripe::Dispute.construct_from(
+            id: "du_ambiguous", object: "dispute", charge: stripe_charge.id, status: "lost",
+            currency: "usd", amount: 10_00, balance_transactions:
+          )
+        end
+
+        before do
+          allow(Stripe::Dispute).to receive(:retrieve).and_return(stripe_event_object)
+          allow(Stripe::Charge).to receive(:retrieve).and_return(stripe_charge)
+          expect(StripeTransferInternallyToCreator).not_to receive(:transfer_funds_to_account)
+        end
+
+        it "keeps a zero-gross fee refund informational without alerting" do
+          expect(ErrorNotifier).not_to receive(:notify)
+          expect(ChargeProcessor).to receive(:handle_event) do |charge_event|
+            expect(charge_event.type).to eq(ChargeEvent::TYPE_INFORMATIONAL)
+          end
+
+          StripeChargeProcessor.handle_stripe_event(stripe_event)
+        end
+
+        {
+          "nil transactions" => -> { nil },
+          "empty transactions" => -> { [] },
+          "only the withdrawal" => -> { [withdrawal] },
+          "a partial credit without a refunded fee" => -> { [withdrawal, fee_refund.merge(amount: 9_00, fee: 0)] },
+          "a credit with no fee field" => -> { [withdrawal, fee_refund.except(:fee).merge(amount: 9_00)] },
+          "multiple credits totaling the withdrawal" => -> { [withdrawal, fee_refund.merge(amount: 5_00), fee_refund.merge(id: "txn_other", amount: 5_00)] },
+          "multiple withdrawals" => -> { [withdrawal, withdrawal.merge(id: "txn_other"), fee_refund] },
+          "a fee credit in another currency" => -> { [withdrawal, fee_refund.merge(currency: "eur")] },
+          "a credit without a currency" => -> { [withdrawal, fee_refund.merge(currency: nil)] },
+          "a credit without an amount" => -> { [withdrawal, fee_refund.merge(amount: nil)] },
+          "an unrecognized described credit" => -> { [withdrawal, fee_refund.merge(description: "Funds reinstated", amount: 9_00)] },
+          "a full gross credit with a refunded fee" => -> { [withdrawal, fee_refund.merge(amount: 10_00)] },
+          "a fee credit without a withdrawal" => -> { [fee_refund] }
+        }.each do |shape, transactions|
+          context "with #{shape}" do
+            let(:balance_transactions) { instance_exec(&transactions) }
+
+            it "alerts and raises before dispatching or transferring" do
+              expect(ErrorNotifier).to receive(:notify).with(/Dispute du_ambiguous/, hash_including(dispute_status: "lost"))
+              expect(ChargeProcessor).not_to receive(:handle_event)
+
+              expect { StripeChargeProcessor.handle_stripe_event(stripe_event) }
+                .to raise_error(RuntimeError, /without a recognized Chargeback reversal/)
+            end
+          end
+        end
+      end
+
+      describe "event dispute funds reinstated without a recognized Chargeback reversal" do
+        let(:stripe_event_type) { "charge.dispute.funds_reinstated" }
+        let(:stripe_charge_id) { "ch_unrecognized_reinstated" }
+        let(:stripe_dispute_id) { "du_unrecognized_reinstated" }
+        let(:stripe_dispute_status) { "won" }
+        let(:reversal_description) { "Funds reinstated for #{stripe_charge_id}" }
+
+        let(:stripe_charge) do
+          Stripe::Charge.construct_from(
+            id: stripe_charge_id,
+            destination: "acct_unrecognized_reinstated",
+            currency: "usd",
+            amount: 10_00,
+            application_fee: Stripe::ApplicationFee.construct_from(id: "fee_unrecognized_reinstated", currency: "usd", amount_refunded: 1_00),
+            metadata: {}
+          )
+        end
+
+        let(:stripe_dispute) do
+          Stripe::Dispute.construct_from(
+            id: stripe_dispute_id,
+            object: "dispute",
+            charge: stripe_charge_id,
+            status: stripe_dispute_status,
+            currency: "usd",
+            amount: 10_00,
+            balance_transactions: [
+              { id: "txn_withdrawal", amount: -10_00, currency: "usd", description: "Chargeback withdrawal for #{stripe_charge_id}", fee: 15_00 },
+              { id: "txn_reversal", amount: 10_00, currency: "usd", description: reversal_description, fee: -15_00 }
+            ]
+          )
+        end
+
+        let(:stripe_event_object) { stripe_dispute }
+        let(:chargeable) { double(charged_amount_cents: 10_00, charged_gumroad_amount_cents: 1_00) }
+
+        before do
+          allow(Stripe::Dispute).to receive(:retrieve).and_return(stripe_dispute)
+          allow(Stripe::Charge).to receive(:retrieve).and_return(stripe_charge)
+          allow(Charge::Chargeable).to receive(:find_by_processor_transaction_id!).and_return(chargeable)
+        end
+
+        it "refuses to transfer, alerts with the dispute's balance transactions, and raises" do
+          expect(StripeTransferInternallyToCreator).not_to receive(:transfer_funds_to_account)
+          expect(ChargeProcessor).not_to receive(:handle_event)
+          expect(ErrorNotifier).to receive(:notify).with(
+            /Dispute du_unrecognized_reinstated \(won\).*without a recognized Chargeback reversal/,
+            hash_including(
+              stripe_event_id: stripe_event_id,
+              dispute_status: "won",
+              balance_transactions: [
+                hash_including(id: "txn_withdrawal", amount: -10_00),
+                hash_including(id: "txn_reversal", amount: 10_00, description: reversal_description)
+              ]
+            )
+          )
+
+          expect { StripeChargeProcessor.handle_stripe_event(stripe_event) }
+            .to raise_error(RuntimeError, /Dispute du_unrecognized_reinstated \(won\).*creator's share was not transferred/)
+        end
+
+        it "propagates the error out of HandleStripeEventWorker so Sidekiq retries the event" do
+          expect(StripeTransferInternallyToCreator).not_to receive(:transfer_funds_to_account)
+          allow(ErrorNotifier).to receive(:notify)
+
+          expect { HandleStripeEventWorker.new.perform(stripe_event) }
+            .to raise_error(RuntimeError, /Dispute du_unrecognized_reinstated/)
+        end
+
+        it "transfers once a retry sees the recognized reversal, under the same idempotency key" do
+          recognized_dispute = Stripe::Dispute.construct_from(
+            stripe_dispute.to_hash.merge(
+              balance_transactions: [
+                { id: "txn_withdrawal", amount: -10_00, currency: "usd", description: "Chargeback withdrawal for #{stripe_charge_id}", fee: 15_00 },
+                { id: "txn_reversal", amount: 10_00, currency: "usd", description: "Chargeback reversal for #{stripe_charge_id}", fee: -15_00 }
+              ]
+            )
+          )
+          attempts = 0
+          allow(Stripe::Dispute).to receive(:retrieve) do
+            attempts += 1
+            attempts == 1 ? stripe_dispute : recognized_dispute
+          end
+          allow(ErrorNotifier).to receive(:notify)
+
+          stripe_transfer = Stripe::Transfer.construct_from(id: "tr_unrecognized_reinstated", destination: stripe_charge.destination, destination_payment: "py_unrecognized_reinstated")
+          destination_payment = Stripe::Charge.construct_from(
+            id: "py_unrecognized_reinstated",
+            balance_transaction: { currency: "usd", amount: 9_00, net: 9_00 }
+          )
+          allow(Stripe::Charge).to receive(:retrieve) do |params, _options = nil|
+            params[:id] == "py_unrecognized_reinstated" ? destination_payment : stripe_charge
+          end
+          expect(StripeTransferInternallyToCreator).to receive(:transfer_funds_to_account).once.with(
+            message_why: "Dispute #{stripe_dispute_id} won",
+            stripe_account_id: stripe_charge.destination,
+            currency: "usd",
+            amount_cents: 9_00,
+            related_charge_id: stripe_charge_id,
+            idempotency_key: "dispute_funds_reinstated_transfer_#{stripe_dispute_id}"
+          ).and_return(stripe_transfer)
+          expect(ChargeProcessor).to receive(:handle_event).once do |charge_event|
+            expect(charge_event.type).to eq(ChargeEvent::TYPE_DISPUTE_WON)
+            expect(charge_event.flow_of_funds.settled_amount.cents).to eq(10_00)
+          end
+
+          expect { StripeChargeProcessor.handle_stripe_event(stripe_event) }.to raise_error(RuntimeError, /Dispute du_unrecognized_reinstated/)
+          StripeChargeProcessor.handle_stripe_event(stripe_event)
+        end
+
+        context "when the dispute is lost but a balance transaction still credits the withdrawn amount" do
+          let(:stripe_dispute_status) { "lost" }
+
+          it "raises instead of treating the credit as a fee-only reversal" do
+            expect(StripeTransferInternallyToCreator).not_to receive(:transfer_funds_to_account)
+            expect(ChargeProcessor).not_to receive(:handle_event)
+            expect(ErrorNotifier).to receive(:notify).with(/Dispute du_unrecognized_reinstated \(lost\)/, hash_including(dispute_status: "lost"))
+
+            expect { StripeChargeProcessor.handle_stripe_event(stripe_event) }
+              .to raise_error(RuntimeError, /Dispute du_unrecognized_reinstated \(lost\)/)
+          end
+        end
+
+        context "when a lost non-USD dispute is credited back in the settlement currency" do
+          let(:stripe_dispute_status) { "lost" }
+          let(:stripe_dispute) do
+            # ¥1500 charge withdrawn as $10.00: the credit is numerically below the dispute amount, so only a
+            # comparison against the withdrawal (same settlement currency) recognizes it as a reinstatement.
+            Stripe::Dispute.construct_from(
+              id: stripe_dispute_id,
+              object: "dispute",
+              charge: stripe_charge_id,
+              status: stripe_dispute_status,
+              currency: "jpy",
+              amount: 1500,
+              balance_transactions: [
+                { id: "txn_withdrawal", amount: -10_00, currency: "usd", description: "Chargeback withdrawal for #{stripe_charge_id}", fee: 15_00 },
+                { id: "txn_reversal", amount: 10_00, currency: "usd", description: reversal_description, fee: -15_00 }
+              ]
+            )
+          end
+
+          it "raises instead of treating the credit as a fee-only reversal" do
+            expect(StripeTransferInternallyToCreator).not_to receive(:transfer_funds_to_account)
+            expect(ChargeProcessor).not_to receive(:handle_event)
+            expect(ErrorNotifier).to receive(:notify).with(/Dispute du_unrecognized_reinstated \(lost\)/, hash_including(dispute_status: "lost"))
+
+            expect { StripeChargeProcessor.handle_stripe_event(stripe_event) }
+              .to raise_error(RuntimeError, /Dispute du_unrecognized_reinstated \(lost\)/)
+          end
+        end
+
+        context "when the dispute is lost and carries no recognizable Chargeback withdrawal to compare against" do
+          let(:stripe_dispute_status) { "lost" }
+          let(:stripe_dispute) do
+            Stripe::Dispute.construct_from(
+              id: stripe_dispute_id,
+              object: "dispute",
+              charge: stripe_charge_id,
+              status: stripe_dispute_status,
+              currency: "usd",
+              amount: 10_00,
+              balance_transactions: [
+                { id: "txn_dispute", amount: -10_00, currency: "usd", description: "Dispute", fee: 15_00 },
+                { id: "txn_fee_reversal", amount: 32, currency: "usd", description: nil, fee: -15_00 }
+              ]
+            )
+          end
+
+          it "raises instead of assuming the reversal was fee-only" do
+            expect(StripeTransferInternallyToCreator).not_to receive(:transfer_funds_to_account)
+            expect(ChargeProcessor).not_to receive(:handle_event)
+            expect(ErrorNotifier).to receive(:notify).with(/Dispute du_unrecognized_reinstated \(lost\)/, hash_including(dispute_status: "lost"))
+
+            expect { StripeChargeProcessor.handle_stripe_event(stripe_event) }
+              .to raise_error(RuntimeError, /Dispute du_unrecognized_reinstated \(lost\)/)
+          end
+        end
+      end
+
+      describe "event dispute funds reinstated with a recognized Chargeback reversal on a dispute that is not yet closed" do
+        let(:stripe_event_type) { "charge.dispute.funds_reinstated" }
+        let(:stripe_charge_id) { "ch_reinstated_under_review" }
+        let(:stripe_dispute_id) { "du_reinstated_under_review" }
+
+        let(:stripe_charge) do
+          Stripe::Charge.construct_from(
+            id: stripe_charge_id,
+            destination: "acct_reinstated_under_review",
+            currency: "usd",
+            amount: 10_00,
+            application_fee: Stripe::ApplicationFee.construct_from(id: "fee_reinstated_under_review", currency: "usd", amount_refunded: 1_00),
+            metadata: {}
+          )
+        end
+
+        let(:stripe_dispute) do
+          Stripe::Dispute.construct_from(
+            id: stripe_dispute_id,
+            object: "dispute",
+            charge: stripe_charge_id,
+            status: "under_review",
+            currency: "usd",
+            amount: 10_00,
+            balance_transactions: [
+              { id: "txn_withdrawal", amount: -10_00, currency: "usd", description: "Chargeback withdrawal for #{stripe_charge_id}", fee: 15_00 },
+              { id: "txn_reversal", amount: 10_00, currency: "usd", description: "Chargeback reversal for #{stripe_charge_id}", fee: -15_00 }
+            ]
+          )
+        end
+
+        let(:stripe_event_object) { stripe_dispute }
+        let(:chargeable) { double(charged_amount_cents: 10_00, charged_gumroad_amount_cents: 1_00) }
+        let(:stripe_transfer) { Stripe::Transfer.construct_from(id: "tr_reinstated_under_review", destination: stripe_charge.destination, destination_payment: "py_reinstated_under_review") }
+        let(:destination_payment) { Stripe::Charge.construct_from(id: "py_reinstated_under_review", balance_transaction: { currency: "usd", amount: 9_00, net: 9_00 }) }
+
+        before do
+          allow(Stripe::Dispute).to receive(:retrieve).and_return(stripe_dispute)
+          allow(Stripe::Charge).to receive(:retrieve) do |params, _options = nil|
+            params[:id] == "py_reinstated_under_review" ? destination_payment : stripe_charge
+          end
+          allow(Charge::Chargeable).to receive(:find_by_processor_transaction_id!).and_return(chargeable)
+        end
+
+        it "still transfers the creator's share and reports the dispute as won" do
+          expect(ErrorNotifier).not_to receive(:notify)
+          expect(StripeTransferInternallyToCreator).to receive(:transfer_funds_to_account).with(
+            message_why: "Dispute #{stripe_dispute_id} won",
+            stripe_account_id: stripe_charge.destination,
+            currency: "usd",
+            amount_cents: 9_00,
+            related_charge_id: stripe_charge_id,
+            idempotency_key: "dispute_funds_reinstated_transfer_#{stripe_dispute_id}"
+          ).and_return(stripe_transfer)
+          expect(ChargeProcessor).to receive(:handle_event) do |charge_event|
+            expect(charge_event.type).to eq(ChargeEvent::TYPE_DISPUTE_WON)
+            expect(charge_event.flow_of_funds.settled_amount.currency).to eq("usd")
+            expect(charge_event.flow_of_funds.settled_amount.cents).to eq(10_00)
+            expect(charge_event.flow_of_funds.gumroad_amount.cents).to eq(1_00)
+          end
+
+          StripeChargeProcessor.handle_stripe_event(stripe_event)
         end
       end
 
@@ -3927,12 +4838,142 @@ describe StripeChargeProcessor, :vcr do
           end.not_to change { Credit.count }
         end
 
-        it "does not add a loan deduction if it is not deducted from Stripe payments as per the description" do
-          stripe_event["data"]["object"]["user_facing_description"] = "Manual paydown of your loan"
+        describe "when the description does not say where the money came from" do
+          let!(:merchant_account) { create(:merchant_account, user: creator, charge_processor_merchant_id: "acct_1JrazyS8k6Whriun") }
+          let(:payment) { stripe_event["data"]["object"] }
+          let(:source) { "flxlnpd_1QYGAMS8k6WhriunjwlD8pdL" }
+          let(:from_stripe_balance) { "Fund withheld to pay down flex loan flxln_1Example" }
+          let(:from_bank) { "Withheld funds from pndngpd_1Example to pay down flex loan flxln_1Example" }
+          let(:admin) { create(:admin_user) }
 
-          expect do
-            StripeChargeProcessor.handle_stripe_event(stripe_event)
-          end.not_to change { Credit.count }
+          before do
+            stub_const("GUMROAD_ADMIN_ID", admin.id)
+            payment["details"]["reason"] = "user_initiated"
+            payment["user_facing_description"] = "Manual paydown of a custom amount."
+          end
+
+          def stub_balance_transactions(*transactions)
+            allow(Stripe::BalanceTransaction).to receive(:list).with(
+              { type: "financing_paydown", created: { gte: 1734739114, lte: 1734739714 }, limit: 100 },
+              { stripe_account: "acct_1JrazyS8k6Whriun" }
+            ).and_return(double(auto_paging_each: transactions.map { |attrs| double(source:, net: -220156, **attrs) }.each))
+          end
+
+          it "books a repayment the seller made from her Stripe balance, once" do
+            stub_balance_transactions({ source: "flxlnpd_other", description: from_bank }, { description: from_stripe_balance })
+
+            expect do
+              2.times { StripeChargeProcessor.handle_stripe_event(stripe_event) }
+            end.to change { Credit.count }.by(1)
+
+            credit = Credit.last
+            expect(credit.amount_cents).to eq(-220156)
+            expect(credit.merchant_account).to eq(merchant_account)
+            expect(credit.crediting_user).to eq(admin)
+            expect(credit.stripe_loan_paydown_id).to eq("cptxn_1QYGAMS8k6Whriun3Ks2V9XM")
+            expect(credit.balance.date).to eq(Date.new(2024, 12, 21))
+            expect(credit.balance.amount_cents).to eq(-220156)
+            expect(credit.balance.holding_amount_cents).to eq(-220156)
+          end
+
+          it "does not book a repayment the seller made from her bank" do
+            stub_balance_transactions({ description: from_bank })
+
+            expect do
+              StripeChargeProcessor.handle_stripe_event(stripe_event)
+            end.not_to change { [Credit.count, BalanceTransaction.count] }
+          end
+
+          it "does not book a minimum payment Stripe collected from the seller's bank" do
+            payment["details"]["reason"] = "collection"
+            payment["user_facing_description"] = "Debit to meet minimum payment"
+            stub_balance_transactions({ description: from_bank })
+
+            expect do
+              StripeChargeProcessor.handle_stripe_event(stripe_event)
+            end.not_to change { [Credit.count, BalanceTransaction.count] }
+          end
+
+          it "books a minimum payment Stripe collected from the Stripe balance" do
+            payment["details"]["reason"] = "collection"
+            payment["user_facing_description"] = "Debit to meet minimum payment"
+            stub_balance_transactions({ description: from_stripe_balance })
+
+            expect do
+              StripeChargeProcessor.handle_stripe_event(stripe_event)
+            end.to change { creator.credits.sum(:amount_cents) }.by(-220156)
+          end
+
+          it "raises, booking nothing, when the funding cannot be proven" do
+            [
+              [[], /has no balance transaction yet/],
+              [[{ source: "flxlnpd_other", description: from_stripe_balance }], /has no balance transaction yet/],
+              [[{ net: -220155, description: from_stripe_balance }], /does not match its balance transaction amount/],
+              [[{ description: "Withheld funds from py_1Example to pay down flex loan flxln_1Example" }], /unknown funding source/],
+              [[{ description: nil }], /unknown funding source/],
+            ].each do |transactions, message|
+              stub_balance_transactions(*transactions)
+              expect { StripeChargeProcessor.handle_stripe_event(stripe_event) }.to raise_error(message)
+            end
+
+            expect(Credit.count).to eq(0)
+          end
+
+          describe "when Stripe names no balance transaction source, as on newer loans" do
+            let(:from_stripe_balance) { "Fund withheld to pay down financing cadv_1Example" }
+            let(:from_bank) { "Withheld funds from pndngpd_1Example to pay down financing cadv_1Example" }
+            let(:from_sale) { "Withheld funds from py_1Example to pay down financing cadv_1Example" }
+
+            before { payment["legacy_balance_transaction_source"] = nil }
+
+            it "books a repayment made from the Stripe balance, matched by its amount" do
+              stub_balance_transactions(
+                { source: nil, description: from_sale },
+                { source: nil, net: -100, description: from_bank },
+                { source: "flxlnpd_other", description: from_bank },
+                { source: nil, description: from_stripe_balance }
+              )
+
+              expect do
+                2.times { StripeChargeProcessor.handle_stripe_event(stripe_event) }
+              end.to change { creator.credits.sum(:amount_cents) }.by(-220156)
+            end
+
+            it "does not book a repayment made from the seller's bank" do
+              stub_balance_transactions({ source: nil, description: from_bank })
+
+              expect do
+                StripeChargeProcessor.handle_stripe_event(stripe_event)
+              end.not_to change { [Credit.count, BalanceTransaction.count] }
+            end
+
+            it "raises, booking nothing, when the funding cannot be proven" do
+              [
+                [[{ source: nil, description: from_sale }], /has no balance transaction yet/],
+                [[{ source: nil, net: -220155, description: from_stripe_balance }], /has no balance transaction yet/],
+                [[{ source: "flxlnpd_other", description: from_stripe_balance }], /has no balance transaction yet/],
+                [[{ source: nil, description: nil }], /unknown funding source/],
+                [[{ source: nil, description: from_bank }, { source: nil, description: from_stripe_balance }], /different funding/],
+              ].each do |transactions, message|
+                stub_balance_transactions(*transactions)
+                expect { StripeChargeProcessor.handle_stripe_event(stripe_event) }.to raise_error(message)
+              end
+              expect(Credit.count).to eq(0)
+            end
+          end
+
+          it "finishes a repayment whose first delivery stopped before the balance changed" do
+            stub_balance_transactions({ description: from_stripe_balance })
+            allow_any_instance_of(BalanceTransaction).to receive(:update_balance!).and_raise(ActiveRecord::LockWaitTimeout)
+            expect { StripeChargeProcessor.handle_stripe_event(stripe_event) }.to raise_error(ActiveRecord::LockWaitTimeout)
+            allow_any_instance_of(BalanceTransaction).to receive(:update_balance!).and_call_original
+
+            2.times { StripeChargeProcessor.handle_stripe_event(stripe_event) }
+
+            credit = creator.credits.sole
+            expect(credit.balance).to eq(credit.balance_transaction.balance)
+            expect(creator.balances.sum(:amount_cents)).to eq(-220156)
+          end
         end
       end
     end
@@ -3941,6 +4982,28 @@ describe StripeChargeProcessor, :vcr do
   describe ".debit_stripe_account_for_refund_fee" do
     before do
       @merchant_account = create(:merchant_account, charge_processor_merchant_id: "acct_1MdawPS4gcql7bLm", country: "AE")
+    end
+
+    it "collects via account debit for US accounts without searching for a reversal" do
+      merchant_account = create(:merchant_account, country: "US", currency: "usd", charge_processor_merchant_id: "acct_us_fee")
+      refund = create(:refund)
+      refund.fee_retention_pending = true
+      refund.save!
+      credit = create(:credit, user: merchant_account.user, amount_cents: -1000, merchant_account:, fee_retention_refund: refund)
+      transfer_group = "refund_fee_retention_#{refund.id}"
+
+      expect(Stripe::Transfer).not_to receive(:create_reversal)
+      expect(Stripe::Transfer).to receive(:list)
+        .with({ transfer_group:, limit: 1 }, { stripe_account: "acct_us_fee" }).and_return([])
+      expect(Stripe::Transfer).to receive(:create)
+        .with({ amount: 1000, currency: "usd", destination: STRIPE_PLATFORM_ACCOUNT_ID,
+                transfer_group:, metadata: { refund_id: refund.id } },
+              { stripe_account: "acct_us_fee", idempotency_key: transfer_group })
+        .and_return(double(id: "tr_us_fee_debit", amount: 1000))
+
+      expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(1000)
+      expect(refund.reload.debited_stripe_transfer).to eq("tr_us_fee_debit")
+      expect(refund.fee_retention_collected_cents).to eq(1000)
     end
 
     it "reverses an internal transfer made to the stripe connect account if present" do
@@ -3954,7 +5017,7 @@ describe StripeChargeProcessor, :vcr do
 
       credit = create(:credit, user: @merchant_account.user, amount_cents: 1000, merchant_account_id: @merchant_account.id, fee_retention_refund: create(:refund))
 
-      expect_any_instance_of(Refund).to receive(:update!).with({ debited_stripe_transfer: anything })
+      expect_any_instance_of(Refund).to receive(:debited_stripe_transfer=).with(anything).and_call_original
 
       described_class.debit_stripe_account_for_refund_fee(credit:)
     end
@@ -3963,9 +5026,79 @@ describe StripeChargeProcessor, :vcr do
       travel_to(Time.zone.local(2023, 10, 6)) do
         credit = create(:credit, amount_cents: 1000, merchant_account_id: @merchant_account.id, fee_retention_refund: create(:refund))
 
-        expect_any_instance_of(Refund).to receive(:update!).with({ debited_stripe_transfer: anything })
+        expect_any_instance_of(Refund).to receive(:debited_stripe_transfer=).with(anything).and_call_original
 
         described_class.debit_stripe_account_for_refund_fee(credit:)
+      end
+    end
+
+    describe "account debit recovery" do
+      let(:merchant_account) { create(:merchant_account, country: "BG", currency: "eur", charge_processor_merchant_id: "acct_fee_recovery") }
+      let(:refund) { create(:refund) }
+      let(:credit) { create(:credit, user: merchant_account.user, merchant_account:, amount_cents: -1000, fee_retention_refund: refund) }
+      let(:transfer) { double(id: "tr_fee_candidate", amount: 5000, amount_reversed: 0, currency: "usd") }
+      let(:transfer_group) { "refund_fee_retention_#{refund.id}" }
+
+      before do
+        allow(described_class).to receive(:get_rate).with("eur").and_return("0.90")
+        create(:payment_completed, user: merchant_account.user,
+                                   stripe_connect_account_id: merchant_account.charge_processor_merchant_id,
+                                   stripe_internal_transfer_id: transfer.id)
+        allow(Stripe::Transfer).to receive(:retrieve).with(transfer.id).and_return(transfer)
+        allow(Stripe::Transfer).to receive(:create_reversal)
+          .with(transfer.id, hash_including(amount: 1000), hash_including(:idempotency_key))
+          .and_raise(Stripe::InvalidRequestError.new("Transfer reversals in BGN are no longer supported. Please create account debits in eur", nil))
+      end
+
+      it "falls back in the current currency without probing settlement and does not collect twice" do
+        expect(Stripe::Charge).not_to receive(:retrieve)
+        expect(Stripe::Account).not_to receive(:retrieve)
+        expect(Stripe::Transfer).to receive(:list)
+          .with({ transfer_group:, limit: 1 }, { stripe_account: "acct_fee_recovery" }).and_return([])
+        expect(Stripe::Transfer).to receive(:create)
+          .with({ amount: 900, currency: "eur", destination: STRIPE_PLATFORM_ACCOUNT_ID,
+                  transfer_group:, metadata: { refund_id: refund.id } },
+                { stripe_account: "acct_fee_recovery", idempotency_key: transfer_group })
+          .and_return(double(id: "tr_fee_debit", amount: 900))
+
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(900)
+        expect(refund.reload.debited_stripe_transfer).to eq("tr_fee_debit")
+        expect(refund.fee_retention_collected_cents).to eq(900)
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(900)
+      end
+
+      it "adopts an unrecorded debit after the idempotency window has expired" do
+        refund.update!(created_at: 3.days.ago)
+        expect(Stripe::Transfer).to receive(:list)
+          .with({ transfer_group:, limit: 1 }, { stripe_account: "acct_fee_recovery" })
+          .and_return([double(id: "tr_existing_fee_debit", amount: 850)])
+        expect(Stripe::Transfer).not_to receive(:create)
+
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(850)
+        expect(refund.reload.debited_stripe_transfer).to eq("tr_existing_fee_debit")
+        expect(refund.fee_retention_collected_cents).to eq(850)
+      end
+
+      it "does not fall back for unrelated invalid requests" do
+        expect(Stripe::Transfer).to receive(:create_reversal)
+          .and_raise(Stripe::InvalidRequestError.new("Insufficient balance", nil))
+        expect(Stripe::Transfer).not_to receive(:list)
+        expect(Stripe::Transfer).not_to receive(:create)
+
+        expect { described_class.debit_stripe_account_for_refund_fee(credit:) }.to raise_error(Stripe::InvalidRequestError, "Insufficient balance")
+      end
+
+      it "skips missing historical transfers before attempting a reversal" do
+        create(:payment_completed, user: merchant_account.user, created_at: 1.day.ago,
+                                   stripe_connect_account_id: merchant_account.charge_processor_merchant_id,
+                                   stripe_internal_transfer_id: "tr_missing_fee_candidate")
+        expect(Stripe::Transfer).to receive(:retrieve).with("tr_missing_fee_candidate")
+          .and_raise(Stripe::InvalidRequestError.new("No such transfer", nil))
+        expect(Stripe::Transfer).to receive(:list)
+          .with({ transfer_group:, limit: 1 }, { stripe_account: "acct_fee_recovery" })
+          .and_return([double(id: "tr_existing_fee_debit", amount: 900)])
+
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(900)
       end
     end
 
@@ -3995,6 +5128,13 @@ describe StripeChargeProcessor, :vcr do
         transfer_reversal
       end
 
+      # Stripe list endpoints return a ListObject, not an Array. Anything stubbing
+      # Stripe::Transfer.list must go through here, or the spec certifies a contract
+      # production never sees.
+      def stripe_transfer_page(rows)
+        Stripe::ListObject.construct_from(data: rows, has_more: false, url: "/v1/transfers")
+      end
+
       it "converts the owed USD amount into the transfer's currency when reversing a non-USD internal transfer" do
         create(:payment_completed, user: @cad_merchant_account.user,
                                    stripe_connect_account_id: @cad_merchant_account.charge_processor_merchant_id,
@@ -4006,7 +5146,7 @@ describe StripeChargeProcessor, :vcr do
 
         # 1000 USD cents * 1.33 = 1330 CAD cents, not the raw USD figure.
         transfer_reversal = stub_reversal_follow_up_calls(transfer_reversal_id: "trr_1", net: -1330)
-        expect(Stripe::Transfer).to receive(:create_reversal).with("tr_cad_1", { amount: 1330 }).and_return(transfer_reversal)
+        expect(Stripe::Transfer).to receive(:create_reversal).with("tr_cad_1", hash_including(amount: 1330), hash_including(:idempotency_key)).and_return(transfer_reversal)
 
         expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(1330)
         expect(credit.fee_retention_refund.reload.debited_stripe_transfer).to eq("trr_1")
@@ -4029,7 +5169,7 @@ describe StripeChargeProcessor, :vcr do
         expect(Stripe::Transfer).to receive(:retrieve).with("tr_cad_big").and_return(big_transfer)
 
         transfer_reversal = stub_reversal_follow_up_calls(transfer_reversal_id: "trr_2", net: -1330)
-        expect(Stripe::Transfer).to receive(:create_reversal).with("tr_cad_big", { amount: 1330 }).and_return(transfer_reversal)
+        expect(Stripe::Transfer).to receive(:create_reversal).with("tr_cad_big", hash_including(amount: 1330), hash_including(:idempotency_key)).and_return(transfer_reversal)
 
         expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(1330)
       end
@@ -4043,10 +5183,82 @@ describe StripeChargeProcessor, :vcr do
                                       .and_return([old_transfer])
 
         transfer_reversal = stub_reversal_follow_up_calls(transfer_reversal_id: "trr_3", net: -1330)
-        expect(Stripe::Transfer).to receive(:create_reversal).with("tr_cad_old", { amount: 1330 }).and_return(transfer_reversal)
+        expect(Stripe::Transfer).to receive(:create_reversal).with("tr_cad_old", hash_including(amount: 1330), hash_including(:idempotency_key)).and_return(transfer_reversal)
 
         expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(1330)
         expect(credit.fee_retention_refund.reload.debited_stripe_transfer).to eq("trr_3")
+      end
+
+      it "reports no safe transfer without reversing recent sale transfers" do
+        refund = create(:refund)
+        credit = create(:credit, user: @cad_merchant_account.user, amount_cents: -1000, merchant_account: @cad_merchant_account, fee_retention_refund: refund)
+        allow(Stripe::Transfer).to receive(:list).and_raise("unexpected Stripe::Transfer.list arguments")
+        expect(Stripe::Transfer).to receive(:list)
+          .with(destination: @cad_merchant_account.charge_processor_merchant_id, created: { lt: kind_of(Integer) }, limit: 100)
+          .and_return(stripe_transfer_page([]))
+        expect(Stripe::Transfer).to receive(:list)
+          .with({ transfer_group: "refund_fee_retention_#{refund.id}", limit: 1 }, { stripe_account: @cad_merchant_account.charge_processor_merchant_id }).and_return([])
+        expect(Stripe::Transfer).not_to receive(:create_reversal)
+        expect(Stripe::Transfer).not_to receive(:create)
+
+        expect { described_class.debit_stripe_account_for_refund_fee(credit:) }
+          .to raise_error(described_class::NoRefundFeeTransferError)
+        expect(refund.reload.fee_retention_source_transfer).to be_nil
+      end
+
+      it "searches later pages of old transfers with the same cutoff before writing off a fee" do
+        travel_to(Time.current) do
+          refund = create(:refund)
+          credit = create(:credit, user: @cad_merchant_account.user, amount_cents: -1000, merchant_account: @cad_merchant_account, fee_retention_refund: refund)
+          cutoff = 120.days.ago.to_i
+          exhausted = Array.new(100) { |index| double(id: "tr_exhausted_#{index}", amount: 1000, amount_reversed: 1000, currency: "cad") }
+          candidate = double(id: "tr_old_sale", amount: 2000, amount_reversed: 0, currency: "cad")
+          allow(Stripe::Transfer).to receive(:list).and_raise("unexpected Stripe::Transfer.list arguments")
+          expect(Stripe::Transfer).to receive(:list)
+            .with(destination: @cad_merchant_account.charge_processor_merchant_id, created: { lt: cutoff }, limit: 100) do
+            travel 2.seconds
+            stripe_transfer_page(exhausted)
+          end
+          expect(Stripe::Transfer).to receive(:list)
+            .with(destination: @cad_merchant_account.charge_processor_merchant_id, created: { lt: cutoff }, limit: 100, starting_after: "tr_exhausted_99")
+            .and_return(stripe_transfer_page([candidate]))
+          reversal = stub_reversal_follow_up_calls(transfer_reversal_id: "trr_old_sale", net: -1330)
+          expect(Stripe::Transfer).to receive(:create_reversal)
+            .with("tr_old_sale", { amount: 1330, metadata: { refund_id: refund.id.to_s } },
+                  { idempotency_key: "refund_fee_retention_reversal_#{refund.id}_tr_old_sale" }).once.and_return(reversal)
+
+          expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(1330)
+          expect(refund.reload.fee_retention_source_transfer).to eq("tr_old_sale")
+          expect(refund.debited_stripe_transfer).to eq("trr_old_sale")
+          expect(refund.fee_retention_collected_cents).to eq(1330)
+          expect(refund.fee_retention_written_off_at).to be_nil
+          expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(1330)
+        end
+      end
+
+      it "reports no safe transfer after exhausting later pages whose remaining amount equals the converted fee" do
+        travel_to(Time.current) do
+          refund = create(:refund)
+          credit = create(:credit, user: @cad_merchant_account.user, amount_cents: -1000, merchant_account: @cad_merchant_account, fee_retention_refund: refund)
+          params = { destination: @cad_merchant_account.charge_processor_merchant_id, created: { lt: 120.days.ago.to_i }, limit: 100 }
+          exhausted = Array.new(100) { |index| double(id: "tr_exhausted_#{index}", amount: 2330, amount_reversed: 1000, currency: "cad") }
+          empty_page = stripe_transfer_page([])
+          allow(Stripe::Transfer).to receive(:list).and_raise("unexpected Stripe::Transfer.list arguments")
+          expect(Stripe::Transfer).to receive(:list).with(params).once.ordered.and_return(stripe_transfer_page(exhausted))
+          expect(Stripe::Transfer).to receive(:list).with(params.merge(starting_after: "tr_exhausted_99")).once.ordered.and_return(empty_page)
+          expect(Stripe::Transfer).to receive(:list)
+            .with({ transfer_group: "refund_fee_retention_#{refund.id}", limit: 1 }, { stripe_account: @cad_merchant_account.charge_processor_merchant_id })
+            .once.ordered.and_return(empty_page)
+          expect(Stripe::Transfer).not_to receive(:create_reversal)
+          expect(Stripe::Transfer).not_to receive(:create)
+
+          expect { described_class.debit_stripe_account_for_refund_fee(credit:) }
+            .to raise_error(described_class::NoRefundFeeTransferError)
+          expect(refund.reload.fee_retention_source_transfer).to be_nil
+          expect(refund.debited_stripe_transfer).to be_nil
+          expect(refund.fee_retention_collected_cents).to be_nil
+          expect(refund.fee_retention_written_off_at).to be_nil
+        end
       end
 
       it "reverses the raw USD amount when the transfer is denominated in USD" do
@@ -4059,9 +5271,311 @@ describe StripeChargeProcessor, :vcr do
         expect(Stripe::Transfer).to receive(:retrieve).with("tr_usd_1").and_return(transfer)
 
         transfer_reversal = stub_reversal_follow_up_calls(transfer_reversal_id: "trr_4", net: -1330)
-        expect(Stripe::Transfer).to receive(:create_reversal).with("tr_usd_1", { amount: 1000 }).and_return(transfer_reversal)
+        expect(Stripe::Transfer).to receive(:create_reversal).with("tr_usd_1", hash_including(amount: 1000), hash_including(:idempotency_key)).and_return(transfer_reversal)
 
         expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(1330)
+      end
+
+      it "searches another transfer when the pinned source has no reversal and no remaining capacity" do
+        refund = create(:refund)
+        refund.fee_retention_source_transfer = "tr_cad_exhausted"
+        refund.save!
+        credit = create(:credit, user: @cad_merchant_account.user, amount_cents: 1000, merchant_account_id: @cad_merchant_account.id, fee_retention_refund: refund)
+        create(:payment_completed, user: @cad_merchant_account.user,
+                                   stripe_connect_account_id: @cad_merchant_account.charge_processor_merchant_id,
+                                   stripe_internal_transfer_id: "tr_cad_next")
+        exhausted = double(id: "tr_cad_exhausted", amount: 1330, amount_reversed: 1330, currency: "cad")
+        next_transfer = double(id: "tr_cad_next", amount: 2000, amount_reversed: 0, currency: "cad")
+        expect(Stripe::Transfer).to receive(:retrieve).with("tr_cad_exhausted").and_return(exhausted)
+        empty_reversals = double("reversal_list")
+        expect(empty_reversals).to receive(:auto_paging_each)
+        expect(Stripe::Transfer).to receive(:list_reversals).with("tr_cad_exhausted", { limit: 100 }).and_return(empty_reversals)
+        expect(Stripe::Transfer).to receive(:list)
+          .with({ transfer_group: "refund_fee_retention_#{refund.id}", limit: 1 },
+                { stripe_account: @cad_merchant_account.charge_processor_merchant_id })
+          .and_return([])
+        expect(Stripe::Transfer).to receive(:retrieve).with("tr_cad_next").and_return(next_transfer)
+        transfer_reversal = stub_reversal_follow_up_calls(transfer_reversal_id: "trr_next", net: -1330)
+        expect(Stripe::Transfer).to receive(:create_reversal)
+          .with("tr_cad_next", hash_including(amount: 1330),
+                hash_including(idempotency_key: "refund_fee_retention_reversal_#{refund.id}_tr_cad_next"))
+          .and_return(transfer_reversal)
+
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(1330)
+        expect(refund.reload.fee_retention_source_transfer).to eq("tr_cad_next")
+        expect(refund.debited_stripe_transfer).to eq("trr_next")
+      end
+
+      it "does not search another transfer when the pinned source cannot be retrieved" do
+        refund = create(:refund)
+        refund.fee_retention_source_transfer = "tr_cad_1"
+        refund.save!
+        credit = create(:credit, user: @cad_merchant_account.user, amount_cents: 1000, merchant_account_id: @cad_merchant_account.id, fee_retention_refund: refund)
+        create(:payment_completed, user: @cad_merchant_account.user,
+                                   stripe_connect_account_id: @cad_merchant_account.charge_processor_merchant_id,
+                                   stripe_internal_transfer_id: "tr_cad_next")
+        expect(Stripe::Transfer).to receive(:retrieve).with("tr_cad_1")
+          .and_raise(Stripe::APIConnectionError.new("timeout"))
+        expect(Stripe::Transfer).not_to receive(:create_reversal)
+        expect(Stripe::Transfer).not_to receive(:list)
+
+        expect do
+          described_class.debit_stripe_account_for_refund_fee(credit:)
+        end.to raise_error(Stripe::APIConnectionError)
+        expect(refund.reload.fee_retention_source_transfer).to eq("tr_cad_1")
+        expect(refund.debited_stripe_transfer).to be_nil
+      end
+
+      it "adopts an existing grouped debit when the pinned source has no remaining capacity" do
+        refund = create(:refund)
+        refund.fee_retention_source_transfer = "tr_cad_exhausted"
+        refund.save!
+        credit = create(:credit, user: @cad_merchant_account.user, amount_cents: 1000, merchant_account_id: @cad_merchant_account.id, fee_retention_refund: refund)
+        exhausted = double(id: "tr_cad_exhausted", amount: 1330, amount_reversed: 1330, currency: "cad")
+        expect(Stripe::Transfer).to receive(:retrieve).with("tr_cad_exhausted").and_return(exhausted)
+        empty_reversals = double("reversal_list")
+        expect(empty_reversals).to receive(:auto_paging_each)
+        expect(Stripe::Transfer).to receive(:list_reversals).with("tr_cad_exhausted", { limit: 100 }).and_return(empty_reversals)
+        expect(Stripe::Transfer).to receive(:list)
+          .with({ transfer_group: "refund_fee_retention_#{refund.id}", limit: 1 },
+                { stripe_account: @cad_merchant_account.charge_processor_merchant_id })
+          .and_return([double(id: "tr_grouped_debit", amount: 900)])
+        expect(Stripe::Transfer).not_to receive(:create_reversal)
+
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(900)
+        expect(refund.reload.debited_stripe_transfer).to eq("tr_grouped_debit")
+        expect(refund.fee_retention_collected_cents).to eq(900)
+      end
+
+      it "adopts an existing reversal for the pinned source transfer instead of reversing again" do
+        refund = create(:refund)
+        refund.fee_retention_source_transfer = "tr_cad_1"
+        refund.save!
+        credit = create(:credit, user: @cad_merchant_account.user, amount_cents: 1000, merchant_account_id: @cad_merchant_account.id, fee_retention_refund: refund)
+        create(:payment_completed, user: @cad_merchant_account.user,
+                                   stripe_connect_account_id: @cad_merchant_account.charge_processor_merchant_id,
+                                   stripe_internal_transfer_id: "tr_other")
+        transfer = double(id: "tr_cad_1", amount: 2000, amount_reversed: 1330, currency: "cad")
+        existing = double(id: "trr_existing", destination_payment_refund: "re_1", metadata: { "refund_id" => refund.id.to_s })
+        expect(Stripe::Transfer).to receive(:retrieve).with("tr_cad_1").and_return(transfer)
+        reversals = double("reversal_list")
+        expect(reversals).to receive(:auto_paging_each).and_yield(existing)
+        expect(Stripe::Transfer).to receive(:list_reversals).with("tr_cad_1", { limit: 100 }).and_return(reversals)
+        expect(Stripe::Transfer).not_to receive(:create_reversal)
+        stub_reversal_follow_up_calls(transfer_reversal_id: "trr_existing", net: -1330)
+
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(1330)
+        expect(refund.reload.debited_stripe_transfer).to eq("trr_existing")
+      end
+
+      it "resumes settlement lookup when a reversal id exists without collected cents" do
+        refund = create(:refund)
+        refund.fee_retention_source_transfer = "tr_cad_1"
+        refund.debited_stripe_transfer = "trr_1"
+        refund.save!
+        credit = create(:credit, user: @cad_merchant_account.user, amount_cents: 1000, merchant_account_id: @cad_merchant_account.id, fee_retention_refund: refund)
+        transfer_reversal = double(id: "trr_1", destination_payment_refund: "re_1")
+        expect(Stripe::Transfer).to receive(:retrieve_reversal).with("tr_cad_1", "trr_1").and_return(transfer_reversal)
+        expect(Stripe::Transfer).not_to receive(:create_reversal)
+        stub_reversal_follow_up_calls(transfer_reversal_id: "trr_1", net: -1330)
+
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(1330)
+        expect(refund.reload.fee_retention_collected_cents).to eq(1330)
+      end
+
+      it "looks up existing collections without creating when collect is false" do
+        refund = create(:refund)
+        refund.fee_retention_source_transfer = "tr_cad_1"
+        refund.save!
+        credit = create(:credit, user: @cad_merchant_account.user, amount_cents: 1000, merchant_account_id: @cad_merchant_account.id, fee_retention_refund: refund)
+        transfer = double(id: "tr_cad_1", amount: 2000, amount_reversed: 1330, currency: "cad")
+        existing = double(id: "trr_existing", destination_payment_refund: "re_1", metadata: { "refund_id" => refund.id.to_s })
+        expect(Stripe::Transfer).to receive(:list)
+          .with({ transfer_group: "refund_fee_retention_#{refund.id}", limit: 1 },
+                { stripe_account: @cad_merchant_account.charge_processor_merchant_id })
+          .and_return([])
+        expect(Stripe::Transfer).to receive(:retrieve).with("tr_cad_1").and_return(transfer)
+        reversals = double("reversal_list")
+        expect(reversals).to receive(:auto_paging_each).and_yield(existing)
+        expect(Stripe::Transfer).to receive(:list_reversals).with("tr_cad_1", { limit: 100 }).and_return(reversals)
+        expect(Stripe::Transfer).not_to receive(:create)
+        expect(Stripe::Transfer).not_to receive(:create_reversal)
+        stub_reversal_follow_up_calls(transfer_reversal_id: "trr_existing", net: -1330)
+
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:, collect: false)).to eq(1330)
+        expect(refund.reload.debited_stripe_transfer).to eq("trr_existing")
+      end
+    end
+
+    describe "when concurrent refunds of one seller reverse the same transfer" do
+      let(:fake) { FakeStripeTransferReversals.new }
+      let(:merchant_account) { create(:merchant_account, country: "GB", currency: "gbp", charge_processor_merchant_id: "acct_fee_race") }
+      let(:seller) { merchant_account.user }
+      let(:product) { create(:product, user: seller) }
+
+      before do
+        allow(described_class).to receive(:get_rate).with("gbp").and_return("0.80")
+        allow(ErrorNotifier).to receive(:notify)
+        stub_request(:any, FakeStripeTransferReversals::API).to_return { |request| fake.respond(request) }
+        fake.add_transfer("tr_race_shared", amount: 150)
+        fake.add_transfer("tr_race_next", amount: 5000)
+        create(:payment_completed, user: seller, stripe_connect_account_id: "acct_fee_race",
+                                   stripe_internal_transfer_id: "tr_race_shared", created_at: 2.days.ago)
+        create(:payment_completed, user: seller, stripe_connect_account_id: "acct_fee_race",
+                                   stripe_internal_transfer_id: "tr_race_next", created_at: 1.day.ago)
+      end
+
+      def pending_fee_refund
+        purchase = create(:purchase, merchant_account:, seller:, link: product)
+        refund = create(:refund, purchase:, fee_retention_pending: true)
+        credit = create(:credit, user: seller, merchant_account:, fee_retention_refund: refund, amount_cents: -100)
+        BalanceTransaction.create!(user: seller, merchant_account:, credit:,
+                                   issued_amount: BalanceTransaction::Amount.new(currency: "usd", gross_cents: -100, net_cents: -100),
+                                   holding_amount: BalanceTransaction::Amount.new(currency: "gbp", gross_cents: -80, net_cents: -80))
+        [refund, credit]
+      end
+
+      # Runs the competing refund to completion after `refund` has read and pinned the transfer,
+      # but before its own reversal request reaches Stripe.
+      def overlap_first_reversal_of(refund, &competitor)
+        overlapped = false
+        allow(Stripe::Transfer).to receive(:create_reversal).and_wrap_original do |method, *args|
+          if !overlapped && args.second.dig(:metadata, :refund_id) == refund.id.to_s
+            overlapped = true
+            competitor.call
+          end
+          method.call(*args)
+        end
+      end
+
+      def posts_for(refund)
+        fake.reversal_posts.select { _1[:refund_id] == refund.id.to_s }
+      end
+
+      it "collects the refused refund's fee from the next transfer with room instead of deferring it" do
+        refund, credit = pending_fee_refund
+        competing_refund, competing_credit = pending_fee_refund
+        overlap_first_reversal_of(refund) { competing_refund.recover_pending_fee_retention! }
+
+        refund.recover_pending_fee_retention!
+
+        expect(fake.reversal_posts.map { _1.values_at(:transfer_id, :refund_id, :amount) }).to eq([
+                                                                                                    ["tr_race_shared", competing_refund.id.to_s, 100],
+                                                                                                    ["tr_race_shared", refund.id.to_s, 100],
+                                                                                                    ["tr_race_next", refund.id.to_s, 100],
+                                                                                                  ])
+        expect(posts_for(refund).map { _1[:idempotency_key] }).to eq([
+                                                                       "refund_fee_retention_reversal_#{refund.id}_tr_race_shared",
+                                                                       "refund_fee_retention_reversal_#{refund.id}_tr_race_next",
+                                                                     ])
+        expect(fake.transfer("tr_race_shared")[:amount_reversed]).to eq(100)
+        expect(fake.transfer("tr_race_next")[:amount_reversed]).to eq(100)
+        [[refund, credit, "tr_race_next"], [competing_refund, competing_credit, "tr_race_shared"]].each do |collected_refund, collected_credit, source|
+          collected_refund.reload
+          expect(collected_refund.fee_retention_pending).to be_falsey
+          expect(collected_refund.fee_retention_error).to be_nil
+          expect(collected_refund.fee_retention_attempts.to_i).to eq(0)
+          expect(collected_refund.fee_retention_source_transfer).to eq(source)
+          expect(collected_refund.debited_stripe_transfer).to eq(fake.reversals(source).sole[:id])
+          expect(collected_refund.fee_retention_collected_cents).to eq(100)
+          expect(BalanceTransaction.where(credit: collected_credit).sum(:holding_amount_net_cents)).to eq(-100)
+        end
+        expect(ErrorNotifier).not_to have_received(:notify)
+
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(100)
+        expect(fake.reversal_posts.size).to eq(3)
+      end
+
+      it "converts the fee into the currency of the transfer it moves to" do
+        fake.add_transfer("tr_race_next", amount: 5000, currency: "gbp")
+        refund, credit = pending_fee_refund
+        competing_refund, = pending_fee_refund
+        overlap_first_reversal_of(refund) { competing_refund.recover_pending_fee_retention! }
+
+        refund.recover_pending_fee_retention!
+
+        expect(posts_for(refund).map { _1.values_at(:transfer_id, :amount) }).to eq([["tr_race_shared", 100], ["tr_race_next", 80]])
+        expect(refund.reload.fee_retention_pending).to be_falsey
+        expect(refund.fee_retention_collected_cents).to eq(80)
+        expect(BalanceTransaction.where(credit:).sum(:holding_amount_net_cents)).to eq(-80)
+      end
+
+      it "keeps the fee pending on the refused transfer when no other transfer has room" do
+        fake.reverse!("tr_race_next", amount: 4950, refund_id: "unrelated")
+        refund, credit = pending_fee_refund
+        competing_refund, = pending_fee_refund
+        overlap_first_reversal_of(refund) { competing_refund.recover_pending_fee_retention! }
+
+        refund.recover_pending_fee_retention!
+
+        expect(posts_for(refund).map { _1[:transfer_id] }).to eq(["tr_race_shared"])
+        refund.reload
+        expect(refund.fee_retention_pending).to be(true)
+        expect(refund.fee_retention_attempts).to eq(1)
+        expect(refund.fee_retention_source_transfer).to eq("tr_race_shared")
+        expect(refund.debited_stripe_transfer).to be_nil
+        expect(refund.fee_retention_written_off_at).to be_nil
+        expect(refund.fee_retention_error["message"]).to match(/remaining to reverse/)
+        expect(BalanceTransaction.where(credit:).sum(:holding_amount_net_cents)).to eq(-80)
+        expect(ErrorNotifier).to have_received(:notify).with(an_instance_of(Stripe::InvalidRequestError), context: { refund_id: refund.id, purchase_id: refund.purchase_id }).once
+      end
+
+      it "does not move to another transfer for an unrelated rejection" do
+        _refund, credit = pending_fee_refund
+        fake.fail_next_reversal("tr_race_shared", "Insufficient funds in Stripe account.")
+
+        expect { described_class.debit_stripe_account_for_refund_fee(credit:) }
+          .to raise_error(Stripe::InvalidRequestError, "Insufficient funds in Stripe account.")
+        expect(fake.reversal_posts.map { _1[:transfer_id] }).to eq(["tr_race_shared"])
+        expect(fake.requests.map { _1[:action] }).not_to include(:list_reversals)
+        expect(credit.fee_retention_refund.reload.fee_retention_source_transfer).to eq("tr_race_shared")
+      end
+
+      it "adopts its own reversal on the refused transfer instead of collecting again elsewhere" do
+        refund, credit = pending_fee_refund
+        fake.before_reversal = lambda do |transfer_id, _refund_id|
+          fake.before_reversal = nil
+          fake.reverse!(transfer_id, amount: 100, refund_id: refund.id)
+        end
+
+        expect(described_class.debit_stripe_account_for_refund_fee(credit:)).to eq(100)
+        expect(fake.reversal_posts.map { _1[:transfer_id] }).to eq(["tr_race_shared"])
+        expect(refund.reload.fee_retention_source_transfer).to eq("tr_race_shared")
+        expect(refund.debited_stripe_transfer).to eq(fake.reversals("tr_race_shared").sole[:id])
+        expect(fake.transfer("tr_race_next")[:amount_reversed]).to eq(0)
+      end
+
+      it "stays on the refused transfer when its reversals cannot be listed" do
+        refund, credit = pending_fee_refund
+        competing_refund, = pending_fee_refund
+        overlap_first_reversal_of(refund) { competing_refund.recover_pending_fee_retention! }
+        fake.fail_next_reversal_list("tr_race_shared")
+
+        expect { described_class.debit_stripe_account_for_refund_fee(credit:) }.to raise_error(Stripe::APIError)
+        expect(posts_for(refund).map { _1[:transfer_id] }).to eq(["tr_race_shared"])
+        expect(refund.reload.fee_retention_source_transfer).to eq("tr_race_shared")
+        expect(refund.debited_stripe_transfer).to be_nil
+        expect(fake.transfer("tr_race_next")[:amount_reversed]).to eq(0)
+      end
+
+      it "stops after a bounded number of refused transfers" do
+        %w[tr_race_third tr_race_fourth].each.with_index(1) do |transfer_id, index|
+          fake.add_transfer(transfer_id, amount: 5000)
+          create(:payment_completed, user: seller, stripe_connect_account_id: "acct_fee_race",
+                                     stripe_internal_transfer_id: transfer_id, created_at: (12 - index).hours.ago)
+        end
+        refund, credit = pending_fee_refund
+        fake.before_reversal = lambda do |transfer_id, _refund_id|
+          remaining = fake.transfer(transfer_id)[:amount] - fake.transfer(transfer_id)[:amount_reversed]
+          fake.reverse!(transfer_id, amount: remaining - 50, refund_id: "competitor")
+        end
+
+        expect { described_class.debit_stripe_account_for_refund_fee(credit:) }
+          .to raise_error(Stripe::InvalidRequestError, /remaining to reverse/)
+        expect(posts_for(refund).map { _1[:transfer_id] }).to eq(%w[tr_race_shared tr_race_next tr_race_third])
+        expect(fake.transfer("tr_race_fourth")[:amount_reversed]).to eq(0)
+        expect(refund.reload.fee_retention_source_transfer).to eq("tr_race_third")
+        expect(refund.debited_stripe_transfer).to be_nil
       end
     end
   end
@@ -4606,8 +6120,8 @@ describe StripeChargeProcessor, "#fight_chargeback shipment evidence" do
 
     evidence = evidence_sent_to_stripe
 
-    expect(evidence[:uncategorized_text]).to_not include("shipment tracking URL")
-    expect(evidence[:uncategorized_text]).to_not include("confirmed delivery by phone")
+    expect(evidence[:uncategorized_text].to_s).to_not include("shipment tracking URL")
+    expect(evidence[:uncategorized_text].to_s).to_not include("confirmed delivery by phone")
   end
 
   describe "idempotency key" do
@@ -4658,6 +6172,89 @@ describe StripeChargeProcessor, "#fight_chargeback shipment evidence" do
       theirs = capture_options(other_purchase.dispute.reload.dispute_evidence)
 
       expect(theirs[:idempotency_key]).to_not eq(mine[:idempotency_key])
+    end
+
+    context "when the evidence has files" do
+      before do
+        disputed_purchase.dispute.reload.dispute_evidence.customer_communication_file.attach(fixture_file_upload("test.pdf"))
+      end
+
+      # Stripe::File.create is not deduplicated, so a retry re-uploads and gets a new id; reusing
+      # the old key with it is rejected as "same key, different parameters".
+      it "changes with the uploaded file ids" do
+        allow(Stripe::File).to receive(:create).and_return(double(id: "file_a"), double(id: "file_b"))
+
+        first = capture_options
+        second = capture_options
+
+        expect(first[:idempotency_key]).to start_with("dispute_evidence_#{disputed_purchase.dispute.reload.dispute_evidence.external_id}_")
+        expect(second[:idempotency_key]).to_not eq(first[:idempotency_key])
+      end
+
+      it "is stable for the same file ids" do
+        allow(Stripe::File).to receive(:create).and_return(double(id: "file_a"))
+
+        expect(capture_options[:idempotency_key]).to eq(capture_options[:idempotency_key])
+      end
+    end
+  end
+
+  describe "customer communication file over the page limit" do
+    let(:page_limit_error) do
+      Stripe::InvalidRequestError.new("The file you uploaded was too long. Please upload a file with fewer than 50 pages.", "file", http_status: 400)
+    end
+
+    before do
+      DisputeEvidence.create_from_dispute!(disputed_purchase.dispute.reload)
+      disputed_purchase.dispute.reload.dispute_evidence.customer_communication_file.attach(fixture_file_upload("test.pdf"))
+    end
+
+    def fight
+      sent = nil
+      allow(Stripe::Dispute).to receive(:update) { |_id, params, _opts| sent = params[:evidence] }
+      omitted = described_class.new.fight_chargeback("ch_test", disputed_purchase.dispute.reload.dispute_evidence)
+      [sent, omitted]
+    end
+
+    it "submits the rest of the evidence without that file and reports it as omitted" do
+      allow(Stripe::File).to receive(:create).and_raise(page_limit_error)
+      expect(ErrorNotifier).to receive(:notify).with(/submitted without customer_communication/)
+
+      sent, omitted = fight
+
+      expect(omitted).to eq([:customer_communication])
+      expect(sent).not_to have_key(:customer_communication)
+      expect(sent[:access_activity_log]).to eq(disputed_purchase.dispute.reload.dispute_evidence.access_activity_log)
+      expect(sent[:product_description]).to be_present
+    end
+
+    it "still fails on any other file error, without submitting" do
+      allow(Stripe::File).to receive(:create).and_raise(Stripe::InvalidRequestError.new("Invalid file.", "file", http_status: 400))
+      expect(Stripe::Dispute).to_not receive(:update)
+
+      expect do
+        described_class.new.fight_chargeback("ch_test", disputed_purchase.dispute.reload.dispute_evidence)
+      end.to raise_error(ChargeProcessorInvalidRequestError, /Invalid file/)
+    end
+
+    it "reports nothing omitted when the file uploads" do
+      allow(Stripe::File).to receive(:create).and_return(double(id: "file_ok"))
+
+      sent, omitted = fight
+
+      expect(omitted).to eq([])
+      expect(sent[:customer_communication]).to eq("file_ok")
+    end
+
+    it "carries the omission on an error from the submission itself" do
+      allow(Stripe::File).to receive(:create).and_raise(page_limit_error)
+      allow(ErrorNotifier).to receive(:notify)
+      allow(Stripe::Dispute).to receive(:update)
+        .and_raise(Stripe::InvalidRequestError.new("You've reached the maximum number of evidence submissions for this dispute.", nil, http_status: 400))
+
+      expect do
+        described_class.new.fight_chargeback("ch_test", disputed_purchase.dispute.reload.dispute_evidence)
+      end.to raise_error(ChargeProcessorInvalidRequestError) { |e| expect(e.omitted_evidence_fields).to eq([:customer_communication]) }
     end
   end
 end

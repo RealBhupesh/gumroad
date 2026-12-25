@@ -17,7 +17,7 @@ class AffiliatesController < Sellers::BaseController
   def index
     authorize DirectAffiliate
 
-    page = params[:page]&.to_i
+    page = [string_param(:page).to_i, 1].max
     query = params[:query]
     sort_params = extract_sort_params
 
@@ -26,11 +26,12 @@ class AffiliatesController < Sellers::BaseController
       page:,
       query:,
       sort: sort_params,
-      should_get_affiliate_requests: page.nil? || page == 1
+      should_get_affiliate_requests: page == 1
     )
     affiliates_data = presenter.index_props
 
-    if affiliates_data[:affiliates].empty? && affiliates_data[:affiliate_requests].empty? && (page.nil? || page == 1) && query.blank?
+    if affiliates_data[:affiliates].empty? && affiliates_data[:affiliate_requests].empty? && page == 1 && query.blank? &&
+        !current_seller.self_service_affiliate_products.enabled.exists?
       return redirect_to onboarding_affiliates_path
     end
 
@@ -100,7 +101,7 @@ class AffiliatesController < Sellers::BaseController
     if result[:success]
       redirect_to affiliates_path, notice: "Affiliate updated successfully", status: :see_other
     else
-      redirect_to edit_affiliate_path(@affiliate), inertia: { errors: { base: [result[:message]] } }
+      redirect_to edit_affiliate_path(@affiliate.external_id), inertia: { errors: { base: [result[:message]] } }
     end
   end
 
@@ -129,6 +130,13 @@ class AffiliatesController < Sellers::BaseController
   end
 
   private
+    # A page number is a scalar in the URLs the page builds. An array- or hash-shaped param is not
+    # one to honour, and reaches Integer-only code if passed on.
+    def string_param(name)
+      value = params[name]
+      value.is_a?(String) ? value : ""
+    end
+
     def set_default_page_title
       set_meta_tag(title: "Affiliates")
     end

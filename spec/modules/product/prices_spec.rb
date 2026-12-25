@@ -11,6 +11,106 @@ describe Product::Prices do
     create(:price, link: @subscription_product, price_cents: 35_00, recurrence: BasePrice::Recurrence::YEARLY)
   end
 
+  describe "#clean_price" do
+    it "reads a comma before three digits as thousands grouping" do
+      @product.price_currency_type = "usd"
+      expect(@product.clean_price("7,900")).to eq(790_000)
+    end
+
+    it "reads a comma before two digits as a Euro decimal" do
+      @product.price_currency_type = "usd"
+      expect(@product.clean_price("7,90")).to eq(790)
+    end
+
+    it "reads a comma before one digit as a decimal" do
+      @product.price_currency_type = "usd"
+      expect(@product.clean_price("7,9")).to eq(790)
+    end
+  end
+
+  describe "#clean_price single-unit currency" do
+    # JPY and VND have no minor units: "150,50" is the seller writing 150.50, which rounds to 151.
+    # Reading that comma as grouping is what turns the price into 15050.
+    it "reads a decimal comma as a decimal for JPY" do
+      @product.price_currency_type = "jpy"
+      expect(@product.clean_price("150,50")).to eq(151)
+      expect(@product.clean_price("7,900")).to eq(7_900)
+      expect(@product.clean_price("150.50")).to eq(151)
+    end
+
+    it "reads a decimal comma as a decimal for VND" do
+      @product.price_currency_type = "vnd"
+      expect(@product.clean_price("25,618")).to eq(25_618)
+      expect(@product.clean_price("256,18")).to eq(256)
+    end
+  end
+
+  describe "#discounted_price_cents with a shop-wide auto-applied code" do
+    let(:seller) { @product.user }
+    let(:product) { @product }
+    let!(:code) { seller.offer_codes.create!(code: "SHOP20", amount_percentage: 20, universal: true, products: [], auto_apply: true) }
+
+    before { Current.reset }
+
+    it "lowers the quoted price" do
+      expect(product.discounted_price_cents(250)).to eq(200)
+    end
+
+    it "yields to an explicit per-product default" do
+      own = create(:percentage_offer_code, products: [product], code: "OWN50", amount_percentage: 50)
+      product.update!(default_offer_code: own)
+
+      expect(product.discounted_price_cents(250)).to eq(125)
+    end
+
+    it "is blocked when inactive" do
+      code.update!(valid_at: 1.day.from_now)
+      expect(product.discounted_price_cents(250)).to eq(250)
+    end
+
+    it "is blocked for existing-customers-only codes" do
+      code.update!(existing_customers_only: true, ownership_products: [create(:product, user: seller, price_cents: 500)])
+      expect(product.discounted_price_cents(250)).to eq(250)
+    end
+
+    it "is blocked when a minimum quantity above one is required" do
+      code.update!(minimum_quantity: 2)
+      expect(product.discounted_price_cents(250)).to eq(250)
+    end
+
+    it "is blocked when the spend minimum is not met" do
+      code.update!(minimum_amount_cents: 1000)
+      expect(product.discounted_price_cents(250)).to eq(250)
+    end
+
+    it "is blocked once the use cap is spent" do
+      code.update!(max_purchase_count: 1)
+      allow_any_instance_of(OfferCode).to receive(:is_valid_for_purchase?).and_return(false)
+      expect(product.discounted_price_cents(250)).to eq(250)
+    end
+
+    it "is blocked for an excluded product" do
+      code.update!(excluded_products: [product])
+      Current.reset
+      expect(product.discounted_price_cents(250)).to eq(250)
+    end
+
+    it "is blocked when a fixed-amount code's currency does not match the product" do
+      code.update!(auto_apply: false)
+      eur = seller.offer_codes.create!(code: "SHOPEUR", amount_cents: 100, currency_type: "eur", universal: true, products: [], auto_apply: true)
+      Current.reset
+
+      expect(eur.applicable?(product)).to be(false)
+      expect(product.discounted_price_cents(250)).to eq(250)
+    end
+
+    it "is blocked for a deleted code" do
+      code.update!(deleted_at: Time.current)
+      Current.reset
+      expect(product.discounted_price_cents(250)).to eq(250)
+    end
+  end
+
   describe "default_price" do
     it "has the correct default price for a subscription product" do
       expect(@subscription_product.default_price.price_cents).to eq(4_00)
@@ -164,16 +264,19 @@ describe Product::Prices do
         expect(product.price_cents).to eq(0)
       end
 
-      it "does not set customizable_price to true if there are paid versions" do
+      it "keeps the seller's flag when there are paid versions" do
         product = create(:product, price_cents: 0)
         create(:variant_category, title: "versions", link: product)
         product.variant_categories.first.variants.create!(name: "premium version", price_difference_cents: 1_00)
         product.update!(customizable_price: false)
         expect(product.customizable_price).to be(false)
         expect(product.price_cents).to eq(0)
+
+        product.update!(customizable_price: true)
+        expect(product.customizable_price).to be(true)
       end
 
-      it "clears a stale customizable_price when a paid version is added later" do
+      it "keeps the flag when a paid version is added later" do
         product = create(:product, price_cents: 0)
         expect(product.customizable_price).to be(true)
 
@@ -181,10 +284,10 @@ describe Product::Prices do
         product.variant_categories.first.variants.create!(name: "premium version", price_difference_cents: 10_00)
         product.save!
 
-        expect(product.reload.customizable_price).to be(false)
+        expect(product.reload.customizable_price).to be(true)
       end
 
-      it "clears the flag when the only free version sits beside a paid one" do
+      it "does not clear the flag when the only free version sits beside a paid one" do
         product = create(:product, price_cents: 0)
         category = create(:variant_category, title: "versions", link: product)
         category.variants.create!(name: "Free Version", price_difference_cents: 0)
@@ -193,16 +296,29 @@ describe Product::Prices do
 
         product.save!
 
-        expect(product.reload.customizable_price).to be(false)
+        expect(product.reload.customizable_price).to be(true)
       end
 
-      it "restores customizable_price once the paid version is deleted and a free one remains" do
+      it "keeps the flag while a paid version is deleted and a free one remains" do
         product = create(:product, price_cents: 0)
         category = create(:variant_category, title: "versions", link: product)
         category.variants.create!(name: "Free Version", price_difference_cents: 0)
         paid = category.variants.create!(name: "premium version", price_difference_cents: 10_00)
         product.save!
-        expect(product.reload.customizable_price).to be(false)
+        expect(product.reload.customizable_price).to be(true)
+
+        paid.mark_deleted!
+        product.save!
+
+        expect(product.reload.customizable_price).to be(true)
+      end
+
+      it "turns the flag on once the last paid version is gone" do
+        product = create(:product, price_cents: 0)
+        category = create(:variant_category, title: "versions", link: product)
+        category.variants.create!(name: "Free Version", price_difference_cents: 0)
+        paid = category.variants.create!(name: "premium version", price_difference_cents: 10_00)
+        product.update_column(:customizable_price, false)
 
         paid.mark_deleted!
         product.save!
@@ -220,12 +336,14 @@ describe Product::Prices do
         expect(product.reload.customizable_price).to be(true)
       end
 
-      it "refreshes the search index when it clears the flag" do
+      it "refreshes the search index when it sets the flag" do
         product = create(:product, price_cents: 0)
         category = create(:variant_category, title: "versions", link: product)
-        category.variants.create!(name: "premium version", price_difference_cents: 10_00)
-        # The variant save above already cleared it; put it back so this save has work to do.
-        product.update_column(:customizable_price, true)
+        category.variants.create!(name: "Free Version", price_difference_cents: 0)
+        paid = category.variants.create!(name: "premium version", price_difference_cents: 10_00)
+        paid.mark_deleted!
+        # The variant deletion above already set it; put it back so this save has work to do.
+        product.update_column(:customizable_price, false)
 
         expect(product).to receive(:enqueue_index_update_for).with(["customizable_price"])
 
@@ -236,7 +354,7 @@ describe Product::Prices do
         product = create(:product, price_cents: 0)
         category = create(:variant_category, title: "versions", link: product)
         category.variants.create!(name: "premium version", price_difference_cents: 10_00)
-        expect(product.reload.customizable_price).to be(false)
+        product.update_column(:customizable_price, true)
 
         expect(product).not_to receive(:enqueue_index_update_for).with(["customizable_price"])
 
@@ -246,7 +364,8 @@ describe Product::Prices do
       it "keeps a coffee product customizable despite its paid suggested amounts" do
         seller = create(:user, created_at: 2.months.ago)
         # after_create :initialize_suggested_amount_if_needed! has already moved the price onto a
-        # paid "Suggested Amounts" variant and set the flag — the exact shape the clear would undo.
+        # paid "Suggested Amounts" variant and set the flag — the exact shape the early return
+        # above protects from being forced on with a write of its own.
         product = create(:product, user: seller, native_type: Link::NATIVE_TYPE_COFFEE, price_cents: 5_00)
         expect(product.reload.customizable_price).to be(true)
         expect(product.variant_categories_alive.joins(:variants).merge(BaseVariant.alive)
@@ -257,7 +376,7 @@ describe Product::Prices do
         expect(product.reload.customizable_price).to be(true)
       end
 
-      it "clears the flag when the paid variant is saved without the product" do
+      it "keeps the flag when the paid variant is saved without the product" do
         product = create(:product, price_cents: 0)
         expect(product.customizable_price).to be(true)
         category = create(:variant_category, title: "versions", link: product)
@@ -265,15 +384,15 @@ describe Product::Prices do
         # Api::V2::VariantsController#create saves only the variant.
         category.variants.create!(name: "premium version", price_difference_cents: 10_00)
 
-        expect(product.reload.customizable_price).to be(false)
+        expect(product.reload.customizable_price).to be(true)
       end
 
-      it "restores the flag when the paid variant is deleted without the product" do
+      it "turns the flag back on when the last paid variant is deleted without the product" do
         product = create(:product, price_cents: 0)
         category = create(:variant_category, title: "versions", link: product)
         category.variants.create!(name: "Free Version", price_difference_cents: 0)
         paid = category.variants.create!(name: "premium version", price_difference_cents: 10_00)
-        expect(product.reload.customizable_price).to be(false)
+        product.update_column(:customizable_price, false)
 
         paid.mark_deleted!
 
@@ -439,6 +558,19 @@ describe Product::Prices do
 
       it "returns the default_price" do
         expect(product.available_price_cents).to match_array([5_00])
+      end
+    end
+
+    context "for simple products with a leftover row in another currency" do
+      let(:product) { create(:product, price_cents: 5_00) }
+
+      it "ignores the row" do
+        product.update_columns(price_currency_type: "sek")
+        create(:price, link: product, currency: "usd", price_cents: 9_00)
+        product.prices.where(currency: "usd").where.not(price_cents: 9_00).each(&:mark_deleted!)
+        create(:price, link: product, currency: "sek", price_cents: 99_00)
+
+        expect(product.reload.available_price_cents).to eq([99_00])
       end
     end
 

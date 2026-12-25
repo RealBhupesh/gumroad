@@ -22,6 +22,17 @@ describe "Login Feature Scenario", js: true, type: :system do
       expect(page).to have_content("Dashboard")
     end
 
+    it "logs in a user with their username" do
+      user = create(:user, username: "loginbyusername")
+      visit login_path
+
+      fill_in "Email", with: user.username
+      fill_in "Password", with: user.password
+
+      click_on "Login"
+      expect(page).to have_content("Dashboard")
+    end
+
     it "shows an error when login fails" do
       visit login_path
       expect(page).to_not have_alert
@@ -45,6 +56,12 @@ describe "Login Feature Scenario", js: true, type: :system do
     it "sets the application name and 'next' query string in sign up link" do
       expect(page.has_content?("Connect #{@oauth_application.name} to Gumroad")).to be(true)
       expect(page).to have_link("Sign up", href: signup_path(next: @oauth_authorize_url))
+    end
+
+    it "shows the application's icon and what logging in is for, as the consent screen does" do
+      expect(page).to have_css("img[src='#{ActionController::Base.helpers.image_path("gumroad_app.png")}']")
+      expect(page).to have_text("Log in to your Gumroad account to continue.")
+      expect(page).to have_text("New to Gumroad?")
     end
 
     it "navigates to OAuth authorization page" do

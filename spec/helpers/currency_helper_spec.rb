@@ -3,10 +3,64 @@
 require "spec_helper"
 
 describe CurrencyHelper do
+  it "uses whole dong for VND price input and USD conversion" do
+    expect(string_to_price_cents(:vnd, "25,618")).to eq(25_618)
+    expect(unit_scaling_factor("vnd")).to eq(1)
+    expect(usd_cents_to_currency("vnd", 100, "25000")).to eq(25_000)
+    expect(get_usd_cents("vnd", 25_000, rate: "25000")).to eq(100)
+    expect(currency_choices).to include(["₫ (Vietnamese Dong)", "vnd", "₫"])
+  end
+
   describe "#get_rate" do
+    # The per-process rate memory is what makes a stall survivable; flush it so each example
+    # starts from what this process has actually read.
+    before { CurrencyHelper::LAST_KNOWN_RATES.clear }
+
     it "returns the correct value" do
       expect(get_rate("JPY")).to eq "78.3932"
       expect(get_rate("GBP")).to eq "0.652571"
+    end
+
+    context "when the Redis read stalls" do
+      it "serves the last rate this process read instead of failing" do
+        expect(get_rate("JPY")).to eq "78.3932"
+
+        allow(self).to receive(:currency_namespace).and_raise(Redis::TimeoutError.new("Waited 1.0 seconds"))
+
+        expect(get_rate("JPY")).to eq "78.3932"
+      end
+
+      it "raises instead of substituting a rate the process has never read" do
+        allow(self).to receive(:currency_namespace).and_raise(RedisClient::Error.new("Waited 1.0 seconds"))
+
+        expect { get_rate("NZD") }.to raise_error(CurrencyHelper::RateUnavailable, /NZD/)
+      end
+
+      it "refuses a remembered rate older than one refresh cycle" do
+        # Rates are replaced in Redis hourly, so a rate older than that is stale, not last known.
+        stale_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) - (CurrencyHelper::MAX_RATE_AGE + 60)
+        CurrencyHelper::LAST_KNOWN_RATES["JPY"] = ["78.3932", stale_at]
+
+        allow(self).to receive(:currency_namespace).and_raise(Redis::TimeoutError.new("Waited 1.0 seconds"))
+
+        expect { get_rate("JPY") }.to raise_error(CurrencyHelper::RateUnavailable, /JPY/)
+      end
+    end
+  end
+
+  describe "#cached_rate" do
+    before { CurrencyHelper::LAST_KNOWN_RATES.clear }
+
+    it "returns the cached rate" do
+      currency_namespace.set("JPY", "78.3932")
+
+      expect(cached_rate("JPY")).to eq "78.3932"
+    end
+
+    it "degrades to nil when the Redis read stalls, the same as an unset currency" do
+      allow(self).to receive(:currency_namespace).and_raise(Redis::TimeoutError.new("Waited 1.0 seconds"))
+
+      expect(cached_rate("JPY")).to be_nil
     end
   end
 
@@ -30,8 +84,36 @@ describe CurrencyHelper do
       expect(symbol_for(:gbp)).to eq "£"
     end
 
-    it "falls back to USD for unknown currency types" do
-      expect(symbol_for(:xyz)).to eq "$"
+    it "uses the registry symbol for historical currencies" do
+      expect(symbol_for(:pen)).to eq "S/"
+      expect(symbol_for("pen")).to eq "S/"
+      expect(symbol_for(:aud)).to eq "A$"
+    end
+
+    it "uses the configured pricing symbol for Nordic, Mexican and newly added currencies" do
+      expect(symbol_for(:dkk)).to eq "kr"
+      expect(symbol_for(:sek)).to eq "kr"
+      expect(symbol_for(:nok)).to eq "kr"
+      expect(symbol_for(:mxn)).to eq "MX$"
+      expect(symbol_for(:thb)).to eq "฿"
+      expect(symbol_for(:sar)).to eq "SAR"
+    end
+
+    it "soft-fails invalid currencies with the ISO code instead of relabeling them as USD" do
+      expect(Rails.logger).to receive(:warn).with(/unknown currency :xyz/)
+      symbol = symbol_for(:xyz)
+      expect(symbol).to eq("XYZ")
+      expect(symbol).not_to eq("$")
+    end
+
+    it "honors uppercase pricing-choice keys" do
+      expect(symbol_for("AUD")).to eq "A$"
+    end
+
+    it "soft-fails blank currencies without raising" do
+      expect(Rails.logger).to receive(:warn).with(/unknown currency/).twice
+      expect(symbol_for(nil)).to eq ""
+      expect(symbol_for("")).to eq ""
     end
   end
 
@@ -39,6 +121,14 @@ describe CurrencyHelper do
     it "returns the correct value" do
       expect(min_price_for(:usd)).to eq 99
       expect(min_price_for(:gbp)).to eq 59
+      expect(min_price_for(:sek)).to eq 999
+      expect(min_price_for(:nok)).to eq 949
+      expect(min_price_for(:dkk)).to eq 649
+      expect(min_price_for(:mxn)).to eq 1699
+      expect(min_price_for(:sar)).to eq 372
+      expect(min_price_for(:thb)).to eq 3270
+      expect(min_price_for(:idr)).to eq 1_743_007
+      expect(min_price_for(:vnd)).to eq 25_618
     end
 
     it "falls back to USD for unknown currency types" do
@@ -99,6 +189,10 @@ describe CurrencyHelper do
       expect(format_just_price_in_cents(799, "aud")).to eq("A$7.99")
       expect(format_just_price_in_cents(799, "gbp")).to eq("£7.99")
       expect(format_just_price_in_cents(799, "jpy")).to eq("¥799")
+      expect(format_just_price_in_cents(1250, "pen")).to eq("S/12.50")
+      expect(format_just_price_in_cents(1250, "dkk")).to eq("12.50 kr")
+      expect(format_just_price_in_cents(1699, "mxn")).to eq("MX$16.99")
+      expect(format_just_price_in_cents(3270, "thb")).to eq("฿32.70")
     end
   end
 

@@ -7,6 +7,19 @@ class ProductFile < ApplicationRecord
   SUPPORTED_THUMBNAIL_IMAGE_CONTENT_TYPES = /jpeg|gif|png|jpg/i
   MAXIMUM_THUMBNAIL_FILE_SIZE = 5.megabytes
   MAX_EPUB_READER_ARCHIVE_SIZE = 32.megabytes
+  # TGA, EXR, TIFF, DDS and PSD textures are images too, but no browser draws them.
+  BROWSER_RENDERABLE_IMAGE_FILETYPES = %w[png jpg jpeg gif webp].freeze
+  # Types a file stored without an extension is given from its leading bytes. ZIP, MP3 and MP4
+  # are left out because their signatures also start Office files, ID3-tagged M4As and audio-only MP4s.
+  CONTENT_SNIFFED_FILETYPES = {
+    "application/pdf" => "pdf",
+    "application/epub+zip" => "epub",
+    "application/x-mobipocket-ebook" => "mobi",
+    "image/png" => "png",
+    "image/jpeg" => "jpg",
+    "image/gif" => "gif",
+  }.freeze
+  CONTENT_SNIFF_BYTES = 4.kilobytes
 
   # Enqueueing the retirement job (see `stored_file_present?`) is best-effort, but
   # only these failures are expected: Redis is unreachable, or the Sidekiq client
@@ -26,6 +39,9 @@ class ProductFile < ApplicationRecord
   has_many :alive_subtitle_files, -> { alive }, class_name: "SubtitleFile"
   has_many :media_locations
   has_one :dropbox_file
+  # Set once a promoted web build (a game, an interactive course) owns this file, so the seller
+  # editor and the buyer's content page can label it instead of showing a bare zip.
+  has_one :product_build
   has_and_belongs_to_many :base_variants
   has_and_belongs_to_many :product_files_archives
 
@@ -42,6 +58,7 @@ class ProductFile < ApplicationRecord
   before_validation :set_filegroup
   after_commit :schedule_file_analyze, on: :create
   after_commit :stamp_existing_pdfs_if_needed, on: :update
+  attr_accessor :skip_individual_pdf_stamp_backfill
   # Extension is the classifier's signal for Fonts (gumroad-private#1788); a file attach/replace
   # is exactly when that signal can change, so reclassify here rather than only in the backfill.
   after_commit :classify_product_taxonomy_attributes, on: [:create, :update], if: -> { link_id.present? }
@@ -57,7 +74,13 @@ class ProductFile < ApplicationRecord
             check_for_column: false
 
   validates_presence_of :url
-  validates :isbn, isbn: true, allow_nil: true, if: :supports_isbn?
+  # Only the save that writes the ISBN has to be right: a row that already holds an ISBN the
+  # grammar rejects (stored before #6102 tightened IsbnValidator) would otherwise fail every
+  # later save of itself, including a save that only flips a flag — the bulk
+  # Product::DisableDownloadsForAllFiles re-saves each file and answered 422 for the whole
+  # product. A new row and a changed value are still validated; a seller fixing a bad ISBN
+  # still has to send a valid one.
+  validates :isbn, isbn: true, allow_nil: true, if: -> { supports_isbn? && (new_record? || will_save_change_to_isbn?) }
   validates :isbn, absence: { unless: :supports_isbn? }
 
   validate :valid_url?, on: :create
@@ -65,7 +88,19 @@ class ProductFile < ApplicationRecord
   validate :thumbnail_is_vaild
 
   after_save :invalidate_product_cache
+  # Editor removals, product deletion and build replacement each mark a file deleted differently, so
+  # its HLS renditions are retired here and RemoveDeletedFilesFromS3Job removes them with the source.
+  after_save :delete_transcoded_videos, if: -> { saved_change_to_deleted_at?(from: nil) }
   after_commit :schedule_rename_in_storage, on: :update, if: :saved_change_to_display_name?
+  after_commit :update_product_filetypes_index, on: :update, if: -> { link.present? && saved_change_to_filetype? }
+  # A type detected for a key without an extension adds the file to ZIPs and renames its entry, so stale
+  # archives go with the save.
+  after_update :invalidate_archives_for_detected_type, if: :detected_type_changed?
+  # Keeps the current type until analyze has read the bytes at the new key, so a stamped PDF stays stamped meanwhile.
+  after_commit :reanalyze_moved_file, on: :update, if: -> { saved_change_to_url? && s3? && s3_extension.empty? }
+  # A save that turns stamping on already queues this check (WithProductFiles#save_files!); one that
+  # doesn't, like analyze typing a file as a PDF, needs its own.
+  after_commit :check_pdf_stampability, on: :update, if: -> { link.present? && pdf_stamp_enabled? && !saved_change_to_pdf_stamp_enabled? && saved_change_to_filetype?(to: "pdf") }
 
   attr_json_data_accessor :epub_section_info
   has_s3_fields :url
@@ -76,8 +111,14 @@ class ProductFile < ApplicationRecord
   scope :not_external_link, -> { where.not(filetype: "link") }
   scope :archivable, -> { not_external_link.not_stream_only }
 
+  # Also true while a product build of a product that is not deleted still owns the object, so the
+  # cleanup job never deletes a build that can be promoted again (rollback).
   def has_alive_duplicate_files?
-    ProductFile.alive.where(url:).exists?
+    ProductFile.alive.where(url:).exists? || owned_by_product_build?
+  end
+
+  def owned_by_product_build?
+    s3_key&.start_with?("#{ProductBuild::STORAGE_PREFIX}/") && ProductBuild.joins(:product).merge(Link.visible).exists?(storage_key: s3_key)
   end
 
   def has_cdn_url?
@@ -97,6 +138,9 @@ class ProductFile < ApplicationRecord
   end
 
   def as_json(options = {})
+    # Rails 8 hands every element of a collection the same frozen options hash, so the
+    # deletes below need a mutable copy.
+    options = (options || {}).dup
     return super(options) if options.delete(:original)
 
     url_for_thumbnail = thumbnail_url
@@ -113,6 +157,11 @@ class ProductFile < ApplicationRecord
       pdf_stamp_enabled: pdf_stamp_enabled?,
       hide_kindle_and_read_buttons: hide_kindle_and_read_buttons?,
       is_streamable: streamable?,
+      # So the editor never offers a switch the backend ignores (see #can_disable_downloads?).
+      can_disable_downloads: can_disable_downloads?,
+      # Present on the zip a promoted web build put in the content, so the editor's row can say
+      # "Web build v3" instead of looking like a file the seller uploaded by hand.
+      web_build: web_build_summary,
       stream_only: stream_only?,
       # Pixel dimensions, so the product editor's video preview can be shaped to
       # the file rather than assuming 16:9 and pillarboxing portrait video. Nil
@@ -182,68 +231,39 @@ class ProductFile < ApplicationRecord
     filetype == "link"
   end
 
-  # Whether there is really something in storage behind this row, i.e. whether a
-  # buyer could be given the file.
+  # Alive ProductFile ≠ deliverable. save_files! takes the storage URL from the
+  # browser, so an in-flight or abandoned multipart upload leaves a row pointing
+  # at a key that was never written; analyze gives up and the row stays alive
+  # (gumroad#6320).
   #
-  # A ProductFile can outlive its upload. The product-save API takes the storage
-  # URL from the browser (see `WithProductFiles#save_files!`), so a save that
-  # lands while a multipart upload is still in flight — or that never finishes
-  # because the tab was closed — leaves a row pointing at a key that was never
-  # written. Nothing later deletes it: `analyze` gives up on the missing object
-  # and the row stays alive. So "an alive ProductFile exists" is not the same
-  # claim as "the buyer receives a file", and anything treating a file as proof
-  # that a listing delivers something has to ask this instead (gumroad#6320).
-  #
-  # `analyze_completed` is set by `analyze` only after it has successfully read
-  # the stored object, and unlike `size` it is a server-side flag rather than
-  # something the save API accepts from the client (see LinkPolicy's permitted
-  # `files` attributes, which include `size`). So a completed analysis proves the
-  # upload finished and needs no request to storage. Only a file we have never
-  # analyzed — which includes one uploaded seconds ago, before AnalyzeFileWorker
-  # has run — costs a lookup. A file whose object has since been purged keeps its
-  # flag, so that case is answered from `deleted_from_cdn_at` first.
-  #
-  # A lookup that comes back absent is not thrown away: it enqueues
-  # RecordProductFileMissingFromStorageJob, which writes `deleted_from_cdn_at` on
-  # rows whose upload can no longer be in flight. That is how a never-finished
-  # upload stops costing a lookup on every later save (gumroad-private#1370).
-  #
-  # External links are always considered present: there is no storage object to
-  # look for, and the URL is the deliverable.
-  def stored_file_present?
+  # Presence is answered from the row first: analyze_completed is set only after
+  # analyze successfully reads the object (unlike client-supplied `size` —
+  # LinkPolicy permits `size` on save). A later purge keeps that flag, so
+  # deleted_from_cdn_at is checked first. Only never-analyzed files hit storage,
+  # including ones uploaded seconds ago before AnalyzeFileWorker. A miss enqueues
+  # RecordProductFileMissingFromStorageJob to stamp deleted_from_cdn_at once the
+  # upload can no longer be in flight (gumroad-private#1370). External links have
+  # no object; the URL is the deliverable.
+  def stored_file_present?(on_storage_error: true)
     known_from_row = stored_file_presence_known_from_row
     return known_from_row unless known_from_row.nil?
 
     present = s3_object.exists?
-    # A lookup that proves the object is absent is the only place we ever learn
-    # that this row's upload never finished, and right now nothing remembers it:
-    # the next caller pays the same lookup to reach the same answer. Hand the
-    # finding to a job so the row can record it and answer for itself from then
-    # on (gumroad-private#1370). This runs in the middle of a save, so it must
-    # not write here — the job re-checks and does the write.
+    # Mid-save: don't write here. The job re-checks and stamps the row.
     if !present && RecordProductFileMissingFromStorageJob.eligible?(self)
       begin
         RecordProductFileMissingFromStorageJob.perform_async(id)
       rescue StandardError => e
-        # This method is called from a product validation, so a queueing problem
-        # (Redis down) must not fail the seller's save. We already have the
-        # answer the caller asked for; recording it is an optimization, and a
-        # later save will enqueue again.
+        # Product validation: a Redis outage must not fail the seller's save.
+        # Recording is an optimization; a later save will enqueue again.
         Rails.logger.warn("RecordProductFileMissingFromStorageJob enqueue failed (#{id}): #{e.class} => #{e.message}")
-        # Redis being unreachable is the failure this rescue exists for, and it
-        # needs no alert: it is already visible as an outage and it resolves on
-        # its own. Anything else reaching here is a bug in how we enqueue (a bad
-        # argument, a serialization error), which would otherwise sit in the logs
-        # silently skipping retirement forever, so report it.
+        # Expected errors are the outage (already visible). Anything else is an
+        # enqueue bug that would skip retirement forever — report it.
         unless EXPECTED_ENQUEUE_ERRORS.any? { e.is_a?(_1) }
           begin
             ErrorNotifier.notify(e, product_file_id: id)
           rescue StandardError => notifier_error
-            # Reporting the problem must not become a bigger problem than the one
-            # being reported. Sentry talks over the network and can fail on its
-            # own, and this whole path runs inside a seller's save, so an
-            # exception from the notifier would fail that save for a reason the
-            # seller has nothing to do with. Log and move on.
+            # Notifier talks over the network; its failure must not fail the save.
             Rails.logger.warn("RecordProductFileMissingFromStorageJob enqueue failure could not be reported (#{id}): #{notifier_error.class} => #{notifier_error.message}")
           end
         end
@@ -251,20 +271,13 @@ class ProductFile < ApplicationRecord
     end
     present
   rescue Aws::Errors::ServiceError, Seahorse::Client::NetworkingError => e
-    # Storage being unreachable is not evidence that the file is missing, and a
-    # caller deciding whether a seller may publish should not turn our own
-    # outage into a rejection. Assume the file is there and log it.
+    # Moderation assumes the file exists. Publication needs a confirmed result.
     Rails.logger.warn("ProductFile#stored_file_present? failed (#{id}): #{e.class} => #{e.message}")
-    true
+    on_storage_error
   end
 
-  # Whether this row on its own already answers `stored_file_present?`, with no
-  # request to storage: `true` for known-present, `false` for known-missing, and
-  # `nil` when only storage can say.
-  #
-  # A caller checking many files uses this to answer from the rows first and
-  # spend its storage requests only on the files that genuinely need one, instead
-  # of giving up on the check because the list is long.
+  # true / false from the row, nil when only storage can say. Lets a multi-file
+  # caller spend S3 requests only on files that need one.
   def stored_file_presence_known_from_row
     return true if external_link?
     return false unless s3?
@@ -277,7 +290,21 @@ class ProductFile < ApplicationRecord
   def signed_url
     return url if external_link?
 
-    safe_signed_download_url(s3_key, s3_filename, is_video: streamable?)
+    safe_signed_download_url(s3_key, filename_with_extension, is_video: streamable?)
+  end
+
+  # A signed URL for a stored object, or nil when the object is gone from S3. Callers that build a
+  # list (as_json, subtitle_files_for_mobile, the buyer download page) drop the entry instead of
+  # failing the whole response for one missing object.
+  def safe_signed_download_url(s3_key, s3_filename, is_video: false)
+    # A subtitle row saved before its URL was checked can point outside storage (a legacy
+    # "undefined" url, Sentry GUMROAD-2H5). It has no key to sign, so callers drop the entry
+    # as they do for an object that is gone from S3.
+    return nil if s3_key.blank? || s3_filename.blank?
+
+    signed_download_url_for_s3_key_and_filename(s3_key, s3_filename, is_video:)
+  rescue Aws::S3::Errors::NotFound
+    nil
   end
 
   # Files that can be read in the browser's built-in reader (the /read page).
@@ -293,12 +320,32 @@ class ProductFile < ApplicationRecord
     pdf? || (epub? && (size.nil? || size <= MAX_EPUB_READER_ARCHIVE_SIZE))
   end
 
+  def browser_renderable_image?
+    BROWSER_RENDERABLE_IMAGE_FILETYPES.include?(filetype)
+  end
+
+  # Downloads can only be turned off where the buyer has another way to open the file:
+  # the video player, or the in-browser reader. Mirrors the read page's own gate, so
+  # turning the flag on can never leave a buyer with nothing to open.
+  def can_disable_downloads?
+    streamable? || browser_readable?
+  end
+
   def stream_only?
-    streamable? && stream_only
+    can_disable_downloads? && stream_only
   end
 
   def archivable?
     !external_link? && !stream_only?
+  end
+
+  # The build that owns this file, when a promoted web build put it here. Nil for every file a
+  # seller uploaded directly, so callers can label builds without a second lookup each. Pass the
+  # buyer's purchase so `playable` answers for that buyer, as `ProductBuild#playable?` does.
+  def web_build_summary(purchase = nil)
+    build = product_build
+    return if build.nil?
+    { number: build.number, status: build.status, deployed_at: build.created_at, playable: build.playable?(purchase), version_history: build.live? && build.player_enabled? }
   end
 
   def consumable?
@@ -342,13 +389,25 @@ class ProductFile < ApplicationRecord
   end
 
   def display_extension
-    external_link? ? "URL" : s3_display_extension
+    external_link? ? "URL" : s3_display_extension.presence || filetype.to_s.upcase
+  end
+
+  # A file typed from its bytes keeps its extensionless key, so name copies of it from the type.
+  def filename_with_extension
+    return s3_filename if s3_extension.present? || filetype.blank?
+
+    "#{s3_filename}.#{filetype}"
+  end
+
+  # Empty when the stored key has its own extension, so archive digests for those files are unchanged.
+  def detected_extension
+    s3? && s3_extension.empty? ? File.extname(filename_with_extension) : ""
   end
 
   def rename_in_storage
     return if display_name == s3_display_name
 
-    extension = s3_extension
+    extension = File.extname(filename_with_extension)
     name_with_extension = display_name.ends_with?(extension) ? display_name : "#{display_name}#{extension}"
     new_key = MultipartTransfer.transfer_to_s3(self.s3_object.presigned_url(:get, expires_in: SignedUrlHelper::SIGNED_S3_URL_VALID_FOR_MAXIMUM.to_i).to_s, destination_filename: name_with_extension, existing_s3_object: self.s3_object)
     self.url = URI::DEFAULT_PARSER.unescape("#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/#{new_key}")
@@ -376,7 +435,7 @@ class ProductFile < ApplicationRecord
 
   def mobile_json_data
     {
-      name: s3_filename,
+      name: filename_with_extension,
       size:,
       filetype:,
       filegroup:,
@@ -498,8 +557,10 @@ class ProductFile < ApplicationRecord
   end
 
   def thumbnail_url
-    return unless streamable?
+    return unless streamable? || browser_renderable_image?
     return unless thumbnail.attached?
+    # The editor uploads image thumbnails already downscaled, so they skip the variant.
+    return cdn_url_for(thumbnail.url) if browser_renderable_image?
 
     cached_variant_url = Rails.cache.fetch("attachment_product_file_thumbnail_#{thumbnail.id}_variant_url") { thumbnail_variant.url }
     cdn_url_for(cached_variant_url)
@@ -521,12 +582,6 @@ class ProductFile < ApplicationRecord
   end
 
   private
-    def safe_signed_download_url(s3_key, s3_filename, is_video: false)
-      signed_download_url_for_s3_key_and_filename(s3_key, s3_filename, is_video:)
-    rescue Aws::S3::Errors::NotFound
-      nil
-    end
-
     def classify_product_taxonomy_attributes
       Discover::TaxonomyAttributeClassifier.classify!(link)
     end
@@ -535,6 +590,37 @@ class ProductFile < ApplicationRecord
       return if external_link?
       # a slight delay to allow the new `display_name` to propagate to replica DBs
       RenameProductFileWorker.perform_in(5.seconds, id)
+    end
+
+    # A row moved to a key without an extension usually keeps the same bytes (fingerprint reuse), so a
+    # type the bytes don't positively identify is left alone: clearing it would unlock stream-only videos.
+    def set_filetype_from_content
+      return unless s3_extension.empty? && size.to_i.positive?
+
+      head = s3_object.get(range: "bytes=0-#{CONTENT_SNIFF_BYTES - 1}").body.read
+      sniffed_filetype = CONTENT_SNIFFED_FILETYPES[Marcel::MimeType.for(StringIO.new(head))]
+      determine_and_set_filegroup(sniffed_filetype) if sniffed_filetype
+    end
+
+    def reanalyze_moved_file
+      schedule_file_analyze
+    end
+
+    def detected_type_changed?
+      saved_change_to_filetype? && s3? && s3_extension.empty?
+    end
+
+    def invalidate_archives_for_detected_type
+      link&.invalidate_stale_product_files_archives!(for_files: [self])
+    end
+
+    def update_product_filetypes_index
+      link.enqueue_index_update_for(["filetypes"])
+    end
+
+    def check_pdf_stampability
+      # Delayed like the save_files! check, so a worker reading from a replica sees the new type.
+      PdfUnstampableNotifierJob.perform_in(5.seconds, link_id)
     end
 
     def belongs_to_product_or_installment
@@ -557,6 +643,10 @@ class ProductFile < ApplicationRecord
       link.invalidate_cache if link.present?
     end
 
+    def delete_transcoded_videos
+      transcoded_videos.alive.each(&:mark_deleted!)
+    end
+
     def thumbnail_is_vaild
       return unless thumbnail.attached?
 
@@ -573,11 +663,9 @@ class ProductFile < ApplicationRecord
     def stamp_existing_pdfs_if_needed
       return if link.nil?
       return unless saved_change_to_pdf_stamp_enabled? && pdf_stamp_enabled?
+      return if skip_individual_pdf_stamp_backfill
 
-      link.sales.successful_gift_or_nongift.not_is_gift_sender_purchase.not_recurring_charge.includes(:url_redirect).find_each(order: :desc) do |purchase|
-        next if purchase.url_redirect.blank?
-        StampPdfForPurchaseJob.perform_async(purchase.id)
-      end
+      BackfillPdfStampsJob.perform_async(link.id)
     end
 
     def video_file_analysis_completed

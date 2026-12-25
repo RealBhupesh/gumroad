@@ -107,7 +107,8 @@ describe Charge::CreateService, :vcr do
                                                                                  off_session:,
                                                                                  setup_future_charges:,
                                                                                  metadata: purchase_details,
-                                                                                 mandate_options:).and_call_original
+                                                                                 mandate_options:,
+                                                                                 seller: seller_1).and_call_original
 
       expect do
         expect do
@@ -181,7 +182,8 @@ describe Charge::CreateService, :vcr do
                                                                                  off_session:,
                                                                                  setup_future_charges:,
                                                                                  metadata: purchase_details,
-                                                                                 mandate_options:).and_call_original
+                                                                                 mandate_options:,
+                                                                                 seller: seller_1).and_call_original
 
       expect do
         expect do
@@ -278,7 +280,8 @@ describe Charge::CreateService, :vcr do
         processor_currency: Currency::CAD,
         processor_gumroad_amount_cents: 3_75,
         stripe_fx_quote_id: "fxq_test",
-        idempotency_key: a_string_matching(/\Abuyer-currency-charge-.+-fxq_test\z/)
+        idempotency_key: a_string_matching(/\Abuyer-currency-charge-.+-fxq_test\z/),
+        seller: seller_1
       ).and_return(nil)
 
       Charge::CreateService.new(order:,
@@ -503,6 +506,7 @@ describe Charge::CreateService, :vcr do
               reference: "gumroad-ref",
               amount_type: "maximum",
               amount: 10_00,
+              currency: Currency::USD,
               start_date: Time.current.to_i,
               interval: "month",
               interval_count: 1,
@@ -532,7 +536,7 @@ describe Charge::CreateService, :vcr do
         inner = kwargs[:mandate_options][:payment_method_options][:card][:mandate_options]
         # 10_00 canonical scaled by the charge's own 12_50/10_00 ratio.
         expect(inner[:amount]).to eq 12_50
-        expect(inner[:currency]).to eq Currency::CAD
+        expect(inner).not_to have_key(:currency)
         # Everything else about the mandate is untouched.
         expect(inner[:amount_type]).to eq "maximum"
         expect(inner[:reference]).to eq "gumroad-ref"
@@ -591,10 +595,10 @@ describe Charge::CreateService, :vcr do
       expect do
         service.send(
           :mandate_options_in_charge_currency,
-          processor_currency: Currency::AUD,
+          processor_currency: Currency::DKK,
           processor_amount_cents: 15_00
         )
-      end.to raise_error(Charge::CreateService::BuyerCurrencyQuoteInvalid, /aud/)
+      end.to raise_error(Charge::CreateService::BuyerCurrencyQuoteInvalid, /dkk/)
     ensure
       Feature.deactivate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, seller_1)
     end
@@ -639,7 +643,7 @@ describe Charge::CreateService, :vcr do
       expect(ChargeProcessor).to receive(:create_payment_intent_or_charge!) do |*, **kwargs|
         inner = kwargs[:mandate_options][:payment_method_options][:card][:mandate_options]
         expect(inner[:amount]).to be >= 277_77
-        expect(inner[:currency]).to eq Currency::INR
+        expect(inner).not_to have_key(:currency)
         nil
       end
 
@@ -943,7 +947,8 @@ describe Charge::CreateService, :vcr do
           off_session: false,
           setup_future_charges: false,
           metadata: { "purchases{0}" => purchase.external_id },
-          mandate_options: nil
+          mandate_options: nil,
+          seller:
         ).and_return(nil)
 
         Charge::CreateService.new(order:,
@@ -1087,6 +1092,108 @@ describe Charge::CreateService, :vcr do
       expect(purchase.error_code).to eq(PurchaseErrorCode::PROCESSOR_INVALID_REQUEST)
       expect(purchase.stripe_error_code).to eq("payment_intent_invalid_parameter")
       expect(purchase.has_payment_network_error?).to eq(true)
+    end
+
+    it "records the seller's account as the cause when Stripe refuses the destination transfer" do
+      order = create(:order)
+      merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
+      chargeable = instance_double(Chargeable, fingerprint: "card_fp")
+      purchase = create(:purchase,
+                        link: product_1,
+                        seller: seller_1,
+                        merchant_account:,
+                        purchase_state: "in_progress",
+                        total_transaction_cents: 10_00)
+      # A destination charge is refused when the destination account cannot receive the
+      # transfer. That is the seller's account state, not a malformed request of ours, so it
+      # must not sit in the bucket a malformed-request regression is supposed to stand out in.
+      stripe_error = Stripe::InvalidRequestError.new("Invalid request.", nil, code: "insufficient_capabilities_for_transfer")
+      allow(ChargeProcessor).to receive(:create_payment_intent_or_charge!)
+        .and_raise(ChargeProcessorInvalidRequestError.new(original_error: stripe_error))
+
+      Charge::CreateService.new(order:,
+                                seller: seller_1,
+                                merchant_account:,
+                                chargeable:,
+                                purchases: [purchase],
+                                amount_cents: 10_00,
+                                gumroad_amount_cents: 3_00,
+                                setup_future_charges: false,
+                                off_session: false,
+                                statement_description: seller_1.name_or_username,
+                                params: {}).perform
+
+      expect(purchase.error_code).to eq(PurchaseErrorCode::PROCESSOR_MERCHANT_CANNOT_RECEIVE_TRANSFERS)
+      expect(purchase.stripe_error_code).to eq("insufficient_capabilities_for_transfer")
+      # The buyer is no longer told to just try again; the cause is not on their side.
+      expect(purchase.errors[:base].join).to include("isn't able to accept payments")
+    end
+
+    describe "PayPal compliance violation" do
+      let(:merchant_account) { create(:merchant_account_paypal, user: seller_1, charge_processor_merchant_id: "B66YJBBNCRW6L") }
+      let(:chargeable) { Chargeable.new([PaypalChargeable.new("B-38D505255T217912K", "buyer@example.com", "US")]) }
+      let(:purchase) do
+        create(:purchase,
+               link: product_1,
+               seller: seller_1,
+               merchant_account:,
+               charge_processor_id: PaypalChargeProcessor.charge_processor_id,
+               purchase_state: "in_progress",
+               total_transaction_cents: 5_00)
+      end
+      let(:paypal_rest_api) { instance_double(PaypalRestApi) }
+      let(:compliance_violation_response) do
+        JSON.parse({ status_code: 422,
+                     result: { name: "UNPROCESSABLE_ENTITY",
+                               details: [{ issue: "COMPLIANCE_VIOLATION",
+                                           description: "Transaction cannot be processed due to a possible compliance violation." }] } }.to_json,
+                   object_class: OpenStruct)
+      end
+
+      before do
+        allow(PaypalRestApi).to receive(:new).and_return(paypal_rest_api)
+        allow(paypal_rest_api).to receive(:successful_response?) { |response| response != compliance_violation_response }
+      end
+
+      def perform_charge
+        Charge::CreateService.new(order: create(:order),
+                                  seller: seller_1,
+                                  merchant_account:,
+                                  chargeable:,
+                                  purchases: [purchase],
+                                  amount_cents: 5_00,
+                                  gumroad_amount_cents: 1_00,
+                                  setup_future_charges: false,
+                                  off_session: false,
+                                  statement_description: seller_1.name_or_username,
+                                  params: {}).perform
+      end
+
+      def expect_payee_compliance_failure
+        expect(purchase.error_code).to eq(PurchaseErrorCode::PAYPAL_PAYEE_COMPLIANCE_VIOLATION)
+        expect(purchase.stripe_error_code).to eq("COMPLIANCE_VIOLATION")
+        expect(purchase.errors[:base]).to eq([PurchaseErrorCode.buyer_facing_message(PurchaseErrorCode::PAYPAL_PAYEE_COMPLIANCE_VIOLATION)])
+      end
+
+      it "records the payee-side cause when PayPal rejects the order at create" do
+        allow(paypal_rest_api).to receive(:create_order).and_return(compliance_violation_response)
+        expect(paypal_rest_api).not_to receive(:capture)
+
+        perform_charge
+
+        expect_payee_compliance_failure
+      end
+
+      it "records the payee-side cause when PayPal rejects the order at capture" do
+        allow(paypal_rest_api).to receive(:create_order).and_return(OpenStruct.new(status_code: 201, result: OpenStruct.new(id: "9XX680320L106570A")))
+        allow(paypal_rest_api).to receive(:capture)
+          .with(order_id: "9XX680320L106570A", billing_agreement_id: "B-38D505255T217912K")
+          .and_return(compliance_violation_response)
+
+        perform_charge
+
+        expect_payee_compliance_failure
+      end
     end
 
     it "records the settlement-currency mismatch and asks the buyer to re-quote when Stripe rejects the FX quote at intent create" do
@@ -1296,7 +1403,8 @@ describe Charge::CreateService, :vcr do
         off_session: false,
         setup_future_charges: false,
         metadata: { "purchases{0}" => purchase.external_id },
-        mandate_options: nil
+        mandate_options: nil,
+        seller: seller_1
       ).and_return(nil)
 
       Charge::CreateService.new(order:,

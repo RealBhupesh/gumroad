@@ -7,6 +7,132 @@ describe Follower::CreateService do
   let(:active_follower) { create(:active_follower, user:) }
   let(:deleted_follower) { create(:deleted_follower, user:) }
 
+  it "still relinks another creator's existing follow to whatever account the form resolves" do
+    linked = create(:active_follower, user:, email: "relink@example.com", follower_user_id: follower_user.id)
+
+    described_class.perform(followed_user: user, follower_email: linked.email, follower_attributes: { follower_user_id: nil })
+    expect(linked.reload.follower_user_id).to be_nil
+
+    described_class.perform(followed_user: user, follower_email: linked.email, follower_attributes: { follower_user_id: follower_user.id })
+    expect(linked.reload.follower_user_id).to eq(follower_user.id)
+  end
+
+  it "returns the retired-newsletter error, not an exception, when retirement commits after its first check" do
+    deleted_follower
+    FeatureAnnouncementNewsletterCutover.create!(seller: user, state: "retired", cutoff_at: 1.day.ago, retired_at: Time.current)
+    allow(FeatureAnnouncementNewsletterCutover).to receive(:retired_for?).and_return(false) # read just before the commit
+
+    result = described_class.perform(followed_user: user, follower_email: deleted_follower.email)
+
+    expect(result.errors.full_messages).to eq([Follower::RETIRED_NEWSLETTER_MESSAGE])
+    expect(deleted_follower.reload.deleted_at).to be_present
+  end
+
+  it "keeps dependent confirmation reads on primary" do
+    service = described_class.new(followed_user: user, follower_email: follower.email)
+    expect(service).to receive(:confirm_follower) do
+      expect(ApplicationRecord.connected_to_stack).to include(
+        include(role: :writing, klasses: include(ApplicationRecord))
+      )
+    end
+
+    service.perform
+  end
+
+  it "records the waitlist entry for a visitor who already follows the seller" do
+    product = create(:product, user:)
+
+    described_class.perform(followed_user: user, follower_email: active_follower.email, waitlist_product: product)
+
+    expect(active_follower.reload.waitlist_entries.map(&:product_id)).to eq [product.id]
+  end
+
+  it "records a repeat signup without logging a write failure" do
+    product = create(:product, user:)
+    allow(Rails.logger).to receive(:error)
+
+    described_class.perform(followed_user: user, follower_email: active_follower.email, waitlist_product: product)
+    described_class.perform(followed_user: user, follower_email: active_follower.email, waitlist_product: product)
+
+    expect(Rails.logger).not_to have_received(:error)
+    expect(active_follower.reload.waitlist_entries.map(&:product_id)).to eq [product.id]
+  end
+
+  it "sends the product-aware confirmation email" do
+    product = create(:product, user:)
+    follower = create(:follower, user:, email: "waitlist@example.com")
+
+    expect do
+      described_class.perform(followed_user: user, follower_email: follower.email, waitlist_product: product)
+    end.to have_enqueued_mail(FollowerMailer, :confirm_follower).with(user.id, follower.id, product.id)
+  end
+
+  it "sends no confirmation email to a confirmed follower joining a waitlist" do
+    product = create(:product, user:)
+
+    expect do
+      described_class.perform(followed_user: user, follower_email: active_follower.email, waitlist_product: product)
+    end.not_to have_enqueued_mail(FollowerMailer, :confirm_follower)
+
+    expect(active_follower.reload.waitlist_entries.map(&:product_id)).to eq [product.id]
+    expect(active_follower.reload.confirmed?).to be(true)
+  end
+
+  it "records no waitlist entry when no product is given" do
+    expect do
+      described_class.perform(followed_user: user, follower_email: "plain@example.com")
+    end.not_to change { WaitlistEntry.count }
+  end
+
+  describe "recording the waitlist entry" do
+    let(:product) { create(:product, user:) }
+
+    before { allow(Rails.logger).to receive(:error).and_call_original }
+
+    # Commits the same entry right after the service's lookup misses, outside the savepoint its insert runs in.
+    def write_competing_entry_after_lookup
+      @competed = false
+      allow_any_instance_of(ActiveRecord::Relation).to receive(:find_by).and_wrap_original do |original, *args|
+        original.call(*args).tap do |found|
+          next if found || @competed || original.receiver.klass != WaitlistEntry
+
+          WaitlistEntry.insert_all([{ follower_id: follower.id, product_id: product.id }])
+          @competed = true
+        end
+      end
+    end
+
+    { "the uniqueness validation" => false, "the unique index" => true }.each do |guard, skip_validation|
+      it "uses the entry a concurrent signup wrote when #{guard} rejects the insert" do
+        write_competing_entry_after_lookup
+        allow_any_instance_of(WaitlistEntry).to receive(:valid?).and_return(true) if skip_validation
+
+        expect do
+          described_class.perform(followed_user: user, follower_email: follower.email, waitlist_product: product)
+        end.to have_enqueued_mail(FollowerMailer, :confirm_follower).with(user.id, follower.id, product.id)
+
+        expect(@competed).to be(true)
+        expect(WaitlistEntry.where(follower:, product:).count).to eq 1
+        expect(Rails.logger).not_to have_received(:error).with(/Cannot record waitlist entry/)
+      end
+    end
+
+    it "logs an entry it cannot write and still asks the visitor to confirm" do
+      allow_any_instance_of(WaitlistEntry).to receive(:valid?).and_wrap_original do |original, *args|
+        original.call(*args)
+        original.receiver.errors.add(:product, :blank)
+        false
+      end
+
+      expect do
+        described_class.perform(followed_user: user, follower_email: follower.email, waitlist_product: product)
+      end.to have_enqueued_mail(FollowerMailer, :confirm_follower).with(user.id, follower.id)
+
+      expect(WaitlistEntry.count).to eq 0
+      expect(Rails.logger).to have_received(:error).with(/Cannot record waitlist entry for follower #{follower.id}/)
+    end
+  end
+
   context "when follower is present" do
     it "updates the source of the follow and follower_user_id" do
       Follower::CreateService.perform(
@@ -250,6 +376,45 @@ describe Follower::CreateService do
       before { user.update!(deleted_at: Time.current) }
 
       it_behaves_like "refuses the follow"
+    end
+  end
+
+  describe "confirm-rate gate" do
+    before { allow_any_instance_of(Follower::ConfirmRateGate).to receive(:status).and_return(:closed) }
+
+    it "refuses a follow that would need a confirmation email and queues the harvester check once" do
+      expect(FlagFollowHarvesterJob).to receive(:perform_async).with(user.id).once
+
+      first = described_class.perform(followed_user: user, follower_email: "a@example.com")
+      second = described_class.perform(followed_user: user, follower_email: "b@example.com")
+
+      expect(first.errors.full_messages).to eq([described_class::CONFIRM_RATE_GATED_MESSAGE])
+      expect(second.errors.full_messages).to eq([described_class::CONFIRM_RATE_GATED_MESSAGE])
+      expect(Follower.where(followed_id: user.id)).to be_empty
+      expect(ActionMailer::Base.deliveries).to be_empty
+    end
+
+    it "still takes a CSV import, which sends no email" do
+      result = described_class.perform(followed_user: user, follower_email: "c@example.com",
+                                       follower_attributes: { source: Follower::From::CSV_IMPORT })
+
+      expect(result).to be_confirmed
+    end
+  end
+
+  describe "confirm-rate warning" do
+    before { allow_any_instance_of(Follower::ConfirmRateGate).to receive(:status).and_return(:warning) }
+
+    it "takes the follow and queues the pause warning once" do
+      expect(FollowFormPauseWarningJob).to receive(:perform_async).with(user.id).once
+      expect(FlagFollowHarvesterJob).not_to receive(:perform_async)
+
+      first = described_class.perform(followed_user: user, follower_email: "a@example.com")
+      second = described_class.perform(followed_user: user, follower_email: "b@example.com")
+
+      expect(first).to be_persisted
+      expect(second).to be_persisted
+      expect(first.errors).to be_empty
     end
   end
 end

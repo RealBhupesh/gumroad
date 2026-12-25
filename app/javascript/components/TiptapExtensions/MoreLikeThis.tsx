@@ -2,10 +2,15 @@ import { Archive, Cog } from "@boxicons/react";
 import { Node as TiptapNode } from "@tiptap/core";
 import { NodeViewProps, NodeViewWrapper, ReactNodeViewRenderer } from "@tiptap/react";
 import * as React from "react";
-import typia from "typia";
 
-import { getRecommendedProducts, RecommendationType } from "$app/data/recommended_products";
+import {
+  getRecommendedProducts,
+  isRecommendationType,
+  RecommendationType,
+  recommendedProductsHeading,
+} from "$app/data/recommended_products";
 import { CardProduct } from "$app/parsers/product";
+import { cast } from "$app/utils/cast";
 
 import { Card } from "$app/components/Product/Card";
 import { Skeleton } from "$app/components/Skeleton";
@@ -42,17 +47,20 @@ export const MoreLikeThis = TiptapNode.create<{ productId: string }>({
   },
 });
 
-const MoreLikeThisNodeView = ({ editor, node, extension, selected }: NodeViewProps) => {
+const MoreLikeThisNodeView = ({ editor, node, extension, selected, getPos }: NodeViewProps) => {
+  const recommendationName = React.useId();
   const [recommendedProducts, setRecommendedProducts] = React.useState<CardProduct[] | null>(null);
   const [isLoading, setIsLoading] = React.useState(true);
-  const recommendationType = typia.assert<RecommendationType | undefined>(node.attrs.recommendationType);
+  const recommendationType = isRecommendationType(node.attrs.recommendationType)
+    ? node.attrs.recommendationType
+    : undefined;
 
   React.useEffect(() => {
     const fetchRecommendedProducts = async () => {
       setIsLoading(true);
       try {
         const results = await getRecommendedProducts(
-          [typia.assert<{ productId: string }>(extension.options).productId],
+          [cast<{ productId: string }>(extension.options).productId],
           3,
           recommendationType,
         );
@@ -78,6 +86,7 @@ const MoreLikeThisNodeView = ({ editor, node, extension, selected }: NodeViewPro
         {editor.isEditable ? (
           <NodeActionsMenu
             editor={editor}
+            getPos={getPos}
             actions={[
               {
                 item: () => (
@@ -96,6 +105,7 @@ const MoreLikeThisNodeView = ({ editor, node, extension, selected }: NodeViewPro
                         <Label>
                           <Radio
                             checked={node.attrs.recommendationType === "own_products"}
+                            name={recommendationName}
                             onChange={() => handleRecommendationTypeChange("own_products")}
                           />
                           Only my products
@@ -105,6 +115,7 @@ const MoreLikeThisNodeView = ({ editor, node, extension, selected }: NodeViewPro
                         <Label>
                           <Radio
                             checked={node.attrs.recommendationType === "directly_affiliated_products"}
+                            name={recommendationName}
                             onChange={() => handleRecommendationTypeChange("directly_affiliated_products")}
                           />
                           My products and affiliated
@@ -114,6 +125,7 @@ const MoreLikeThisNodeView = ({ editor, node, extension, selected }: NodeViewPro
                         <Label>
                           <Radio
                             checked={node.attrs.recommendationType === "gumroad_affiliates_products"}
+                            name={recommendationName}
                             onChange={() => handleRecommendationTypeChange("gumroad_affiliates_products")}
                           />
                           All products via
@@ -129,7 +141,9 @@ const MoreLikeThisNodeView = ({ editor, node, extension, selected }: NodeViewPro
             ]}
           />
         ) : null}
-        <h2>Customers who bought this product also bought</h2>
+        <h2 className={isLoading ? "invisible" : undefined}>
+          {recommendedProductsHeading(recommendedProducts ?? [], "this product")}
+        </h2>
         <br />
         {isLoading ? (
           <ProductCardGrid narrow>

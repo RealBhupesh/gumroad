@@ -4,9 +4,9 @@ import * as React from "react";
 
 import FileUtils from "$app/utils/file";
 import { asyncVoid } from "$app/utils/promise";
-import { request } from "$app/utils/request";
+import { request, ResponseError } from "$app/utils/request";
 
-import { buttonVariants } from "$app/components/Button";
+import { Button } from "$app/components/Button";
 import { usePurchaseCustomFields, usePurchaseInfo } from "$app/components/DownloadPage/WithContent";
 import { FileKindIcon } from "$app/components/FileRowContent";
 import { showAlert } from "$app/components/server-components/Alert";
@@ -21,6 +21,7 @@ export const FileInput = ({ customFieldId }: { customFieldId: string }) => {
   const purchaseInfo = usePurchaseInfo();
   const purchaseCustomFields = usePurchaseCustomFields();
   const [isUploading, setIsUploading] = React.useState(false);
+  const inputRef = React.useRef<HTMLInputElement>(null);
 
   const [files, setFiles] = React.useState<{ name: string; size: number; extension: string }[]>(() => {
     const purchaseCustomField = purchaseCustomFields.find(
@@ -53,7 +54,7 @@ export const FileInput = ({ customFieldId }: { customFieldId: string }) => {
         ),
       );
 
-      await request({
+      const response = await request({
         method: "POST",
         accept: "json",
         url: Routes.purchase_custom_fields_path(),
@@ -61,8 +62,10 @@ export const FileInput = ({ customFieldId }: { customFieldId: string }) => {
           purchase_id: purchaseInfo.purchaseId,
           custom_field_id: customFieldId,
           file_signed_ids: signedIds,
+          token: purchaseInfo.token,
         },
       });
+      if (!response.ok) throw new ResponseError();
 
       setFiles((prevFiles) => [
         ...prevFiles,
@@ -77,16 +80,28 @@ export const FileInput = ({ customFieldId }: { customFieldId: string }) => {
     } catch {
       showAlert("Error uploading files. Please try again.", "error");
     } finally {
+      event.target.value = "";
       setIsUploading(false);
     }
   });
 
   const fileUpload = (
-    <label className={buttonVariants({ size: "default", color: "primary" })}>
-      <input type="file" className="sr-only" onChange={handleFileChange} disabled={isUploading} multiple />
-      <ArrowUp pack="filled" className="size-5" />
-      Upload files
-    </label>
+    <>
+      <input
+        ref={inputRef}
+        type="file"
+        className="sr-only"
+        tabIndex={-1}
+        aria-label="Upload files"
+        onChange={handleFileChange}
+        disabled={isUploading}
+        multiple
+      />
+      <Button color="primary" className="select-none" disabled={isUploading} onClick={() => inputRef.current?.click()}>
+        <ArrowUp pack="filled" className="size-5" />
+        Upload files
+      </Button>
+    </>
   );
 
   return files.length ? (

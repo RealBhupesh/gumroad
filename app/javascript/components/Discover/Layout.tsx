@@ -12,6 +12,7 @@ import { Search } from "$app/components/Discover/Search";
 import { useDomains } from "$app/components/DomainSettings";
 import { Logo } from "$app/components/Logo";
 import { Avatar } from "$app/components/ui/Avatar";
+import { Pill } from "$app/components/ui/Pill";
 import { useIsAboveBreakpoint } from "$app/components/useIsAboveBreakpoint";
 
 const UserActionButtons: React.FC = () => {
@@ -110,6 +111,7 @@ export const Layout: React.FC<{
   className?: string;
   children: React.ReactNode;
   forceDomain?: boolean;
+  rootHeading?: string | undefined;
 }> = ({
   taxonomiesForNav,
   taxonomyPath,
@@ -120,6 +122,7 @@ export const Layout: React.FC<{
   className,
   children,
   forceDomain = false,
+  rootHeading,
 }) => {
   const { discoverDomain, appDomain } = useDomains();
   const isDesktop = useIsAboveBreakpoint("lg");
@@ -199,11 +202,20 @@ export const Layout: React.FC<{
         </div>
 
         {showTaxonomy && taxonomyPath ? (
-          <TaxonomyCategoryBreadcrumbs
-            taxonomyPath={taxonomyPath}
-            taxonomies={taxonomiesForNav}
-            onClickTaxonomy={onTaxonomyChange}
-          />
+          <>
+            <TaxonomyCategoryBreadcrumbs
+              taxonomyPath={taxonomyPath}
+              taxonomies={taxonomiesForNav}
+              onClickTaxonomy={onTaxonomyChange}
+            />
+            <SubcategoryLinks
+              taxonomyPath={taxonomyPath}
+              taxonomies={taxonomiesForNav}
+              onClickTaxonomy={onTaxonomyChange}
+            />
+          </>
+        ) : rootHeading ? (
+          <h1 className="mt-4 text-xl leading-[1.3]">{rootHeading}</h1>
         ) : null}
       </header>
       {children}
@@ -211,7 +223,19 @@ export const Layout: React.FC<{
   );
 };
 
-const TaxonomyCategoryBreadcrumbs = ({
+const handleTaxonomyLinkClick = (
+  e: React.MouseEvent<HTMLAnchorElement>,
+  taxonomySlugPath: string,
+  onClickTaxonomy: (taxonomySlugPath?: string) => void,
+) => {
+  if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+  e.preventDefault();
+  onClickTaxonomy(taxonomySlugPath);
+};
+
+// Exported for tests. The trail is the page's <h1>, so its text has to stay equal to
+// Discover::CategoryPagePresenter#heading, which the noscript crawl fallback renders.
+export const TaxonomyCategoryBreadcrumbs = ({
   taxonomyPath,
   taxonomies,
   onClickTaxonomy,
@@ -221,39 +245,81 @@ const TaxonomyCategoryBreadcrumbs = ({
   onClickTaxonomy: (taxonomySlugPath?: string) => void;
 }) => (
   <div role="navigation" className="mt-4" aria-label="Breadcrumbs">
-    <ol
-      itemScope
-      itemType="https://schema.org/BreadcrumbList"
-      className="flex list-none flex-wrap p-0 text-xl leading-[1.3]"
-    >
+    <h1 itemScope itemType="https://schema.org/BreadcrumbList" className="text-xl leading-[1.3]">
       {taxonomyPath.split("/").map((slug, index, breadcrumbs) => {
         const taxonomySlugPath = breadcrumbs.slice(0, index + 1).join("/");
         const label = taxonomies.find((t) => t.slug === slug)?.label ?? slug;
         const isPage = index === breadcrumbs.length - 1;
         return (
-          <li key={taxonomySlugPath} itemProp="itemListElement" itemScope itemType="https://schema.org/ListItem">
-            {index > 0 ? (
-              <span aria-hidden="true" className="mx-2 select-none">
-                /
-              </span>
-            ) : null}
-            <a
-              href={`/${taxonomySlugPath}`}
-              onClick={(e) => {
-                if (e.ctrlKey || e.shiftKey) return;
-                e.preventDefault();
-                onClickTaxonomy(taxonomySlugPath);
-              }}
-              aria-current={isPage ? "page" : undefined}
-              itemProp="item"
-              className={classNames({ "no-underline": isPage })}
-            >
-              <span itemProp="name">{label}</span>
-            </a>
-            <meta itemProp="position" content={(index + 1).toString()} />
-          </li>
+          <React.Fragment key={taxonomySlugPath}>
+            {index > 0 ? " " : null}
+            {/* inline-block keeps each label and its separator on one line */}
+            <span itemProp="itemListElement" itemScope itemType="https://schema.org/ListItem" className="inline-block">
+              {index > 0 ? (
+                <>
+                  <span aria-hidden="true" className="mx-1">
+                    /
+                  </span>{" "}
+                </>
+              ) : null}
+              <a
+                href={`/${taxonomySlugPath}`}
+                onClick={(e) => handleTaxonomyLinkClick(e, taxonomySlugPath, onClickTaxonomy)}
+                aria-current={isPage ? "page" : undefined}
+                itemProp="item"
+                className={classNames({ "no-underline": isPage })}
+              >
+                <span itemProp="name">{label}</span>
+              </a>
+              <meta itemProp="position" content={(index + 1).toString()} />
+            </span>
+          </React.Fragment>
         );
       })}
-    </ol>
+    </h1>
   </div>
 );
+
+const SubcategoryLinks = ({
+  taxonomyPath,
+  taxonomies,
+  onClickTaxonomy,
+}: {
+  taxonomyPath: string;
+  taxonomies: Taxonomy[];
+  onClickTaxonomy: (taxonomySlugPath?: string) => void;
+}) => {
+  // Slugs repeat across branches (e.g. "blender"), so resolve the path one level at a time.
+  let currentKey: string | null = null;
+  for (const slug of taxonomyPath.split("/")) {
+    const parentKey: string | null = currentKey;
+    const match: Taxonomy | undefined = taxonomies.find((t) => t.slug === slug && t.parent_key === parentKey);
+    if (!match) return null;
+    currentKey = match.key;
+  }
+  const children = taxonomies.filter((t) => t.parent_key === currentKey);
+  if (children.length === 0) return null;
+
+  return (
+    <nav aria-label="Subcategories" className="mt-4">
+      <ul className="-mx-4 flex max-w-none list-none gap-2 overflow-x-auto px-4 lg:mx-0 lg:flex-wrap lg:overflow-visible lg:px-0">
+        {children.map((child) => {
+          const childPath = `${taxonomyPath}/${child.slug}`;
+          return (
+            <li key={child.key} className="shrink-0">
+              <Pill asChild>
+                <a
+                  href={`/${childPath}`}
+                  onClick={(e) => handleTaxonomyLinkClick(e, childPath, onClickTaxonomy)}
+                  className="no-underline hover:shadow"
+                >
+                  {child.label}
+                </a>
+              </Pill>
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
+  );
+};

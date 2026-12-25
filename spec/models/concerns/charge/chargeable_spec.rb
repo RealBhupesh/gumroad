@@ -62,6 +62,47 @@ describe Charge::Chargeable do
         expect(Charge::Chargeable.find_by_stripe_event(event)).to eq(charge)
       end
     end
+
+    describe "database role" do
+      # Workers read the replica, and Stripe delivers seconds after the write. A replica
+      # read here resolves a live charge to nil, which both call sites drop as "not ours".
+      def roles_used_while_resolving(event)
+        roles = []
+        subscriber = lambda do |*, payload|
+          next if payload[:name] == "SCHEMA" || payload[:cached] || !payload[:sql].match?(/\ASELECT/i)
+          pin = ApplicationRecord.connected_to_stack.reverse.find { |entry| entry[:klasses]&.include?(ApplicationRecord) }
+          roles << [payload[:sql], pin&.fetch(:role)]
+        end
+
+        ApplicationRecord.uncached do
+          ActiveSupport::Notifications.subscribed(subscriber, "sql.active_record") do
+            Charge::Chargeable.find_by_stripe_event(event)
+          end
+        end
+        roles
+      end
+
+      it "resolves a combined charge on the primary" do
+        create(:charge, id: 22345)
+        event = build(:charge_event_dispute_formalized, charge_reference: "CH-22345")
+
+        reads = roles_used_while_resolving(event)
+
+        expect(reads.map(&:first).join("\n")).to include("FROM `charges`")
+        expect(reads.map(&:last)).to all(eq(:writing))
+      end
+
+      it "resolves a purchase on the primary" do
+        purchase = create(:purchase, stripe_transaction_id: "ch_22345")
+        event = build(:charge_event_dispute_formalized, charge_reference: nil, charge_id: "ch_22345")
+
+        reads = roles_used_while_resolving(event)
+
+        expect(reads.map(&:first).join("\n")).to include("FROM `purchases`")
+        expect(reads.map(&:last)).to all(eq(:writing))
+        expect(Charge::Chargeable.find_by_stripe_event(event)).to eq(purchase)
+      end
+    end
   end
 
   describe ".find_by_processor_transaction_id!" do
@@ -353,6 +394,46 @@ describe Charge::Chargeable do
         expect(chargeable.unbundled_purchases.first.link).to eq(bundled_product_one.product)
         expect(chargeable.unbundled_purchases.second.link).to eq(bundled_product_two.product)
       end
+
+      it "also returns the original purchase when it was made before the product became a bundle" do
+        chargeable.update_columns(created_at: 1.year.ago)
+
+        expect(chargeable.unbundled_purchases).to eq([chargeable, *chargeable.product_purchases])
+      end
+    end
+
+    context "when the bundle purchase has no live member purchases" do
+      let(:product) do
+        create(:product, :bundle, name: "Memberless Bundle", user: seller).tap do |bundle|
+          bundle.bundle_products.each(&:mark_deleted!)
+        end
+      end
+
+      before do
+        chargeable.create_artifacts_and_send_receipt!
+      end
+
+      it "keeps the bundle purchase itself instead of dropping it" do
+        expect(chargeable.unbundled_purchases).to eq([chargeable])
+      end
+
+      it "keeps a test-successful parent for standalone and charge receipts" do
+        chargeable.update!(purchase_state: "test_successful")
+        charge = create(:charge, seller:, purchases: [chargeable])
+
+        expect(charge.successful_purchases).to include(chargeable)
+        expect(chargeable.product_purchases).to be_empty
+        expect(chargeable.unbundled_purchases).to eq([chargeable])
+        expect(charge.unbundled_purchases).to eq([chargeable])
+      end
+
+      it "does not invent a receipt item for a failed standalone bundle" do
+        chargeable.update!(purchase_state: "failed")
+
+        expect(chargeable.successful_purchases).to include(chargeable)
+        expect(chargeable.product_purchases).to be_empty
+        expect(chargeable.unbundled_purchases).to be_empty
+      end
     end
   end
 
@@ -386,18 +467,6 @@ describe Charge::Chargeable do
   end
 
   describe "#taxable?" do
-    context "when is a Charge" do
-      let(:charge) { create(:charge) }
-
-      before do
-        allow(charge).to receive(:taxable?).and_return("super")
-      end
-
-      it "calls super" do
-        expect(charge.taxable?).to eq("super")
-      end
-    end
-
     context "when is a Purchase" do
       let(:purchase) { create(:purchase) }
 
@@ -405,7 +474,7 @@ describe Charge::Chargeable do
         allow_any_instance_of(Purchase).to receive(:was_purchase_taxable?).and_return("super")
       end
 
-      it "calls super" do
+      it "delegates to was_purchase_taxable?" do
         expect(purchase.taxable?).to eq("super")
       end
     end
@@ -440,18 +509,6 @@ describe Charge::Chargeable do
   end
 
   describe "#taxed_by_gumroad?" do
-    context "when is a Charge" do
-      let!(:charge) { create(:charge) }
-
-      before do
-        allow(charge).to receive(:taxed_by_gumroad?).and_return("super")
-      end
-
-      it "calls super" do
-        expect(charge.taxed_by_gumroad?).to eq("super")
-      end
-    end
-
     context "when is a Purchase" do
       let(:purchase) { create(:purchase) }
 
@@ -478,18 +535,6 @@ describe Charge::Chargeable do
   end
 
   describe "#external_id_for_invoice" do
-    context "when is a Charge" do
-      let!(:charge) { create(:charge) }
-
-      before do
-        allow(charge).to receive(:external_id_for_invoice).and_return("super")
-      end
-
-      it "calls super" do
-        expect(charge.external_id_for_invoice).to eq("super")
-      end
-    end
-
     context "when is a Purchase" do
       let(:purchase) { create(:purchase) }
 
@@ -497,25 +542,13 @@ describe Charge::Chargeable do
         allow_any_instance_of(Purchase).to receive(:external_id).and_return("super")
       end
 
-      it "calls super" do
+      it "returns the purchase external id" do
         expect(purchase.external_id_for_invoice).to eq("super")
       end
     end
   end
 
   describe "#external_id_numeric_for_invoice" do
-    context "when is a Charge" do
-      let!(:charge) { create(:charge) }
-
-      before do
-        allow(charge).to receive(:external_id_numeric_for_invoice).and_return("super")
-      end
-
-      it "calls super" do
-        expect(charge.external_id_numeric_for_invoice).to eq("super")
-      end
-    end
-
     context "when is a Purchase" do
       let(:purchase) { create(:purchase) }
 
@@ -523,7 +556,7 @@ describe Charge::Chargeable do
         allow_any_instance_of(Purchase).to receive(:external_id_numeric).and_return("super")
       end
 
-      it "calls super" do
+      it "returns the purchase numeric external id" do
         expect(purchase.external_id_numeric_for_invoice).to eq("super")
       end
     end

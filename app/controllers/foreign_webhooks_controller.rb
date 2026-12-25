@@ -9,8 +9,23 @@ class ForeignWebhooksController < ApplicationController
     SENDGRID_GUMROAD_TRANSACTIONS_WEBHOOK_PUBLIC_KEY
   ].freeze
 
+  # Version 1 signs with SHA1. Every topic that posts here must have SignatureVersion=2.
+  SNS_SIGNATURE_VERSION = "2"
+  # SNS signs messages from any account's topic, so a valid signature alone doesn't mean the message is ours.
+  SNS_TOPIC_ARNS = {
+    "mediaconvert" => "arn:aws:sns:us-east-1:#{AWS_ACCOUNT_ID}:mediaconvert-events",
+    "sns_aws_config" => "arn:aws:sns:us-east-1:#{AWS_ACCOUNT_ID}:logs-config",
+  }.freeze
+
   skip_before_action :verify_authenticity_token
-  before_action :validate_sns_webhook, only: [:sns, :mediaconvert, :sns_aws_config]
+
+  # Every sender here redelivers on a non-2xx, so a failed enqueue answers 503 to get the
+  # event again instead of acknowledging one we dropped.
+  rescue_from(*REDIS_TRANSPORT_ERRORS) do |e|
+    ErrorNotifier.notify(e, action: action_name)
+    head :service_unavailable
+  end
+  before_action :validate_sns_webhook, only: SNS_TOPIC_ARNS.keys
 
   before_action only: [:stripe] do
     endpoint_secret = GlobalConfig.dig(:stripe, :endpoint_secret)
@@ -31,6 +46,11 @@ class ForeignWebhooksController < ApplicationController
     public_keys = SENDGRID_WEBHOOK_PUBLIC_KEY_ENV_VARS.map { |name| GlobalConfig.get(name) }.reject(&:blank?)
     validate_sendgrid_webhook(public_keys)
   end
+
+  # Rails' JSON parser turns a number out of Float range (1e400) into Float::INFINITY,
+  # and Sidekiq's payload encoder refuses it (JSON::GeneratorError), so the enqueue
+  # crashed with a 500. A sender posting such a body is not sending a valid event.
+  before_action :reject_non_finite_params, only: [:sendgrid, :paypal, :resend]
 
   def stripe
     if @stripe_event["id"]
@@ -83,20 +103,6 @@ class ForeignWebhooksController < ApplicationController
     render json: { success: true }
   end
 
-  def sns
-    # The SNS post has json body but the content-type is set to plain text. Read via raw_post
-    # (not request.body.read) — validate_sns_webhook already consumed the body stream to EOF, and
-    # raw_post is what caches and replays that read.
-    notification_message = request.raw_post
-
-    Rails.logger.info("Incoming SNS (Transcoder): #{notification_message}")
-
-    notification_message = notification_message.gsub("#012", "")
-    HandleSnsTranscoderEventWorker.perform_in(5.seconds, JSON.parse(notification_message))
-
-    head :ok
-  end
-
   def mediaconvert
     notification = JSON.parse(request.raw_post)
     Rails.logger.info "Incoming SNS (MediaConvert): #{notification}"
@@ -113,6 +119,21 @@ class ForeignWebhooksController < ApplicationController
   end
 
   private
+    def reject_non_finite_params
+      return if json_serializable?(params.to_unsafe_hash)
+
+      render json: { success: false }, status: :bad_request
+    end
+
+    def json_serializable?(value)
+      case value
+      when Hash then value.all? { |k, v| json_serializable?(k) && json_serializable?(v) }
+      when Array then value.all? { |v| json_serializable?(v) }
+      when Float then value.finite?
+      else true
+      end
+    end
+
     # Resend sends a callback per event for every message we send, and a large send arrives
     # as a burst. Events we don't track no-op inside the job anyway, so discard them before
     # they cost a Redis write and a worker cycle each — and before they count toward the
@@ -125,10 +146,31 @@ class ForeignWebhooksController < ApplicationController
       true
     end
 
+    # The endpoint is public and SNS posts with a text/plain content type, so the body is whatever
+    # an arbitrary client sent. Anything that is not a JSON object is a rejected sender, not a 500.
     def validate_sns_webhook
-      return if Aws::SNS::MessageVerifier.new.authentic?(request.raw_post)
+      body = request.raw_post
+      notification = parse_sns_notification(body)
+      return if notification &&
+                notification["SignatureVersion"] == SNS_SIGNATURE_VERSION &&
+                notification["TopicArn"] == SNS_TOPIC_ARNS.fetch(action_name) &&
+                sns_authentic?(body)
 
       render json: { success: false }, status: :bad_request
+    end
+
+    # The verifier only rescues its own errors; a missing SigningCertURL escapes as a URI error.
+    def sns_authentic?(body)
+      Aws::SNS::MessageVerifier.new.authentic?(body)
+    rescue URI::InvalidURIError
+      false
+    end
+
+    def parse_sns_notification(body)
+      parsed = JSON.parse(body)
+      parsed if parsed.is_a?(Hash)
+    rescue JSON::ParserError
+      nil
     end
 
     def validate_stripe_webhook(endpoint_secret)

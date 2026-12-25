@@ -60,7 +60,8 @@ describe Subscription::RestartAtCheckoutService do
           ),
           logged_in_user: buyer,
           gumroad_guid: browser_guid,
-          remote_ip: "127.0.0.1"
+          remote_ip: "127.0.0.1",
+          manage_cookie_verified: false
         ).and_return(updater_service)
 
         expect(updater_service).to receive(:perform).and_return({ success: true, success_message: "Membership restarted" })
@@ -71,6 +72,15 @@ describe Subscription::RestartAtCheckoutService do
           params: base_params,
           buyer: buyer
         ).perform
+      end
+
+      it "passes the manage cookie check to UpdaterService" do
+        updater_service = instance_double(Subscription::UpdaterService, perform: { success: true })
+        expect(Subscription::UpdaterService).to receive(:new)
+          .with(hash_including(subscription:, manage_cookie_verified: true))
+          .and_return(updater_service)
+
+        described_class.new(subscription:, product:, params: base_params, manage_cookie_verified: true).perform
       end
 
       it "transforms checkout params to UpdaterService format" do
@@ -129,6 +139,57 @@ describe Subscription::RestartAtCheckoutService do
           zip_code: "94107",
           city: "San Francisco"
         )
+      end
+
+      it "does not save the tax country election" do
+        checkout_params = base_params.deep_merge(purchase: { perceived_price_cents: 500, sales_tax_country_code_election: "FR" })
+
+        transformed_params = described_class.new(subscription:, product:, params: checkout_params, buyer:).send(:updater_service_params)
+
+        expect(transformed_params[:contact_info]).to eq(email:)
+      end
+
+      it "keeps the election's ZIP when the election matches the saved country" do
+        subscription.original_purchase.update!(country: "United States", zip_code: "94107")
+        checkout_params = base_params.deep_merge(purchase: { perceived_price_cents: 500, sales_tax_country_code_election: "US", zip_code: "10001" })
+
+        transformed_params = described_class.new(subscription:, product:, params: checkout_params, buyer:).send(:updater_service_params)
+
+        expect(transformed_params[:contact_info]).to eq(email:, zip_code: "10001")
+      end
+
+      it "keeps the election's ZIP when it matches the IP country of a purchase with no saved country" do
+        subscription.original_purchase.update!(country: nil, ip_country: "United States", zip_code: "94107")
+        checkout_params = base_params.deep_merge(purchase: { perceived_price_cents: 500, sales_tax_country_code_election: "US", zip_code: "10001" })
+
+        transformed_params = described_class.new(subscription:, product:, params: checkout_params, buyer:).send(:updater_service_params)
+
+        expect(transformed_params[:contact_info]).to eq(email:, zip_code: "10001")
+      end
+
+      it "drops the election's ZIP and state when the election differs from the saved country" do
+        subscription.original_purchase.update!(country: "Germany", zip_code: "10115")
+        checkout_params = base_params.deep_merge(purchase: { perceived_price_cents: 500, sales_tax_country_code_election: "US", zip_code: "10001", state: "NY" })
+
+        transformed_params = described_class.new(subscription:, product:, params: checkout_params, buyer:).send(:updater_service_params)
+
+        expect(transformed_params[:contact_info]).to eq(email:)
+      end
+
+      it "passes blank shipping fields so a new shipping address clears the old ones" do
+        checkout_params = base_params.deep_merge(purchase: { country: "GB", state: "", zip_code: "SW1A 1AA" })
+
+        transformed_params = described_class.new(subscription:, product:, params: checkout_params, buyer:).send(:updater_service_params)
+
+        expect(transformed_params[:contact_info]).to eq(email:, country: "GB", state: "", zip_code: "SW1A 1AA")
+      end
+
+      it "leaves blank checkout fields out of the contact information" do
+        checkout_params = base_params.deep_merge(purchase: { country: "", sales_tax_country_code_election: "", state: "", zip_code: "" })
+
+        transformed_params = described_class.new(subscription:, product:, params: checkout_params, buyer:).send(:updater_service_params)
+
+        expect(transformed_params[:contact_info]).to eq(email:)
       end
 
       it "uses the buyer identity when defaulting the perceived restart price" do
@@ -292,7 +353,8 @@ describe Subscription::RestartAtCheckoutService do
           params: hash_including(price_id: yearly_price.external_id),
           logged_in_user: buyer,
           gumroad_guid: browser_guid,
-          remote_ip: "127.0.0.1"
+          remote_ip: "127.0.0.1",
+          manage_cookie_verified: false
         ).and_return(updater_service)
 
         expect(updater_service).to receive(:perform).and_return({ success: true })
@@ -319,13 +381,13 @@ describe Subscription::RestartAtCheckoutService do
         )
       end
 
-      it "uses params[:quantity] when provided" do
+      it "prefers a top-level quantity over the one inside params[:purchase]" do
         subscription.original_purchase.update!(quantity: 3)
 
         service = described_class.new(
           subscription: subscription,
           product: expensive_product,
-          params: base_params.merge(price_id: expensive_product.prices.alive.first.external_id, quantity: "5"),
+          params: base_params.deep_merge(price_id: expensive_product.prices.alive.first.external_id, quantity: "5", purchase: { quantity: "1" }),
           buyer: buyer
         )
 
@@ -360,6 +422,62 @@ describe Subscription::RestartAtCheckoutService do
         transformed_params = service.send(:updater_service_params)
 
         expect(transformed_params[:quantity]).to eq(1)
+      end
+
+      it "uses the quantity checkout sends inside params[:purchase]" do
+        subscription.original_purchase.update!(quantity: 2)
+        checkout_params = base_params.deep_merge(price_id: expensive_product.prices.alive.first.external_id, purchase: { quantity: "1" })
+
+        transformed_params = described_class.new(subscription:, product: expensive_product, params: checkout_params, buyer:).send(:updater_service_params)
+
+        expect(transformed_params[:quantity]).to eq(1)
+      end
+
+      it "falls back to the original purchase quantity when the submitted quantity is not a positive integer" do
+        subscription.original_purchase.update!(quantity: 3)
+        checkout_params = base_params.deep_merge(price_id: expensive_product.prices.alive.first.external_id, quantity: "0", purchase: { quantity: "1" })
+
+        transformed_params = described_class.new(subscription:, product: expensive_product, params: checkout_params, buyer:).send(:updater_service_params)
+
+        expect(transformed_params[:quantity]).to eq(3)
+      end
+    end
+
+    describe "lapsed multi-seat yearly member restarting on one monthly seat" do
+      it "restarts on the monthly plan at the one-seat price the buyer saw" do
+        prices = { monthly: { enabled: true, price: 3 }, yearly: { enabled: true, price: 10 } }
+        membership = create(:membership_product_with_preset_tiered_pricing, is_multiseat_license: true, recurrence_price_values: [prices, prices])
+        tier = membership.default_tier
+        monthly_price = membership.prices.alive.find_by!(recurrence: BasePrice::Recurrence::MONTHLY)
+        yearly_price = membership.prices.alive.find_by!(recurrence: BasePrice::Recurrence::YEARLY)
+        subscription = create(:subscription, user: buyer, link: membership, price: yearly_price, created_at: 13.months.ago)
+        create(:purchase, subscription:, link: membership, purchaser: buyer, email:, variant_attributes: [tier],
+                          is_original_subscription_purchase: true, quantity: 2, price_cents: 20_00, created_at: 13.months.ago)
+        subscription.update!(deactivated_at: 1.month.ago, failed_at: 1.month.ago)
+
+        checkout_params = {
+          purchase: { email:, quantity: 1, perceived_price_cents: 3_00, browser_guid: },
+          price_id: monthly_price.external_id,
+          variants: [tier.external_id],
+          remote_ip: "127.0.0.1",
+        }
+
+        service = described_class.new(subscription:, product: membership, params: checkout_params, buyer:)
+        updater_params = service.send(:updater_service_params)
+        expect(updater_params).to include(quantity: 1, perceived_price_cents: 3_00)
+
+        new_purchase = subscription.update_current_plan!(
+          new_variants: [tier],
+          new_price: monthly_price,
+          new_quantity: updater_params[:quantity],
+          perceived_price_cents: updater_params[:perceived_price_cents],
+          skip_preparing_for_charge: true
+        )
+
+        expect(new_purchase.errors).to be_empty
+        expect(new_purchase.quantity).to eq(1)
+        expect(new_purchase.displayed_price_cents).to eq(3_00)
+        expect(subscription.reload.price).to eq(monthly_price)
       end
     end
 
@@ -609,6 +727,99 @@ describe Subscription::RestartAtCheckoutService do
 
           expect(result[:success]).to be false
           expect(result[:error_message]).to eq("This product is no longer available, so this membership can't be restarted.")
+        end
+      end
+
+      context "when a digital membership restarts at checkout" do
+        let(:product) { create(:membership_product, user: seller, price_cents: 500) }
+        let!(:subscription) do
+          create(:subscription, link: product, user: buyer).tap do |subscription|
+            create(:purchase, link: product, purchaser: buyer, email:, subscription:, is_original_subscription_purchase: true,
+                              price_cents: 500, variant_attributes: product.tiers.to_a, country: "Germany", zip_code: "10115")
+            subscription.update!(cancelled_at: 1.day.ago, cancelled_by_buyer: true, deactivated_at: 1.day.ago)
+          end
+        end
+
+        before do
+          allow_any_instance_of(Subscription::UpdaterService).to receive(:charge_user!).and_return(success: true)
+        end
+
+        it "keeps the saved country on the restarted membership" do
+          checkout_params = base_params.deep_merge(purchase: { perceived_price_cents: 500, country: "", sales_tax_country_code_election: "", state: "" })
+
+          result = described_class.new(subscription:, product:, params: checkout_params, buyer:).perform
+
+          expect(result).to include(success: true)
+          expect(subscription.original_purchase.reload).to have_attributes(country: "Germany", zip_code: "10115")
+        end
+
+        it "keeps the saved country when the buyer elects another country for tax" do
+          checkout_params = base_params.deep_merge(purchase: { perceived_price_cents: 500, sales_tax_country_code_election: "FR" })
+
+          result = described_class.new(subscription:, product:, params: checkout_params, buyer:).perform
+
+          expect(result).to include(success: true)
+          expect(subscription.original_purchase.reload).to have_attributes(country: "Germany", zip_code: "10115")
+        end
+      end
+
+      context "when the restart charge runs" do
+        let(:product) { create(:membership_product, user: seller, price_cents: 500) }
+        let(:credit_card) { create(:credit_card, user: buyer) }
+        let!(:subscription) do
+          travel_to(3.months.ago) do
+            create(:subscription, link: product, user: buyer, credit_card:).tap do |subscription|
+              create(:purchase, link: product, purchaser: buyer, email:, subscription:, is_original_subscription_purchase: true, credit_card:,
+                                price_cents: 500, variant_attributes: product.tiers.to_a, country: "Germany", ip_country: "Germany")
+            end
+          end.tap { _1.update!(cancelled_at: 1.month.ago, cancelled_by_buyer: true, deactivated_at: 1.month.ago) }
+        end
+
+        before do
+          create(:zip_tax_rate, country: "DE", zip_code: nil, state: nil, combined_rate: 0.19, is_seller_responsible: false)
+        end
+
+        it "charges VAT for the saved country when the buyer elects another country for tax", :vcr do
+          checkout_params = base_params.deep_merge(purchase: { perceived_price_cents: 500, sales_tax_country_code_election: "FR" })
+
+          result = described_class.new(subscription:, product:, params: checkout_params, buyer:).perform
+
+          expect(result).to include(success: true)
+          restart_purchase = subscription.reload.purchases.successful.where.not(id: subscription.original_purchase.id).last
+          expect(restart_purchase).to have_attributes(country: "Germany", gumroad_tax_cents: 95)
+          expect(subscription.original_purchase.country).to eq("Germany")
+        end
+      end
+
+      context "when the buyer enters a code limited to one billing cycle", :vcr do
+        let(:product) { create(:membership_product, user: seller, price_cents: 600) }
+        let(:credit_card) { create(:credit_card, user: buyer) }
+        let!(:subscription) do
+          travel_to(6.months.ago) do
+            create(:subscription, link: product, user: buyer, credit_card:).tap do |subscription|
+              create(:purchase, link: product, purchaser: buyer, email:, subscription:, is_original_subscription_purchase: true, credit_card:,
+                                price_cents: 600, variant_attributes: product.tiers.to_a)
+              create(:purchase, link: product, purchaser: buyer, email:, subscription:, credit_card:,
+                                price_cents: 600, variant_attributes: product.tiers.to_a)
+            end
+          end.tap { _1.update!(cancelled_at: 1.month.ago, cancelled_by_buyer: true, deactivated_at: 1.month.ago) }
+        end
+
+        before do
+          create(:percentage_offer_code, user: seller, products: [product], code: "once50", amount_percentage: 50, duration_in_billing_cycles: 1)
+        end
+
+        it "charges the discounted price at restart and the full price on the next renewal" do
+          checkout_params = base_params.deep_merge(purchase: { perceived_price_cents: 300, discount_code: "once50" })
+
+          result = described_class.new(subscription:, product:, params: checkout_params, buyer:).perform
+
+          expect(result).to include(success: true, restarted_subscription: true)
+          subscription.reload
+          expect(subscription).to be_alive
+          expect(subscription.purchases.successful.last).to have_attributes(price_cents: 300, is_original_subscription_purchase: false)
+          expect(subscription.discount_applies_to_next_charge?).to be(false)
+          expect(subscription.current_subscription_price_cents).to eq(600)
         end
       end
     end

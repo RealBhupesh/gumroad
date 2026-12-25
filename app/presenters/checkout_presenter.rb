@@ -2,6 +2,7 @@
 
 class CheckoutPresenter
   CART_SAVE_DEBOUNCE_DURATION_IN_SECONDS = 0.1.seconds
+  URL_LINE_PARAMS = %i[option rent recurrence pay_in_installments price quantity call_start_time force_new_subscription accepted_offer_id].freeze
 
   include Rails.application.routes.url_helpers
   include ActionView::Helpers::SanitizeHelper
@@ -76,17 +77,51 @@ class CheckoutPresenter
       add_products: add_products[:add_products],
       clear_cart: add_products[:clear_cart] || false,
       saved_credit_card: CheckoutPresenter.saved_card(logged_in_user&.credit_card),
-      ip:
+      ip:,
+      buyer: logged_in_user
     ).props
   end
 
   def checkout_arrival_props(params:, user: checkout_user(params))
     {
       clear_cart: false,
-      **add_single_product_props(params:, user:),
+      **add_url_products_props(params:, user:),
       **checkout_wishlist_props(params:),
       **checkout_wishlist_gift_props(params:),
     }
+  end
+
+  # Saved-cart lines the buyer already owns, so the page can warn before a repeat charge.
+  def owned_products_in_cart(cart:)
+    return [] if cart.blank? || cart.user_id.blank?
+
+    owned = cart.purchased_cart_products
+    ActiveRecord::Associations::Preloader.new(records: owned, associations: [:product, :option]).call
+    owned.map { { permalink: _1.product.unique_permalink, option_id: _1.option&.external_id, name: _1.product.name } }
+  end
+
+  # The product link adds nothing because its tier, or every tier, is closed or sold out (see
+  # add_url_products_props), so the page has to say why. Name the product and its real state, and
+  # link to the product page: "pick another option" is a dead end on a single-tier membership, and
+  # the /checkout link carries no way back on its own.
+  def sold_out_arrival_notice(params:)
+    line_params = url_line_params(params)
+    # The notice holds one product, so a list names its first unavailable one.
+    product = url_products(params).find { no_selectable_tier?(_1, _1.cart_item(line_params)) }
+    return if product.blank?
+
+    tiers = product.tiers.alive.to_a
+    requested = tiers.find { _1.external_id == line_params[:option] }
+    message = if requested && tiers.many?
+      # The default tier is named "Untitled"; checkout shows it under the product's name.
+      tier = requested.name.blank? || requested.name == "Untitled" ? "This tier of #{product.name}" : "#{product.name} (#{requested.name})"
+      "#{tier} #{requested.closed_to_new_buyers? ? "isn't open to new members right now" : "is sold out"}."
+    elsif tiers.all?(&:closed_to_new_buyers?)
+      "#{product.name} isn't open to new members right now."
+    else
+      "#{product.name} is sold out."
+    end
+    { message:, url: product.long_url }
   end
 
   # Gift-wishlist arrivals replace the saved cart; all other URL products extend it.
@@ -100,12 +135,16 @@ class CheckoutPresenter
       products: add_products.filter_map do |product|
         permalink = product.dig(:product, :permalink)
         seller_id = seller_ids[permalink]
-        { seller_id:, cart_key: [permalink, product[:option_id]] } if seller_id
+        # nil-check, not presence: the frontend treats any recurrences value, even [], as recurring.
+        { seller_id:, cart_key: [permalink, product[:option_id]], recurring: !product.dig(:product, :recurrences).nil? } if seller_id
       end,
     }
   end
 
-  def checkout_product(product, cart_item, params, include_cross_sells: true)
+  # `arrival` marks a product the buyer is adding to the cart right now, by arriving at checkout or by
+  # accepting a cross-sell (as opposed to one read back from the saved cart); only an arrival can carry
+  # proof that they want a cancelled membership restarted.
+  def checkout_product(product, cart_item, params, include_cross_sells: true, arrival: false)
     return unless product.present?
     upsell_variants = product.available_upsell_variants.alive.includes(:selected_variant, :offered_variant)
     bundle_products = product.bundle_products.in_order.includes(:product, :variant).alive.load
@@ -120,6 +159,7 @@ class CheckoutPresenter
         url: product.long_url,
         thumbnail_url: product.thumbnail&.alive&.url,
         native_type: product.native_type,
+        withdrawal_consent: product.withdrawal_consent_props,
         is_preorder: product.is_in_preorder_state,
         is_multiseat_license: product.multiseat_license_enabled?,
         is_quantity_enabled: product.quantity_enabled,
@@ -156,7 +196,7 @@ class CheckoutPresenter
         ppp_details: product.ppp_details(@ip),
         upsell: product.available_upsell.present? ? {
           id: product.available_upsell.external_id,
-          text: product.available_upsell.text,
+          text: product.available_upsell.text.to_s,
           description: Rinku.auto_link(sanitize(product.available_upsell.description).to_s, :all, 'target="_blank" rel="noopener"'),
         } : nil,
         archived: product.archived?,
@@ -186,29 +226,41 @@ class CheckoutPresenter
       recommender_model_name: params[:recommender_model_name],
       accepted_offer: accepted_offer ? { id: accepted_offer.external_id, variant_id: accepted_offer&.variant&.external_id, discount: accepted_offer.offer_code&.discount_for_display(buyer: logged_in_user, product: accepted_offer.product) } : nil,
     }
+    unless value[:force_new_subscription]
+      membership = Subscription.checkout_restart_for_buyer(product:, buyer: logged_in_user) if !arrival || product.free_trial_enabled?
+      if membership
+        overdue = membership.overdue_for_charge?
+        value[:product][:restarts_lapsed_membership] = true if overdue
+        # Manage applies any remaining credit. Saved lines also need it unless this tab restores a signed intent.
+        value[:product][:restart_url] = manage_subscription_path(membership.external_id) unless overdue && arrival
+      end
+      value[:restart_intent] = Checkout::RestartIntentToken.issue(product:, buyer: logged_in_user) if arrival && product.is_recurring_billing
+    end
     if include_cross_sells
+      selected_option_name = value[:product][:options].find { |option| option[:id] == option_id }&.[](:name)
       value[:product][:cross_sells] = product.available_cross_sells.filter_map do |cross_sell|
+        offered_variant = cross_sell.offered_variant_for(selected_option_name)
         next unless cross_sell.product.alive? &&
           (cross_sell.product.remaining_for_sale_count.nil? || cross_sell.product.remaining_for_sale_count > 0) &&
-          (cross_sell.variant.blank? || cross_sell.variant.available?) &&
+          (offered_variant.blank? || offered_variant.available?) &&
           (
             cross_sell.seller == logged_in_user ||
-            !already_purchased?(cross_sell.product, cross_sell.variant)
+            !already_purchased?(cross_sell.product, offered_variant)
           )
 
         offered_product = cross_sell.product
         offered_product_cart_item = offered_product.cart_item(
           {
-            option: cross_sell.variant&.external_id,
+            option: offered_variant&.external_id,
             recurrence: offered_product.default_price_recurrence&.recurrence
           }
         )
         {
           id: cross_sell.external_id,
           replace_selected_products: cross_sell.replace_selected_products,
-          text: cross_sell.text,
+          text: cross_sell.text.to_s,
           description: Rinku.auto_link(sanitize(cross_sell.description).to_s, :all, 'target="_blank" rel="noopener"'),
-          offered_product: checkout_product(offered_product, offered_product_cart_item, {}, include_cross_sells: false),
+          offered_product: checkout_product(offered_product, offered_product_cart_item, {}, include_cross_sells: false, arrival: true),
           discount: cross_sell.offer_code&.discount_for_display(buyer: logged_in_user, product: cross_sell.product),
           ratings: offered_product.display_product_reviews? ? {
             count: offered_product.reviews_count,
@@ -233,15 +285,40 @@ class CheckoutPresenter
     # still offered. A retired recurrence is only present via subscription_attrs.
     show_current_prices = subscription.deactivated? ||
       (current_recurrence_alive && (subscription.alive? || subscription.overdue_for_charge?))
-    options = (variant_category = product.variant_categories_alive.first) ? variant_category.variants.in_order.alive.map do
-      |variant| show_current_prices ? variant.to_option : variant.to_option(subscription_attrs: tier_attrs)
-    end : []
-    tier = subscription.original_purchase.variant_attributes.first
-    if tier.present? && !options.any? { |option| option[:id] == tier.external_id }
-      options << tier.to_option(subscription_attrs: tier_attrs)
+    versions = subscription.original_purchase.variant_attributes
+    categories = product.variant_categories_alive
+    if product.is_legacy_subscription? && versions.any?
+      categories = categories.where(id: versions.map(&:variant_category_id))
     end
-    discount = subscription_discount_for_next_charge(subscription, buyer: logged_in_user)
+    variant_category = categories.first
+    options = variant_category ? variant_category.variants.in_order.alive.map do |variant|
+      subscribed = !subscription.deactivated? && tier_attrs[:variants].include?(variant)
+      show_current_prices ? variant.to_option(subscribed:) : variant.to_option(subscription_attrs: tier_attrs, subscribed:)
+    end : []
+    tier = versions.find { |version| version.variant_category_id == variant_category&.id } || versions.first
+    # Manage lets the member change one category at a time.
+    retained_versions = product.is_legacy_subscription? ? versions - [tier] : []
+    retained_price = retained_versions.sum { |version| version.price_difference_cents.to_i }
+    if tier.present? && !options.any? { |option| option[:id] == tier.external_id }
+      options << tier.to_option(subscription_attrs: tier_attrs, subscribed: !subscription.deactivated?)
+    end
+    # A plan change keeps the subscription's code without rechecking its spend minimum.
+    discount = subscription_discount_for_next_charge(subscription, buyer: logged_in_user)&.except(:minimum_amount_cents)
     subscription_price = subscription.current_subscription_price_cents(authenticated_offer_code_buyer: logged_in_user)
+    # During a trial the updater applies a changed tier price now. Paid time keeps the original purchase.
+    fixed_trial_restart = subscription.deactivated? && subscription.in_free_trial? && subscription.tier.present? && !subscription.tier.customizable_price?
+    restart_price = subscription.changed_tier_price_cents(authenticated_offer_code_buyer: logged_in_user) if fixed_trial_restart
+    next_charge_price = subscription.charges_completed? ? 0 : subscription.next_charge_price_cents(restart_price:)
+    discount_duration = subscription.original_purchase.purchase_offer_code_discount&.duration_in_billing_cycles if discount
+    remaining_discount = if discount_duration
+      payments = discount_duration - subscription.charges_under_current_discount_count
+      if payments.positive? && (!subscription.has_fixed_length? || payments < subscription.remaining_charges_count)
+        { payments:, regular_price: restart_price || subscription.renewal_pre_discount_total_cents }
+      end
+    elsif subscription.deactivated? && next_charge_price.zero? && !subscription.renews_free? && !subscription.charges_completed?
+      { payments: nil, regular_price: restart_price || subscription.renewal_pre_discount_total_cents }
+    end
+
     pre_discount_price = if subscription.is_installment_plan
       subscription_price
     elsif discount&.dig(:type) == "fixed" && discount[:once_per_cart]
@@ -253,16 +330,22 @@ class CheckoutPresenter
     if !prices.any? { |price| price.recurrence == subscription.recurrence }
       prices << product.prices.is_buy.where(recurrence: subscription.recurrence).order(deleted_at: :desc).take
     end
+    requires_new_payment_method = product.free_trial_enabled? && subscription.deactivated? && subscription.cancelled_by_seller?
+    card_to_charge = subscription.credit_card_to_charge unless requires_new_payment_method
+    used_paypal = CheckoutPresenter.saved_paypal(card_to_charge)
 
     {
       **checkout_common,
       product: {
-        **product_common(product, recommended_by: nil),
+        # An existing subscriber keeps the country they were sold: this page is where a declined
+        # renewal updates its card, so the new-sale country restriction must not apply here.
+        **product_common(product, recommended_by: nil, restrict_shipping_countries: false),
+        id: product.external_id,
         native_type: product.native_type,
         require_shipping: product.require_shipping?,
         recurrences: subscription.is_installment_plan ? [] : prices
                        .sort_by { |price| BasePrice::Recurrence.number_of_months_in_recurrence(price.recurrence) }
-                       .map { |price| { id: price.external_id, recurrence: price.recurrence, price_cents: price.price_cents } },
+                       .map { |price| { id: price.external_id, recurrence: price.recurrence, price_cents: price.price_cents + retained_price } },
         options:,
       },
       contact_info: {
@@ -272,9 +355,12 @@ class CheckoutPresenter
         city: subscription.original_purchase.city || "",
         state: subscription.original_purchase.state || "",
         zip: subscription.original_purchase.zip_code || "",
-        country: Compliance::Countries.find_by_name(subscription.original_purchase.country || subscription.original_purchase.ip_country)&.alpha2 || "",
+        country: Compliance::Countries.find_by_name(
+          subscription.original_purchase.country.presence || subscription.original_purchase.ip_country
+        )&.alpha2 || "",
       },
-      used_card: CheckoutPresenter.saved_card(subscription.credit_card_to_charge),
+      used_card: CheckoutPresenter.saved_card(card_to_charge),
+      used_paypal: used_paypal && { **used_paypal, usable: saved_paypal_usable?(subscription, card_to_charge) },
       # When the seller is in the Apple Pay merchant-token rollout (antiwork/gumroad#5727), a
       # payment-method update via Apple Pay declares the subscription's recurring agreement so
       # Apple issues a durable merchant token. This page is where buyers land after a renewal
@@ -283,15 +369,23 @@ class CheckoutPresenter
       request_apple_pay_merchant_tokens: Feature.active?(Checkout::StripePaymentPresenter::APPLE_PAY_MERCHANT_TOKENS_FEATURE_NAME, subscription.seller),
       subscription: {
         id: subscription.external_id,
-        option_id: (subscription.original_purchase.variant_attributes[0] || product.default_tier)&.external_id,
+        option_id: (tier || product.default_tier)&.external_id,
         recurrence: subscription.recurrence,
         price: subscription_price,
+        original_price: subscription.original_purchase.displayed_price_cents,
+        # Display only: priced for the subscription's account, as the renewal charge is, not for whoever is viewing.
+        # A fixed-length membership that has collected every charge never bills again.
+        next_charge_price:,
+        keeps_trial_price: fixed_trial_restart && restart_price.nil?,
+        remaining_discount:,
         pre_discount_price:,
         prorated_discount_price_cents: subscription.prorated_discount_price_cents,
         quantity: subscription.original_purchase.quantity,
         alive: subscription.alive?(include_pending_cancellation: false),
         pending_cancellation: subscription.pending_cancellation?,
+        requires_new_payment_method:,
         discount:,
+        option_discounts: plan_change_option_discounts(discount, subscription, options, retained_versions),
         end_time_of_subscription: subscription.end_time_of_subscription.iso8601,
         successful_purchases_count: subscription.purchases.successful.count,
         # Charges still owed for fixed-length subscriptions (installment plans, fixed-duration
@@ -303,7 +397,8 @@ class CheckoutPresenter
         is_in_free_trial: subscription.in_free_trial?,
         is_test: subscription.is_test_subscription,
         is_overdue_for_charge: subscription.overdue_for_charge?,
-        payment_method_update_required: subscription.status == "payment_method_update_required",
+        payment_method_update_required: subscription.status == "payment_method_update_required" && !subscription.indian_card_mandate_held?,
+        payment_method_confirmation_pending: subscription.alive?(include_pending_cancellation: false) && subscription.indian_card_mandate_held?,
         is_gift: subscription.gift?,
         is_installment_plan: subscription.is_installment_plan,
         # False when the seller has retired the recurrence this buyer is on; the row is still
@@ -317,25 +412,56 @@ class CheckoutPresenter
     card.present? && card.card_type != "paypal" ? { type: card.card_type, number: card.visual, expiration_date: card.expiry_visual, requires_mandate: card.requires_mandate? } : nil
   end
 
+  def self.saved_paypal(card)
+    card.present? && card.card_type == "paypal" ? { visual: card.visual } : nil
+  end
+
   private
+    # Matches what the server does with the account. Native PayPal only charges through the seller's
+    # own PayPal merchant account (renewal, user-card fallback and restart alike). Braintree PayPal
+    # keeps renewing, but a restart also has to pass User#supports_card?.
+    def saved_paypal_usable?(subscription, card)
+      seller = subscription.link.user
+      return seller.native_paypal_payment_enabled? if card.paypal_charge_processor?
+
+      subscription.alive?(include_pending_cancellation: false) || seller.supports_card?(card.as_json)
+    end
+
     # The items this request's params add to the page's cart, and whether they replace it. Shared
     # by checkout_props (which renders them) and checkout_payment_props (which needs the same set
     # to decide the payment lane), so the two can never disagree about what the cart holds.
     def params_add_products(params:, user:)
       {
         add_products: [],
-        **add_single_product_props(params:, user:),
+        **add_url_products_props(params:, user:),
         **checkout_wishlist_props(params:),
         **checkout_wishlist_gift_props(params:),
       }
     end
 
-    def add_single_product_props(params:, user:)
-      product = single_product(params, user:)
-      cart_item = product.cart_item(params) if product
+    def add_url_products_props(params:, user:)
+      line_params = url_line_params(params)
       {
-        add_products: [checkout_product(product, cart_item, params)].compact
+        add_products: url_products(params, user:).filter_map do |product|
+          cart_item = product.cart_item(line_params)
+          # No selectable tier (closed or sold out): arriving would add a zero-quantity, $0 line.
+          next if no_selectable_tier?(product, cart_item)
+
+          checkout_product(product, cart_item, line_params, arrival: true)
+        end
       }
+    end
+
+    # `option`, `price`, `quantity` and the other line params describe one line, so they only
+    # apply when the URL names one product. A list adds each product at its defaults.
+    def url_line_params(params)
+      url_permalinks(params).many? ? params.except(*URL_LINE_PARAMS) : params
+    end
+
+    # Preserve cart_item's fallback from a closed tier to an open tier.
+    # A linked tier with no inventory stays selected and reports 0 left.
+    def no_selectable_tier?(product, cart_item)
+      product.is_tiered_membership && (cart_item[:option].nil? || cart_item[:option][:quantity_left] == 0)
     end
 
     def checkout_wishlist_props(params:)
@@ -343,10 +469,10 @@ class CheckoutPresenter
       return {} if wishlist_with_products.nil?
 
       wishlist, products = wishlist_with_products
-      affiliate_id = wishlist.user.global_affiliate.external_id_numeric.to_s
+      affiliate_id = wishlist.user.global_affiliate&.external_id_numeric&.to_s
 
       {
-        add_products: products.map do |wishlist_product|
+        add_products: products.filter_map do |wishlist_product|
           checkout_wishlist_product(wishlist_product, params.reverse_merge(affiliate_id:))
         end
       }
@@ -359,11 +485,16 @@ class CheckoutPresenter
       {
         clear_cart: true,
         add_products: [checkout_wishlist_product(wishlist_product, params)],
-        gift: { type: "anonymous", id: wishlist_product.wishlist.user.external_id, name: wishlist_product.wishlist.user.name_or_username, note: "" }
+        gift: { type: "anonymous", id: wishlist_product.wishlist.user.external_id, name: wishlist_product.wishlist.user.name_or_username, note: "", hideGifter: false }
       }
     end
 
+    # A row whose version the seller deleted is skipped, not substituted: `cart_item` would fall
+    # back to the first option still in stock, so the buyer would be charged for a version the
+    # wishlist owner never chose and would never see the swap.
     def checkout_wishlist_product(wishlist_product, params)
+      return unless wishlist_product.variant_available?
+
       cart_item = wishlist_product.product.cart_item(
         option: wishlist_product.variant&.external_id,
         rent: wishlist_product.rent,
@@ -374,6 +505,7 @@ class CheckoutPresenter
         wishlist_product.product,
         cart_item,
         params.reverse_merge(recommended_by: RecommendationType::WISHLIST_RECOMMENDATION),
+        arrival: true,
       )
     end
 
@@ -381,8 +513,16 @@ class CheckoutPresenter
       params[:username] && User.find_by_username(params[:username])
     end
 
-    def single_product(params, user: checkout_user(params))
-      params[:product] && (user ? Link.fetch_leniently(params[:product], user:) : Link.find_by_unique_permalink(params[:product]))
+    # `product` is one permalink, or a list of them (one link that fills the cart). Unknown and
+    # deleted permalinks are skipped, and the list stops at what a cart can hold.
+    def url_products(params, user: checkout_user(params))
+      url_permalinks(params).filter_map do |permalink|
+        user ? Link.fetch_leniently(permalink, user:) : Link.fetch(permalink)
+      end.uniq
+    end
+
+    def url_permalinks(params)
+      Array.wrap(params[:product]).select { _1.is_a?(String) && _1.present? }.uniq.first(Cart::MAX_ALLOWED_CART_PRODUCTS)
     end
 
     def checkout_wishlist_with_products(params)
@@ -407,7 +547,13 @@ class CheckoutPresenter
 
     def gift_wishlist_product(params)
       wishlist_product = WishlistProduct.alive.find_by_external_id(params[:gift_wishlist_product]) if params[:gift_wishlist_product].present?
-      wishlist_product unless wishlist_product&.wishlist&.user == logged_in_user
+      return if wishlist_product.nil?
+      # You gift someone else's wishlist, never your own.
+      return if wishlist_product.wishlist&.user == logged_in_user
+      # A deleted version cannot be gifted: `cart_item` would swap in the first option in stock.
+      return unless wishlist_product.variant_available?
+
+      wishlist_product
     end
 
     def checkout_common
@@ -421,8 +567,10 @@ class CheckoutPresenter
       }
     end
 
-    def product_common(product, recommended_by:)
+    def product_common(product, recommended_by:, restrict_shipping_countries: true)
+      paypal_account = product.user.merchant_account(PaypalChargeProcessor.charge_processor_id)
       buyer_currency_display = buyer_currency_display_props(product:, price_cents: product.price_cents, ip:)
+      shippable_country_codes = product.shippable_country_codes(restrict_to_supported_countries: restrict_shipping_countries)
 
       {
         permalink: product.unique_permalink,
@@ -436,7 +584,14 @@ class CheckoutPresenter
         currency_code: product.price_currency_type.downcase,
         price_cents: product.price_cents,
         buyer_currency_display:,
-        supports_paypal: supports_paypal(product),
+        supports_paypal: supports_paypal(product, paypal_account),
+        paypal_order_merchant_id: (paypal_account.charge_processor_merchant_id if paypal_account&.currency == Currency::USD),
+        # Whole-cart opt-out: the PayPal button set is page-level, so the client ANDs this across
+        # every product in the cart before hiding PayPal's card funding button.
+        paypal_card_funding_disabled: product.user.paypal_card_funding_disabled?,
+        # Per-product for the surfaces that build their own payment config (the subscription manage
+        # page and the dashboard preview) and so never see checkoutPayment.stripe_link_enabled.
+        link_disabled: product.user.link_disabled?,
         custom_fields: product.custom_field_descriptors,
         exchange_rate: get_rate(product.price_currency_type).to_f / (is_currency_type_single_unit?(product.price_currency_type) ? 100 : 1),
         is_tiered_membership: product.is_tiered_membership,
@@ -447,7 +602,10 @@ class CheckoutPresenter
           recurrence: product.installment_plan.recurrence,
         } : nil,
         is_multiseat_license: product.multiseat_license_enabled?,
-        shippable_country_codes: product.is_physical ? product.shipping_destinations.alive.flat_map { |shipping_destination| shipping_destination.country_or_countries.keys } : [],
+        shippable_country_codes:,
+        # A digital product can require a shipping address and also sends an empty list, so the
+        # client cannot tell "ships nowhere" from "no country restriction" without this.
+        ships_nowhere: product.is_physical && shippable_country_codes.empty?,
       }
     end
 
@@ -455,14 +613,14 @@ class CheckoutPresenter
     # PayPal tab flips the cart display and charge to canonical USD, and the current browser
     # bundle withholds the quote token. Charge::CreateService also ignores quote tokens after
     # resolving a non-Stripe charge so an older bundle cannot strand a PayPal checkout.
-    def supports_paypal(product)
+    def supports_paypal(product, paypal_account)
       return if Feature.active?(:disable_paypal_sales)
-      return if Feature.active?(:disable_nsfw_paypal_connect_sales) && product.rated_as_adult?
+      return if Feature.active?(:disable_nsfw_paypal_connect_sales) && product.hides_paypal_as_adult?
 
       if Feature.active?(:disable_paypal_connect_sales)
         return if product.is_recurring_billing? || !product.user.pay_with_paypal_enabled?
         "braintree"
-      elsif product.user.native_paypal_payment_enabled?
+      elsif paypal_account.present?
         "native"
       elsif product.user.pay_with_paypal_enabled?
         "braintree"
@@ -489,6 +647,27 @@ class CheckoutPresenter
       @_purchased_variant_ids_by_product[product.id] ||= logged_in_user.purchases.where(link_id: product.id).includes(:variant_attributes).map { |purchase| purchase.variant_attributes.first&.id }.to_set
     end
 
+    # The discount each option keeps on a plan change: the subscription's code on the options in its
+    # scope. Only the seat minimum is left to the page, because the buyer picks the seat count there.
+    def plan_change_option_discounts(discount, subscription, options, retained_versions)
+      return {} if discount.nil?
+
+      product = subscription.link
+      option_ids = discount.dig(:option_ids_by_product, product.external_id)
+      if option_ids && retained_versions.any?
+        purchase = subscription.original_purchase
+        code = subscription.auto_renewal_offer_code(authenticated_offer_code_buyer: logged_in_user)&.offer_code ||
+          purchase.purchase_offer_code_discount&.offer_code || purchase.offer_code
+        # The selector can only check the visible version. Resolve the full selection here.
+        resolved = discount.except(:option_ids_by_product)
+        return options.to_h do |option|
+          [option[:id], (resolved if code&.applicable_to_variants?(product, retained_versions + [option[:id]]))]
+        end
+      end
+
+      options.to_h { |option| [option[:id], (discount if option_ids.nil? || option_ids.include?(option[:id]))] }
+    end
+
     def subscription_discount_for_next_charge(subscription, buyer: logged_in_user)
       if (auto = subscription.auto_renewal_offer_code(authenticated_offer_code_buyer: buyer))
         return auto.offer_code.discount.merge(
@@ -502,6 +681,12 @@ class CheckoutPresenter
       original_offer_code = original_purchase&.purchase_offer_code_discount&.offer_code || original_purchase&.offer_code
       return nil if original_offer_code&.tiered?
 
-      subscription.original_offer_code&.discount_for_display(buyer:, product: subscription.link, fallback_purchase: original_purchase)
+      displayed = subscription.original_offer_code&.discount_for_display(buyer:, product: subscription.link, fallback_purchase: original_purchase)
+      # The cached discount is a pricing stub with no scope of its own, so without this the Manage
+      # page offers the discount on every option while the charge keeps it to the scoped ones.
+      persisted_code = original_purchase&.purchase_offer_code_discount&.offer_code
+      return displayed unless displayed.present? && persisted_code&.variants&.any?
+
+      displayed.merge(option_ids_by_product: persisted_code.option_ids_by_product)
     end
 end

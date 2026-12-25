@@ -10,9 +10,16 @@ module JsonData
   extend ActiveSupport::Concern
 
   included do
-    serialize :json_data, coder: JSON
+    # `comparable: true` compares the deserialized hash instead of the encoded text.
+    # Rows written by an older encoder can hold escape sequences the current encoder never
+    # emits (`\u0026` for `&`), so re-encoding a read value produces different bytes and AR
+    # treats a plain read as an in-place change: the record goes dirty on an accessor read, and
+    # `lock!`/`with_lock` then raise "Locking a record with unpersisted changes is not
+    # supported" (Sentry GUMROAD-2H3, seller media upload -> CreatePublicMediaService#save_within_quota).
+    serialize :json_data, coder: JSON, comparable: true
 
     before_save :merge_json_data_with_current_row, if: -> { persisted? && json_data_changed? }
+    after_save :ensure_json_data_fits_column, if: :saved_change_to_json_data?
   end
 
   class_methods do
@@ -52,10 +59,28 @@ module JsonData
   # Public: Returns the json_data field, instantiating it to an empty hash if
   # it is not already set.
   def json_data
-    self[:json_data] ||= {}
-    raise ArgumentError, "json_data must be a hash" unless self[:json_data].is_a?(Hash)
+    if self[:json_data].nil?
+      # A nil the caller assigned over stored data is a change of its own (`json_data = nil` then
+      # save clears the column), so only a fill that started from a clean attribute is forgotten.
+      already_changed = json_data_changed?
+      self[:json_data] = {}
+      if persisted? && !already_changed
+        # Instantiating the hash on a saved row must not leave the record dirty: the assignment
+        # above marks `json_data` changed, and `with_lock`/`lock!` then refuse the record with
+        # "Locking a record with unpersisted changes is not supported". An ordinary read of a
+        # json_data-backed accessor on a seller whose column is NULL broke the next lock-based
+        # write path three times in one week (always-on workflow generator, chargeback-rate
+        # pause release, payments settings save). Reading a value is not a change.
+        # Forgetting the change also replaces the attribute with a fresh row value, so the
+        # attribute read below is a different object than the one just assigned: the caller must
+        # get THAT one, or a write into the returned hash is lost and never tracked.
+        clear_attribute_change(:json_data)
+      end
+    end
+    value = self[:json_data]
+    raise ArgumentError, "json_data must be a hash" unless value.is_a?(Hash)
 
-    self[:json_data].deep_stringify_keys!
+    value.deep_stringify_keys!
   end
 
   # Public: Sets the attribute on the json_data of this object, such that
@@ -106,5 +131,20 @@ module JsonData
       end
 
       self[:json_data] = merged
+    end
+
+    # The connections run non-strict, so MySQL cuts an over-length value to a varchar's limit and
+    # leaves JSON that no later read can parse. This runs after save, inside its transaction, so it
+    # sees the value every before_* callback left, and raising rolls the write back.
+    def ensure_json_data_fits_column
+      column = column_for_attribute(:json_data)
+      return unless column.type == :string
+
+      written = read_attribute_before_type_cast("json_data").to_s.length
+      return if written <= column.limit
+
+      # The cached limit can predate a widening migration, so only a row that really holds less raises.
+      stored = self.class.unscoped.where(id:).pick(Arel.sql("CHAR_LENGTH(json_data)"))
+      raise ActiveRecord::ValueTooLong, "json_data is #{written} characters, over the #{column.limit}-character column" if stored != written
     end
 end

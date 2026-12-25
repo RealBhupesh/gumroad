@@ -24,7 +24,7 @@ describe Checkout::PaymentMethodResolver do
 
       it "resolves the full inline dynamic method set as eligible" do
         expect(resolve.eligible_payment_method_types)
-          .to eq(%w[card link klarna afterpay_clearpay affirm ideal bancontact upi pix cashapp us_bank_account alipay])
+          .to eq(%w[card link klarna afterpay_clearpay affirm ideal bancontact upi pix blik multibanco mb_way cashapp us_bank_account alipay])
       end
 
       it "enables the launched methods on Stripe for a US buyer, gating the rest behind later units" do
@@ -69,6 +69,22 @@ describe Checkout::PaymentMethodResolver do
         end
       end
 
+      context "when the seller has switched Link off from the checkout settings page" do
+        before { seller.update!(link_disabled: true) }
+
+        it "drops Link for every buyer country" do
+          expect(resolve(buyer_country: "US").payment_method_types).to eq(%w[card cashapp])
+          expect(resolve(buyer_country: "GB").payment_method_types).to eq(%w[card])
+        end
+
+        it "keeps Link for a multi-seller cart where any seller still offers it — the opt-out is seller-complete" do
+          other_seller = create(:user)
+
+          expect(described_class.link_disabled_for?([seller, other_seller])).to be(false)
+          expect(described_class.link_disabled_for?([seller])).to be(true)
+        end
+      end
+
       it "drops US-locked methods (Cash App/ACH) for a non-US buyer, keeping card and Link" do
         expect(resolve(buyer_country: "GB").payment_method_types).to eq(%w[card link])
       end
@@ -77,7 +93,7 @@ describe Checkout::PaymentMethodResolver do
         expect(resolve(buyer_country: nil).payment_method_types).to eq(%w[card link])
       end
 
-      it "launches Link with no per-seller flag — it auto-enables with the Payment Element" do
+      it "launches Link by default for a seller who has not switched it off in checkout settings" do
         expect(resolve.payment_method_types).to include("link")
       end
 
@@ -96,7 +112,7 @@ describe Checkout::PaymentMethodResolver do
 
         it "keeps the eligible policy set unchanged — the flag only widens the launched set" do
           expect(resolve(buyer_country: "US", cart_total_usd_cents: 10_00).eligible_payment_method_types)
-            .to eq(%w[card link klarna afterpay_clearpay affirm ideal bancontact upi pix cashapp us_bank_account alipay])
+            .to eq(%w[card link klarna afterpay_clearpay affirm ideal bancontact upi pix blik multibanco mb_way cashapp us_bank_account alipay])
         end
 
         it "drops Klarna for a non-US buyer — v1 offers it on the USD lane to US buyers only" do
@@ -160,10 +176,17 @@ describe Checkout::PaymentMethodResolver do
           end
 
           it "withholds Klarna whenever a forced-currency method survives — Klarna is vetted for USD intents only" do
-            methods = resolve(buyer_country: "US", cart_product_currency: "eur", cart_total_usd_cents: 10_00).payment_method_types
+            methods = resolve(buyer_country: "NL", cart_product_currency: "eur", cart_total_usd_cents: 10_00).payment_method_types
 
             expect(methods).to include("ideal", "bancontact")
             expect(methods).not_to include("klarna")
+          end
+
+          it "offers Klarna to a US buyer of a EUR product, whose Element mounts in USD once iDEAL/Bancontact are region-gated out" do
+            methods = resolve(buyer_country: "US", cart_product_currency: "eur", cart_total_usd_cents: 10_00).payment_method_types
+
+            expect(methods).not_to include("ideal", "bancontact")
+            expect(methods).to include("klarna")
           end
         end
 
@@ -214,7 +237,7 @@ describe Checkout::PaymentMethodResolver do
 
         it "keeps the eligible policy set unchanged — the flag only widens the launched set" do
           expect(resolve(buyer_country: "US").eligible_payment_method_types)
-            .to eq(%w[card link klarna afterpay_clearpay affirm ideal bancontact upi pix cashapp us_bank_account alipay])
+            .to eq(%w[card link klarna afterpay_clearpay affirm ideal bancontact upi pix blik multibanco mb_way cashapp us_bank_account alipay])
         end
 
         it "offers Alipay to a non-US buyer — unlike Klarna it carries no buyer-country lock, and most of the target cohort buys from outside mainland China" do
@@ -261,10 +284,17 @@ describe Checkout::PaymentMethodResolver do
           end
 
           it "withholds Alipay whenever a forced-currency method survives — Alipay is vetted for USD intents only, and an entry Stripe rejects fails the whole intent create" do
-            methods = resolve(buyer_country: "US", cart_product_currency: "eur").payment_method_types
+            methods = resolve(buyer_country: "NL", cart_product_currency: "eur").payment_method_types
 
             expect(methods).to include("ideal", "bancontact")
             expect(methods).not_to include("alipay")
+          end
+
+          it "offers Alipay to a non-eurozone buyer of a EUR product, whose Element mounts in USD once iDEAL/Bancontact are region-gated out" do
+            methods = resolve(buyer_country: "US", cart_product_currency: "eur").payment_method_types
+
+            expect(methods).not_to include("ideal", "bancontact")
+            expect(methods).to include("alipay")
           end
         end
 
@@ -320,7 +350,18 @@ describe Checkout::PaymentMethodResolver do
         end
 
         it "surfaces the EUR forced-currency methods for manual presentment QA when the cart is priced in EUR" do
-          expect(resolve(cart_product_currency: "eur").payment_method_types).to include("ideal", "bancontact")
+          expect(resolve(buyer_country: "NL", cart_product_currency: "eur").payment_method_types).to include("ideal", "bancontact")
+        end
+
+        it "offers the EUR forced-currency methods only to eurozone buyers, since they mount the whole Element in EUR" do
+          expect(resolve(buyer_country: "BE", cart_product_currency: "eur").payment_method_types).to include("ideal", "bancontact")
+          expect(resolve(buyer_country: "US", cart_product_currency: "eur").payment_method_types).not_to include("ideal", "bancontact")
+          expect(resolve(buyer_country: "GB", cart_product_currency: "eur").payment_method_types).not_to include("ideal", "bancontact")
+        end
+
+        # GeoIP placing no country leaves the product page on the EUR listing as-is.
+        it "keeps the EUR forced-currency methods for a buyer GeoIP cannot place" do
+          expect(resolve(buyer_country: nil, cart_product_currency: "eur").payment_method_types).to include("ideal", "bancontact")
         end
 
         it "surfaces UPI for manual presentment QA only for Indian buyers when the cart is priced in INR" do
@@ -359,7 +400,7 @@ describe Checkout::PaymentMethodResolver do
           allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
           Feature.activate_user(:checkout_local_method_ideal, seller)
 
-          methods = resolve(cart_product_currency: "eur").payment_method_types
+          methods = resolve(buyer_country: "NL", cart_product_currency: "eur").payment_method_types
           expect(methods).to include("ideal")
           expect(methods).not_to include("bancontact")
         end
@@ -368,7 +409,7 @@ describe Checkout::PaymentMethodResolver do
           allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
           Feature.activate_user(:checkout_local_method_bancontact, seller)
 
-          methods = resolve(cart_product_currency: "eur").payment_method_types
+          methods = resolve(buyer_country: "NL", cart_product_currency: "eur").payment_method_types
           expect(methods).to include("bancontact")
           expect(methods).not_to include("ideal")
         end
@@ -383,7 +424,7 @@ describe Checkout::PaymentMethodResolver do
           Feature.activate_user(:checkout_local_method_ideal, seller)
           platform_merchant_account.record_settlement_currency_mismatch!(Currency::EUR)
 
-          expect(resolve(cart_product_currency: Currency::EUR).payment_method_types).to include("ideal")
+          expect(resolve(buyer_country: "NL", cart_product_currency: Currency::EUR).payment_method_types).to include("ideal")
         end
 
         it "keeps a launched forced-currency method offered when the charged account holds a non-USD balance" do
@@ -391,7 +432,7 @@ describe Checkout::PaymentMethodResolver do
           Feature.activate_user(:checkout_local_method_ideal, seller)
           platform_merchant_account.update!(currency: Currency::CAD)
 
-          expect(resolve(cart_product_currency: Currency::EUR).payment_method_types).to include("ideal")
+          expect(resolve(buyer_country: "NL", cart_product_currency: Currency::EUR).payment_method_types).to include("ideal")
         end
 
         # gumroad-private#1409: a seller who is not a Stripe Connect seller is charged
@@ -419,7 +460,7 @@ describe Checkout::PaymentMethodResolver do
           Feature.activate_user(:buyer_local_currency, connect_seller)
           Feature.activate_user(:checkout_local_method_ideal, connect_seller)
 
-          expect(resolve(sellers: [connect_seller], cart_product_currency: Currency::EUR).payment_method_types).to include("ideal")
+          expect(resolve(sellers: [connect_seller], buyer_country: "NL", cart_product_currency: Currency::EUR).payment_method_types).to include("ideal")
         end
 
         # The per-account capability snapshot, not a settlement-currency rule, is what
@@ -444,7 +485,7 @@ describe Checkout::PaymentMethodResolver do
           Feature.activate_user(:checkout_local_method_ideal, seller)
           platform_merchant_account.record_settlement_currency_mismatch!(Currency::GBP)
 
-          expect(resolve(cart_product_currency: Currency::EUR).payment_method_types).to include("ideal")
+          expect(resolve(buyer_country: "NL", cart_product_currency: Currency::EUR).payment_method_types).to include("ideal")
         end
 
         it "launches UPI in live mode when its per-method launch flag is on for an Indian buyer, without pulling EUR methods along" do
@@ -484,6 +525,78 @@ describe Checkout::PaymentMethodResolver do
           Feature.activate_user(:checkout_local_method_pix, seller)
 
           expect(resolve(buyer_country: "US", cart_product_currency: "brl").payment_method_types).not_to include("pix")
+        end
+
+        it "launches BLIK in live mode when its per-method launch flag is on for a Polish buyer on a PLN cart" do
+          allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
+          Feature.activate_user(:checkout_local_method_blik, seller)
+
+          methods = resolve(buyer_country: "PL", cart_product_currency: "pln").payment_method_types
+          expect(methods).to include("blik")
+          expect(methods).not_to include("ideal", "bancontact", "upi", "pix")
+        end
+
+        it "keeps launched BLIK off non-Polish buyers and off carts not priced in PLN" do
+          allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
+          Feature.activate_user(:checkout_local_method_blik, seller)
+
+          expect(resolve(buyer_country: "US", cart_product_currency: "pln").payment_method_types).not_to include("blik")
+          expect(resolve(buyer_country: "PL", cart_product_currency: "usd").payment_method_types).not_to include("blik")
+        end
+
+        it "keeps BLIK off when the launch flag is off" do
+          allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
+
+          expect(resolve(buyer_country: "PL", cart_product_currency: "pln").payment_method_types).not_to include("blik")
+        end
+
+        it "offers Multibanco only to Portuguese buyers on EUR carts with its own launch flag" do
+          allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
+          Feature.activate_user(:checkout_local_method_multibanco, seller)
+
+          expect(resolve(buyer_country: "PT", cart_product_currency: "eur").payment_method_types).to include("multibanco")
+          expect(resolve(buyer_country: "ES", cart_product_currency: "eur").payment_method_types).not_to include("multibanco")
+          expect(resolve(buyer_country: nil, cart_product_currency: "eur").payment_method_types).not_to include("multibanco")
+          expect(resolve(buyer_country: "PT", cart_product_currency: "usd").payment_method_types).not_to include("multibanco")
+        end
+
+        it "keeps Multibanco on a PPP-discounted Portuguese EUR checkout" do
+          allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
+          Feature.activate_user(:checkout_local_method_multibanco, seller)
+
+          expect(resolve(buyer_country: "PT", cart_product_currency: "eur", ppp_discounted: true).payment_method_types).to include("multibanco")
+        end
+
+        it "keeps Multibanco off a cart with a capped product, where an unpaid voucher would hold stock for 7 days" do
+          allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
+          Feature.activate_user(:checkout_local_method_multibanco, seller)
+
+          methods = resolve(buyer_country: "PT", cart_product_currency: "eur", limited_inventory: true).payment_method_types
+          expect(methods).to include("card")
+          expect(methods).not_to include("multibanco")
+        end
+
+        it "keeps Multibanco off when its launch flag is off" do
+          allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
+
+          expect(resolve(buyer_country: "PT", cart_product_currency: "eur").payment_method_types).not_to include("multibanco")
+        end
+
+        it "offers MB WAY only to a Portuguese buyer on a EUR cart in test mode" do
+          expect(resolve(buyer_country: "PT", cart_product_currency: "eur").payment_method_types).to include("mb_way")
+          expect(resolve(buyer_country: "NL", cart_product_currency: "eur").payment_method_types).not_to include("mb_way")
+          expect(resolve(buyer_country: nil, cart_product_currency: "eur").payment_method_types).not_to include("mb_way")
+          expect(resolve(buyer_country: "PT", cart_product_currency: "usd").payment_method_types).not_to include("mb_way")
+        end
+
+        it "requires its own live launch flag and keeps the PT lock on PPP carts" do
+          allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
+          expect(resolve(buyer_country: "PT", cart_product_currency: "eur").payment_method_types).not_to include("mb_way")
+
+          Feature.activate_user(:checkout_local_method_mb_way, seller)
+          expect(resolve(buyer_country: "PT", cart_product_currency: "eur").payment_method_types).to include("mb_way")
+          expect(resolve(buyer_country: "PT", cart_product_currency: "eur", ppp_discounted: true).payment_method_types).to include("mb_way")
+          expect(resolve(buyer_country: "BE", cart_product_currency: "eur").payment_method_types).not_to include("mb_way")
         end
 
         it "keeps launched Pix off a Brazilian buyer whose cart is not priced in BRL — Stripe only accepts Pix on BRL intents" do
@@ -582,7 +695,7 @@ describe Checkout::PaymentMethodResolver do
       it "disables the EUR bank methods on recurring carts — a membership can't be renewed off a one-shot bank approval" do
         eligible = resolve(recurring: true).eligible_payment_method_types
 
-        expect(eligible).not_to include("ideal", "bancontact")
+        expect(eligible).not_to include("ideal", "bancontact", "mb_way")
       end
 
       it "keeps a launched Bancontact off a recurring EUR cart entirely" do

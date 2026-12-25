@@ -13,6 +13,10 @@ export type User = {
   individual_tax_id_last_four: string | null;
   individual_tax_id_is_last_four: boolean;
   has_outstanding_full_ssn_requirement: boolean;
+  has_outstanding_identity_document_requirement: boolean;
+  has_outstanding_nationality_requirement: boolean;
+  has_outstanding_state_requirement: boolean;
+  has_outstanding_business_state_requirement: boolean;
   business_tax_id_entered: boolean;
   business_tax_id_last_four: string | null;
   requires_credit_card: boolean;
@@ -45,6 +49,7 @@ export type ComplianceInfo = {
   dob_day: number;
   dob_year: number;
   individual_tax_id?: string | null;
+  clear_individual_tax_id?: boolean;
   updated_country_code?: string | null;
   first_name_kanji?: string | null;
   last_name_kanji?: string | null;

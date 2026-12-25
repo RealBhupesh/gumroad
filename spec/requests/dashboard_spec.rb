@@ -70,6 +70,50 @@ describe "Dashboard", js: true, type: :system do
   end
 
   describe "Getting started" do
+    it "offers optional social connections and opens the Social connections settings page" do
+      Feature.deactivate(:youtube_connect)
+      Feature.deactivate(:instagram_connect)
+      seller.update!(twitter_handle: "example_creator")
+      visit dashboard_path
+
+      expect(page).to have_text("Connect a social account (optional)")
+      expect(page).to have_text("If we ever review your account, a connected social account other than Instagram gives us more to go on.")
+      expect(page).not_to have_text("Connected:")
+      click_on "Connect an account"
+      expect(page).to have_current_path(settings_social_connections_path(social_connect_origin: "onboarding"))
+      expect(page).to have_text("Social connections")
+      expect(page).to have_button("Connect to X")
+      expect(page).not_to have_button("Connect to YouTube")
+      expect(page).not_to have_button("Connect to Instagram")
+      # A hand-typed handle is not a connection, so there is nothing to manage yet.
+      expect(page).not_to have_button("Open X connection menu")
+    end
+
+    it "shows a connected account without making social connections required for checklist completion" do
+      seller.update!(twitter_user_id: "example-social-id")
+      visit dashboard_path
+      expect(page).to have_text("Connected: X")
+      click_on "Manage connections"
+      click_on "Disconnect X"
+      within("[role=dialog]") { click_on "Disconnect" }
+      wait_for_ajax
+      expect(page).to have_button("Connect to X")
+      expect(seller.reload.twitter_user_id).to be_nil
+      visit dashboard_path
+      expect(page).not_to have_text("Connected:")
+      expect(page).to have_link("Connect an account")
+      click_on "Minimize getting started"
+      expect(page).not_to have_text("Connect a social account (optional)")
+      click_on "Expand getting started"
+      expect(page).to have_link("Connect an account")
+
+      click_on "Dismiss getting started"
+      click_on "Yes, hide it"
+      expect(page).not_to have_text("Connect a social account (optional)")
+      visit dashboard_path
+      expect(page).not_to have_text("Connect a social account (optional)")
+    end
+
     context "with switching account to user as admin for seller" do
       include_context "with switching account to user as admin for seller"
 
@@ -77,6 +121,7 @@ describe "Dashboard", js: true, type: :system do
         visit dashboard_path
 
         expect(page).to have_text("Getting started")
+        expect(page).not_to have_text("Connect a social account (optional)")
       end
     end
 

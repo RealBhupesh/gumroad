@@ -24,12 +24,14 @@ describe("Tiptap button styling", () => {
   it("renders inserted buttons as always-visible accent CTAs", () => {
     expect(tiptapButtonClassName).toContain("bg-accent-with-text");
     expect(tiptapButtonClassName).toContain("text-accent-foreground");
-    expect(tiptapButtonClassName).toContain("-translate-1");
-    expect(tiptapButtonClassName).toContain("shadow-[0.25rem_0.25rem_0_var(--color-black)]");
+    // No resting offset or hard shadow: the email it is sent as has neither.
+    expect(
+      tiptapButtonClassName.split(" ").filter((name) => name === "-translate-1" || name.startsWith("shadow-")),
+    ).toEqual([]);
     expect(tiptapButtonClassName).not.toContain("bg-primary text-primary-foreground");
   });
 
-  it("serializes buttons with email-safe pink fill and persistent depth", async () => {
+  it("serializes buttons with an email-safe pink fill and matching border", async () => {
     const initialValue = {
       type: "doc",
       content: [
@@ -414,5 +416,36 @@ describe("useRichTextEditor", () => {
     };
     render(React.createElement(Harness));
     expect(getEditor().schema.nodes.upsellCard).toBeUndefined();
+  });
+
+  it("opens a stored link mark with noopener in a read-only editor even when its rel asks for an opener", () => {
+    const initialValue = {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "text",
+              text: "Open",
+              marks: [{ type: "link", attrs: { href: "https://example.com", rel: "opener" } }],
+            },
+          ],
+        },
+      ],
+    };
+    let editor: Editor | null = null;
+    const Harness = () => {
+      editor = useRichTextEditor({ initialValue, editable: false });
+      return null;
+    };
+    const getEditor = (): Editor => {
+      if (!editor) throw new Error("editor did not mount");
+      return editor;
+    };
+    render(React.createElement(Harness));
+    const link = getEditor().view.dom.querySelector("a");
+    expect(link?.getAttribute("rel")).toBe("noopener noreferrer nofollow");
+    expect(link?.getAttribute("target")).toBe("_blank");
   });
 });

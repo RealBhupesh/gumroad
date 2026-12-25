@@ -18,6 +18,9 @@ class MerchantAccount < ApplicationRecord
   attr_json_data_accessor :stripe_disabled_reason
   attr_json_data_accessor :stripe_payouts_pause_email_sent
   attr_json_data_accessor :stripe_payouts_pause_email_claim_token
+  # Rotated by the account.updated handler, under the user lock, on every payouts-disabled report.
+  # ReconcileStripePayoutsPauseForSellerJob compares it across its Stripe read to detect a stale read.
+  attr_json_data_accessor :stripe_payouts_disabled_observation_token
   attr_json_data_accessor :stripe_rejection_email_sent
   # Stripe Connect (direct-charge) capabilities snapshot. Checkout must only offer methods
   # the account has activated — Stripe rejects a PaymentIntent that lists anything else.
@@ -37,6 +40,9 @@ class MerchantAccount < ApplicationRecord
   # so a mismatch in one currency says nothing about the rest. Only that currency falls
   # back to USD — on managed and connected accounts alike.
   attr_json_data_accessor :settlement_currency_mismatch_map
+  # Set when a Google or Apple sign-in takes over a never-confirmed account, whose creator set this
+  # account up. StripeMerchantAccountManager.disconnect must not reactivate it for the address owner.
+  attr_json_data_accessor :retired_by_adoption_at
 
   validates :charge_processor_id, presence: true
   validates :charge_processor_merchant_id, presence: true, if: -> { user && charge_processor_alive? }
@@ -51,6 +57,7 @@ class MerchantAccount < ApplicationRecord
   scope :paypal, -> { where(charge_processor_id: PaypalChargeProcessor.charge_processor_id) }
   scope :stripe, -> { where(charge_processor_id: StripeChargeProcessor.charge_processor_id) }
   scope :stripe_connect, -> { stripe.where("json_data->>'$.meta.stripe_connect' = 'true'").where.not(user_id: nil) } # Logic should match method `#is_a_stripe_connect_account?`
+  scope :not_retired_by_adoption, -> { where("json_data->>'$.retired_by_adoption_at' IS NULL") }
 
   def self.gumroad(charge_processor_id)
     where(user_id: nil, charge_processor_id:).first
@@ -60,8 +67,8 @@ class MerchantAccount < ApplicationRecord
     !user_id
   end
 
-  # Stale marker costs a USD checkout instead of buyer currency; account.updated clears early.
-  SETTLEMENT_CURRENCY_MISMATCH_TTL = 30.days
+  # One extra doomed FX quote/day per marked currency is cheaper than a dark picker.
+  SETTLEMENT_CURRENCY_MISMATCH_TTL = 1.day
 
   def settlement_currency_mismatch_active?(currency)
     return false if currency.blank?
@@ -133,14 +140,46 @@ class MerchantAccount < ApplicationRecord
     end
   end
 
-  def delete_charge_processor_account!
+  # Past this a sale still in_progress no longer blocks a replacement. A sale that settles later than this (the
+  # stuck-purchase sweep reaches back 3 days) can still book to the retired account: the window narrows the gap,
+  # it does not close it.
+  IN_FLIGHT_PURCHASE_HORIZON = 2.days
+
+  # The caller must hold the seller row lock and have made no plain read before it: under
+  # REPEATABLE READ the first plain read fixes the snapshot, which has to postdate the lock. Any
+  # unpaid/processing balance counts whatever its amount, as does a committed BalanceTransaction not yet
+  # applied to one. Completed payouts never count, unlike Payment::NON_TERMINAL_STATES.
+  def unsettled_payout_obligations?
+    # A sale that has not picked its account yet has a nil merchant_account_id, so it counts too (it may be this one).
+    return true if Purchase.in_progress.where(seller_id: user_id, merchant_account_id: [id, nil], created_at: IN_FLIGHT_PURCHASE_HORIZON.ago..).exists?
+    return true if balance_transactions.where(balance_id: nil).exists?
+    return true if balances.where(state: %w[unpaid processing]).exists?
+
+    in_flight_payments = Payment.where(user_id:, state: [Payment::CREATING, Payment::PROCESSING])
+    in_flight_payments.joins(:balances).where(balances: { merchant_account_id: id }).exists? ||
+      (charge_processor_merchant_id.present? && in_flight_payments.where(stripe_connect_account_id: charge_processor_merchant_id).exists?)
+  end
+
+  def delete_charge_processor_account!(validate: true)
     clear_non_hash_json_data_for_disconnect!
-    mark_deleted!
+    mark_deleted!(validate:)
     self.meta = {} unless is_a_stripe_connect_account?
     self.charge_processor_deleted_at = Time.current
     self.charge_processor_alive_at = nil
     self.charge_processor_verified_at = nil
-    save!
+    save!(validate:)
+  end
+
+  def mark_retired_by_adoption!
+    clear_non_hash_json_data_for_disconnect!
+    self.retired_by_adoption_at = Time.current.iso8601
+    save!(validate: false)
+  end
+
+  # A takeover retires the rail and any bank it paid, so it is not a payout destination again:
+  # nothing drains to it and it cannot be restored.
+  def retired_by_adoption?
+    retired_by_adoption_at.present?
   end
 
   def charge_processor_delete!

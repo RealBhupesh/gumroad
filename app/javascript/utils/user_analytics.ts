@@ -1,9 +1,8 @@
-import typia from "typia";
-
 import * as FacebookPixel from "$app/data/facebook_pixel";
 import * as GoogleAnalytics from "$app/data/google_analytics";
 import * as TikTokPixel from "$app/data/tiktok_pixel";
 import { AnalyticsData, BuyerCurrencyDisplay } from "$app/parsers/product";
+import { cast } from "$app/utils/cast";
 import { CurrencyCode, getIsSingleUnitCurrency } from "$app/utils/currency";
 
 export type GumroadEvents = keyof typeof ProductEventsTitles;
@@ -18,7 +17,14 @@ export const ProductEventsTitles = {
 
 type ViewedEvent = { action: "viewed"; permalink: string; product_name: string };
 
-type IWantThisEvent = { action: "iwantthis"; permalink: string; product_name: string };
+// `value` is in the main currency unit; absent where the caller has no selected price.
+type IWantThisEvent = {
+  action: "iwantthis";
+  permalink: string;
+  product_name: string;
+  value?: number;
+  currency?: string;
+};
 
 type PurchasedEvent = {
   action: "purchased";
@@ -79,14 +85,12 @@ export function startTrackingForSeller(id: string, data: AnalyticsData) {
 // Page-view-only tracking for profile pages, which have no product to attach
 // the usual "viewed" event to. TikTok is intentionally absent: its
 // startTrackingForSeller already fires ttq.page() on init, so firing it here
-// too would double-count — while GA registers the seller config with
-// send_page_view: false and Facebook only inits the pixel, so both need an
-// explicit page view.
+// too would double-count. GA is absent too: the seller's tag already reports a
+// page_view on load. Facebook only inits the pixel, so it needs an explicit one.
 export function trackProfilePageView(id: string) {
   const config = configs.get(id);
   if (!config) return;
 
-  GoogleAnalytics.trackProfilePageView(config);
   FacebookPixel.trackProfilePageView(config);
 }
 
@@ -133,7 +137,7 @@ export function trackSellerPurchaseEvent({ seller_id, analytics, purchase_event 
     purchase_external_id: purchase_event.purchase_external_id,
     product_name: purchase_event.product_name,
     value: purchase_event.value,
-    valueIsSingleUnit: getIsSingleUnitCurrency(typia.assert<CurrencyCode>(purchase_event.currency)),
+    valueIsSingleUnit: getIsSingleUnitCurrency(cast<CurrencyCode>(purchase_event.currency)),
     currency: purchase_event.currency.toUpperCase(),
     quantity: purchase_event.quantity,
     tax: purchase_event.tax,

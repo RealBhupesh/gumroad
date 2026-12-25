@@ -3,6 +3,12 @@
 require "spec_helper"
 
 describe "Checkout cart", :js, type: :system do
+  def poll_until(timeout: 60)
+    Timeout.timeout(timeout) do
+      sleep 0.1 until yield
+    end
+  end
+
   before do
     @product = create(:product, price_cents: 1000, quantity_enabled: true)
     @pwyw_product = create(:product, price_cents: 1000, customizable_price: true, thumbnail: create(:thumbnail))
@@ -77,6 +83,80 @@ describe "Checkout cart", :js, type: :system do
       check_out(@membership_product)
     end
 
+    it "replaces a membership line when a direct link brings a different tier and recurrence" do
+      first_tier, second_tier = @membership_product.variant_categories.first.variants.alive.to_a
+
+      visit "#{@membership_product.long_url}?option=#{first_tier.external_id}&recurrence=yearly&wanted=true"
+      within_cart_item(@membership_product.name) { expect(page).to have_text("US$4 Yearly", normalize_ws: true) }
+      poll_until { Cart.alive.sole.alive_cart_products.sole.option == first_tier }
+
+      visit "#{@membership_product.long_url}?option=#{second_tier.external_id}&recurrence=monthly&wanted=true"
+      within_cart_item(@membership_product.name) do
+        expect(page).to have_text("US$5 Monthly", normalize_ws: true)
+        expect(page).to have_text("Tier: #{second_tier.name}")
+      end
+      expect(page).to have_selector("[role=listitem] h4", text: @membership_product.name, count: 1)
+      poll_until { Cart.alive.sole.alive_cart_products.sole.option == second_tier }
+      expect(Cart.alive.sole.alive_cart_products.sole.recurrence).to eq("monthly")
+
+      check_out(@membership_product)
+    end
+
+    def edit_and_remove_boxes
+      %w[Edit Remove].map do |label|
+        find_button(label).evaluate_script("(({ top, width, height }) => ({ top, width, height }))(this.getBoundingClientRect())")
+      end
+    end
+
+    it "renders Edit at the same size as Remove, on the same line" do
+      visit @membership_product.long_url
+      add_to_cart(@membership_product, recurrence: "Yearly", option: @membership_product.variant_categories.first.variants.first.name)
+      within_cart_item(@membership_product.name) do
+        edit, remove = edit_and_remove_boxes
+        expect(edit).to eq(remove)
+      end
+    end
+
+    it "renders Edit at the same size as Remove on a phone", :mobile_view do
+      visit @membership_product.long_url
+      add_to_cart(@membership_product, recurrence: "Yearly", option: @membership_product.variant_categories.first.variants.first.name)
+      within_cart_item(@membership_product.name) do
+        edit, remove = edit_and_remove_boxes
+        expect(edit).to eq(remove)
+      end
+    end
+
+    describe "renewal reminder notice" do
+      before do
+        Feature.activate_user(:membership_renewal_reminders, @membership_product.user)
+      end
+
+      def box(node)
+        node.evaluate_script("(({ left, right, top, bottom }) => ({ left, right, top, bottom }))(this.getBoundingClientRect())")
+      end
+
+      # The notice is its own line under the row: it starts at the thumbnail's left
+      # edge, ends at the price's right edge and sits below Edit and Remove.
+      def expect_notice_across_the_line
+        notice = box(find("span", text: "We'll email you a reminder 30 days and 7 days before each renewal.", exact_text: true))
+        expect(notice["top"]).to be >= box(find_button("Remove"))["bottom"]
+        expect(notice["left"]).to be_within(1).of(box(find("figure"))["left"])
+        expect(notice["right"]).to be_within(1).of(box(find("[aria-label='Price']"))["right"])
+      end
+
+      it "spans the line below Edit and Remove" do
+        visit @membership_product.long_url
+        add_to_cart(@membership_product, recurrence: "Yearly", option: @membership_product.variant_categories.first.variants.first.name)
+        within_cart_item(@membership_product.name) { expect_notice_across_the_line }
+      end
+
+      it "spans the line below Edit and Remove on a phone", :mobile_view do
+        visit @membership_product.long_url
+        add_to_cart(@membership_product, recurrence: "Yearly", option: @membership_product.variant_categories.first.variants.first.name)
+        within_cart_item(@membership_product.name) { expect_notice_across_the_line }
+      end
+    end
+
     it "updates the quantity" do
       visit @product.long_url
       add_to_cart(@product)
@@ -140,14 +220,6 @@ describe "Checkout cart", :js, type: :system do
     end
 
     describe "cart persistence" do
-      let(:wait_timeout) { 60 }
-
-      def poll_until(timeout: wait_timeout)
-        Timeout.timeout(timeout) do
-          sleep 0.1 until yield
-        end
-      end
-
       context "when adding a product with a discount code" do
         let(:offer_code) { create(:percentage_offer_code, code: "get-it-for-free", amount_percentage: 100, products: [@product], user: @product.user) }
 
@@ -164,7 +236,9 @@ describe "Checkout cart", :js, type: :system do
           expect(page).to have_text("Discounts get-it-for-free US$-10", normalize_ws: true)
           expect(page).not_to have_selector(:fieldset, "Card information")
 
-          expect(cart.reload.discount_codes).to eq([{ "code" => "get-it-for-free", "fromUrl" => true }])
+          # The cart save is debounced, so it can land after the page shows the discount.
+          poll_until { cart.reload.discount_codes.present? }
+          expect(cart.discount_codes).to eq([{ "code" => "get-it-for-free", "fromUrl" => true }])
         end
       end
 
@@ -407,6 +481,39 @@ describe "Checkout cart", :js, type: :system do
         add_to_cart(@product)
         expect(page).to_not have_disclosure("Edit")
       end
+    end
+  end
+
+  describe "confirmation alert" do
+    let(:seller) { create(:named_seller) }
+    let(:free_product) { create(:product, user: seller, name: "Free product", price_cents: 0) }
+    let(:free_product2) { create(:product, user: seller, name: "Free product 2", price_cents: 0) }
+    let(:paid_product) { create(:product, user: seller, name: "Paid product", price_cents: 500) }
+
+    it "says the buyer signed up with the seller for free when every item is free" do
+      visit free_product.long_url
+      add_to_cart(free_product, pwyw_price: 0)
+      visit free_product2.long_url
+      add_to_cart(free_product2, pwyw_price: 0)
+
+      fill_checkout_form(free_product, is_free: true)
+      click_on "Get", exact: true
+
+      expect(page).to have_alert(text: "You signed up with #{seller.name_or_username} for free. We emailed the details to test@gumroad.com.", visible: :all, wait: 60)
+    end
+
+    it "keeps the purchase sentence when a free item is bought with a paid one" do
+      visit free_product.long_url
+      add_to_cart(free_product, pwyw_price: 0)
+      visit paid_product.long_url
+      add_to_cart(paid_product)
+
+      fill_checkout_form(paid_product)
+      click_on "Pay"
+
+      expect(page).to have_alert(text: "Your purchase was successful! We sent a receipt to test@gumroad.com.", visible: :all, wait: 60)
+      expect(free_product.sales.successful.sole.price_cents).to eq(0)
+      expect(paid_product.sales.successful.sole.price_cents).to eq(500)
     end
   end
 end

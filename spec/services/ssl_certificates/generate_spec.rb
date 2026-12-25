@@ -55,9 +55,106 @@ describe SslCertificates::Generate do
 
   describe "#can_order_certificates?" do
     context "with a valid certificate" do
+      before do
+        allow_any_instance_of(CustomDomainVerificationService).to receive(:domains_resolving_to_gumroad).and_return([])
+      end
+
       it "returns false when the domain already has a valid certificate" do
         @custom_domain.set_ssl_certificate_issued_at!
         expect(@obj.send(:can_order_certificates?)).to eq [false, "Has valid certificate"]
+      end
+    end
+
+    # A name that started resolving after the row's certificate was issued (www
+    # CNAME added later) has no certificate of its own, and the row's timestamp
+    # cannot show that — ordering for it has to stay possible.
+    context "when the row's certificate is fresh but a resolving name has none" do
+      before do
+        @custom_domain.set_ssl_certificate_issued_at!
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_resolving_to_gumroad)
+          .and_return(["example.com", "www.example.com"])
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?)
+          .with("example.com").and_return(true)
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?)
+          .with("www.example.com").and_return(false)
+      end
+
+      it "orders a certificate instead of reporting a valid one" do
+        expect(@obj.send(:can_order_certificates?)).to eq true
+      end
+    end
+
+    context "when the row's certificate is fresh and every resolving name has one" do
+      before do
+        @custom_domain.set_ssl_certificate_issued_at!
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_resolving_to_gumroad)
+          .and_return(["example.com", "www.example.com"])
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?)
+          .and_return(true)
+      end
+
+      it "returns false when the domain already has a valid certificate" do
+        expect(@obj.send(:can_order_certificates?)).to eq [false, "Has valid certificate"]
+      end
+    end
+
+    context "when the row's certificate is due for renewal" do
+      before do
+        @custom_domain.ssl_certificate_issued_at = (@obj.renew_in + 1.day).ago
+        @custom_domain.save!
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_resolving_to_gumroad)
+          .and_return(["example.com", "www.example.com"])
+        # An unexpired certificate on every name must not suppress the renewal:
+        # the fanout only reaches here once the row is older than renew_in.
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?)
+          .and_return(true)
+      end
+
+      it "still orders certificates" do
+        expect(@obj.send(:can_order_certificates?)).to eq true
+      end
+    end
+
+    context "when the certificate state of a resolving name cannot be read" do
+      before do
+        @custom_domain.set_ssl_certificate_issued_at!
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_resolving_to_gumroad)
+          .and_return(["example.com", "www.example.com"])
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?)
+          .and_raise(Seahorse::Client::NetworkingError.new(StandardError.new("s3 unavailable")))
+      end
+
+      it "keeps the no-op instead of ordering blind" do
+        expect(@obj.send(:can_order_certificates?)).to eq [false, "Has valid certificate"]
+      end
+    end
+
+    context "when one resolving name cannot be read and another definitely has no certificate" do
+      before do
+        @custom_domain.set_ssl_certificate_issued_at!
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_resolving_to_gumroad)
+          .and_return(["example.com", "www.example.com"])
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?)
+          .with("example.com")
+          .and_raise(Seahorse::Client::NetworkingError.new(StandardError.new("s3 unavailable")))
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?)
+          .with("www.example.com").and_return(false)
+      end
+
+      it "still orders for the name that has none" do
+        expect(@obj.send(:can_order_certificates?)).to eq true
       end
     end
 
@@ -104,39 +201,35 @@ describe SslCertificates::Generate do
         allow_any_instance_of(CustomDomainVerificationService).to receive(:domains_resolving_to_gumroad).and_return([])
       end
 
-      after do
-        Rails.cache.delete("domain_check_www.example.com")
-      end
-
       it "returns false when no domains resolve to Gumroad" do
         expect(@obj.send(:can_order_certificates?)).to eq [false, "No domains resolve to Gumroad"]
       end
 
-      it "caches the negative result so the renewal fanout can skip the domain" do
+      it "backs off orders so the renewal fanout can skip the domain" do
         @obj.send(:can_order_certificates?)
 
-        expect(Rails.cache.read("domain_check_www.example.com")).to eq false
+        expect($redis.ttl(RedisKey.ssl_certificate_order_backoff("www.example.com"))).to be_within(5).of(@obj.send(:invalid_domain_cache_expires_in).to_i)
+        expect(@custom_domain.certificate_orderable?).to eq false
+      end
+
+      it "keeps the back-off when Rails.cache is emptied by a deploy" do
+        @obj.send(:can_order_certificates?)
+        Rails.cache.clear
+
         expect(@custom_domain.certificate_orderable?).to eq false
       end
     end
 
-    context "when DNS resolves again after a cached order failure" do
+    context "when DNS resolves again after a failed order" do
       before do
-        Rails.cache.write("domain_check_www.example.com", false)
+        @custom_domain.back_off_certificate_orders!(1.hour)
         allow_any_instance_of(CustomDomainVerificationService).to receive(:domains_resolving_to_gumroad).and_return(["www.example.com"])
       end
 
-      it "orders and clears the stale negative cache" do
+      it "orders and clears the stale back-off" do
         expect(@obj.send(:can_order_certificates?)).to eq true
-        expect(Rails.cache.read("domain_check_www.example.com")).to be_nil
         expect(@custom_domain.certificate_orderable?).to eq true
       end
-    end
-  end
-
-  describe "#domain_check_cache_key" do
-    it "returns domin check cache key" do
-      expect(@obj.send(:domain_check_cache_key)).to eq "domain_check_www.example.com"
     end
   end
 
@@ -210,6 +303,31 @@ describe SslCertificates::Generate do
       end
     end
 
+    context "when a name started resolving after the row's certificate was issued" do
+      before do
+        @custom_domain.set_ssl_certificate_issued_at!
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_resolving_to_gumroad)
+          .and_return(["example.com", "www.example.com"])
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?)
+          .with("example.com").and_return(true)
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?)
+          .with("www.example.com").and_return(false)
+
+        ["example.com", "www.example.com"].each do |domain|
+          allow(@obj).to receive(:generate_certificate).with(domain).and_return(true)
+        end
+      end
+
+      it "orders a certificate despite the fresh row timestamp" do
+        expect(@obj).to receive(:generate_certificate).with("www.example.com")
+
+        @obj.process
+      end
+    end
+
     context "when only the configured hostname's counterpart receives a certificate" do
       before do
         allow(@obj).to receive(:can_order_certificates?).and_return(true)
@@ -227,6 +345,73 @@ describe SslCertificates::Generate do
       end
     end
 
+    context "when a name points to Gumroad but did not resolve to Gumroad yet" do
+      before do
+        allow(@obj).to receive(:can_order_certificates?).and_return(true)
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_pointed_to_gumroad)
+          .and_return(["example.com", "www.example.com"])
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_resolving_to_gumroad)
+          .and_return(["www.example.com"])
+        allow(@obj).to receive(:generate_certificate).with("www.example.com").and_return(true)
+      end
+
+      it "schedules another order to cover the name once it resolves" do
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?).with("example.com").and_return(false)
+
+        @obj.process
+
+        expect(@custom_domain.reload.ssl_certificate_issued_at).to be_present
+        job = GenerateSslCertificate.jobs.last
+        expect(job["args"]).to eq([@custom_domain.id])
+        expect(job["at"]).to be_within(5).of(described_class::UNRESOLVED_NAME_RECHECK_DELAY.from_now.to_f)
+      end
+
+      it "schedules nothing when that name already has a certificate" do
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?).with("example.com").and_return(true)
+
+        expect { @obj.process }.not_to change { GenerateSslCertificate.jobs.size }
+      end
+
+      it "on the follow-up, orders the name that now resolves" do
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?).with("example.com").and_return(false)
+        @obj.process
+
+        follow_up = described_class.new(@custom_domain.reload)
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_resolving_to_gumroad)
+          .and_return(["example.com", "www.example.com"])
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:has_valid_ssl_certificate_for?).with("www.example.com").and_return(true)
+        expect(follow_up).to receive(:generate_certificate).with("example.com").and_return(true)
+        allow(follow_up).to receive(:generate_certificate).with("www.example.com").and_return(true)
+
+        expect { follow_up.process }.not_to change { GenerateSslCertificate.jobs.size }
+        expect(@custom_domain.reload).to be_routable
+      end
+    end
+
+    context "when every name that points to Gumroad resolves to Gumroad" do
+      before do
+        allow(@obj).to receive(:can_order_certificates?).and_return(true)
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_pointed_to_gumroad)
+          .and_return(["example.com", "www.example.com"])
+        allow_any_instance_of(CustomDomainVerificationService)
+          .to receive(:domains_resolving_to_gumroad)
+          .and_return(["example.com", "www.example.com"])
+        allow(@obj).to receive(:generate_certificate).and_return(true)
+      end
+
+      it "schedules no follow-up order" do
+        expect { @obj.process }.not_to change { GenerateSslCertificate.jobs.size }
+      end
+    end
+
     context "when the certificate generation fails" do
       before do
         allow_any_instance_of(described_class).to receive(:can_order_certificates?).and_return(true)
@@ -236,15 +421,12 @@ describe SslCertificates::Generate do
         @custom_domain.set_ssl_certificate_issued_at!
       end
 
-      it "writes the information to cache and resets custom_domain's ssl_certificate_issued_at attribute" do
-        cache_double = double(".cache")
-        allow(Rails).to receive(:cache).and_return(cache_double)
-
-        expect(cache_double).to receive(:write).with("domain_check_#{@custom_domain.domain}", false, expires_in: @obj.send(:invalid_domain_cache_expires_in))
+      it "backs off further orders and resets custom_domain's ssl_certificate_issued_at attribute" do
         expect(@obj).to receive(:log_message).with(@custom_domain.domain, "LetsEncrypt order failed. Next retry in about 8 hours.")
 
         @obj.process
 
+        expect($redis.ttl(RedisKey.ssl_certificate_order_backoff(@custom_domain.domain))).to be_within(5).of(@obj.send(:invalid_domain_cache_expires_in).to_i)
         expect(@custom_domain.reload.ssl_certificate_issued_at).to be_nil
       end
     end

@@ -11,7 +11,10 @@ WEB_COMMAND ?= "/usr/local/bin/gosu app docker/web/server.sh"
 NEW_WEB_TAG ?= $(shell git rev-parse --short=12 HEAD)
 COMPOSE_PROJECT_NAME ?= web
 RUBY_VERSION := $(shell cat .ruby-version)
-WEB_BASE_DOCKERFILE_FROM ?= ruby:$(RUBY_VERSION)-slim-bullseye
+# Debian 13. An EOL Debian stops having its security metadata re-signed, which
+# breaks `apt-get update` in every image built on it -- bump before June 2030.
+# Its OpenSSL 3.5 offers hybrid ML-KEM key exchange on every outbound TLS connection.
+WEB_BASE_DOCKERFILE_FROM ?= ruby:$(RUBY_VERSION)-slim-trixie
 DOCKER_CMD ?= docker
 # Overridable so CI can swap in `docker buildx build --load` (BuildKit) while
 # local/fallback builds keep the classic builder. --compress lives here because
@@ -190,6 +193,8 @@ build_production:
 		-e BUILDKITE_BRANCH=$(BUILDKITE_BRANCH) \
 		-e REVISION=$(NEW_WEB_TAG) \
 		--label assets_compiled=true \
+		$(if $(NODE_MODULES_CACHE_DIR),-v $(NODE_MODULES_CACHE_DIR):/node-modules-cache) \
+		$(if $(PAGES_TAILWIND_CACHE_DIR),-v $(PAGES_TAILWIND_CACHE_DIR):/pages-tailwind-cache) \
 		$(NEW_WEB_REPO):web-$(NEW_WEB_TAG) \
 		gosu app bash -c "docker/web/compile_assets.sh && $(call remove_spec_folder)"
 	$(DOCKER_CMD) ps -lq --filter='name=$(COMPOSE_PROJECT_NAME)_production-assets' --filter='label=assets_compiled=true' --filter='exited=0' | xargs -I{} $(DOCKER_CMD) commit {} $(NEW_WEB_REPO):production-$(NEW_WEB_TAG)

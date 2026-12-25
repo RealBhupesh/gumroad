@@ -1404,6 +1404,76 @@ describe PaypalPayoutProcessor do
     end
   end
 
+  describe "#search_payment_on_paypal ACK handling" do
+    it "raises when TransactionSearch ACK is not Success or SuccessWithWarning" do
+      allow(HTTParty).to receive(:post).and_return(
+        instance_double(HTTParty::Response, parsed_response: "ACK=Failure&CORRELATIONID=c51c5e0cecbce")
+      )
+
+      expect do
+        described_class.search_payment_on_paypal(
+          amount_cents: 1000,
+          payment_address: "seller@example.com",
+          start_date: 1.day.ago,
+          end_date: Time.current
+        )
+      end.to raise_error(RuntimeError, /PayPal TransactionSearch failed \(ACK="Failure"\)/)
+    end
+
+    it "returns nil when ACK is Success but no transactions are returned" do
+      allow(HTTParty).to receive(:post).and_return(
+        instance_double(HTTParty::Response, parsed_response: "ACK=Success&CORRELATIONID=c51c5e0cecbce")
+      )
+
+      expect(
+        described_class.search_payment_on_paypal(
+          amount_cents: 1000,
+          payment_address: "seller@example.com",
+          start_date: 1.day.ago,
+          end_date: Time.current
+        )
+      ).to be_nil
+    end
+  end
+
+  describe ".perform_payments" do
+    let(:payment) { create(:payment, correlation_id: nil) }
+
+    it "marks the slice processor_unavailable when MassPay never leaves the box" do
+      allow(ErrorNotifier).to receive(:notify)
+      allow(HTTParty).to receive(:post).and_raise(Socket::ResolutionError)
+
+      described_class.perform_payments([payment])
+
+      expect(payment.reload.state).to eq("failed")
+      expect(payment.failure_reason).to eq(Payment::FailureReason::PROCESSOR_UNAVAILABLE)
+      expect(payment.correlation_id).to be_nil
+      expect(ErrorNotifier).to have_received(:notify).with(an_instance_of(Socket::ResolutionError))
+    end
+
+    it "does not fail the slice on a read timeout, because PayPal may have accepted the MassPay" do
+      allow(HTTParty).to receive(:post).and_raise(Net::ReadTimeout)
+
+      expect { described_class.perform_payments([payment]) }.to raise_error(Net::ReadTimeout)
+      expect(payment.reload.state).to eq("processing")
+      expect(payment.failure_reason).to be_nil
+    end
+
+    it "still marks the rest of the slice processor_unavailable when one mark_failed! raises" do
+      payment_ok = create(:payment, correlation_id: nil)
+      payment_bad = create(:payment, correlation_id: nil)
+      allow(ErrorNotifier).to receive(:notify)
+      allow(HTTParty).to receive(:post).and_raise(Socket::ResolutionError)
+      allow(payment_bad).to receive(:mark_failed!).and_raise(RuntimeError, "mark_failed boom")
+
+      described_class.perform_payments([payment_bad, payment_ok])
+
+      expect(payment_ok.reload.state).to eq("failed")
+      expect(payment_ok.failure_reason).to eq(Payment::FailureReason::PROCESSOR_UNAVAILABLE)
+      expect(payment_bad.reload.state).to eq("processing")
+    end
+  end
+
   describe "IPN item-level failure without a reason code" do
     let(:user) { create(:singaporean_user_with_compliance_info, payment_address: "seller@example.com") }
     let(:payment) { create(:payment, user:, payment_address: user.payment_address, amount_cents: 5_000) }
@@ -1426,6 +1496,191 @@ describe PaypalPayoutProcessor do
                                                                 "unique_id" => payment.id)
 
       expect(payment.reload.failure_reason).to eq("PAYPAL 3148")
+    end
+  end
+
+  describe ".topup_amount_in_transit" do
+    around { |example| travel_to(Time.utc(2026, 9, 11, 14, 0, 0)) { example.run } }
+
+    def paypal_nvp(pairs)
+      instance_double(HTTParty::Response, parsed_response: Rack::Utils.build_query(pairs))
+    end
+
+    it "does not filter TransactionSearch by amount" do
+      expect(HTTParty).to receive(:post) do |_url, opts|
+        expect(opts[:body]["AMT"]).to be_nil
+        expect(opts[:body]["METHOD"]).to eq("TransactionSearch")
+        expect(opts[:body]["TRANSACTIONCLASS"]).to be_nil
+        paypal_nvp("ACK" => "Success")
+      end
+
+      expect(described_class.topup_amount_in_transit).to eq(0)
+    end
+
+    it "sums uncleared bank-account transfers of any amount" do
+      allow(HTTParty).to receive(:post).and_return(
+        paypal_nvp(
+          "ACK" => "Success",
+          "L_TRANSACTIONID0" => "txn_small",
+          "L_TYPE0" => "Transfer",
+          "L_NAME0" => "Bank Account",
+          "L_STATUS0" => "Uncleared",
+          "L_AMT0" => "25000.00",
+          "L_TRANSACTIONID1" => "txn_large",
+          "L_TYPE1" => "Transfer",
+          "L_NAME1" => "Bank Account",
+          "L_STATUS1" => "Uncleared",
+          "L_AMT1" => "100000.00",
+          "L_TRANSACTIONID2" => "txn_cleared",
+          "L_TYPE2" => "Transfer",
+          "L_NAME2" => "Bank Account",
+          "L_STATUS2" => "Completed",
+          "L_AMT2" => "100000.00",
+          "L_TRANSACTIONID3" => "txn_other",
+          "L_TYPE3" => "Payment",
+          "L_NAME3" => "Someone",
+          "L_STATUS3" => "Uncleared",
+          "L_AMT3" => "50.00"
+        )
+      )
+
+      expect(described_class.topup_amount_in_transit).to eq(125_000)
+    end
+
+    it "keeps fractional transfer dollars" do
+      allow(HTTParty).to receive(:post).and_return(
+        paypal_nvp(
+          "ACK" => "Success",
+          "L_TRANSACTIONID0" => "txn_cents",
+          "L_TYPE0" => "Transfer",
+          "L_NAME0" => "Bank Account",
+          "L_STATUS0" => "Uncleared",
+          "L_AMT0" => "25000.50"
+        )
+      )
+
+      expect(described_class.topup_amount_in_transit).to eq(BigDecimal("25000.50"))
+    end
+
+    it "raises when the first TransactionSearch request fails" do
+      allow(HTTParty).to receive(:post).and_return(paypal_nvp("ACK" => "Failure"))
+
+      expect { described_class.topup_amount_in_transit }.to raise_error(/ACK="Failure"/)
+    end
+
+    it "pages older windows when TransactionSearch is truncated" do
+      first = paypal_nvp(
+        "ACK" => "SuccessWithWarning",
+        "L_ERRORCODE0" => "11002",
+        "L_TRANSACTIONID0" => "txn_recent",
+        "L_TIMESTAMP0" => "2026-09-11T12:00:00Z",
+        "L_TYPE0" => "Transfer",
+        "L_NAME0" => "Bank Account",
+        "L_STATUS0" => "Uncleared",
+        "L_AMT0" => "25000.00"
+      )
+      second = paypal_nvp(
+        "ACK" => "Success",
+        "L_TRANSACTIONID0" => "txn_older",
+        "L_TIMESTAMP0" => "2026-09-01T12:00:00Z",
+        "L_TYPE0" => "Transfer",
+        "L_NAME0" => "Bank Account",
+        "L_STATUS0" => "Uncleared",
+        "L_AMT0" => "100000.00"
+      )
+      expect(HTTParty).to receive(:post).ordered do |_url, opts|
+        expect(opts[:body]["ENDDATE"]).to be_nil
+        first
+      end
+      expect(HTTParty).to receive(:post).ordered do |_url, opts|
+        expect(opts[:body]["ENDDATE"]).to eq("2026-09-11T12:00:00Z")
+        second
+      end
+
+      expect(described_class.topup_amount_in_transit).to eq(125_000)
+    end
+
+    it "raises when truncation cannot be paged" do
+      allow(HTTParty).to receive(:post).and_return(
+        paypal_nvp("ACK" => "SuccessWithWarning", "L_ERRORCODE0" => "11002")
+      )
+
+      expect { described_class.topup_amount_in_transit }.to raise_error(/truncated \(11002\)/)
+    end
+
+    it "raises when a continuation request fails after a truncated page" do
+      first = paypal_nvp(
+        "ACK" => "SuccessWithWarning",
+        "L_ERRORCODE0" => "11002",
+        "L_TRANSACTIONID0" => "txn_recent",
+        "L_TIMESTAMP0" => "2026-09-11T12:00:00Z",
+        "L_TYPE0" => "Transfer",
+        "L_NAME0" => "Bank Account",
+        "L_STATUS0" => "Uncleared",
+        "L_AMT0" => "25000.00"
+      )
+      expect(HTTParty).to receive(:post).ordered.and_return(first)
+      expect(HTTParty).to receive(:post).ordered.and_return(paypal_nvp("ACK" => "Failure"))
+
+      expect { described_class.topup_amount_in_transit }.to raise_error(/ACK="Failure"/)
+    end
+
+    it "keeps uncleared transfers that share the truncated page's oldest timestamp" do
+      first = paypal_nvp(
+        "ACK" => "SuccessWithWarning",
+        "L_ERRORCODE0" => "11002",
+        "L_TRANSACTIONID0" => "txn_recent",
+        "L_TIMESTAMP0" => "2026-09-11T12:00:00Z",
+        "L_TYPE0" => "Transfer",
+        "L_NAME0" => "Bank Account",
+        "L_STATUS0" => "Uncleared",
+        "L_AMT0" => "25000.00"
+      )
+      second = paypal_nvp(
+        "ACK" => "Success",
+        "L_TRANSACTIONID0" => "txn_recent",
+        "L_TIMESTAMP0" => "2026-09-11T12:00:00Z",
+        "L_TYPE0" => "Transfer",
+        "L_NAME0" => "Bank Account",
+        "L_STATUS0" => "Uncleared",
+        "L_AMT0" => "25000.00",
+        "L_TRANSACTIONID1" => "txn_same_second",
+        "L_TIMESTAMP1" => "2026-09-11T12:00:00Z",
+        "L_TYPE1" => "Transfer",
+        "L_NAME1" => "Bank Account",
+        "L_STATUS1" => "Uncleared",
+        "L_AMT1" => "100000.00"
+      )
+      expect(HTTParty).to receive(:post).ordered do |_url, opts|
+        expect(opts[:body]["ENDDATE"]).to be_nil
+        first
+      end
+      expect(HTTParty).to receive(:post).ordered do |_url, opts|
+        expect(opts[:body]["ENDDATE"]).to eq("2026-09-11T12:00:00Z")
+        second
+      end
+
+      expect(described_class.topup_amount_in_transit).to eq(125_000)
+    end
+
+    it "raises when the page limit is exhausted while still truncated" do
+      stub_const("#{described_class}::TOPUP_SEARCH_PAGE_LIMIT", 3)
+      allow(HTTParty).to receive(:post) do |_url, opts|
+        n = @page_n.to_i
+        @page_n = n + 1
+        paypal_nvp(
+          "ACK" => "SuccessWithWarning",
+          "L_ERRORCODE0" => "11002",
+          "L_TRANSACTIONID0" => "txn_#{n}",
+          "L_TIMESTAMP0" => (Time.iso8601("2026-09-11T12:00:00Z") - n.seconds).iso8601,
+          "L_TYPE0" => "Transfer",
+          "L_NAME0" => "Bank Account",
+          "L_STATUS0" => "Uncleared",
+          "L_AMT0" => "1.00"
+        )
+      end
+
+      expect { described_class.topup_amount_in_transit }.to raise_error(/pagination budget exhausted/)
     end
   end
 end

@@ -92,7 +92,6 @@ module RendersCustomHtmlPages
     "default-src 'none'",
     "script-src 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com",
     "style-src 'unsafe-inline' #{PAGES_TAILWIND_ASSET_HOST} https://cdn.tailwindcss.com https://fonts.googleapis.com https://fonts.bunny.net",
-    "frame-src https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com",
     "img-src data: blob: #{PAGE_ASSET_HOSTS}",
     # Mirror img-src so the <audio>/<video>/<source> tags the sanitizer
     # allows actually load — without this they'd inherit default-src 'none'.
@@ -151,6 +150,52 @@ module RendersCustomHtmlPages
     </script>
   HTML
 
+  # The iframe keeps its opaque origin. A wrapper may grant one seller a small,
+  # asynchronous storage API with a per-render capability in the URL fragment;
+  # the fragment never goes to the server or in an HTTP referrer. Seller scripts
+  # must call this API explicitly because localStorage.getItem is synchronous.
+  STORAGE_MAX_KEYS = 32
+  STORAGE_MAX_KEY_LENGTH = 64
+  STORAGE_MAX_VALUE_LENGTH = 1024
+  STORAGE_TIMEOUT_MS = 5000
+
+  STORAGE_BRIDGE_SCRIPT = <<~HTML
+    <script data-cfasync="false" data-gumroad-storage-bridge>
+      (function () {
+        var match = /^#gumroad-storage=([0-9a-f]{32})$/.exec(window.location.hash);
+        var token = match ? match[1] : null;
+        if (token) {
+          try {
+            window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+          } catch (_err) {}
+        }
+        function send(action, key, value) {
+          if (!token || window.parent === window) return Promise.resolve({ success: false });
+          return new Promise(function (resolve) {
+            var channel = new MessageChannel();
+            var timer = setTimeout(function () {
+              channel.port1.close();
+              resolve({ success: false });
+            }, #{STORAGE_TIMEOUT_MS});
+            channel.port1.onmessage = function (e) {
+              var d = e.data;
+              if (!d || d.type !== "gumroad:storage:result" || d.token !== token) return;
+              clearTimeout(timer);
+              channel.port1.close();
+              resolve(d);
+            };
+            window.parent.postMessage({ type: "gumroad:storage", token: token, action: action, key: key, value: value }, "*", [channel.port2]);
+          });
+        }
+        window.gumroadStorage = Object.freeze({
+          getItem: function (key) { return send("get", key).then(function (d) { return d.success ? d.value : null; }); },
+          setItem: function (key, value) { return send("set", key, value).then(function (d) { return d.success === true; }); },
+          removeItem: function (key) { return send("remove", key).then(function (d) { return d.success === true; }); }
+        });
+      })();
+    </script>
+  HTML
+
   # Injected at serve time, never seller-authored. The sandbox blocks every
   # direct path to the follow endpoint (sanitizer strips form actions, CSP sets
   # connect-src 'none'), so instead of widening it, submits of
@@ -186,7 +231,7 @@ module RendersCustomHtmlPages
         }, true);
         window.addEventListener("message", function (e) {
           // Only the parent wrapper's reply drives the confirmation UI —
-          // nested iframes (e.g. embedded video players) can't spoof it.
+          // a message the page posts to itself can't spoof it.
           if (e.source !== window.parent) return;
           var d = e.data;
           if (!d || typeof d !== "object" || d.type !== "gumroad:follow:result") return;
@@ -217,6 +262,10 @@ module RendersCustomHtmlPages
       })();
     </script>
   HTML
+
+  # Same bridge for form[data-gumroad-waitlist] on a product's custom HTML, answered by the
+  # wrapper's gumroad:waitlist listener. Derived so the two cannot drift apart.
+  WAITLIST_BRIDGE_SCRIPT = FOLLOW_BRIDGE_SCRIPT.gsub("gumroad-follow", "gumroad-waitlist").gsub("gumroad:follow", "gumroad:waitlist").freeze
 
   # Shared by both halves so they cannot disagree about modern color syntax.
   # Alpha follows the slash in modern functions or is the fourth legacy
@@ -453,8 +502,8 @@ module RendersCustomHtmlPages
         }
         try { window.gumroadProducts = { request: request }; } catch (_err) {}
         window.addEventListener("message", function (e) {
-          // Only the parent wrapper's reply resolves a request — nested
-          // iframes (e.g. embedded video players) can't spoof it.
+          // Only the parent wrapper's reply resolves a request — a message
+          // the page posts to itself can't spoof it.
           if (e.source !== window.parent) return;
           var d = e.data;
           if (!d || typeof d !== "object" || d.type !== "gumroad:products:result") return;
@@ -712,13 +761,61 @@ module RendersCustomHtmlPages
       HTML
     end
 
+    # Trusted-wrapper half of the waitlist bridge. Like the follow wrapper, the seller and product
+    # ids come only from this render context, never from the message.
+    def custom_html_waitlist_wrapper_script(seller_external_id:, product_external_id:, nonce:)
+      seller_id_json = ERB::Util.json_escape(seller_external_id.to_json)
+      product_id_json = ERB::Util.json_escape(product_external_id.to_json)
+      endpoint_json = ERB::Util.json_escape(follow_user_from_embed_form_path.to_json)
+      <<~HTML
+        <script nonce="#{ERB::Util.h(nonce)}" data-cfasync="false" data-gumroad-waitlist-wrapper>
+          (function () {
+            var frame = document.getElementById("gumroad-landing-frame");
+            var SELLER_ID = #{seller_id_json};
+            var PRODUCT_ID = #{product_id_json};
+            var ENDPOINT = #{endpoint_json};
+            var GENERIC_ERROR = "Something went wrong. Please try again.";
+            window.addEventListener("message", function (e) {
+              if (!frame || e.source !== frame.contentWindow) return;
+              var d = e.data;
+              if (!d || typeof d !== "object" || d.type !== "gumroad:waitlist") return;
+              var requestId = typeof d.requestId === "string" ? d.requestId : null;
+              function reply(success, message) {
+                frame.contentWindow.postMessage({ type: "gumroad:waitlist:result", success: success, message: message, requestId: requestId }, "*");
+              }
+              var email = typeof d.email === "string" ? d.email.trim() : "";
+              if (!email) {
+                reply(false, "Please enter a valid email address.");
+                return;
+              }
+              var token = document.querySelector('meta[name="csrf-token"]');
+              var body = new URLSearchParams();
+              body.set("seller_id", SELLER_ID);
+              body.set("product_id", PRODUCT_ID);
+              body.set("email", email);
+              fetch(ENDPOINT, {
+                method: "POST",
+                headers: { "Accept": "application/json", "X-CSRF-Token": token ? token.content : "" },
+                credentials: "same-origin",
+                body: body
+              })
+                .then(function (r) { return r.json(); })
+                .then(function (data) { reply(data && data.success === true, data && typeof data.message === "string" ? data.message : GENERIC_ERROR); })
+                .catch(function () { reply(false, GENERIC_ERROR); });
+            });
+          })();
+        </script>
+      HTML
+    end
+
     # Trusted-wrapper half of the products bridge (gumroad-private#1691).
     # Untrusted iframe: only e.source === landing frame; endpoint URL is baked
     # here so the page cannot pick another seller; offset is a non-negative
     # integer, limit is clamped to MAX_ITEMS, both re-validated on the server.
-    # Reply echoes requestId so in-flight requests don't cross. targetOrigin
-    # is "*" (opaque frame origin); the reply is the public catalogue data
-    # page 1 already exposes.
+    # Reply echoes requestId so in-flight requests don't cross, and the asking
+    # document's token, which the page-side bridge requires to accept a reply.
+    # targetOrigin is "*" (opaque frame origin); the reply is the public
+    # catalogue data page 1 already exposes.
     def custom_html_products_wrapper_script(products_src:, nonce:)
       endpoint_json = ERB::Util.json_escape(products_src.to_json)
       <<~HTML
@@ -735,6 +832,7 @@ module RendersCustomHtmlPages
               function reply(payload) {
                 payload.type = "gumroad:products:result";
                 payload.requestId = requestId;
+                payload.documentToken = typeof d.documentToken === "string" ? d.documentToken : null;
                 frame.contentWindow.postMessage(payload, "*");
               }
               var offset = d.offset;
@@ -768,6 +866,134 @@ module RendersCustomHtmlPages
                 // Network failure, or a non-JSON body such as a Rack::Attack
                 // 429 while throttled.
                 .catch(function () { reply({ success: false }); });
+            });
+          })();
+        </script>
+      HTML
+    end
+
+    # Mirrors InertiaRendering::FLASH_STATUSES' precedence (loudest first) so a
+    # document carrying two flashes shows the one the visitor must act on.
+    CUSTOM_HTML_FLASH_STATUSES = { alert: "danger", warning: "warning", info: "info", notice: "success" }.freeze
+
+    # Neutral chrome rather than the seller's palette: the message is Gumroad's,
+    # and neither wrapper document loads a stylesheet.
+    CUSTOM_HTML_FLASH_BANNER_CSS = <<~CSS
+      #gumroad-flash-banner{position:fixed;top:1rem;left:50%;z-index:2147483647;display:flex;align-items:center;gap:0.5rem;width:max-content;max-width:calc(100vw - 2rem);padding:0.75rem 1rem;border-radius:0.25rem;background:#fff;color:#0a0a0a;box-shadow:0 2px 8px rgba(0,0,0,0.15);font:400 0.875rem/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;transform:translateX(-50%)}
+      #gumroad-flash-banner button{border:0;background:none;color:inherit;font:inherit;line-height:1;padding:0 0 0 0.5rem;cursor:pointer;opacity:0.6}
+      #gumroad-flash-banner button:hover{opacity:1}
+      #gumroad-flash-banner[data-status="danger"]{border-left:3px solid #dc2626}
+      #gumroad-flash-banner[data-status="warning"]{border-left:3px solid #d97706}
+      #gumroad-flash-banner[data-status="info"]{border-left:3px solid #2563eb}
+      #gumroad-flash-banner[data-status="success"]{border-left:3px solid #16a34a}
+      @media (prefers-color-scheme:dark){#gumroad-flash-banner{background:#262626;color:#f4f4f4;box-shadow:0 2px 8px rgba(0,0,0,0.4)}}
+    CSS
+
+    # Both wrapper documents are layout-less, so a redirect's flash — the confirm
+    # link's "Thanks for the follow!" — has nothing to render it, and the sandboxed
+    # frame cannot show it either. Surface it as a toast, like the app's own alerts.
+    def custom_html_wrapper_flash_banner(nonce:)
+      key = CUSTOM_HTML_FLASH_STATUSES.keys.find { |candidate| flash[candidate].present? }
+      return "" if key.blank?
+
+      <<~HTML
+        <div id="gumroad-flash-banner" data-status="#{CUSTOM_HTML_FLASH_STATUSES[key]}" role="alert">
+          <span>#{ERB::Util.h(flash[key])}</span>
+          <button type="button" aria-label="Dismiss">&#215;</button>
+        </div>
+        <script nonce="#{ERB::Util.h(nonce)}" data-cfasync="false">
+          (function () {
+            var banner = document.getElementById("gumroad-flash-banner");
+            if (!banner) return;
+            function dismiss() {
+              if (banner.parentNode) banner.parentNode.removeChild(banner);
+            }
+            var button = banner.querySelector("button");
+            if (button) button.addEventListener("click", dismiss);
+            window.setTimeout(dismiss, 5000);
+          })();
+        </script>
+      HTML
+    end
+
+    # The iframe paints after the wrapper, so this is the first color the visitor
+    # sees. Paint html only so the bridge's documentElement inline style can
+    # overwrite it; body/iframe rules would sit above that.
+    def custom_html_wrapper_theme_background_css(seller)
+      color = seller&.seller_profile&.background_color
+      return "" unless HexColorValidator.safe_for_css?(color)
+
+      "html{background:#{color}}"
+    end
+
+    # Runs right after the iframe element, while the frame still holds its
+    # initial about:blank document. A browser that restores the subframe's
+    # previous URL on reload or a non-bfcache history step (Firefox) would load
+    # the embed without this render's token; replacing the frame location here
+    # is a full navigation that wins over that restore and pushes no history
+    # entry. A bfcache restore keeps both documents and their tokens, and does
+    # not run this again.
+    def custom_html_storage_frame_navigation_script(iframe_src:, nonce:)
+      <<~HTML
+        <script nonce="#{ERB::Util.h(nonce)}" data-cfasync="false" data-gumroad-storage-frame-navigation>
+          (function () {
+            var frame = document.getElementById("gumroad-landing-frame");
+            var frameSrc = #{ERB::Util.json_escape(iframe_src.to_json)};
+            if (!frame) return;
+            frame.dataset.gumroadFrameSrc = frameSrc;
+            try {
+              frame.contentWindow.location.replace(frameSrc);
+            } catch (_err) {
+              frame.src = frameSrc;
+            }
+          })();
+        </script>
+      HTML
+    end
+
+    # Only this seller's opaque-origin frame can ask the trusted wrapper for a
+    # small persistent value. The nonce is per wrapper response and carried in
+    # the iframe fragment, so a later navigation of that frame cannot claim it.
+    def custom_html_storage_wrapper_script(seller_external_id:, token:, nonce:)
+      prefix = ERB::Util.json_escape("gumroad:custom-page:#{seller_external_id}:".to_json)
+      capability = ERB::Util.json_escape(token.to_json)
+      <<~HTML
+        <script nonce="#{ERB::Util.h(nonce)}" data-cfasync="false" data-gumroad-storage-wrapper>
+          (function () {
+            var prefix = #{prefix}, capability = #{capability};
+            window.addEventListener("message", function (e) {
+              var frame = document.getElementById("gumroad-landing-frame");
+              if (!frame || e.source !== frame.contentWindow) return;
+              var d = e.data;
+              if (!d || typeof d !== "object" || d.type !== "gumroad:storage" || d.token !== capability) return;
+              if (!e.ports || e.ports.length !== 1) return;
+              var result = { type: "gumroad:storage:result", token: capability, success: false };
+              if (typeof d.key === "string" && /^[A-Za-z0-9._-]{1,#{STORAGE_MAX_KEY_LENGTH}}$/.test(d.key)) {
+                try {
+                  var store = window.localStorage, key = prefix + d.key;
+                  if (d.action === "get") {
+                    result.value = store.getItem(key);
+                    result.success = true;
+                  } else if (d.action === "remove") {
+                    store.removeItem(key);
+                    result.success = true;
+                  } else if (d.action === "set" && typeof d.value === "string" && d.value.length <= #{STORAGE_MAX_VALUE_LENGTH}) {
+                    var allowed = store.getItem(key) !== null;
+                    if (!allowed) {
+                      var count = 0;
+                      for (var i = 0; i < store.length; i++) {
+                        if ((store.key(i) || "").startsWith(prefix)) count++;
+                      }
+                      allowed = count < #{STORAGE_MAX_KEYS};
+                    }
+                    if (allowed) {
+                      store.setItem(key, d.value);
+                      result.success = true;
+                    }
+                  }
+                } catch (_err) {}
+              }
+              e.ports[0].postMessage(result);
             });
           })();
         </script>
@@ -902,7 +1128,7 @@ module RendersCustomHtmlPages
     # with CUSTOM_HTML_CSP — never iframe srcdoc (srcdoc inherits the dashboard
     # CSP; a meta tag cannot loosen it). `scroll_to_change` jumps to
     # PREVIEW_CHANGED_MARKER so an edit further down the page opens in view.
-    def profile_custom_html_document(custom_html, data_json: "{}", prices_json: nil, live_fields: false, navigation_bridge: "", follow_bridge: "", products_bridge: "", scroll_to_change: false)
+    def profile_custom_html_document(custom_html, data_json: "{}", prices_json: nil, live_fields: false, navigation_bridge: "", follow_bridge: "", products_bridge: "", storage_bridge: "", scroll_to_change: false)
       <<~HTML
         <!doctype html>
         <html>
@@ -910,6 +1136,7 @@ module RendersCustomHtmlPages
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
             #{SANDBOX_COMPAT_SCRIPT}
+            #{storage_bridge}
             #{self.class.pages_tailwind_head}
             #{self.class.tailwind_v3_gradient_compat_head(custom_html)}
           </head>
@@ -946,7 +1173,15 @@ module RendersCustomHtmlPages
                   if (current === known) return;
                   if (current === "absent") { window.location.reload(); return; }
                   known = current;
-                  if (frame) frame.src = frame.src.split("#")[0].split("?")[0] + "?" + encodeURIComponent(current);
+                  // Storage-enabled frames start at about:blank and navigate with location.replace,
+                  // so their src attribute never sees the embed URL. Keep that URL for owner reloads;
+                  // it carries the visitor's discount and this wrapper's storage token.
+                  if (frame) {
+                    var url = new URL(frame.dataset.gumroadFrameSrc || frame.src, window.location.origin);
+                    url.searchParams.set("version", current);
+                    frame.dataset.gumroadFrameSrc = url.toString();
+                    frame.src = url.toString();
+                  }
                 })
                 .catch(function () {});
             }
@@ -957,11 +1192,269 @@ module RendersCustomHtmlPages
       HTML
     end
 
+    # Everything below serves the product landing page. LinksController renders it at
+    # /l/:permalink and UsersController at /coffee (a coffee product's canonical URL), so the
+    # two agree; both controllers include PageMeta::Product for custom_domain_host_for_meta.
+    def product_custom_html_visible?(product)
+      product.present? && Feature.active?(:custom_html_pages, product.user) && product.custom_html.present? &&
+        (product.alive? || can_preview_product_custom_html?(product) || product_custom_html_collects_waitlist?(product))
+    end
+
+    def product_custom_html_collects_waitlist?(product)
+      product.accepts_waitlist_signups? && Pages::WaitlistForm.found_in?(product.custom_html)
+    end
+
+    def can_preview_product_custom_html?(product)
+      # member_of? covers the seller and the store's own team (a TeamMembership row), which the
+      # staff-flag clause below does not — it is the user flag (`admin: is_team_member?`).
+      logged_in_user.present? && (logged_in_user.member_of?(product.user) || logged_in_user.collaborator_for?(product) || logged_in_user.is_team_member?)
+    end
+
+    # Hostnames the product landing page's navigation bridge accepts as "this
+    # seller's own store". Same shape as the profile's allowlist (see
+    # UsersController#profile_store_hostnames): only hosts this seller
+    # controls, never a shared Gumroad host, so the sandboxed seller HTML can
+    # never navigate the visitor's tab to arbitrary gumroad.com paths. Product
+    # links the seller writes point at their subdomain (Link#long_url), so a
+    # visitor browsing the custom domain still needs the subdomain
+    # allowlisted for those links to bridge.
+    def product_custom_html_store_hostnames(product)
+      user = product&.user
+      return [] if user.nil?
+
+      hostnames = []
+      hostnames << request.host unless VALID_REQUEST_HOSTS.include?(request.host)
+      hostnames.concat(user.custom_html_store_hostnames)
+      hostnames.compact.uniq
+    end
+
+    # Omitting `allow-same-origin` keeps the seller's HTML on an opaque origin
+    # — no access to gumroad.com cookies or parent DOM. We also omit
+    # `allow-top-navigation`: the seller's HTML must never navigate the buyer's
+    # tab (that would let a malicious onclick redirect to a phishing site with
+    # gumroad.com still in the URL bar). Instead the buy button posts a message
+    # to this wrapper, which navigates to the one checkout URL we control here,
+    # and links to the seller's own Gumroad pages post `gumroad:navigate`,
+    # which this wrapper re-validates against the seller's own hostnames
+    # before navigating the top-level window. Without that second bridge a
+    # plain in-page link to the seller's storefront or another of their
+    # products could only work as `target="_blank"` — anything same-tab was
+    # blocked by the sandbox and the visitor landed on an error page.
+    def product_custom_html_wrapper_document(product, nonce:, offer_code: nil, canonical_url: nil)
+      checkout_params = { wanted: true }
+      checkout_params[:code] = offer_code if offer_code.present?
+      # The sandboxed document prices its own markers, so it needs the visitor's code too: the
+      # wrapper's checkout link alone would leave the page showing the undiscounted amount beside a
+      # discounted checkout. Rack::Utils.build_query escapes it for the query string.
+      iframe_src = "/l/#{product.unique_permalink}/landing/embed"
+      iframe_src = "#{iframe_src}?#{Rack::Utils.build_query(code: offer_code)}" if offer_code.present?
+      iframe_src = ERB::Util.h(iframe_src)
+      checkout_url_js = ERB::Util.json_escape("/l/#{product.unique_permalink}?#{Rack::Utils.build_query(checkout_params)}".to_json)
+      store_hostnames_js = ERB::Util.json_escape(product_custom_html_store_hostnames(product).to_json)
+      title = ERB::Util.h(product.name.to_s)
+      canonical = ERB::Util.h((canonical_url || product.long_url(host: custom_domain_host_for_meta(product))).to_s)
+      # The wrapper is what search engines see at the canonical /l/<permalink>
+      # URL — the seller's HTML lives in a sandboxed, opaque-origin iframe whose
+      # content crawlers generally do NOT attribute to this page. Without the
+      # tags below, going custom made a product invisible to search (no meta
+      # description, no structured data, empty body). Mirror the standard
+      # product page's SEO signals here: same description source
+      # (PageMeta::Product) and the same JSON-LD (Product::StructuredData).
+      # All of this is trusted, Gumroad-authored data rendered in the trusted
+      # wrapper — none of it comes from the seller's custom HTML.
+      # `.presence` on the plaintext (not the raw description) so markup-only
+      # descriptions like "<p><br></p>" — present as raw HTML but empty once
+      # stripped to text — still fall back instead of emitting empty tags.
+      description = product.plaintext_description.presence || "Available on Gumroad"
+      # plaintext_description returns decoded text with no HTML escaping, and this wrapper
+      # interpolates it into an attribute and into the document body below, so escape it here
+      # (ERB::Util.h covers quotes as well as &/</>).
+      escaped_description = ERB::Util.h(description)
+      # Same snippet cap as PageMeta::Product's meta/og. The .seo-summary body below keeps the
+      # full text, so a long description loses head weight rather than crawlable content.
+      escaped_meta_description = ERB::Util.h(SnippetText.truncate(description))
+      structured_data = product.structured_data(host: custom_domain_host_for_meta(product))
+      # json_escape keeps the JSON valid while escaping <, >, & so a
+      # description containing "</script>" can't break out of the script tag.
+      structured_data_tag = if structured_data.any?
+        %(<script type="application/ld+json">#{ERB::Util.json_escape(structured_data.to_json)}</script>)
+      else
+        ""
+      end
+      # Thumbnail first (the wrapper's original image source, kept as the
+      # winner), then the standard product page's fallback chain — cover image,
+      # then the thumbnail of a video/oembed cover — via
+      # Link#social_share_image. Without the fallbacks, products with a
+      # cover but no thumbnail (the common case) lost their link-preview image
+      # the moment they went custom (gumroad-private#1122).
+      share_image = product.thumbnail&.alive&.url || product.social_share_image
+      share_image_tags = if share_image
+        escaped_share_image = ERB::Util.h(share_image)
+        twitter_card = demo_player_card_meta(product, image: share_image) || { "twitter:card" => "summary_large_image", "twitter:image" => share_image }
+        twitter_tags = twitter_card.map { |property, content| %(<meta property="#{property}" content="#{ERB::Util.h(content)}">) }
+        ([%(<meta property="og:image" content="#{escaped_share_image}">)] + twitter_tags).join("\n    ")
+      else
+        ""
+      end
+      <<~HTML
+        <!doctype html>
+        <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>#{title}</title>
+            <link rel="canonical" href="#{canonical}">
+            <meta name="description" content="#{escaped_meta_description}">
+            <meta property="og:title" content="#{title}">
+            <meta property="og:description" content="#{escaped_meta_description}">
+            <meta property="og:type" content="product">
+            <meta property="og:url" content="#{canonical}">
+            #{share_image_tags}
+            #{structured_data_tag}
+            <meta name="csrf-token" content="#{ERB::Util.h(form_authenticity_token)}">
+            #{custom_html_analytics_head(product)}
+            <style>html,body{margin:0;padding:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}.seo-summary{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}#{custom_html_wrapper_theme_background_css(product.user)}</style>
+          </head>
+          <body>
+            <div class="seo-summary">
+              <h1>#{title}</h1>
+              <p>#{escaped_description}</p>
+            </div>
+            <iframe
+              id="gumroad-landing-frame"
+              src="#{iframe_src}"
+              title="#{title}"
+              sandbox="#{CUSTOM_HTML_SANDBOX}"
+            ></iframe>
+            <script nonce="#{ERB::Util.h(nonce)}" data-cfasync="false">
+              var frame = document.getElementById("gumroad-landing-frame");
+              var BASE_CHECKOUT = #{checkout_url_js};
+              // Hosts this seller controls. A "gumroad:navigate" message is only
+              // honored for these, so the untrusted iframe can never send the
+              // visitor's tab off to a phishing site with gumroad.com still in
+              // the URL bar.
+              var STORE_HOSTNAMES = #{store_hostnames_js};
+              #{custom_html_navigation_allowlist_js.indent(14).strip}
+              // Whitelist the selection-state keys the checkout already accepts on the
+              // URL (see LinksController#show). The iframe is opaque-origin and untrusted,
+              // so anything not in this list is ignored even if the buy button claims it.
+              var ALLOWED_CHECKOUT_KEYS = ["variant","option","quantity","price","recurrence"];
+              function buildCheckoutUrl(base, params) {
+                if (!params || typeof params !== "object") return base;
+                try {
+                  var u = new URL(base, window.location.origin);
+                  for (var i = 0; i < ALLOWED_CHECKOUT_KEYS.length; i++) {
+                    var k = ALLOWED_CHECKOUT_KEYS[i], v = params[k];
+                    if (v == null || v === "") continue;
+                    u.searchParams.set(k, String(v));
+                  }
+                  return u.pathname + u.search;
+                } catch (_e) { return base; }
+              }
+              window.addEventListener("message", function (e) {
+                // Opaque-origin e.origin isn't a usable check — gate on e.source.
+                if (!frame || e.source !== frame.contentWindow) return;
+                // String form: back-compat for any caller still sending the old signal.
+                if (e.data === "gumroad:checkout") { window.location.href = BASE_CHECKOUT; return; }
+                // Structured form: {type:"gumroad:checkout", params:{variant,quantity,price,recurrence}}.
+                if (e.data && typeof e.data === "object" && e.data.type === "gumroad:checkout") {
+                  window.location.href = buildCheckoutUrl(BASE_CHECKOUT, e.data.params);
+                  return;
+                }
+                // Same-tab navigation to the seller's own Gumroad pages (their
+                // storefront, their other products) and to Gumroad's blessed
+                // account/cart paths. The sandbox deliberately withholds
+                // top-level navigation from the iframe, so a plain link inside
+                // the page can't do this itself — it asks here and we
+                // re-validate the destination.
+                if (e.data && typeof e.data === "object" && e.data.type === "gumroad:navigate" && typeof e.data.url === "string") {
+                  var url;
+                  try { url = new URL(e.data.url, window.location.href); } catch (_err) { return; }
+                  if (url.protocol !== "https:" && url.protocol !== "http:") return;
+                  var destination = gumroadNavigationTarget(url, STORE_HOSTNAMES);
+                  if (destination === null) return;
+                  window.location.href = destination;
+                }
+              });
+            </script>
+            #{custom_html_background_wrapper_script(nonce:)}
+            #{product.accepts_waitlist_signups? ? custom_html_waitlist_wrapper_script(seller_external_id: product.user.external_id, product_external_id: product.external_id, nonce:) : ""}
+            #{can_preview_product_custom_html?(product) ? custom_html_live_reload_script(version_src: "/l/#{product.unique_permalink}/landing/version", nonce:) : ""}
+          </body>
+        </html>
+      HTML
+    end
+
+    # Custom HTML pages bypass the React product page, so the seller's analytics
+    # (Google Analytics, Facebook/TikTok pixels, and raw third-party snippets)
+    # never load. We inject them into the trusted wrapper — never the sandboxed
+    # landing iframe, whose strict CSP (connect-src 'none', no Google host in
+    # script-src) blocks them by design. The wrapper runs under the global site
+    # CSP, which allowlists those hosts, and the `custom_html_analytics` entry
+    # point reuses the same tracking modules the standard product page uses.
+    #
+    # The entry point fires the same events the standard product page would
+    # (product view + "I want this" on buy click) so switching to a custom page
+    # keeps the same analytics event names. begin_checkout and purchase stay on
+    # the standard checkout and receipt pages the buy button navigates to, which
+    # already fire them — firing them here too would double-count.
+    def custom_html_analytics_head(product)
+      tracking_enabled = analytics_enabled?(seller: product.user)
+      analytics = product.analytics_data
+      # When third-party tracking is off, blank the pixel ids before they reach
+      # the props JSON. The frontend never uses them in that case (every pixel
+      # call is gated on tracking_enabled), but without this a seller who
+      # disabled third-party analytics would still see their Google/Facebook/
+      # TikTok ids embedded in the page source for anyone to inspect.
+      analytics = analytics.merge(google_analytics_id: nil, facebook_pixel_id: nil, tiktok_pixel_id: nil) unless tracking_enabled
+      has_product_third_party_analytics = tracking_enabled && product.has_third_party_analytics?("product")
+      has_configured_pixel = tracking_enabled && analytics.values_at(:google_analytics_id, :facebook_pixel_id, :tiktok_pixel_id).any?(&:present?)
+
+      props = {
+        seller_id: product.user.external_id,
+        analytics:,
+        tracking_enabled:,
+        has_product_third_party_analytics:,
+        third_party_analytics_domain: THIRD_PARTY_ANALYTICS_DOMAIN,
+        permalink: product.unique_permalink,
+        name: product.name,
+      }
+
+      # The pixel meta tags render only when tracking is enabled and the seller has
+      # at least one pixel id configured. All three enabled flags are "true" rather
+      # than per-pixel because the frontend gates each pixel on its own configured
+      # id — mirroring PageMeta::Analytics#set_analytics_meta_tags, which the
+      # wrapper's layout-less document can't accumulate. The props JSON goes in a
+      # double-quoted attribute, so ERB::Util.h (which escapes ") is the right escape
+      # here — json_escape would leave quotes intact and break out of the attribute.
+      pixel_meta_tags = if has_configured_pixel
+        <<~HTML
+          <meta property="gr:google_analytics:enabled" content="true">
+          <meta property="gr:fb_pixel:enabled" content="true">
+          <meta property="gr:tiktok_pixel:enabled" content="true">
+        HTML
+      else
+        ""
+      end
+
+      <<~HTML.strip
+        #{pixel_meta_tags}
+        <meta name="gr:custom-html-analytics" content="#{ERB::Util.h(props.to_json)}">
+        #{helpers.vite_typescript_tag("custom_html_analytics")}
+      HTML
+    end
+
     # The landing iframe HTML must reflect a just-published edit, so read from the
-    # primary rather than a possibly-lagging replica. Wired via a before_action in
-    # each controller (the product and profile embed actions both need it).
-    def stick_to_primary_for_landing_iframe
-      ActiveRecord::Base.connection.stick_to_primary!
+    # primary rather than a possibly-lagging replica. Wired as an around_action in
+    # each controller (the product and profile embed actions both need it) so the
+    # before_actions declared after it are covered too.
+    #
+    # Not collapsed into ApplicationController#use_primary_database despite the identical body:
+    # LinksController declares both, at opposite ends of its filter chain, and ActiveSupport
+    # drops the earlier of two same-kind callbacks sharing a Symbol filter — so a single name
+    # would silently unpin the landing endpoints.
+    def use_primary_for_landing_iframe(&block)
+      ApplicationRecord.connected_to(role: :writing, &block)
     end
 
     # Opt out of SecureHeaders' default CSP so the strict, seller-scoped CSP we
@@ -974,5 +1467,8 @@ module RendersCustomHtmlPages
       response.set_header("Content-Security-Policy", CUSTOM_HTML_CSP)
       response.set_header("X-Frame-Options", "SAMEORIGIN")
       response.set_header("Referrer-Policy", "no-referrer")
+      # Keeps the embed URL itself out of Google while its text still counts for the page that
+      # frames it, which a plain noindex would drop. A plain noindex already set stays.
+      response.headers["X-Robots-Tag"] ||= "googlebot: noindex, indexifembedded"
     end
 end

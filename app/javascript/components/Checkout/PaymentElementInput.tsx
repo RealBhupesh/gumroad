@@ -26,6 +26,7 @@ import {
 import { type PaymentElementApplePayOption } from "$app/components/Checkout/paymentElementApplePayOption";
 import { useFont } from "$app/components/DesignSettings";
 import { LoadingSpinner } from "$app/components/LoadingSpinner";
+import { showAlert } from "$app/components/server-components/Alert";
 import { Fieldset } from "$app/components/ui/Fieldset";
 
 export type PaymentElementController = { stripe: Stripe; elements: StripeElements; mountCurrency: string };
@@ -48,9 +49,21 @@ const paymentElementWallets = (stripeLinkEnabled: boolean, walletsEnabled: boole
   link: stripeLinkEnabled ? "auto" : "never",
 });
 
+// Mirrors Checkout::PaymentMethodResolver::ACH_PAYMENT_METHOD_TYPE server-side.
+const ACH_PAYMENT_METHOD_TYPE = "us_bank_account";
+
 const CONTACT_PREFILL_DEBOUNCE_MS = 800;
 
-export const PaymentElementInput = ({
+const stripeAccountIdFor = (options: CheckoutPaymentElementOptions) =>
+  "stripe_connect_account_id" in options ? options.stripe_connect_account_id : null;
+
+// Stripe binds Elements to one account. Reset the cached amount and currency with it
+// so a new account never starts with the previous account's quote.
+export const PaymentElementInput = (props: React.ComponentProps<typeof AccountPaymentElementInput>) => (
+  <AccountPaymentElementInput key={stripeAccountIdFor(props.elementsOptions) ?? "platform"} {...props} />
+);
+
+const AccountPaymentElementInput = ({
   amount,
   mountCurrency,
   elementsOptions,
@@ -250,6 +263,10 @@ const PaymentElementControllerInput = ({
   const stripe = useStripe();
   const elements = useElements();
   const [ready, setReady] = React.useState(false);
+  // A load error destroys the element; react-stripe-js would still call update() on it for the
+  // next option change (e.g. the debounced name prefill), which throws and blanks checkout.
+  // Resets with the rest of this state when the provider's key remounts Elements.
+  const [loadFailed, setLoadFailed] = React.useState(false);
   // Which payment-method row the buyer currently has selected inside the element ("card",
   // "apple_pay", "google_pay", ...), reported by the element's change event. State (not a ref)
   // because it drives the fields option below, which must reach the mounted element via
@@ -258,13 +275,13 @@ const PaymentElementControllerInput = ({
   const billingDetailsCollection = paymentElementBillingDetailsCollection(selectedType, hasShippingCart);
 
   React.useEffect(() => {
-    onReady(stripe && elements && ready ? { stripe, elements, mountCurrency } : null);
+    onReady(stripe && elements && ready && !loadFailed ? { stripe, elements, mountCurrency } : null);
     return () => onReady(null);
-  }, [stripe, elements, ready, mountCurrency, onReady]);
+  }, [stripe, elements, ready, loadFailed, mountCurrency, onReady]);
 
   React.useEffect(() => {
-    if (amount !== null) elements?.update({ amount });
-  }, [amount, elements]);
+    if (amount !== null && !loadFailed) elements?.update({ amount });
+  }, [amount, elements, loadFailed]);
 
   // The element's defaultValues: Link's email prefill plus the name/country checkout already
   // knows. Stripe treats defaultValues as INITIAL values, applied only when a field first
@@ -283,6 +300,8 @@ const PaymentElementControllerInput = ({
     };
     return Object.keys(billingDetails).length > 0 ? { billingDetails } : undefined;
   }, [stripeLinkEnabled, linkPrefillEmail, defaultCountry, defaultName]);
+
+  if (loadFailed) return null;
 
   return (
     <PaymentElement
@@ -355,6 +374,10 @@ const PaymentElementControllerInput = ({
         ...(applePayOption ? { applePay: applePayOption } : {}),
       }}
       onReady={() => setReady(true)}
+      onLoadError={() => {
+        setLoadFailed(true);
+        showAlert("Sorry, we couldn't load the payment form. Please refresh the page and try again.", "error");
+      }}
       onFocus={() => {
         onTouched();
         onFocus?.();
@@ -382,22 +405,24 @@ const StripePaymentElementProvider = ({
   flatLayout: boolean;
   children: React.ReactNode;
 }) => {
-  const [stripePromise] = React.useState(() =>
-    getCheckoutStripeInstance(
-      "stripe_connect_account_id" in elementsOptions ? elementsOptions.stripe_connect_account_id : null,
-    ),
-  );
+  const [stripePromise] = React.useState(() => getCheckoutStripeInstance(stripeAccountIdFor(elementsOptions)));
   const currency = currencyOverride ?? elementsOptions.currency;
-  // The amount and currency Elements is CREATED with, captured together. Later amount
-  // changes reach the live element through elements.update() in
-  // PaymentElementControllerInput, so this deliberately does not follow every amount
-  // change. But a currency change remounts Elements (the currency is part of its key
-  // below), and the new instance must not be created with an amount captured under the
-  // previous currency — that value is denominated in the previous currency's minor
-  // units (e.g. a CAD total reused for a USD mount). Re-capture the amount at the
-  // moment the currency changes so creation options are always internally consistent.
-  const [creation, setCreation] = React.useState({ currency, amount });
-  if (creation.currency !== currency) setCreation({ currency, amount });
+  const paymentMethodTypes = React.useMemo(
+    () => paymentMethodTypesForMountCurrency(elementsOptions, currency, amount),
+    [elementsOptions, currency, amount],
+  );
+  // Only a cap crossing remounts (Stripe rejects a session listing a method above its cap); other
+  // list changes, e.g. Klarna after a cart edit, reach the live element via elements.update().
+  const capDroppedKey = paymentMethodTypesForMountCurrency(elementsOptions, currency, null)
+    .filter((method) => !paymentMethodTypes.includes(method))
+    .join(",");
+  // Creation options, captured together. Later amounts reach the live element via elements.update(),
+  // but a remount (see key) must not reuse an amount in the previous currency's units or one above
+  // a newly listed method's cap.
+  const [creation, setCreation] = React.useState({ currency, capDroppedKey, amount });
+  if (creation.currency !== currency || creation.capDroppedKey !== capDroppedKey) {
+    setCreation({ currency, capDroppedKey, amount });
+  }
   const initialAmount = creation.amount;
   const font = useFont();
   const checkoutTheme = useCheckoutTheme();
@@ -409,6 +434,7 @@ const StripePaymentElementProvider = ({
   const fontFamily =
     checkoutTheme?.font_family ?? `${font.name}, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
   const stripeFonts = useCheckoutStripeFonts(font);
+  const borderRadius = checkoutTheme?.border_radius ?? "4px";
 
   const options = React.useMemo<StripeElementsOptions>(
     () => ({
@@ -416,7 +442,16 @@ const StripePaymentElementProvider = ({
       currency,
       ...(initialAmount === null ? {} : { amount: initialAmount }),
       ...(setupFutureUsage ? { setupFutureUsage } : {}),
-      paymentMethodTypes: paymentMethodTypesForMountCurrency(elementsOptions, currency),
+      paymentMethodTypes,
+      // The deferred intent carries payment_method_options[us_bank_account][verification_method]
+      // = instant (Order::PreparePaymentIntentService#ach_payment_method_options). Stripe refuses a
+      // confirm whose Elements session asks for a different value ("The provided verification_method
+      // (instant) does not match the expected (automatic)"), so the two must move together. Only
+      // sent when the mounted list actually offers ACH: Stripe rejects options for a method the
+      // session does not list.
+      ...(paymentMethodTypes.includes(ACH_PAYMENT_METHOD_TYPE)
+        ? { paymentMethodOptions: { us_bank_account: { verification_method: "instant" as const } } }
+        : {}),
       // Stripe rejects createConfirmationToken({ elements }) when payment_method_creation is manual.
       ...("payment_method_creation" in elementsOptions
         ? { paymentMethodCreation: elementsOptions.payment_method_creation }
@@ -436,7 +471,7 @@ const StripePaymentElementProvider = ({
           colorBackground: colors.background,
           colorDanger: colors.danger,
           colorPrimary: colors.text,
-          borderRadius: "4px",
+          borderRadius,
           focusOutline: `2px solid ${colors.indicator}`,
           focusBoxShadow: "none",
         },
@@ -450,7 +485,7 @@ const StripePaymentElementProvider = ({
                 ".AccordionItem": {
                   borderColor: colors.border,
                   boxShadow: "none",
-                  borderRadius: "4px",
+                  borderRadius,
                   // Match the flat PayPal row appended below the element (p-4 in
                   // FlatPayPalRow), so every payment-method row has the same height.
                   padding: "1rem",
@@ -492,18 +527,29 @@ const StripePaymentElementProvider = ({
         },
       },
     }),
-    [colors, currency, elementsOptions, flatLayout, fontFamily, initialAmount, setupFutureUsage, stripeFonts],
+    [
+      borderRadius,
+      colors,
+      currency,
+      elementsOptions,
+      flatLayout,
+      fontFamily,
+      initialAmount,
+      paymentMethodTypes,
+      setupFutureUsage,
+      stripeFonts,
+    ],
   );
 
   return (
     // The key includes the effective mount currency so a currency change (e.g. the buyer-currency
     // FX quote arriving after the initial USD mount, or disappearing when the buyer opts to save
     // their card) remounts Elements — Stripe supports amount updates on a live element but not
-    // currency changes. Future-use setup is also creation-time configuration.
+    // currency changes. Future-use setup and cap-dropped methods are also creation-time configuration.
     <Elements
       stripe={stripePromise}
       options={options}
-      key={`${elementsOptions.stripe_elements_mode}-${currency}-${setupFutureUsage ?? "none"}`}
+      key={`${elementsOptions.stripe_elements_mode}-${currency}-${setupFutureUsage ?? "none"}-${capDroppedKey}`}
     >
       {children}
     </Elements>

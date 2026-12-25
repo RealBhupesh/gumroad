@@ -73,6 +73,26 @@ describe Checkout::BuyerCurrencyQuote do
       expect(result).to have_attributes(currency: Currency::GBP, canonical_total_cents: 10_00)
     end
 
+    it "quotes SEK, NOK, DKK, MXN and the eight new buyer currencies when requested instead of the IP currency" do
+      %w[sek nok dkk mxn sar aed try cop ron thb myr idr].each do |currency|
+        allow(StripeFxQuote).to receive(:create).with(
+          to_currency: Currency::USD,
+          from_currency: currency,
+          stripe_account_id: merchant_account.charge_processor_merchant_id,
+          destination_account_id: nil
+        ).and_return(stripe_fx_quote)
+
+        result = described_class.create(
+          line_items: line_items_for(product),
+          canonical_total_cents: 10_00,
+          ip: "24.48.0.1",
+          currency:
+        )
+
+        expect(result).to have_attributes(currency:, canonical_total_cents: 10_00)
+      end
+    end
+
     it "does not quote when the buyer asks for US dollars" do
       result = described_class.create(
         line_items: line_items_for(product),
@@ -340,6 +360,52 @@ describe Checkout::BuyerCurrencyQuote do
         expect(result).to have_attributes(presentment_total_cents: 12_00, rounding_delta_cents: -50)
       end
 
+      it "displays Australian GST as one-eleventh of each rounded line total, matching the charge-time split" do
+        au_gst_rate = create(:zip_tax_rate, country: "AU", combined_rate: 0.10, state: nil, zip_code: nil, is_seller_responsible: false)
+        tax_result = SalesTaxCalculation.new(price_cents: 9_99, tax_cents: 1_00, zip_tax_rate: au_gst_rate)
+        line_item = described_class::LineItem.from_surcharge(permalink: product.unique_permalink, product:, tax_result:,
+                                                             tip_cents: 0, shipping_usd_cents: 0)
+        expect(line_item.australian_gst).to be(true)
+        allow(StripeFxQuote).to receive(:create).with(
+          to_currency: Currency::USD,
+          from_currency: Currency::AUD,
+          stripe_account_id: merchant_account.charge_processor_merchant_id,
+          destination_account_id: nil
+        ).and_return(StripeFxQuote::Quote.new(id: "fxq_aud", expires_at: 30.minutes.from_now, fx_rate: BigDecimal("0.66")))
+
+        result = described_class.create(line_items: [line_item], canonical_total_cents: 10_99, ip: "1.1.1.1", currency: Currency::AUD)
+        allocation = result.line_allocations.sole
+
+        expect(result.currency).to eq(Currency::AUD)
+        expect(result.rounding_delta_cents).not_to eq(0)
+        expect(allocation.presentment_total_cents).to eq(result.presentment_total_cents)
+        expect(allocation.presentment_gumroad_tax_cents).to eq((BigDecimal(allocation.presentment_total_cents) / 11).round)
+
+        purchase = instance_double(Purchase, total_transaction_cents: 10_99, total_transaction_amount_for_gumroad_cents: 0, tip: nil,
+                                             tax_cents: 0, gumroad_tax_cents: 1_00, shipping_cents: 0, zip_tax_rate: au_gst_rate)
+        charge_time = Charge::PresentmentAllocator.new(
+          purchases: [purchase],
+          presentment_total_cents: result.presentment_total_cents - result.rounding_delta_cents,
+          presentment_gumroad_amount_cents: 0,
+          rounding_delta_cents: result.rounding_delta_cents
+        ).allocations.sole
+        expect(charge_time).to have_attributes(presentment_price_cents: allocation.presentment_price_cents,
+                                               presentment_gumroad_tax_cents: allocation.presentment_gumroad_tax_cents)
+      end
+
+      it "keeps the exact converted tax for a non-Australian Gumroad-collected rate" do
+        vat_rate = create(:zip_tax_rate, country: "DE", combined_rate: 0.10, state: nil, zip_code: nil, is_seller_responsible: false)
+        tax_result = SalesTaxCalculation.new(price_cents: 9_99, tax_cents: 1_00, zip_tax_rate: vat_rate)
+        line_item = described_class::LineItem.from_surcharge(permalink: product.unique_permalink, product:, tax_result:,
+                                                             tip_cents: 0, shipping_usd_cents: 0)
+        expect(line_item.australian_gst).to be(false)
+
+        result = described_class.create(line_items: [line_item], canonical_total_cents: 10_99, ip: "24.48.0.1")
+
+        # 1.00 USD at 0.8 USD per CAD unit is exactly CA$1.25; the ending difference stays on the price.
+        expect(result.line_allocations.sole.presentment_gumroad_tax_cents).to eq(1_25)
+      end
+
       it "quotes the exact converted amount when the seller opted out" do
         seller.update!(disable_buyer_currency_rounding: true)
 
@@ -485,7 +551,7 @@ describe Checkout::BuyerCurrencyQuote do
       membership = create(:subscription_product, user: seller, price_cents: 10_00, price_currency_type: Currency::USD)
       Feature.activate_user(Checkout::BuyerCurrencyEligibility::SUBSCRIPTION_FEATURE_NAME, seller)
       Feature.activate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, seller)
-      allow_any_instance_of(described_class).to receive(:buyer_currency_for_ip).and_return(Currency::AUD)
+      allow_any_instance_of(described_class).to receive(:buyer_currency_for_ip).and_return(Currency::DKK)
       expect(StripeFxQuote).not_to receive(:create)
 
       result = described_class.create(
@@ -1358,26 +1424,34 @@ describe Checkout::BuyerCurrencyQuote do
       end
     end
 
-    it "returns nil for buyer currencies Gumroad stores in different minor units than Stripe charges" do
-      # KRW is stored as 1/100 won (config/initializers/money.rb) but Stripe charges whole won,
-      # so quoting it would charge buyers 100x the displayed amount.
+    it "quotes KRW in whole won when requested" do
+      krw_quote = StripeFxQuote::Quote.new(id: "fxq_krw", expires_at: 30.minutes.from_now, fx_rate: BigDecimal("0.00072"))
       allow_any_instance_of(described_class).to receive(:buyer_currency_for_ip).and_return(Currency::KRW)
-      expect(StripeFxQuote).not_to receive(:create)
+      allow(StripeFxQuote).to receive(:create).with(
+        to_currency: Currency::USD,
+        from_currency: Currency::KRW,
+        stripe_account_id: merchant_account.charge_processor_merchant_id,
+        destination_account_id: nil
+      ).and_return(krw_quote)
 
       result = described_class.create(line_items: line_items_for(product), canonical_total_cents: 10_00, ip: "175.223.10.1")
 
-      expect(result).to be_nil
+      expect(result).to have_attributes(currency: Currency::KRW, presentment_total_cents: 13_889)
     end
 
-    it "returns nil for buyer currencies Stripe only charges in amounts divisible by 100" do
-      # Stripe rejects TWD amounts that are not evenly divisible by 100, and unrounded
-      # FX-quoted amounts cannot guarantee that.
+    it "quotes TWD amounts rounded to whole NT$" do
+      twd_quote = StripeFxQuote::Quote.new(id: "fxq_twd", expires_at: 30.minutes.from_now, fx_rate: BigDecimal("0.031"))
       allow_any_instance_of(described_class).to receive(:buyer_currency_for_ip).and_return(Currency::TWD)
-      expect(StripeFxQuote).not_to receive(:create)
+      allow(StripeFxQuote).to receive(:create).with(
+        to_currency: Currency::USD,
+        from_currency: Currency::TWD,
+        stripe_account_id: merchant_account.charge_processor_merchant_id,
+        destination_account_id: nil
+      ).and_return(twd_quote)
 
       result = described_class.create(line_items: line_items_for(product), canonical_total_cents: 10_00, ip: "1.164.0.1")
 
-      expect(result).to be_nil
+      expect(result).to have_attributes(currency: Currency::TWD, presentment_total_cents: 32_300)
     end
 
     it "quotes whole-unit presentment amounts for zero-decimal buyer currencies" do
@@ -1394,6 +1468,21 @@ describe Checkout::BuyerCurrencyQuote do
 
       # $10.00 at 0.00694 USD per JPY is 1440.92 yen, in whole yen — not 1/100-yen units.
       expect(result).to have_attributes(currency: Currency::JPY, presentment_total_cents: 1441)
+    end
+
+    it "quotes VND in whole dong when explicitly requested" do
+      vnd_quote = StripeFxQuote::Quote.new(id: "fxq_vnd", expires_at: 30.minutes.from_now, fx_rate: BigDecimal("0.00004"))
+      allow_any_instance_of(described_class).to receive(:buyer_currency_for_ip).and_return(Currency::JPY)
+      allow(StripeFxQuote).to receive(:create).with(
+        to_currency: Currency::USD,
+        from_currency: Currency::VND,
+        stripe_account_id: merchant_account.charge_processor_merchant_id,
+        destination_account_id: nil
+      ).and_return(vnd_quote)
+
+      result = described_class.create(line_items: line_items_for(product), canonical_total_cents: 10_00, ip: "126.79.0.1", currency: Currency::VND)
+
+      expect(result).to have_attributes(currency: Currency::VND, presentment_total_cents: 250_000)
     end
 
     it "falls back to nil without notifying Sentry when the account settles in a non-USD currency" do

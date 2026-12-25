@@ -43,6 +43,12 @@ export const GetPublicProductPage = () => (
         { name: "price_cents", type: "number", description: "The product's price in cents" },
         { name: "currency_code", type: "string", description: "The product's currency code" },
         { name: "price_formatted", type: "string", description: "The human-formatted price" },
+        {
+          name: "display_price",
+          type: "object",
+          description:
+            "What this visitor would see on the product page: discount applied and converted to the visitor's currency (from their IP, or ?currency=) when checkout can charge in it. Keys: price, price_cents, currency_code, localized, plus original_price and original_price_cents when discounted, and options for products with variants. Tax is not included; it is calculated at checkout from the buyer's billing country. Call it from the visitor's browser: a server-side call returns your server's currency. Responses are never cached.",
+        },
         { name: "is_pay_what_you_want", type: "boolean", description: "Whether the buyer can name their price" },
         {
           name: "suggested_price_cents",
@@ -66,6 +72,12 @@ export const GetPublicProductPage = () => (
           type: "object",
           description:
             "Average rating, review count, and a five-item percentages array ordered from 1 star through 5 stars; null when the creator hides reviews",
+        },
+        {
+          name: "reviews",
+          type: "array",
+          description:
+            "Up to five of the reviews the product page shows (id, rating, message, rater name/avatar, created_at, seller response), best-rated first; null when the creator hides reviews. Never includes purchase or buyer identifiers",
         },
         {
           name: "sales_count",
@@ -117,6 +129,16 @@ export const GetPublicProductPage = () => (
   "covers": [],
   "attributes": [{ "name": "Format", "value": "PSD" }],
   "ratings": { "count": 12, "average": 4.5, "percentages": [0, 0, 8, 34, 58] },
+  "reviews": [
+    {
+      "id": "rev_abc123",
+      "rating": 5,
+      "message": "Exactly what I needed.",
+      "rater": { "name": "Alex", "avatar_url": "https://public-files.gumroad.com/user/xyz/avatar" },
+      "created_at": "2024-01-15T12:00:00Z",
+      "response": { "message": "Thanks Alex!" }
+    }
+  ],
   "sales_count": null,
   "options": [],
   "quantity_remaining": null,

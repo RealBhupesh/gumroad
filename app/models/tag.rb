@@ -23,6 +23,8 @@ class Tag < ApplicationRecord
   # product_taggings table. The "uses" alias is kept because the frontend
   # reads it.
   scope :by_text, lambda { |text: "", limit: 10|
+    next none unless text.is_a?(String)
+
     select("tags.*, tags.taggings_count AS uses")
       .where("tags.name LIKE ?", "#{text.downcase}%")
       .order(taggings_count: :desc, name: :asc)
@@ -55,9 +57,16 @@ class Tag < ApplicationRecord
     save!
   end
 
+  # A tag's stored form. Lookups that must find an existing row resolve the submitted spelling
+  # through this, so a name differing only in case or whitespace reuses that row instead of
+  # inserting a duplicate the uniqueness validator (which runs on the cleaned name) rejects.
+  def self.normalize_name(name)
+    name.to_s.downcase.strip.gsub(/[[:space:]]+/, " ")
+  end
+
   private
     def clean_name
       return if name.nil?
-      self.name = name.downcase.strip.gsub(/[[:space:]]+/, " ")
+      self.name = Tag.normalize_name(name)
     end
 end

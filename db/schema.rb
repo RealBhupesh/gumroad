@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
+ActiveRecord::Schema[7.1].define(version: 2027_01_05_000001) do
   create_table "active_storage_attachments", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.string "name", limit: 191, null: false
     t.string "record_type", limit: 191, null: false
@@ -92,6 +92,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "expires_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.string "scope", limit: 32, default: "admin", null: false
     t.index ["actor_user_id"], name: "index_admin_api_tokens_on_actor_user_id"
     t.index ["expires_at"], name: "index_admin_api_tokens_on_expires_at"
     t.index ["external_id"], name: "index_admin_api_tokens_on_external_id", unique: true
@@ -114,13 +115,14 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.integer "affiliate_credit_refund_balance_id"
     t.integer "affiliate_id"
     t.bigint "fee_cents", default: 0, null: false
+    t.boolean "is_direct_affiliate_credit", default: false, null: false
     t.index ["affiliate_credit_chargeback_balance_id"], name: "idx_affiliate_credits_on_affiliate_credit_chargeback_balance_id"
     t.index ["affiliate_credit_refund_balance_id"], name: "index_affiliate_credits_on_affiliate_credit_refund_balance_id"
     t.index ["affiliate_credit_success_balance_id"], name: "index_affiliate_credits_on_affiliate_credit_success_balance_id"
     t.index ["affiliate_id"], name: "index_affiliate_credits_on_affiliate_id"
     t.index ["affiliate_user_id", "affiliate_credit_refund_balance_id", "affiliate_credit_chargeback_balance_id", "affiliate_credit_success_balance_id", "amount_cents"], name: "idx_affiliate_credits_on_user_and_balances_and_amount"
     t.index ["affiliate_user_id"], name: "index_affiliate_credits_on_affiliate_user_id"
-    t.index ["link_id"], name: "index_affiliate_credits_on_link_id"
+    t.index ["link_id", "affiliate_id", "affiliate_credit_chargeback_balance_id", "affiliate_credit_refund_balance_id", "amount_cents"], name: "idx_affiliate_credits_on_link_affiliate_balances_amount"
     t.index ["oauth_application_id"], name: "index_affiliate_credits_on_oauth_application_id"
     t.index ["purchase_id"], name: "index_affiliate_credits_on_purchase_id"
     t.index ["seller_id"], name: "index_affiliate_credits_on_seller_id"
@@ -188,7 +190,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["workflow_schedule_token"], name: "index_affiliates_links_on_workflow_schedule_token"
   end
 
-  create_table "ai_conversations", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+  create_table "ai_conversations_archived_20261106", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "seller_id", null: false
     t.string "title"
     t.datetime "deleted_at"
@@ -198,7 +200,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["seller_id"], name: "index_ai_conversations_on_seller_id"
   end
 
-  create_table "ai_messages", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+  create_table "ai_messages_archived_20261106", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "ai_conversation_id", null: false
     t.string "role", null: false
     t.text "content", size: :medium, null: false
@@ -469,6 +471,24 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["call_id"], name: "index_call_availabilities_on_call_id"
   end
 
+  create_table "call_availability_exceptions", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "call_id", null: false
+    t.date "date", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["call_id", "date"], name: "index_call_availability_exceptions_on_call_id_and_date", unique: true
+  end
+
+  create_table "call_availability_rules", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "call_id", null: false
+    t.integer "day_of_week", null: false
+    t.string "start_time", limit: 5, null: false
+    t.string "end_time", limit: 5, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["call_id"], name: "index_call_availability_rules_on_call_id"
+  end
+
   create_table "call_limitation_infos", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "call_id", null: false
     t.integer "minimum_notice_in_minutes"
@@ -561,6 +581,23 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["purchase_id"], name: "index_charge_purchases_on_purchase_id"
   end
 
+  create_table "chargeback_ring_signals", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "seller_id", null: false
+    t.bigint "purchase_id", null: false
+    t.string "decision", null: false
+    t.integer "paid_sales"
+    t.string "dominant_card_country"
+    t.decimal "dominant_share_pct", precision: 5, scale: 2
+    t.decimal "hosting_share_pct", precision: 5, scale: 2
+    t.integer "distinct_browsers"
+    t.string "matched_cidr"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["decision", "created_at"], name: "index_chargeback_ring_signals_on_decision_and_created_at"
+    t.index ["purchase_id"], name: "index_chargeback_ring_signals_on_purchase_id"
+    t.index ["seller_id", "created_at"], name: "index_chargeback_ring_signals_on_seller_id_and_created_at"
+  end
+
   create_table "charges", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "order_id", null: false
     t.bigint "seller_id", null: false
@@ -587,6 +624,20 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["paypal_order_id"], name: "index_charges_on_paypal_order_id", unique: true
     t.index ["processor_transaction_id"], name: "index_charges_on_processor_transaction_id", unique: true
     t.index ["seller_id"], name: "index_charges_on_seller_id"
+    t.index ["stripe_payment_intent_id"], name: "index_charges_on_stripe_payment_intent_id"
+  end
+
+  create_table "checkout_funnel_dailies", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "seller_id", null: false
+    t.bigint "product_id", null: false
+    t.date "date", null: false
+    t.integer "visitors", default: 0, null: false
+    t.integer "abandoned", default: 0, null: false
+    t.datetime "computed_at", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["product_id", "date"], name: "index_checkout_funnel_dailies_on_product_id_and_date", unique: true
+    t.index ["seller_id", "date"], name: "index_checkout_funnel_dailies_on_seller_id_and_date"
   end
 
   create_table "collaborator_invitations", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -726,7 +777,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "consumed_at", precision: nil
     t.integer "media_location_basis_points"
     t.index ["link_id"], name: "index_consumption_events_on_link_id"
-    t.index ["product_file_id"], name: "index_consumption_events_on_product_file_id"
+    t.index ["product_file_id", "event_type", "created_at", "purchase_id"], name: "index_consumption_events_on_file_type_created_purchase"
     t.index ["purchase_id"], name: "index_consumption_events_on_purchase_id"
   end
 
@@ -919,6 +970,8 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "event_created_at"
     t.bigint "charge_id"
     t.datetime "formalized_side_effects_finished_at"
+    t.bigint "processor_amount_cents"
+    t.string "processor_currency"
     t.index ["charge_id"], name: "index_disputes_on_charge_id"
     t.index ["event_created_at"], name: "index_disputes_on_event_created_at"
     t.index ["purchase_id"], name: "index_disputes_on_purchase_id"
@@ -1032,6 +1085,61 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["state", "notification_sent_at"], name: "idx_failed_refund_exceptions_pending_notification"
   end
 
+  create_table "feature_announcement_campaigns", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.string "key", limit: 64, null: false
+    t.string "subject", null: false
+    t.text "body", null: false
+    t.string "reply_to", null: false
+    t.string "audience", limit: 64, null: false
+    t.string "state", limit: 16, null: false
+    t.string "content_digest", limit: 64
+    t.bigint "approved_by_id"
+    t.datetime "approved_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["key"], name: "index_feature_announcement_campaigns_on_key", unique: true
+  end
+
+  create_table "feature_announcement_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.string "campaign", limit: 64, null: false
+    t.bigint "user_id", null: false
+    t.string "email", null: false
+    t.string "state", limit: 16, null: false
+    t.string "reason", limit: 64
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["campaign", "email"], name: "index_feature_announcement_deliveries_on_campaign_and_email", unique: true
+    t.index ["campaign", "state"], name: "index_feature_announcement_deliveries_on_campaign_and_state"
+    t.index ["campaign", "user_id"], name: "index_feature_announcement_deliveries_on_campaign_and_user_id", unique: true
+  end
+
+  create_table "feature_announcement_newsletter_cutovers", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "seller_id", null: false
+    t.string "state", limit: 16, null: false
+    t.datetime "cutoff_at", null: false
+    t.json "counts"
+    t.json "verified_sources"
+    t.integer "eligible_count", default: 0, null: false
+    t.integer "migrated_count", default: 0, null: false
+    t.bigint "cursor_follower_id", default: 0, null: false
+    t.string "error"
+    t.datetime "retired_at"
+    t.json "retirement_coverage"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["seller_id"], name: "index_feature_announcement_newsletter_cutovers_on_seller_id", unique: true
+  end
+
+  create_table "feature_announcement_subscriptions", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.boolean "subscribed", null: false
+    t.integer "version", default: 1, null: false
+    t.string "source", limit: 32, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["user_id"], name: "index_feature_announcement_subscriptions_on_user_id", unique: true
+  end
+
   create_table "followers", id: :integer, charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.integer "followed_id", null: false
     t.string "email"
@@ -1044,7 +1152,8 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "deleted_at", precision: nil
     t.index ["email", "followed_id"], name: "index_followers_on_email_and_followed_id", unique: true
     t.index ["followed_id", "confirmed_at"], name: "index_followers_on_followed_id_and_confirmed_at"
-    t.index ["followed_id", "email"], name: "index_followers_on_followed_id_and_email"
+    t.index ["followed_id", "created_at", "source", "confirmed_at"], name: "index_followers_on_followed_id_and_created_at"
+    t.index ["followed_id", "email"], name: "index_follows_on_followed_id_and_email"
     t.index ["follower_user_id", "deleted_at"], name: "index_followers_on_follower_user_id_and_deleted_at"
   end
 
@@ -1282,6 +1391,17 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["serial"], name: "index_licenses_on_serial", unique: true
   end
 
+  create_table "lifecycle_email_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.string "kind", limit: 32, null: false
+    t.date "sent_on", null: false
+    t.datetime "cycle_anchor_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["user_id", "kind", "created_at"], name: "index_lifecycle_email_deliveries_on_user_kind_created"
+    t.index ["user_id", "kind", "sent_on"], name: "index_lifecycle_email_deliveries_on_user_kind_day", unique: true
+  end
+
   create_table "links", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "user_id"
     t.string "name", null: false
@@ -1337,6 +1457,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.string "support_email"
     t.bigint "default_offer_code_id"
     t.integer "sales_count_for_inventory_cache", default: 0, null: false
+    t.datetime "first_published_at"
     t.index ["banned_at"], name: "index_links_on_banned_at"
     t.index ["custom_permalink"], name: "index_links_on_custom_permalink", length: 191
     t.index ["default_offer_code_id"], name: "index_links_on_default_offer_code_id"
@@ -1346,6 +1467,58 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["unique_permalink"], name: "index_links_on_unique_permalink", length: 191
     t.index ["user_id", "updated_at"], name: "index_links_on_user_id_and_updated_at"
     t.index ["user_id"], name: "index_links_on_user_id"
+  end
+
+  create_table "marketing_actions", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.bigint "link_id", null: false
+    t.bigint "utm_link_id"
+    t.string "channel", null: false
+    t.string "status", default: "recommended", null: false
+    t.string "idempotency_key", null: false
+    t.text "copy"
+    t.string "external_post_id"
+    t.string "external_url"
+    t.string "error_code"
+    t.datetime "approved_at"
+    t.datetime "queued_at"
+    t.datetime "posted_at"
+    t.datetime "reconnect_notified_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["idempotency_key"], name: "index_marketing_actions_on_idempotency_key", unique: true
+    t.index ["link_id", "channel", "status"], name: "index_marketing_actions_on_link_id_and_channel_and_status"
+    t.index ["link_id"], name: "index_marketing_actions_on_link_id"
+    t.index ["user_id"], name: "index_marketing_actions_on_user_id"
+    t.index ["utm_link_id"], name: "index_marketing_actions_on_utm_link_id"
+  end
+
+  create_table "marketing_holdout_assignments", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.string "prior_sales_bucket", null: false
+    t.boolean "marketing_holdout", null: false
+    t.datetime "marketing_holdout_assigned_at", null: false
+    t.string "program", default: "auto_marketing", null: false
+    t.string "gmv_band"
+    t.string "dormancy_band"
+    t.index ["user_id", "program"], name: "index_marketing_holdout_assignments_on_user_id_and_program", unique: true
+  end
+
+  create_table "mcp_event_subscriptions", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.json "arguments", null: false
+    t.string "callback_url", limit: 2048, null: false
+    t.datetime "created_at", null: false
+    t.string "event_name", null: false
+    t.datetime "expires_at", null: false
+    t.string "key_digest", limit: 64, null: false
+    t.bigint "oauth_application_id", null: false
+    t.string "secret", null: false
+    t.datetime "updated_at", null: false
+    t.bigint "user_id", null: false
+    t.index ["expires_at"], name: "index_mcp_event_subscriptions_on_expires_at"
+    t.index ["key_digest"], name: "index_mcp_event_subscriptions_on_key_digest", unique: true
+    t.index ["oauth_application_id"], name: "index_mcp_event_subscriptions_on_oauth_application_id"
+    t.index ["user_id", "event_name", "expires_at"], name: "index_mcp_event_subscriptions_on_user_id_event_name_expires_at"
   end
 
   create_table "media_locations", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -1386,6 +1559,15 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["user_id"], name: "index_merchant_accounts_on_user_id"
   end
 
+  create_table "meta_conversions_settings", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.text "access_token", null: false
+    t.datetime "token_rejected_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["user_id"], name: "index_meta_conversions_settings_on_user_id", unique: true
+  end
+
   create_table "oauth_access_grants", id: :integer, charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.integer "resource_owner_id", null: false
     t.integer "application_id", null: false
@@ -1397,6 +1579,9 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.string "scopes", default: "", null: false
     t.string "code_challenge"
     t.string "code_challenge_method"
+    t.string "resource"
+    t.bigint "team_membership_id"
+    t.index ["application_id", "revoked_at"], name: "index_oauth_access_grants_on_application_id_and_revoked_at"
     t.index ["created_at"], name: "index_oauth_access_grants_on_created_at"
     t.index ["resource_owner_id", "application_id"], name: "idx_on_resource_owner_id_application_id_1b7397c458"
     t.index ["token"], name: "index_oauth_access_grants_on_token", unique: true
@@ -1411,8 +1596,12 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "revoked_at", precision: nil
     t.datetime "created_at", precision: nil, null: false
     t.string "scopes"
+    t.string "resource"
+    t.bigint "team_membership_id"
+    t.index ["application_id", "revoked_at"], name: "index_oauth_access_tokens_on_application_id_and_revoked_at"
     t.index ["refresh_token"], name: "index_oauth_access_tokens_on_refresh_token", unique: true
     t.index ["resource_owner_id"], name: "index_oauth_access_tokens_on_resource_owner_id"
+    t.index ["team_membership_id"], name: "index_oauth_access_tokens_on_team_membership_id"
     t.index ["token"], name: "index_oauth_access_tokens_on_token", unique: true
   end
 
@@ -1431,6 +1620,8 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.boolean "confidential", default: false, null: false
     t.boolean "device_authorization_enabled", default: false, null: false
     t.boolean "is_first_party_agent_app", default: false, null: false
+    t.boolean "mcp_dynamic_client", default: false, null: false
+    t.boolean "is_partner", default: false, null: false
     t.index ["owner_id", "owner_type", "is_first_party_agent_app"], name: "index_oauth_applications_on_owner_and_first_party_agent"
     t.index ["owner_id", "owner_type"], name: "index_oauth_applications_on_owner_id_and_owner_type"
     t.index ["uid"], name: "index_oauth_applications_on_uid", unique: true
@@ -1461,6 +1652,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.string "last_poll_user_agent"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.bigint "team_membership_id"
     t.index ["access_token_id"], name: "index_oauth_device_authorizations_on_access_token_id"
     t.index ["device_code_digest"], name: "index_oauth_device_authorizations_on_device_code_digest", unique: true
     t.index ["oauth_application_id"], name: "index_oauth_device_authorizations_on_oauth_application_id"
@@ -1489,12 +1681,16 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.integer "minimum_amount_cents"
     t.bigint "flags", default: 0, null: false
     t.boolean "existing_customers_only", default: false, null: false
+    t.boolean "new_customers_only", default: false, null: false
     t.json "ownership_duration_tiers"
+    t.boolean "auto_apply", default: false, null: false
+    t.string "sale_label"
     t.index ["code", "link_id"], name: "index_offer_codes_on_code_and_link_id"
     t.index ["link_id"], name: "index_offer_codes_on_link_id"
     t.index ["name", "link_id"], name: "index_offer_codes_on_name_and_link_id", length: { name: 191 }
     t.index ["universal"], name: "index_offer_codes_on_universal"
     t.index ["user_id"], name: "index_offer_codes_on_user_id"
+    t.index ["user_id", "auto_apply", "deleted_at"], name: "index_offer_codes_on_user_id_and_auto_apply_and_deleted_at"
   end
 
   create_table "offer_codes_excluded_products", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -1515,6 +1711,15 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["product_id"], name: "index_offer_codes_ownership_products_on_product_id"
   end
 
+  create_table "offer_codes_ownership_variants", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "offer_code_id", null: false
+    t.bigint "variant_id", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["offer_code_id", "variant_id"], name: "index_offer_codes_ownership_variants_on_code_and_variant", unique: true
+    t.index ["variant_id"], name: "index_offer_codes_ownership_variants_on_variant_id"
+  end
+
   create_table "offer_codes_products", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "offer_code_id"
     t.bigint "product_id"
@@ -1522,6 +1727,15 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "updated_at", null: false
     t.index ["offer_code_id"], name: "index_offer_codes_products_on_offer_code_id"
     t.index ["product_id"], name: "index_offer_codes_products_on_product_id"
+  end
+
+  create_table "offer_codes_variants", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "offer_code_id", null: false
+    t.bigint "variant_id", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["offer_code_id", "variant_id"], name: "index_offer_codes_variants_on_code_and_variant", unique: true
+    t.index ["variant_id"], name: "index_offer_codes_variants_on_variant_id"
   end
 
   create_table "order_purchases", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -1551,7 +1765,65 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.string "slug"
     t.string "title"
     t.text "content", size: :long
+    t.string "seo_title"
+    t.text "seo_description"
+    t.boolean "article_structured_data_enabled", default: false, null: false
+    t.virtual "root_marker", type: :boolean, as: "(case when (`slug` is null) then 1 end)"
+    t.index ["pageable_type", "pageable_id", "root_marker"], name: "index_pages_on_pageable_and_root_marker", unique: true
     t.index ["pageable_type", "pageable_id", "slug"], name: "index_pages_on_pageable_and_slug", unique: true
+  end
+
+  create_table "partner_sellers", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.integer "oauth_application_id", null: false
+    t.bigint "user_id", null: false
+    t.string "external_user_id", null: false, collation: "utf8mb4_0900_bin"
+    t.datetime "migrated_at"
+    t.datetime "deleted_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["oauth_application_id", "external_user_id"], name: "index_partner_sellers_on_application_and_external_user", unique: true
+    t.index ["oauth_application_id", "user_id"], name: "index_partner_sellers_on_application_and_user", unique: true
+    t.index ["user_id"], name: "index_partner_sellers_on_user_id"
+  end
+
+  create_table "partner_migrations", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.integer "oauth_application_id", null: false
+    t.string "external_user_id", null: false, collation: "utf8mb4_0900_bin"
+    t.string "public_id", limit: 21, null: false, collation: "utf8mb4_0900_bin"
+    t.string "code_digest", null: false
+    t.json "products", null: false
+    t.json "results"
+    t.string "status", default: "pending", null: false
+    t.bigint "user_id"
+    t.datetime "expires_at", null: false
+    t.datetime "claimed_at"
+    t.datetime "completed_at"
+    t.string "failure_reason"
+    t.integer "resumes_count", default: 0, null: false
+    t.string "email"
+    t.json "profile"
+    t.boolean "account_created", default: false, null: false
+    t.string "account_setup_token_digest"
+    t.string "account_setup_password_digest"
+    t.datetime "account_setup_sent_at"
+    t.integer "account_setup_emails_count", default: 0, null: false
+    t.datetime "notified_at"
+    t.string "notification_failed_email"
+    t.datetime "failure_notified_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.datetime "import_started_at"
+    t.integer "part", default: 1, null: false
+    t.text "source_api_key"
+    t.json "skipped_products"
+    t.integer "batch", default: 1, null: false
+    t.index ["account_setup_token_digest"], name: "index_partner_migrations_on_account_setup_token_digest", unique: true
+    t.index ["code_digest"], name: "index_partner_migrations_on_code_digest", unique: true
+    t.index ["notified_at", "completed_at"], name: "index_partner_migrations_on_notified_at_and_completed_at"
+    t.index ["oauth_application_id", "external_user_id", "batch", "part"], name: "index_partner_migrations_on_app_external_user_batch_and_part", unique: true
+    t.index ["public_id"], name: "index_partner_migrations_on_public_id", unique: true
+    t.index ["status", "updated_at"], name: "index_partner_migrations_on_status_and_updated_at"
+    t.index ["user_id"], name: "index_partner_migrations_on_user_id"
   end
 
   create_table "payment_options", id: :integer, charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -1602,6 +1874,75 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["payment_id"], name: "index_payments_balances_on_payment_id"
   end
 
+create_table "ping_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.integer "attempt", default: 1, null: false
+    t.datetime "created_at", null: false
+    t.string "error_class"
+    t.string "post_url", null: false
+    t.bigint "purchase_id"
+    t.string "resource_name", null: false
+    t.integer "response_code"
+    t.bigint "subscription_id"
+    t.boolean "succeeded", default: false, null: false
+    t.bigint "user_id", null: false
+    t.index ["created_at"], name: "index_ping_deliveries_on_created_at"
+    t.index ["purchase_id", "created_at"], name: "index_ping_deliveries_on_purchase_id_and_created_at"
+    t.index ["user_id", "created_at"], name: "index_ping_deliveries_on_user_id_and_created_at"
+  end
+
+  create_table "ping_signing_settings", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.string "secret", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["user_id"], name: "index_ping_signing_settings_on_user_id", unique: true
+  end
+
+  create_table "piracy_reports", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.string "external_id", limit: 21, null: false
+    t.bigint "seller_id", null: false
+    t.bigint "product_id", null: false
+    t.string "source", limit: 16, null: false
+    t.string "ticket_url", limit: 1024
+    t.string "state", limit: 32, null: false
+    t.string "url", limit: 2048, null: false
+    t.string "normalized_url_digest", limit: 64, null: false
+    t.string "recipient_name"
+    t.string "recipient_email"
+    t.string "recipient_source_url", limit: 2048
+    t.string "screening_verdict", limit: 16
+    t.json "screening_checks"
+    t.datetime "screened_at"
+    t.text "notice_text"
+    t.string "notice_digest", limit: 64
+    t.datetime "signed_at"
+    t.string "signed_by_name"
+    t.string "signature_statement_version"
+    t.string "signed_ip"
+    t.string "reply_token"
+    t.datetime "sent_at"
+    t.string "sent_message_id"
+    t.string "sent_to_email"
+    t.string "last_contact_email"
+    t.datetime "delivered_at"
+    t.datetime "delivery_failed_at"
+    t.text "counter_notice_body"
+    t.date "counter_notice_received_on"
+    t.datetime "counter_notice_forwarded_at"
+    t.string "outcome"
+    t.text "outcome_reason"
+    t.datetime "resolved_at"
+    t.datetime "outcome_notified_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["counter_notice_received_on", "seller_id"], name: "idx_on_counter_notice_received_on_seller_id_3ebe3a3950"
+    t.index ["external_id"], name: "index_piracy_reports_on_external_id", unique: true
+    t.index ["product_id", "normalized_url_digest"], name: "index_piracy_reports_on_product_id_and_normalized_url_digest", unique: true
+    t.index ["reply_token"], name: "index_piracy_reports_on_reply_token", unique: true
+    t.index ["seller_id", "created_at"], name: "index_piracy_reports_on_seller_id_and_created_at"
+    t.index ["state"], name: "index_piracy_reports_on_state"
+  end
+
   create_table "platform_blocks", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.string "object_type", limit: 50, null: false
     t.string "object_value", limit: 320, null: false
@@ -1626,6 +1967,8 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "updated_at", null: false
     t.datetime "completed_at"
     t.string "recipient_filter"
+    t.datetime "expired_at"
+    t.string "expiry_reason"
     t.index ["post_id", "requested_at"], name: "index_post_email_blasts_on_post_id_and_requested_at"
     t.index ["requested_at"], name: "index_post_email_blasts_on_requested_at"
     t.index ["seller_id", "requested_at"], name: "index_post_email_blasts_on_seller_id_and_requested_at"
@@ -1686,6 +2029,55 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["purchase_id"], name: "index_processor_payment_intents_on_purchase_id", unique: true
   end
 
+  create_table "product_build_play_sessions", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "product_id", null: false
+    t.bigint "product_build_id", null: false
+    t.bigint "purchase_id", null: false
+    t.datetime "started_at", null: false
+    t.datetime "last_heartbeat_at", null: false
+    t.bigint "replacement_id"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["product_build_id"], name: "index_product_build_play_sessions_on_product_build_id"
+    t.index ["product_id", "started_at"], name: "index_product_build_play_sessions_on_product_id_and_started_at"
+    t.index ["purchase_id"], name: "index_product_build_play_sessions_on_purchase_id"
+  end
+
+  create_table "product_build_saves", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "purchase_id", null: false
+    t.json "data", null: false
+    t.integer "byte_size", default: 0, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.json "key_versions"
+    t.index ["purchase_id"], name: "index_product_build_saves_on_purchase_id", unique: true
+  end
+
+  create_table "product_builds", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "product_id", null: false
+    t.string "public_id", limit: 21, null: false
+    t.integer "number", null: false
+    t.string "status", limit: 16, default: "uploaded", null: false
+    t.string "source_url", limit: 1024, null: false
+    t.string "storage_key", limit: 1024, null: false
+    t.bigint "byte_size", null: false
+    t.bigint "product_file_id"
+    t.datetime "promoted_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.datetime "site_unpacked_at"
+    t.integer "site_file_count"
+    t.bigint "site_byte_size"
+    t.text "site_unpack_error"
+    t.datetime "demo_selected_at"
+    t.index ["product_file_id"], name: "index_product_builds_on_product_file_id"
+    t.index ["product_id", "number"], name: "index_product_builds_on_product_id_and_number", unique: true
+    t.index ["product_id", "source_url"], name: "index_product_builds_on_product_id_and_source_url", unique: true, length: { source_url: 191 }
+    t.index ["product_id", "status"], name: "index_product_builds_on_product_id_and_status"
+    t.index ["public_id"], name: "index_product_builds_on_public_id", unique: true
+    t.index ["storage_key"], name: "index_product_builds_on_storage_key", length: 191
+  end
+
   create_table "product_cached_values", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "product_id", null: false
     t.boolean "expired", default: false, null: false
@@ -1698,6 +2090,14 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.bigint "total_usd_cents", default: 0
     t.index ["expired"], name: "index_product_cached_values_on_expired"
     t.index ["product_id"], name: "index_product_cached_values_on_product_id"
+  end
+
+  create_table "product_file_download_grants", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "url_redirect_id", null: false
+    t.bigint "product_file_id", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["url_redirect_id", "product_file_id"], name: "index_product_file_download_grants_on_redirect_and_file", unique: true
   end
 
   create_table "product_files", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -1744,6 +2144,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.bigint "variant_id"
     t.string "digest"
     t.string "folder_id"
+    t.datetime "last_downloaded_at"
     t.index ["deleted_at"], name: "index_product_files_archives_on_deleted_at"
     t.index ["deleted_from_cdn_at"], name: "index_product_files_archives_on_deleted_from_cdn_at"
     t.index ["folder_id"], name: "index_product_files_archives_on_folder_id"
@@ -1799,6 +2200,21 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["seller_id", "permalink"], name: "idx_product_permalink_redirects_on_seller_and_permalink", unique: true
   end
 
+  create_table "product_publish_schedules", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "product_id", null: false
+    t.bigint "scheduled_by_id", null: false
+    t.datetime "publish_at", null: false
+    t.string "status", default: "scheduled", null: false
+    t.datetime "claimed_at"
+    t.datetime "published_at"
+    t.string "failure_message"
+    t.datetime "notice_sent_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["product_id"], name: "index_product_publish_schedules_on_product_id", unique: true
+    t.index ["status", "publish_at"], name: "index_product_publish_schedules_on_status_and_publish_at"
+  end
+
   create_table "product_review_responses", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "user_id", null: false
     t.bigint "product_review_id", null: false
@@ -1843,8 +2259,22 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.virtual "has_message", type: :boolean, null: false, as: "if((`message` is null),false,true)", stored: true
     t.datetime "deleted_at"
     t.datetime "seller_notified_at"
+    t.boolean "anonymous"
     t.index ["link_id", "has_message", "created_at"], name: "idx_on_link_id_has_message_created_at_2fcf6c0c64"
     t.index ["purchase_id"], name: "index_product_reviews_on_purchase_id", unique: true
+  end
+
+  create_table "product_sales_holds", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.string "external_id", limit: 21, null: false
+    t.bigint "product_id", null: false
+    t.bigint "held_by_id", null: false
+    t.boolean "unpublished_listing", default: false, null: false
+    t.datetime "released_at"
+    t.bigint "released_by_id"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["external_id"], name: "index_product_sales_holds_on_external_id", unique: true
+    t.index ["product_id", "released_at"], name: "index_product_sales_holds_on_product_id_and_released_at"
   end
 
   create_table "product_taggings", id: :integer, charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -2010,6 +2440,18 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["purchase_id"], name: "index_purchase_refund_policies_on_purchase_id"
   end
 
+  create_table "purchase_refund_requests", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "purchase_id", null: false
+    t.string "email", null: false
+    t.string "reason", null: false
+    t.text "message"
+    t.datetime "escalated_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["escalated_at", "created_at"], name: "index_purchase_refund_requests_on_escalated_at_and_created_at"
+    t.index ["purchase_id"], name: "index_purchase_refund_requests_on_purchase_id", unique: true
+  end
+
   create_table "purchase_sales_tax_infos", id: :integer, charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.integer "purchase_id"
     t.string "elected_country_code"
@@ -2114,7 +2556,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.integer "tax_cents", default: 0
     t.integer "affiliate_credit_cents", default: 0
     t.string "credit_card_zipcode"
-    t.string "json_data"
+    t.string "json_data", limit: 4096
     t.string "card_data_handling_mode"
     t.string "charge_processor_id"
     t.integer "total_transaction_cents"
@@ -2206,6 +2648,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.integer "max_refund_period_in_days"
+    t.boolean "refund_approval_required", default: false, null: false
     t.index ["product_id"], name: "index_refund_policies_on_product_id", unique: true
     t.index ["seller_id"], name: "index_refund_policies_on_seller_id"
   end
@@ -2226,7 +2669,9 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.integer "fee_cents"
     t.bigint "flags", default: 0, null: false
     t.bigint "seller_id"
+    t.boolean "fee_retention_recoverable", default: false, null: false
     t.index ["created_at"], name: "index_refunds_on_created_at"
+    t.index ["fee_retention_recoverable"], name: "index_refunds_on_fee_retention_recoverable"
     t.index ["link_id"], name: "index_refunds_on_link_id"
     t.index ["processor_refund_id"], name: "index_refunds_on_processor_refund_id"
     t.index ["purchase_id"], name: "index_refunds_on_purchase_id"
@@ -2255,6 +2700,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "deleted_at", precision: nil
     t.string "title"
     t.integer "position", default: 0, null: false
+    t.string "layout"
     t.index ["entity_id", "entity_type"], name: "index_rich_contents_on_entity_id_and_entity_type"
   end
 
@@ -2318,6 +2764,46 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["seller_id"], name: "index_self_service_affiliate_products_on_seller_id"
   end
 
+  create_table "seller_lifecycle_daily", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.datetime "computed_at", null: false
+    t.datetime "created_at", null: false
+    t.datetime "demand_signal_at"
+    t.json "demand_signals"
+    t.datetime "last_installment_sent_at"
+    t.datetime "last_sale_at"
+    t.datetime "last_sign_in_at"
+    t.integer "lapsed_buyer_count", default: 0, null: false
+    t.bigint "net_gmv_30d_cents", default: 0, null: false
+    t.bigint "net_gmv_365d_cents", default: 0, null: false
+    t.bigint "net_gmv_90d_cents", default: 0, null: false
+    t.bigint "net_gmv_prior_90d_cents", default: 0, null: false
+    t.integer "reachable_audience_count", default: 0, null: false
+    t.boolean "send_eligible", default: false, null: false
+    t.string "state", null: false
+    t.datetime "updated_at", null: false
+    t.bigint "user_id", null: false
+    t.index ["state", "net_gmv_365d_cents"], name: "index_seller_lifecycle_daily_on_state_and_gmv"
+    t.index ["user_id"], name: "index_seller_lifecycle_daily_on_user_id", unique: true
+  end
+
+  create_table "seller_plan_offers", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.bigint "product_id"
+    t.string "arm", null: false
+    t.integer "price_cents", null: false
+    t.string "status", default: "offered", null: false
+    t.string "stripe_checkout_session_id"
+    t.string "stripe_customer_id"
+    t.string "stripe_subscription_id"
+    t.datetime "offered_at", null: false
+    t.datetime "activated_at"
+    t.datetime "canceled_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["stripe_subscription_id"], name: "index_seller_plan_offers_on_stripe_subscription_id", unique: true
+    t.index ["user_id"], name: "index_seller_plan_offers_on_user_id", unique: true
+  end
+
   create_table "seller_profile_sections", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "seller_id", null: false
     t.string "header"
@@ -2339,6 +2825,10 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.json "json_data"
+    t.string "border_radius"
+    t.string "button_hover"
+    t.string "seo_title"
+    t.text "seo_description"
     t.index ["seller_id"], name: "index_seller_profiles_on_seller_id"
   end
 
@@ -2364,6 +2854,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.string "email", null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.index ["email"], name: "index_sent_post_emails_on_email"
     t.index ["post_id", "email"], name: "index_sent_post_emails_on_post_id_and_email", unique: true
   end
 
@@ -2440,6 +2931,14 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["user_id"], name: "index_shipping_destinations_on_user_id"
   end
 
+  create_table "shipping_exclusions", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "product_id", null: false
+    t.string "country_code", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["product_id", "country_code"], name: "index_shipping_exclusions_on_product_id_and_country_code", unique: true
+  end
+
   create_table "signup_events", charset: "latin1", force: :cascade do |t|
     t.integer "visit_id"
     t.string "ip_address"
@@ -2501,8 +3000,12 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "last_verified_at", null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.datetime "superseded_at"
+    t.string "app_scoped_uid"
+    t.index ["app_scoped_uid"], name: "index_social_connect_verifications_on_app_scoped_uid"
     t.index ["platform", "uid"], name: "index_social_connect_verifications_on_platform_and_uid"
-    t.index ["user_id", "platform"], name: "index_social_connect_verifications_on_user_id_and_platform", unique: true
+    t.index ["user_id", "platform", "uid"], name: "index_scv_on_user_id_platform_and_uid", unique: true
+    t.index ["user_id", "platform"], name: "index_social_connect_verifications_on_user_id_and_platform"
   end
 
   create_table "social_score_shadow_evaluations", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -2953,6 +3456,10 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.string "handle"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.text "encrypted_access_token"
+    t.datetime "access_token_expires_at"
+    t.string "app_scoped_user_id"
+    t.index ["app_scoped_user_id"], name: "index_user_instagram_identities_on_app_scoped_user_id"
     t.index ["instagram_user_id"], name: "index_user_instagram_identities_on_instagram_user_id"
     t.index ["user_id"], name: "index_user_instagram_identities_on_user_id", unique: true
   end
@@ -2966,6 +3473,16 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "updated_at", null: false
     t.index ["user_id", "tax_year", "tax_form_type"], name: "index_user_tax_forms_on_user_id_and_tax_year_and_tax_form_type", unique: true
     t.index ["user_id"], name: "index_user_tax_forms_on_user_id"
+  end
+
+  create_table "user_tiktok_identities", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.string "tiktok_open_id", null: false
+    t.string "handle"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["tiktok_open_id"], name: "index_user_tiktok_identities_on_tiktok_open_id"
+    t.index ["user_id"], name: "index_user_tiktok_identities_on_user_id", unique: true
   end
 
   create_table "user_youtube_identities", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -3043,7 +3560,6 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.string "notification_content_type", default: "application/x-www-form-urlencoded"
     t.string "google_uid"
     t.integer "purchasing_power_parity_limit"
-    t.string "tiktok_pixel_id"
     t.string "twitter_handle"
     t.index ["account_created_ip"], name: "index_users_on_account_created_ip"
     t.index ["confirmation_token"], name: "index_users_on_confirmation_token", length: 191
@@ -3115,9 +3631,10 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.datetime "disabled_at", precision: nil
     t.string "ip_address"
     t.string "browser_guid"
+    t.virtual "alive_marker", type: :boolean, as: "(case when (`deleted_at` is null) then 1 end)"
     t.index ["deleted_at"], name: "index_utm_links_on_deleted_at"
     t.index ["permalink"], name: "index_utm_links_on_permalink", unique: true
-    t.index ["seller_id", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "target_resource_type", "target_resource_id"], name: "index_utm_links_on_utm_fields_and_target_resource", unique: true, length: { utm_source: 100, utm_medium: 100, utm_campaign: 100, utm_term: 100, utm_content: 100 }
+    t.index ["seller_id", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "target_resource_type", "target_resource_id", "alive_marker"], name: "index_utm_links_on_utm_fields_and_target_resource", unique: true, length: { utm_source: 100, utm_medium: 100, utm_campaign: 100, utm_term: 100, utm_content: 100 }
     t.index ["seller_id"], name: "index_utm_links_on_seller_id"
     t.index ["target_resource_type", "target_resource_id"], name: "index_utm_links_on_target_resource_type_and_target_resource_id"
     t.index ["utm_campaign"], name: "index_utm_links_on_utm_campaign"
@@ -3166,25 +3683,13 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.index ["user_id"], name: "index_video_files_on_user_id"
   end
 
-  create_table "walks_app_attest_keys", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
-    t.string "key_id", limit: 64, null: false
-    t.binary "public_key", limit: 200, null: false
-    t.bigint "counter", default: 0, null: false
-    t.string "environment", limit: 16, null: false
-    t.datetime "attested_at", null: false
-    t.datetime "last_used_at"
+  create_table "waitlist_entries", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.datetime "created_at", null: false
+    t.integer "follower_id", null: false
+    t.bigint "product_id", null: false
     t.datetime "updated_at", null: false
-    t.index ["key_id"], name: "index_walks_app_attest_keys_on_key_id", unique: true
-  end
-
-  create_table "walks_free_trials", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
-    t.bigint "walks_app_attest_key_id", null: false
-    t.datetime "consumed_at", null: false
-    t.datetime "created_at", null: false
-    t.datetime "updated_at", null: false
-    t.integer "synthesis_attempts", default: 0, null: false
-    t.index ["walks_app_attest_key_id"], name: "index_walks_free_trials_on_walks_app_attest_key_id", unique: true
+    t.index ["follower_id", "product_id"], name: "index_waitlist_entries_on_follower_id_and_product_id", unique: true
+    t.index ["product_id"], name: "index_waitlist_entries_on_product_id"
   end
 
   create_table "watched_users", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -3320,6 +3825,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_11_090000) do
     t.integer "user_id"
     t.datetime "deleted_at", precision: nil
     t.text "json_data"
+    t.index ["country", "deleted_at", "state"], name: "index_zip_tax_rates_on_country_and_deleted_at_and_state"
     t.index ["user_id"], name: "index_zip_tax_rates_on_user_id"
     t.index ["zip_code"], name: "index_zip_tax_rates_on_zip_code"
   end

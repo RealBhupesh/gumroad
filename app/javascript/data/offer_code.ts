@@ -1,11 +1,12 @@
-import typia from "typia";
-
 import { Discount } from "$app/parsers/checkout";
+import { cast } from "$app/utils/cast";
 import { CurrencyCode } from "$app/utils/currency";
-import { request, ResponseError } from "$app/utils/request";
+import type { RecurrenceId } from "$app/utils/recurringPricing";
+import { request, ResponseError, readJson } from "$app/utils/request";
 
 import { OfferCode, SortKey, Duration } from "$app/components/CheckoutDashboard/DiscountsPage";
 import { PaginationProps } from "$app/components/Pagination";
+import type { SelectionDiscounts } from "$app/components/Product/selectionDiscounts";
 import { Sort } from "$app/components/useSortingTableDriver";
 
 type Uid = string;
@@ -13,6 +14,7 @@ type Uid = string;
 export type LineItemConfiguration = {
   permalink: string;
   quantity: number;
+  variant_external_id?: string | null;
 };
 type ComputeDiscountRequestData = {
   code: string;
@@ -27,10 +29,30 @@ export const computeOfferDiscount = async (payload: ComputeDiscountRequestData):
       url: Routes.compute_discount_offer_codes_path(payload),
     });
     if (response.ok) {
-      return typia.assert<OfferCodeResponseData>(await response.json());
+      return cast<OfferCodeResponseData>(await response.json());
     }
   } catch {}
   return { error_code: "invalid_offer", error_message: "Something went wrong.", valid: false };
+};
+
+export type SelectionDiscountsRequest = {
+  permalink: string;
+  code: string | null;
+  quantity: number;
+  recurrence: RecurrenceId | null;
+  option_id: string | null;
+  price_cents: number | null;
+};
+
+export const getSelectionDiscounts = (params: SelectionDiscountsRequest) => {
+  const abort = new AbortController();
+  const response = request({
+    method: "GET",
+    accept: "json",
+    url: Routes.selection_discounts_offer_codes_path(params),
+    abortSignal: abort.signal,
+  }).then((res) => readJson<SelectionDiscounts>(res));
+  return { response, cancel: () => abort.abort() };
 };
 
 export type OfferCodeResponseData =
@@ -42,7 +64,9 @@ export type OfferCodeResponseData =
         | "insufficient_times_of_use"
         | "inactive"
         | "unmet_minimum_purchase_quantity"
-        | "not_existing_customer";
+        | "not_existing_customer"
+        | "not_new_customer"
+        | "option_not_eligible";
       error_message: string;
     }
   | { valid: true; products_data: Record<string, Discount>; notice?: string };
@@ -67,14 +91,15 @@ export const searchProductOfferCodes = async (
 
   if (!response.ok) throw new ResponseError();
 
-  return typia.assert<ProductOfferCodeSuggestion[]>(await response.json());
+  return cast<ProductOfferCodeSuggestion[]>(await response.json());
 };
 
-type DiscountPayload = {
+export type DiscountPayload = {
   name: string;
   code: string;
   discount: { type: "cents" | "percent"; value: number };
   selectedProductIds: string[];
+  selectedOptionIds: string[];
   excludedProductIds: string[];
   universal: boolean;
   currencyCode: CurrencyCode | null;
@@ -86,7 +111,11 @@ type DiscountPayload = {
   minimumAmount: number | null;
   oncePerCart: boolean;
   existingCustomersOnly: boolean;
+  newCustomersOnly: boolean;
+  autoApply: boolean;
+  saleLabel: string | null;
   ownershipProductIds: string[];
+  ownershipOptionIds: string[];
   ownershipDurationTiers: { months: number; amount_percentage: number }[] | null;
 };
 
@@ -97,9 +126,7 @@ export const getPagedDiscounts = (page: number, query: string | null, sort: Sort
     accept: "json",
     url: Routes.paged_checkout_discounts_path({ page, query, sort }),
     abortSignal: abort.signal,
-  })
-    .then((res) => res.json())
-    .then((json) => typia.assert<{ offer_codes: OfferCode[]; pagination: PaginationProps }>(json));
+  }).then((res) => readJson<{ offer_codes: OfferCode[]; pagination: PaginationProps }>(res));
 
   return {
     response,
@@ -107,12 +134,13 @@ export const getPagedDiscounts = (page: number, query: string | null, sort: Sort
   };
 };
 
-const buildDiscountPayload = (payload: DiscountPayload) => ({
+export const buildDiscountPayload = (payload: DiscountPayload) => ({
   name: payload.name,
   code: payload.code,
   amount_percentage: payload.discount.type === "percent" ? payload.discount.value : null,
   amount_cents: payload.discount.type === "cents" ? payload.discount.value : null,
   selected_product_ids: payload.universal ? null : payload.selectedProductIds,
+  selected_option_ids: payload.universal ? [] : payload.selectedOptionIds,
   excluded_product_ids: payload.universal ? payload.excludedProductIds : [],
   universal: payload.universal,
   max_purchase_count: payload.maxQuantity,
@@ -124,7 +152,11 @@ const buildDiscountPayload = (payload: DiscountPayload) => ({
   minimum_amount_cents: payload.minimumAmount,
   once_per_cart: payload.discount.type === "cents" && payload.oncePerCart,
   existing_customers_only: payload.existingCustomersOnly,
+  new_customers_only: payload.newCustomersOnly,
+  auto_apply: payload.autoApply,
+  sale_label: payload.autoApply ? payload.saleLabel : null,
   ownership_product_ids: payload.existingCustomersOnly ? payload.ownershipProductIds : [],
+  ownership_option_ids: payload.existingCustomersOnly ? payload.ownershipOptionIds : [],
   ownership_duration_tiers: payload.ownershipDurationTiers,
 });
 
@@ -135,7 +167,7 @@ export const createDiscount = async (payload: DiscountPayload) => {
     url: Routes.checkout_discounts_path(),
     data: buildDiscountPayload(payload),
   });
-  const responseData = typia.assert<
+  const responseData = cast<
     { success: true; offer_codes: OfferCode[]; pagination: PaginationProps } | { success: false; error_message: string }
   >(await response.json());
   if (!responseData.success) throw new ResponseError(responseData.error_message);
@@ -149,7 +181,7 @@ export const updateDiscount = async (id: string, payload: DiscountPayload) => {
     url: Routes.checkout_discount_path(id),
     data: buildDiscountPayload(payload),
   });
-  const responseData = typia.assert<
+  const responseData = cast<
     { success: true; offer_codes: OfferCode[]; pagination: PaginationProps } | { success: false; error_message: string }
   >(await response.json());
   if (!responseData.success) throw new ResponseError(responseData.error_message);
@@ -162,9 +194,7 @@ export const deleteDiscount = async (id: string) => {
     accept: "json",
     url: Routes.checkout_discount_path(id),
   });
-  const responseData = typia.assert<{ success: true } | { success: false; error_message: string }>(
-    await response.json(),
-  );
+  const responseData = cast<{ success: true } | { success: false; error_message: string }>(await response.json());
   if (!responseData.success) throw new ResponseError(responseData.error_message);
 };
 
@@ -179,4 +209,4 @@ export const getStatistics = (id: string) =>
       if (!res.ok) throw new ResponseError();
       return res.json();
     })
-    .then((json) => typia.assert<OfferCodeStatistics>(json));
+    .then((json) => cast<OfferCodeStatistics>(json));

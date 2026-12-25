@@ -3,13 +3,32 @@
 # Stateless API calls we need to make for the frontend to setup future charges for given CC, before passing this
 # CC data to be saved/charged along with the preorder, subscription, or bundle payment.
 class Stripe::SetupIntentsController < ApplicationController
+  SESSION_SETUP_INTENT_KEY = :indian_card_mandate_setup_intents
+  # The session lives in a cookie. Keeps the newest few, enough for a buyer who tries a second card and returns to the first.
+  MAX_SESSION_SETUP_INTENTS = 5
+  PROVIDER_UNAVAILABLE_MESSAGE = "There is a temporary problem, please try again (your card was not charged)."
+
   before_action :validate_card_params, only: %i[create]
 
   def create
+    # Check the form keys before permit drops unindexed fields from a mixed cart.
+    products = params[:products]
+    if products.is_a?(ActionController::Parameters) && !indexed_products?(products)
+      return render json: { success: false, error_message: "Products must be sent as a list." }, status: :unprocessable_entity
+    end
+
     subscription = authenticated_subscription
     return if performed?
 
     chargeable = CardParamsHelper.build_chargeable(params)
+
+    # This endpoint is Stripe-only. A request carrying another processor's params
+    # (`paypal_order_id`, `braintree_nonce`) builds a Chargeable with no Stripe entry, which
+    # `ChargeProcessor.setup_future_charges!` cannot read.
+    if chargeable.respond_to?(:get_chargeable_for) &&
+       chargeable.get_chargeable_for(StripeChargeProcessor.charge_processor_id).nil?
+      chargeable = nil
+    end
 
     if chargeable.nil?
       logger.error "Error while creating setup intent: failed to load chargeable"
@@ -18,6 +37,23 @@ class Stripe::SetupIntentsController < ApplicationController
     end
 
     chargeable.prepare!
+
+    selected_plan_mandate_terms = mandate_terms_for_selected_plan(subscription, chargeable)
+    return if performed?
+
+    pending_card = reusable_pending_card(subscription, chargeable) if selected_plan_mandate_terms.nil?
+    return if performed?
+
+    if pending_card.present?
+      render json: {
+        success: true,
+        reusable_token: pending_card.stripe_customer_id,
+        setup_intent_id: pending_card.stripe_setup_intent_id,
+        payment_method_id: pending_card.processor_payment_method_id
+      }
+      return
+    end
+
     reusable_token = chargeable.reusable_token_for!(StripeChargeProcessor.charge_processor_id, logged_in_user)
 
     if skip_setup_intent_for_new_registration?(subscription)
@@ -25,9 +61,11 @@ class Stripe::SetupIntentsController < ApplicationController
       return
     end
 
-    mandate_options = mandate_options_for_stripe(chargeable, subscription:)
+    mandate_options = mandate_options_for_stripe(chargeable, subscription:, selected_plan_mandate_terms:)
 
-    setup_intent = ChargeProcessor.setup_future_charges!(merchant_account, chargeable, mandate_options:)
+    setup_intent = ChargeProcessor.setup_future_charges!(merchant_account, chargeable, mandate_options:, seller: three_d_secure_seller)
+
+    remember_setup_intent(subscription, setup_intent)
 
     if setup_intent.succeeded?
       render json: { success: true, reusable_token:, setup_intent_id: setup_intent.id }
@@ -39,7 +77,7 @@ class Stripe::SetupIntentsController < ApplicationController
 
   rescue ChargeProcessorInvalidRequestError, ChargeProcessorUnavailableError => e
     logger.error "Error while creating setup intent: `#{e.message}`"
-    render json: { success: false, error_message: "There is a temporary problem, please try again (your card was not charged)." }, status: :service_unavailable
+    render_provider_unavailable
   rescue ChargeProcessorCardError => e
     logger.error "Error while creating setup intent: `#{e.message}`"
     render json: { success: false, error_message: PurchaseErrorCode.customer_error_message(e.message), error_code: e.error_code }, status: :unprocessable_entity
@@ -57,23 +95,103 @@ class Stripe::SetupIntentsController < ApplicationController
       end
     end
 
+    def reusable_pending_card(subscription, chargeable)
+      return if subscription.blank?
+      # Not every payment method has a fingerprint, and nil must never match nil.
+      return if chargeable.fingerprint.blank?
+      return unless subscription.credit_card&.stripe_fingerprint == chargeable.fingerprint
+      return unless pending_card_reuse_authorized?(subscription)
+
+      subscription.reusable_pending_indian_card(
+        billing_info: billing_info_params,
+        authenticated_offer_code_buyer: logged_in_user
+      )
+    rescue ChargeProcessorInvalidRequestError
+      # Only a stale or invalid stored id may fall through to a new SetupIntent.
+      nil
+    rescue StandardError => e
+      # Fail closed: a lookup we could not complete must not create a second SetupIntent and mandate for the same card.
+      ErrorNotifier.notify(e, subscription: subscription&.external_id)
+      render_provider_unavailable
+      nil
+    end
+
+    def render_provider_unavailable
+      render json: { success: false, error_message: PROVIDER_UNAVAILABLE_MESSAGE }, status: :service_unavailable
+    end
+
+    # A guest's email and permalink must not unlock stored Stripe ids: the caller owns the subscription,
+    # holds its manage cookie, or created the stored setup intent in this session.
+    def pending_card_reuse_authorized?(subscription)
+      return true if logged_in_user.present? && logged_in_user.id == subscription.user_id
+
+      cookie = cookies.encrypted[subscription.cookie_key]
+      return true if cookie.present? && ActiveSupport::SecurityUtils.secure_compare(cookie, subscription.external_id)
+
+      stored_setup_intent_id = subscription.credit_card.stripe_setup_intent_id
+      stored_setup_intent_id.present? && minted_setup_intents.include?([subscription.external_id, stored_setup_intent_id])
+    end
+
+    def minted_setup_intents
+      Array(session[SESSION_SETUP_INTENT_KEY])
+    end
+
+    # Appends rather than overwrites, so a second card tried in this session keeps the first one reusable.
+    def remember_setup_intent(subscription, setup_intent)
+      return if subscription.blank?
+
+      entry = [subscription.external_id, setup_intent.id]
+      session[SESSION_SETUP_INTENT_KEY] = (minted_setup_intents - [entry] + [entry]).last(MAX_SESSION_SETUP_INTENTS)
+    end
+
     def merchant_account
       processor_id = StripeChargeProcessor.charge_processor_id
+      permalink = string_param(:permalink)
 
-      if params[:permalink].present?
-        link = Link.find_by unique_permalink: params[:permalink]
+      if permalink.present?
+        link = Link.find_by unique_permalink: permalink
         link&.user&.merchant_account(processor_id) || MerchantAccount.gumroad(processor_id)
       else
         MerchantAccount.gumroad(processor_id)
       end
     end
 
-    def mandate_options_for_stripe(chargeable, subscription: nil)
+    # The 3DS flag is scoped per seller, while the merchant account this endpoint charges through is
+    # usually the shared Gumroad one, whose user is nil. The seller therefore comes from the
+    # products the card is being saved for, and a cart covering several sellers asks for the
+    # challenge as soon as one of them is in the cohort.
+    def three_d_secure_seller
+      sellers = product_params_list.filter_map do |product|
+        next if product["permalink"].blank?
+
+        Link.find_by(unique_permalink: product["permalink"])&.user
+      end
+      sellers.find { |seller| Checkout::ThreeDSecure.request?(seller) }
+    end
+
+    def mandate_terms_for_selected_plan(subscription, chargeable)
+      return if product_params["subscription_id"].blank? || product_params.slice("variants", "price_id").empty?
+      return unless subscription&.india_card_mandate_reliability_enabled? && chargeable.requires_mandate?
+
+      Subscription::UpdaterService.new(
+        subscription:,
+        params: product_params.slice("variants", "price_id", "quantity", "price_range", "perceived_price_cents"),
+        logged_in_user:,
+        gumroad_guid: cookies[:_gumroad_guid],
+        remote_ip: request.remote_ip
+      ).selected_plan_indian_card_mandate_terms(billing_info: billing_info_params)
+    rescue Subscription::UpdateFailed, ActiveRecord::RecordInvalid => e
+      render json: { success: false, error_message: e.message }, status: :unprocessable_entity
+      nil
+    end
+
+    def mandate_options_for_stripe(chargeable, subscription: nil, selected_plan_mandate_terms: nil)
       if chargeable.requires_mandate?
         if subscription&.india_card_mandate_reliability_enabled?
-          terms, mandate_rate = subscription.indian_card_mandate_terms_with_rate(
+          terms, mandate_rate = selected_plan_mandate_terms || subscription.indian_card_mandate_terms_with_rate(
             billing_info: billing_info_params,
-            authenticated_offer_code_buyer: logged_in_user
+            authenticated_offer_code_buyer: logged_in_user,
+            renewal_price_cents: subscription.restart_tier_price_cents
           )
           return if terms.blank?
 
@@ -105,7 +223,7 @@ class Stripe::SetupIntentsController < ApplicationController
         mandate_amount = if max_product_price.positive?
           max_product_price
         elsif subscription.present?
-          subscription.current_subscription_price_cents(authenticated_offer_code_buyer: logged_in_user)
+          subscription.indian_card_mandate_renewal_price_cents(authenticated_offer_code_buyer: logged_in_user)
         else
           0
         end
@@ -153,10 +271,11 @@ class Stripe::SetupIntentsController < ApplicationController
       return unless product.is_recurring_billing?
       return if ActiveModel::Type::Boolean.new.cast(product_params["force_new_subscription"])
 
+      email = string_param(:email)
       subscription = if logged_in_user.present?
         Subscription.restartable_for_product_and_buyer(product:, buyer: logged_in_user)
-      elsif params[:email].present?
-        Subscription.restartable_for_product_and_email(product:, email: params[:email])
+      elsif email.present?
+        Subscription.restartable_for_product_and_email(product:, email:)
       end
       return if subscription.nil?
 
@@ -192,14 +311,34 @@ class Stripe::SetupIntentsController < ApplicationController
     end
 
     def billing_info_params
-      params.permit(billing_info: [:country, :state, :postal_code])
-            .to_h
-            .fetch("billing_info", nil)
+      billing_info = params.permit(billing_info: [:country, :state, :postal_code])
+                           .to_h
+                           .fetch("billing_info", nil)
+      # A nested list (`billing_info[][country]=US`) passes through permit as an Array, which
+      # `Purchase#indian_card_mandate_amount_for_billing_info` cannot read as `.to_h.symbolize_keys`.
+      billing_info.is_a?(Hash) ? billing_info : nil
+    end
+
+    def indexed_products?(products)
+      products.each_pair.all? { |key, product| key.match?(/\A\d+\z/) && product.is_a?(ActionController::Parameters) }
     end
 
     def product_params_list
-      @product_params_list ||= params.permit(products: [:price, :subscription_id, :permalink, :force_new_subscription])
-                                     .to_h
-                                     .fetch("products", [])
+      @product_params_list ||= begin
+        products = params.permit(products: [:price, :subscription_id, :permalink, :force_new_subscription, :price_id, :quantity, :price_range, :perceived_price_cents, variants: []])
+                       .to_h
+                       .fetch("products", nil)
+        # Rails keeps products[0][permalink] as an indexed hash.
+        products = products.values if products.is_a?(Hash)
+        products.is_a?(Array) ? products : []
+      end
+    end
+
+    # The request params arrive as user-controlled values; a nested or repeated param
+    # (`permalink[]=x`, `email[a]=b`) arrives as an Array or Parameters. Only a String carries a
+    # value for a lookup, so anything else is treated as absent.
+    def string_param(key)
+      value = params[key]
+      value if value.is_a?(String)
     end
 end

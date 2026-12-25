@@ -45,6 +45,13 @@ class ProfilePresenter
     # between, the payload may be newer than this token — which makes the next save a harmless
     # false-stale rejection rather than letting a stale token wave a lost update through.
     profile_version = seller.seller_profile.layout_version
+    # Newest product id this editor can know about. A save leaves products created after it in
+    # add-new-products sections, because a partner import may auto-add them while the editor is open.
+    # Sampled before the section payload below on purpose: a product created in between then sits
+    # above the limit, which at worst resurrects an untick the seller makes in that same session
+    # (self-healing on the next save). Sampling it after the payload would make such a product look
+    # editor-known, which is the direction that silently drops it.
+    known_product_id_limit = seller.links.maximum(:id) || 0
     # Settings::ProfileController#update rejects every save until the seller is confirmed, so gate
     # this on `confirmed?` rather than `has_unconfirmed_email?` — the latter is also true for a
     # confirmed seller with a pending address change, who can still save.
@@ -63,17 +70,25 @@ class ProfilePresenter
           font: seller.seller_profile.font,
           background_color: HexColorValidator.normalize(seller.seller_profile.background_color),
           highlight_color: HexColorValidator.normalize(seller.seller_profile.highlight_color),
+          border_radius: seller.seller_profile.border_radius,
+          button_hover: seller.seller_profile.button_hover,
           profile_picture_blob_id: seller.avatar.signed_id,
           product_page_storefront_enabled: seller.product_page_storefront_enabled?,
           hide_follow_form: seller.hide_follow_form?,
         },
-        editable_profile: shared_profile_props(seller_custom_domain_url: nil, request:),
+        editable_profile: shared_profile_props(seller_custom_domain_url: nil, request:, known_product_id_limit:),
         # Version stamp for optimistic concurrency: the editor sends it back on save so the server
         # can reject a stale pages/sections write. Unsaved empty profiles use the same fingerprint
         # as a newly persisted profile whose layout is still empty.
         profile_version:,
+        known_product_id_limit:,
         memberships: memberships.map { |product| ProductPresenter.card_for_web(product:, show_seller: false) },
         seller_fonts_css_source: SellerProfile.seller_fonts_css_source,
+        # The lengths behind each choice, so the preview draws exactly what the storefront will.
+        theme_options: {
+          border_radii: SellerProfile::BORDER_RADIUS_CHOICES.symbolize_keys,
+          button_hover_offsets: SellerProfile::BUTTON_HOVER_OFFSETS.symbolize_keys,
+        },
         email_confirmation:,
         # Custom-HTML profile landing page (#5553). Authored solely via the seller's agent + the
         # `gumroad user page` CLI (no inline editor) - these props drive the "Build with your agent"
@@ -81,12 +96,6 @@ class ProfilePresenter
         # username feeds the agent prompt. The HTML itself is never sent here - the form never edits
         # it, it only sends "" to reset, so has_custom_landing_page is all the UI needs.
         custom_html_pages_enabled: Feature.active?(:custom_html_pages, seller),
-        youtube_connect_enabled: Feature.active?(:youtube_connect, seller),
-        youtube_connected: seller.youtube_identity.present?,
-        youtube_handle: seller.youtube_identity&.handle,
-        instagram_connect_enabled: Feature.active?(:instagram_connect, seller),
-        instagram_connected: seller.instagram_identity.present?,
-        instagram_handle: seller.instagram_identity&.handle,
         has_custom_landing_page: seller.has_custom_landing_page?,
         username: seller.username,
       }
@@ -94,8 +103,8 @@ class ProfilePresenter
   end
 
   private
-    def shared_profile_props(seller_custom_domain_url:, request:, pundit_user: @pundit_user, editing: pundit_user.seller == seller, include_default_products_section: false)
-      sections_props = profile_sections_presenter.props(request:, pundit_user:, seller_custom_domain_url:, editing:, include_default_products_section:)
+    def shared_profile_props(seller_custom_domain_url:, request:, pundit_user: @pundit_user, editing: pundit_user.seller == seller, include_default_products_section: false, known_product_id_limit: nil)
+      sections_props = profile_sections_presenter.props(request:, pundit_user:, seller_custom_domain_url:, editing:, include_default_products_section:, known_product_id_limit:)
       tabs = (seller.seller_profile.json_data["tabs"] || [])
                .map { |tab| { name: tab["name"], sections: tab["sections"].map { ObfuscateIds.encrypt(_1) } } }
       # The frontend only renders sections that a tab points at, so when the presenter injected

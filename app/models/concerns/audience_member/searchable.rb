@@ -8,6 +8,11 @@ module AudienceMember::Searchable
   ].freeze
   AFFILIATE_DETAIL_KEYS = %w[id product_id created_at].freeze
 
+  # One `terms` clause is capped by the index's max_terms_count (65,536 by default), and a
+  # post's opener or clicker list has no cap, so a longer list is counted through the SQL
+  # twin instead of failing the whole count.
+  EMAIL_FILTER_SQL_FALLBACK_SIZE = 10_000
+
   included do
     include Elasticsearch::Model
     include SearchIndexModelCommon
@@ -101,7 +106,17 @@ module AudienceMember::Searchable
       # it: that refresh rewrote the buyer's audience_members row on every activation, and
       # the row lock it took made concurrent activations queue until the license-verify
       # endpoint timed out with a 500.
-      if params[:minimum_license_uses].present?
+      # Waitlist entries live in their own table, so that filter counts through SQL too.
+      if params[:minimum_license_uses].present? || params[:waitlisted_product_ids].present?
+        relation = AudienceMember.filter(seller_id:, params:)
+        relation = relation.limit(limit) if limit
+        return relation.count
+      end
+
+      # Same shape as the license-use filter above: a list too long for one search clause is
+      # counted by the SQL twin, which is the relation the blast itself selects from.
+      email_filters = params.values_at(:include_emails, :exclude_emails).compact
+      if email_filters.any? { |emails| emails.size > EMAIL_FILTER_SQL_FALLBACK_SIZE }
         relation = AudienceMember.filter(seller_id:, params:)
         relation = relation.limit(limit) if limit
         return relation.count
@@ -144,6 +159,11 @@ module AudienceMember::Searchable
         must_not << { nested: { path: "purchases", query: { terms: { "purchases.variant_ids" => params[:not_bought_variant_ids] } } } }
       end
 
+      # `email` is a keyword holding the downcased address (AudienceMember normalizes it on
+      # save), so the exclusion list has to be downcased by whoever builds it.
+      must_not << { terms: { email: params[:exclude_emails] } } if params[:exclude_emails].present?
+      filter << { terms: { email: params[:include_emails] } } if params[:include_emails].present?
+
       filter << { range: { max_paid_cents: { gt: params[:paid_more_than_cents] } } } if params[:paid_more_than_cents]
       filter << { range: { min_paid_cents: { lt: params[:paid_less_than_cents] } } } if params[:paid_less_than_cents]
 
@@ -158,6 +178,9 @@ module AudienceMember::Searchable
         filter << { range: { max_created_at_field => { gt: params[:created_after] } } } if params[:created_after]
         filter << { range: { min_created_at_field => { lt: params[:created_before] } } } if params[:created_before]
       end
+
+      # `must_not` keeps members with no purchases, like the SQL twin's IS NULL branch.
+      must_not << { range: { max_purchase_created_at: { gte: params[:not_purchased_since] } } } if params[:not_purchased_since]
 
       if params[:bought_from]
         filter << { nested: { path: "purchases", query: { term: { "purchases.country" => params[:bought_from] } } } }

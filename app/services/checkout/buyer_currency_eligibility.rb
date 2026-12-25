@@ -24,12 +24,27 @@ class Checkout::BuyerCurrencyEligibility
   # with the purchase's stored rate.
   LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME = :checkout_listed_currency_direct_charge
 
+  # USD-priced one-time products on the shared platform account, card only. Mints a EUR
+  # PaymentIntent with no Stripe FX quote and converts at the cached product-page rate.
+  # Default off; actor-gated.
+  EUR_NATIVE_CHARGING_FEATURE_NAME = :eur_native_charging
+  EUR_NATIVE_QUOTE_TTL = 1.hour
+
+  # Sellers with a Gumroad-managed Custom account are charged with destination charges, and a
+  # native EUR destination charge would move EUR to their account with Stripe choosing the
+  # conversion, so the seller would carry the FX spread. With this flag on (default off), the
+  # native EUR charge for such a seller is made on the shared platform account instead: their
+  # earnings are booked in USD on Gumroad's account, exactly as for a USD charge, and reach
+  # them as the USD transfer every payout already makes for Gumroad-held balances. Gumroad
+  # carries the spread (gumroad-private#5481).
+  EUR_NATIVE_USD_TRANSFER_FEATURE_NAME = :eur_native_charging_usd_transfer
+
   # Memberships get their own ramp because the buyer-currency amount outlives checkout.
   # Pulling it stops new memberships; renewals keep billing the stored fixed amount.
   SUBSCRIPTION_FEATURE_NAME = :buyer_currency_subscriptions
 
   # Some local payment methods force their own currency: iDEAL/Bancontact use EUR,
-  # UPI uses INR, and Pix uses BRL. The method, not buyer location, decides the
+  # UPI uses INR, Pix uses BRL, and BLIK uses PLN. The method, not buyer location, decides the
   # presentment currency.
   FORCED_CURRENCY_PAYMENT_METHODS = {
     "ideal" => Currency::EUR,
@@ -39,6 +54,11 @@ class Checkout::BuyerCurrencyEligibility
     # intents — creating one in any other currency is rejected outright ("Payments with pix
     # support the following currencies: brl", verified against our live platform account).
     "pix" => Currency::BRL,
+    # BLIK is Poland's bank-app payment scheme; Stripe accepts it on PLN payment intents only
+    # (docs.stripe.com/payments/blik: presentment currency PLN, Polish customers).
+    "blik" => Currency::PLN,
+    "multibanco" => Currency::EUR,
+    "mb_way" => Currency::EUR,
   }.freeze
 
   # Live-mode launch flags for forced-currency methods. Test mode keeps every
@@ -49,6 +69,9 @@ class Checkout::BuyerCurrencyEligibility
     "bancontact" => :checkout_local_method_bancontact,
     "upi" => :checkout_local_method_upi,
     "pix" => :checkout_local_method_pix,
+    "blik" => :checkout_local_method_blik,
+    "multibanco" => :checkout_local_method_multibanco,
+    "mb_way" => :checkout_local_method_mb_way,
   }.freeze
 
   # `direct_listed_amount` is set when every product is already priced in the charge
@@ -80,6 +103,111 @@ class Checkout::BuyerCurrencyEligibility
     seller.present? && Feature.active?(LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
   end
 
+  def self.eur_native_charging_enabled?(seller)
+    seller.present? && Feature.active?(EUR_NATIVE_CHARGING_FEATURE_NAME, seller)
+  end
+
+  def self.eur_native_usd_transfer_enabled?(seller)
+    seller.present? && Feature.active?(EUR_NATIVE_USD_TRANSFER_FEATURE_NAME, seller)
+  end
+
+  # A Gumroad-managed Custom account: the intent is a destination charge on the platform
+  # account. Stripe Connect (direct charge) and the platform account itself are not.
+  def self.destination_charge_merchant_account?(merchant_account)
+    merchant_account.present? &&
+      merchant_account.stripe_charge_processor? &&
+      merchant_account.user_id.present? &&
+      !merchant_account.is_a_stripe_connect_account?
+  end
+
+  # The account a native EUR charge for this seller is created on. For a destination-charge
+  # seller with EUR_NATIVE_USD_TRANSFER_FEATURE_NAME on, and a cart the native lane takes, that
+  # is the platform account (see the constant); otherwise it is the account given. The quote
+  # side calls this, and the signed token then carries the account to the charge side (see
+  # .eur_native_usd_transfer_merchant_account), so the two cannot disagree.
+  def self.eur_native_charging_merchant_account(seller:, merchant_account:, buyer_currency:, products: [], purchases: [])
+    return merchant_account unless destination_charge_merchant_account?(merchant_account)
+    return merchant_account unless eur_native_usd_transfer_enabled?(seller)
+
+    platform_account = MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id)
+    return merchant_account unless eur_native_charging_shape?(seller:, merchant_account: platform_account, buyer_currency:, products:, purchases:)
+
+    platform_account
+  end
+
+  # Charge side of .eur_native_charging_merchant_account: the platform account when the quote
+  # token the buyer confirmed was minted on it for this destination-charge seller, else nil.
+  # The token is signed, so this only follows a decision the quote side already made; every
+  # lane gate (shape, flag, payment method) runs again in #decision on the platform account.
+  # Every purchase must be one the native lane takes, so a later-charge line (free trial,
+  # membership, preorder) never lands on the platform account through a cart-wide token.
+  def self.eur_native_usd_transfer_merchant_account(seller:, merchant_account:, quote_token:, purchases:)
+    return if quote_token.blank?
+    return unless destination_charge_merchant_account?(merchant_account)
+    return unless eur_native_usd_transfer_enabled?(seller)
+    return if purchases.blank? || !purchases.all? { eur_native_charging_purchase?(_1) }
+
+    platform_account = MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id)
+    return if platform_account.blank?
+    return unless Checkout::BuyerCurrencyQuote.signed_merchant_account_id(quote_token, seller:) == platform_account.id
+
+    platform_account
+  end
+
+  # Shared platform account only (MerchantAccount.gumroad / user_id nil). Connect and
+  # Custom destination charges keep the FX-quote path; a Custom seller reaches this lane only
+  # by being charged on the platform account (see .eur_native_charging_merchant_account).
+  def self.platform_charging_account?(merchant_account)
+    merchant_account.present? &&
+      merchant_account.stripe_charge_processor? &&
+      merchant_account.is_managed_by_gumroad?
+  end
+
+  def self.eur_native_charging_product?(product)
+    return false if product.blank?
+    return false unless product.price_currency_type.to_s.downcase == Currency::USD
+    return false if product.is_physical?
+    return false if product.is_recurring_billing?
+    return false if product.is_in_preorder_state?
+    return false if product.native_type == Link::NATIVE_TYPE_COMMISSION
+    return false if product.installment_plan.present?
+    return false if product.free_trial_enabled?
+
+    true
+  end
+
+  def self.eur_native_charging_purchase?(purchase)
+    return false unless eur_native_charging_product?(purchase&.link)
+    return false if purchase.shipping_cents.to_i.positive?
+    return false if purchase.is_installment_payment?
+    return false if purchase.is_preorder_authorization?
+    return false if purchase.is_commission_deposit_purchase?
+
+    true
+  end
+
+  # Shape-only: flag, EUR, platform account, one-time USD product. Callers that
+  # convert still need a positive cached USD-per-EUR rate.
+  def self.eur_native_charging_shape?(seller:, merchant_account:, buyer_currency:, products: [], purchases: [])
+    return false unless buyer_currency.to_s.downcase == Currency::EUR
+    return false unless eur_native_charging_enabled?(seller)
+    return false unless platform_charging_account?(merchant_account)
+
+    if purchases.present?
+      purchases.all? { eur_native_charging_purchase?(_1) }
+    elsif products.present?
+      products.all? { eur_native_charging_product?(_1) }
+    else
+      false
+    end
+  end
+
+  # Native EUR is the card/Link quote lane. Forced-currency methods keep their own
+  # presentment path even when a card quote is already in params (buyer switched to iDEAL).
+  def self.eur_native_charging_payment_method?(payment_method)
+    forced_currency_for(payment_method).blank?
+  end
+
   # The cart-shaped half of #decision's listed lane, for the selector and the surcharge menu,
   # which have line items rather than purchases. Every gate #decision reaches before that lane
   # returns eligible is re-applied here when a line item can answer it, so this never advertises
@@ -92,6 +220,7 @@ class Checkout::BuyerCurrencyEligibility
     currency = buyer_currency.to_s.downcase
     return false if currency.blank? || currency == Currency::USD
     return false unless StripeChargeProcessor.charge_minor_units_compatible?(currency)
+    return false unless StripeChargeProcessor.listed_amount_matches_charge_units?(currency)
     return false if line_items.any? { _1.product.blank? }
     return false unless line_items.all? { _1.product.price_currency_type.to_s.downcase == currency }
 
@@ -120,7 +249,11 @@ class Checkout::BuyerCurrencyEligibility
     # below happens to exclude most of them, but it is computed by the caller — free trials and
     # out-of-ramp later-charge products are facts about the product, and are checked as such.
     return false if line_items.any? { unquotable_product?(_1.product) }
-    return false if line_items.any? { _1.later_charge_kind.present? }
+    # A same-currency membership signup is chargeable as listed cents; its renewals re-fix
+    # from the listed price (Purchase::LaterChargePresentmentService). Method-forced rails
+    # keep every later-charge shape out.
+    allowed_later_kinds = require_listed_direct_charge ? [nil, "", "subscription"] : [nil, ""]
+    return false if line_items.any? { !allowed_later_kinds.include?(_1.later_charge_kind) }
     # Method-forced allocations convert per-line shipping at the signed page rate, so a physical
     # line must stay eligible there or the Element mounts without the shipping prepare includes.
     return false if require_listed_direct_charge && line_items.any? { _1.shipping_cents.to_i.positive? }
@@ -332,7 +465,7 @@ class Checkout::BuyerCurrencyEligibility
     @client_confirm = client_confirm
   end
 
-  def decision
+  def decision(payment_method: nil)
     return fallback(:feature_disabled) unless self.class.seller_enabled?(seller)
     return fallback(:unsupported_processor) unless merchant_account&.stripe_charge_processor?
     return fallback(:unsupported_charge_model) unless supported_charge_model?
@@ -406,8 +539,9 @@ class Checkout::BuyerCurrencyEligibility
         purchases.all? { _1.seller_id == seller.id } &&
         !multi_seller_order? &&
         self.class.listed_currency_direct_charge_enabled?(seller) &&
+        StripeChargeProcessor.listed_amount_matches_charge_units?(buyer_currency) &&
         listed_currency_displayed?(buyer_currency) &&
-        purchases.none? { Purchase::FixLaterChargePresentmentService.kind_for(_1).present? } &&
+        purchases.none? { Purchase::FixLaterChargePresentmentService.kind_for(_1).in?(%w[preorder commission installment]) } &&
         purchases.none? { _1.shipping_cents.to_i.positive? } &&
         listed_lane_rates_uniform?(purchases)
 
@@ -422,7 +556,14 @@ class Checkout::BuyerCurrencyEligibility
 
     # Checked here (not up top with the other account gates) because the settlement
     # mismatch marker is scoped to the presentment currency, which isn't known earlier.
-    return fallback(:unsupported_settlement_currency) unless usd_settling_merchant_account?(buyer_currency)
+    # Native EUR charging skips the Stripe FX quote, so a live EUR mismatch must not
+    # hide this lane when the flag is on for the seller. Forced-currency methods are
+    # excluded: a displayed card quote must not carry this lane onto iDEAL.
+    unless usd_settling_merchant_account?(buyer_currency) ||
+           (self.class.eur_native_charging_shape?(seller:, merchant_account:, buyer_currency:, purchases:) &&
+            self.class.eur_native_charging_payment_method?(payment_method))
+      return fallback(:unsupported_settlement_currency)
+    end
 
     eligible(currency: buyer_currency)
   end
@@ -521,6 +662,9 @@ class Checkout::BuyerCurrencyEligibility
     # on the currency's minor units before we can charge in it (EUR always
     # passes; this protects against someone adding e.g. a KRW-forced method).
     return fallback(:unsupported_forced_currency) unless StripeChargeProcessor.charge_minor_units_compatible?(forced_currency)
+    if priced_in_forced_currency && !StripeChargeProcessor.listed_amount_matches_charge_units?(forced_currency)
+      return fallback(:unsupported_forced_currency)
+    end
 
     eligible(currency: forced_currency, direct_listed_amount: priced_in_forced_currency)
   end

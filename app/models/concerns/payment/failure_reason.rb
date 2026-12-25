@@ -11,18 +11,26 @@ module Payment::FailureReason
   DESTINATION_CURRENCY_MISMATCH = "destination_currency_mismatch"
   BELOW_STRIPE_PAYOUT_MINIMUM = "below_stripe_payout_minimum"
   STRIPE_INTERVENTION_REQUIRED = "stripe_intervention_required"
+  ABOVE_STRIPE_PAYOUT_MAXIMUM = "above_stripe_payout_maximum"
   PROCESSOR_RATE_LIMITED = "processor_rate_limited"
   PROCESSOR_UNAVAILABLE = "processor_unavailable"
+  # Search found no MassPay on PayPal. Distinct from PROCESSOR_UNAVAILABLE (the POST never left
+  # the box): this one is the sync-job verdict after looking, and it is not auto-retried.
+  TRANSACTION_NOT_FOUND = "Transaction not found"
   UNREVERSED_INTERNAL_TRANSFER = "unreversed_internal_transfer"
   PAYOUT_OUTCOME_UNKNOWN = "payout_outcome_unknown"
+  # Failures where PayPal never assigned a correlation id, so requiring one on `failed` would
+  # leave the row in `processing` and block the next payout. Completed/unclaimed still need one.
+  NEVER_DISPATCHED_REASONS = [TRANSACTION_NOT_FOUND, PROCESSOR_UNAVAILABLE].freeze
   DESTINATION_LEDGER_NEGATIVE = "destination_ledger_negative"
+  DESTINATION_ACCOUNT_RETIRED = "destination_account_retired"
   PAYPAL_PAYOUT_FAILED = "PAYPAL payout failed"
 
   # Failures caused by us or by the processor being unreachable, never by the seller's payout
   # details. They must not count toward MAX_CONSECUTIVE_FAILED_PAYOUTS, and they get no
   # STRIPE_FAILURE_SOLUTIONS entry, because there is nothing for the seller to fix.
   TRANSIENT_REASONS = [PROCESSOR_RATE_LIMITED, PROCESSOR_UNAVAILABLE, UNREVERSED_INTERNAL_TRANSFER,
-                       PAYOUT_OUTCOME_UNKNOWN].freeze
+                       PAYOUT_OUTCOME_UNKNOWN, TRANSACTION_NOT_FOUND].freeze
 
   # Failures where money may ALREADY have left Gumroad and we cannot tell from our own records:
   #   UNREVERSED_INTERNAL_TRANSFER — funds are on the seller's connected account because the
@@ -42,7 +50,7 @@ module Payment::FailureReason
   # at the wrong component. Unlike TRANSIENT_REASONS they DO get a STRIPE_FAILURE_SOLUTIONS entry:
   # the seller cannot fix this, so the one useful thing we can tell them is to contact Support
   # rather than re-entering correct bank details.
-  INTERNAL_RECONCILIATION_REASONS = [DESTINATION_LEDGER_NEGATIVE].freeze
+  INTERNAL_RECONCILIATION_REASONS = [DESTINATION_LEDGER_NEGATIVE, DESTINATION_ACCOUNT_RETIRED].freeze
 
   # The subset an automated requeue may re-issue: failures raised before Stripe could accept
   # anything, so re-issuing cannot duplicate money.
@@ -401,6 +409,10 @@ module Payment::FailureReason
       reason: "the payout amount was below the minimum amount the payout processor can send in your bank account's currency",
       solution: "No action needed — the balance will roll into your next payout once it grows past the minimum",
     },
+    "above_stripe_payout_maximum" => {
+      reason: "the payout amount was above the maximum the payout processor can send in a single payout in your bank account's currency",
+      solution: "No action needed in your payout settings — your balance is safe and stays in your account; Gumroad is looking into how to pay out balances above this limit",
+    },
     "stripe_intervention_required" => {
       reason: "the payout processor requires additional verification before it can send payouts to this account",
       solution: "Check your email for a message from Stripe about resolving the outstanding requirements, or complete them in payout settings",
@@ -417,9 +429,13 @@ module Payment::FailureReason
       reason: "a residual balance on the account holding your funds would be deducted from this payout without appearing in your balance",
       solution: "Gumroad needs to reconcile that balance before payouts can resume; your payout details are fine and nothing needs changing. Contact Gumroad Support",
     },
+    "destination_account_retired" => {
+      reason: "the selected payout account has been retired",
+      solution: "Contact Gumroad Support to investigate reconciliation before retrying",
+    },
     "destination_currency_mismatch" => {
-      reason: "the payout currency does not match any bank account configured to receive it on the connected Stripe account",
-      solution: "Confirm a bank account that accepts this currency is set up in payout settings. If the issue persists, contact Gumroad Support",
+      reason: "the selected payout bank account cannot receive the payout currency",
+      solution: "Confirm an active bank account that accepts this currency is set up in payout settings. If the issue persists, contact Gumroad Support",
     },
     "could_not_process" => {
       reason: "the bank could not process this payout",

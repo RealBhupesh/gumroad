@@ -27,36 +27,46 @@ OmniAuth::Strategies::Apple.class_eval do
       cookie_data, purpose: :apple_oauth, expires_in: APPLE_OAUTH_COOKIE_TTL
     )
 
-    Rack::Utils.set_cookie_header!(
-      result[1],
-      APPLE_OAUTH_COOKIE_NAME,
-      {
-        value: signed,
-        path: "/users/auth/apple",
-        httponly: true,
-        secure: request.scheme == "https",
-        same_site: :none,
-        max_age: APPLE_OAUTH_COOKIE_TTL
-      }
-    )
+    # Apple always posts back to OmniAuth.config.full_host, so a login started on another
+    # Gumroad host (app.gumroad.com) needs the session cookie's domain to see this cookie.
+    ActionDispatch::Request.new(env).cookie_jar[APPLE_OAUTH_COOKIE_NAME] = {
+      value: signed,
+      path: "/users/auth/apple",
+      httponly: true,
+      secure: request.scheme == "https",
+      same_site: :none,
+      max_age: APPLE_OAUTH_COOKIE_TTL,
+      **Rails.application.config.session_options.slice(:domain, :tld_length)
+    }
 
     result
   end
 
   def callback_phase
     env["omniauth.params"] = cookie_data.except("nonce") if cookie_data
-
-    # Apple sends `user` as a JSON string; parse it so Devise sees a hash.
-    # Without this devise-pwned_password raises errors as it assumes user is a hash.
-    form_hash = env["rack.request.form_hash"]
-    if form_hash&.dig("user").is_a?(String)
-      form_hash["user"] = JSON.parse(form_hash["user"]) rescue form_hash["user"]
-    end
-
+    coerce_apple_user_param!
     super
   end
 
   private
+    def coerce_apple_user_param!
+      # Rails 8 builds ActionDispatch params from form_pairs/form_vars, not
+      # rack.request.form_hash. Devise makes Warden use ActionDispatch::Request,
+      # so the pwned-password hook never sees a form_hash-only rewrite.
+      ActionDispatch::Request.new(env).POST
+
+      [
+        "rack.request.form_hash",
+        "action_dispatch.request.request_parameters"
+      ].each do |key|
+        hash = env[key]
+        next unless hash.is_a?(Hash) && hash["user"].is_a?(String)
+
+        parsed = JSON.parse(hash["user"]) rescue nil
+        hash["user"] = parsed if parsed.is_a?(Hash)
+      end
+    end
+
     def user_info
       user = request.params["user"]
       @user_info ||= if user.is_a?(String)

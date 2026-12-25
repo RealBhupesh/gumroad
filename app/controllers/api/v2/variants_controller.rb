@@ -55,12 +55,12 @@ class Api::V2::VariantsController < Api::V2::BaseController
         Product::SavePostPurchaseCustomFieldsService.new(@product).perform
 
         @product.reload
-        @product.is_licensed = @product.has_embedded_license_key?
+        @product.recompute_is_licensed!
         @product.is_multiseat_license = false if !@product.is_licensed
         @product.content_updated_at = Time.current
         @product.save!
 
-        @product.generate_product_files_archives!
+        @product.invalidate_stale_product_files_archives!
       end
     end
 
@@ -160,6 +160,9 @@ class Api::V2::VariantsController < Api::V2::BaseController
       raw = params[:rich_content]
       raw = JSON.parse(raw.presence || "[]", symbolize_names: true) if raw.is_a?(String)
       normalized = normalize_params_recursively(raw) || []
+      if (rich_content_error = rich_content_validation_error(normalized))
+        raise Link::LinkInvalid, rich_content_error
+      end
       rich_contents_to_keep = []
       existing_rich_contents = variant.alive_rich_contents.to_a
 
@@ -176,6 +179,7 @@ class Api::V2::VariantsController < Api::V2::BaseController
           description: description.presence || [],
           position: index
         )
+        rich_content.layout = page[:layout] if page.key?(:layout)
         rich_content.remove_stale_dead_cross_product_file_embeds
         rich_content.save!
         rich_contents_to_keep << rich_content

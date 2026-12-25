@@ -1,11 +1,9 @@
 import { ArrowLeft, ChevronDown, ChevronUp, Clock, Envelope, Eye, Trash, XSquare } from "@boxicons/react";
 import { Link, useForm } from "@inertiajs/react";
-import { DirectUpload } from "@rails/activestorage";
 import { findChildren, Node as TiptapNode } from "@tiptap/core";
 import { Plugin } from "@tiptap/pm/state";
 import { EditorContent, NodeViewProps, NodeViewWrapper, ReactNodeViewRenderer } from "@tiptap/react";
 import * as React from "react";
-import typia from "typia";
 
 import {
   AbandonedCartProduct,
@@ -17,10 +15,9 @@ import {
   WorkflowFormContext,
 } from "$app/types/workflow";
 import { assert, assertDefined } from "$app/utils/assert";
+import { cast } from "$app/utils/cast";
 import { classNames } from "$app/utils/classNames";
-import { ALLOWED_EXTENSIONS } from "$app/utils/file";
 import GuidGenerator from "$app/utils/guid_generator";
-import { assertResponseError, request } from "$app/utils/request";
 
 import { Button, NavigationButton } from "$app/components/Button";
 import { CartItem, CartItemList, CartItemMain, CartItemMedia, CartItemTitle } from "$app/components/CartItemList";
@@ -39,6 +36,7 @@ import { EvaporateUploaderProvider } from "$app/components/EvaporateUploader";
 import { Logo } from "$app/components/Logo";
 import { Modal } from "$app/components/Modal";
 import { NumberInput } from "$app/components/NumberInput";
+import { useSectionImageUploadSettings } from "$app/components/Profile/EditSections";
 import { ImageUploadSettingsContext, RichTextEditor, useRichTextEditor } from "$app/components/RichTextEditor";
 import { S3UploadConfigProvider } from "$app/components/S3UploadConfig";
 import { Separator } from "$app/components/Separator";
@@ -81,6 +79,7 @@ const WORKFLOW_EMAILS_LABELS = {
   abandoned_cart: "cart abandonment",
   legacy_audience: "becoming an audience",
   member_cancels: "membership cancellation takes effect",
+  opened_no_click: "opening that email",
   new_affiliate: "becoming an affiliate",
   new_subscriber: "becoming a subscriber",
   purchase: "purchase",
@@ -106,6 +105,8 @@ const WorkflowEmails = ({ context, workflow }: WorkflowEmailsProps) => {
   const [sendToPastCustomers, setSendToPastCustomers] = React.useState(workflow.send_to_past_customers);
   const [files, filesDispatch] = React.useReducer(filesReducer, installmentsFilesToFilesState(workflow.installments));
   const [emails, setEmails] = React.useState<EmailFormState[]>(installmentsToEmails(workflow.installments));
+  // Preview state is debounced; saves and reopened rows need the current message.
+  const currentMessages = React.useRef(new Map<string, string>());
 
   const form = useForm({});
   const workflowTrigger = determineWorkflowTrigger(workflow);
@@ -122,41 +123,7 @@ const WorkflowEmails = ({ context, workflow }: WorkflowEmailsProps) => {
       setInvalidFields((prev) => prev.filter((invalidField) => !(invalidField.emailId === id)));
     }
   };
-  const [imagesUploading, setImagesUploading] = React.useState<Set<File>>(new Set());
-  const imageSettings = React.useMemo(
-    () => ({
-      onUpload: (file: File) => {
-        setImagesUploading((prev) => new Set(prev).add(file));
-        return new Promise<string>((resolve, reject) => {
-          const upload = new DirectUpload(file, Routes.rails_direct_uploads_path());
-          upload.create((error, blob) => {
-            setImagesUploading((prev) => {
-              const updated = new Set(prev);
-              updated.delete(file);
-              return updated;
-            });
-
-            if (error) reject(error);
-            // Fetch the CDN URL for the image
-            else
-              request({
-                method: "GET",
-                accept: "json",
-                url: Routes.s3_utility_cdn_url_for_blob_path({ key: blob.key }),
-              })
-                .then((response) => response.json())
-                .then((data) => resolve(typia.assert<{ url: string }>(data).url))
-                .catch((e: unknown) => {
-                  assertResponseError(e);
-                  reject(e);
-                });
-          });
-        });
-      },
-      allowedExtensions: ALLOWED_EXTENSIONS,
-    }),
-    [],
-  );
+  const imageSettings = useSectionImageUploadSettings();
   const { evaporateUploader, s3UploadConfig } = useConfigureEvaporate({
     aws_access_key_id: context.aws_access_key_id,
     s3_url: context.s3_url,
@@ -172,7 +139,7 @@ const WorkflowEmails = ({ context, workflow }: WorkflowEmailsProps) => {
         message: "<p></p>",
         files: [],
         delayed_delivery_time_duration: 0,
-        delayed_delivery_time_period: "hour",
+        delayed_delivery_time_period: workflowTrigger === "opened_no_click" ? "day" : "hour",
         stream_only: false,
       },
     ]);
@@ -199,6 +166,7 @@ const WorkflowEmails = ({ context, workflow }: WorkflowEmailsProps) => {
   );
   const deleteEmail = (emailId: string) => {
     setDeletingEmailId(null);
+    currentMessages.current.delete(emailId);
     setEmails((prev) => prev.filter((prevEmail) => prevEmail.id !== emailId));
     setExpandedEmailIds((prev) => {
       const updated = new Set(prev);
@@ -236,7 +204,7 @@ const WorkflowEmails = ({ context, workflow }: WorkflowEmailsProps) => {
           return {
             id: email.id,
             name: email.name,
-            message: email.message,
+            message: currentMessages.current.get(email.id) ?? email.message,
             time_period: email.delayed_delivery_time_period,
             time_duration: email.delayed_delivery_time_duration,
             send_preview_email: email.id === sendPreviewForEmailId,
@@ -260,7 +228,7 @@ const WorkflowEmails = ({ context, workflow }: WorkflowEmailsProps) => {
 
   const isBusy =
     form.processing ||
-    imagesUploading.size > 0 ||
+    imageSettings.isUploading ||
     files.some((file) => isFileUploading(file) || file.subtitle_files.some((subtitle) => isFileUploading(subtitle)));
   const sortedEmails = sortEmailsByDelayedDeliveryTime(emails);
 
@@ -342,7 +310,7 @@ const WorkflowEmails = ({ context, workflow }: WorkflowEmailsProps) => {
                           {sortedEmails.map((email) => (
                             <EmailRow
                               key={email.id}
-                              email={email}
+                              email={{ ...email, message: currentMessages.current.get(email.id) ?? email.message }}
                               workflowTrigger={workflowTrigger}
                               expanded={expandedEmailIds.has(email.id)}
                               focusedFieldInfo={focusedFieldInfo}
@@ -364,9 +332,14 @@ const WorkflowEmails = ({ context, workflow }: WorkflowEmailsProps) => {
                               }
                               onDelete={() => setDeletingEmailId(email.id)}
                               onChange={(value) => updateEmail(email.id, value)}
+                              onMessageChange={(message) => currentMessages.current.set(email.id, message)}
                               onSendPreviewEmail={() => handleSave({ sendPreviewForEmailId: email.id })}
-                              isSaving={form.processing}
-                              hasUploadingImages={imagesUploading.size > 0 && email.message.includes('src="blob:')}
+                              isSaving={form.processing || imageSettings.isUploading}
+                              hasUploadingImages={
+                                imageSettings.isUploading
+                                  ? (currentMessages.current.get(email.id) ?? email.message).includes('src="blob:')
+                                  : false
+                              }
                             />
                           ))}
                         </Rows>
@@ -420,6 +393,7 @@ type EmailRowProps = {
   invalidFieldNames: InvalidFieldNames[];
   toggleExpanded: () => void;
   onChange: (value: Partial<EditableEmailFormState>) => void;
+  onMessageChange: (message: string) => void;
   onFocus: (fieldName: FocusedFieldInfo["fieldName"]) => void;
   onDelete: () => void;
   onSendPreviewEmail: () => void;
@@ -434,6 +408,7 @@ const EmailRow = ({
   invalidFieldNames,
   toggleExpanded,
   onChange,
+  onMessageChange,
   onFocus,
   onDelete,
   onSendPreviewEmail,
@@ -442,6 +417,7 @@ const EmailRow = ({
 }: EmailRowProps) => {
   const [editorContent, setEditorContent] = React.useState(email.message);
   const handleMessageChange = useDebouncedCallback((message: string) => onChange({ message }), 500);
+  React.useEffect(() => () => handleMessageChange.cancel(), [handleMessageChange]);
   const nameInputRef = React.useRef<null | HTMLInputElement>(null);
   const emailFiles = useFiles((files) => files.filter(({ email_id }) => email_id === email.id));
   React.useEffect(() => {
@@ -469,26 +445,27 @@ const EmailRow = ({
       <RowActions>
         {isAbandonedCartWorkflow ? null : (
           <Button
-            size="icon"
+            size="sm"
             outline
             disabled={(expanded && hasUploadingImages) || false}
-            aria-label="Edit"
+            aria-label={expanded ? "Collapse" : "Edit"}
             onClick={toggleExpanded}
           >
             {expanded ? <ChevronUp className="size-5" /> : <ChevronDown className="size-5" />}
+            {expanded ? "Collapse" : "Edit"}
           </Button>
         )}
         <WithTooltip tip="Send email preview">
-          <Button size="icon" outline aria-label="Preview Email" disabled={isBusy} onClick={onSendPreviewEmail}>
+          <Button size="sm" outline aria-label="Preview Email" disabled={isBusy} onClick={onSendPreviewEmail}>
             <Eye className="size-5" />
+            Preview
           </Button>
         </WithTooltip>
         {isAbandonedCartWorkflow ? null : (
-          <WithTooltip tip="Delete">
-            <Button size="icon" outline color="danger" aria-label="Delete" disabled={isBusy} onClick={onDelete}>
-              <Trash className="size-5" />
-            </Button>
-          </WithTooltip>
+          <Button size="sm" outline color="danger" aria-label="Delete" disabled={isBusy} onClick={onDelete}>
+            <Trash className="size-5" />
+            Delete
+          </Button>
         )}
       </RowActions>
       {expanded ? (
@@ -522,12 +499,19 @@ const EmailRow = ({
                   aria-label="Period"
                   onChange={(e) =>
                     onChange({
-                      delayed_delivery_time_period: typia.assert<InstallmentDeliveryTimePeriod>(e.target.value),
+                      delayed_delivery_time_period: cast<InstallmentDeliveryTimePeriod>(e.target.value),
                     })
                   }
                   onFocus={() => onFocus("delayed_delivery_time_period")}
                 >
-                  {INSTALLMENT_DELIVERY_TIME_PERIODS.map((period) => (
+                  {INSTALLMENT_DELIVERY_TIME_PERIODS.filter(
+                    // The opened-no-click scan runs once a day, so it can't honour hours. A saved hour stays
+                    // visible so the save error matches the screen.
+                    (period) =>
+                      workflowTrigger !== "opened_no_click" ||
+                      period !== "hour" ||
+                      email.delayed_delivery_time_period === "hour",
+                  ).map((period) => (
                     <option key={period} value={period}>
                       {`${period}${email.delayed_delivery_time_duration === 1 ? "" : "s"} after ${WORKFLOW_EMAILS_LABELS[workflowTrigger]}`}
                     </option>
@@ -553,7 +537,10 @@ const EmailRow = ({
               placeholder="Write a personalized message..."
               extensions={[...(isAbandonedCartWorkflow ? [AbandonedCartProductList] : [])]}
               initialValue={editorContent}
-              onChange={handleMessageChange}
+              onChange={(message) => {
+                onMessageChange(message);
+                handleMessageChange(message);
+              }}
               onCreate={(editor) => editor.on("focus", () => onFocus("message"))}
             />
             {isAbandonedCartWorkflow ? null : (

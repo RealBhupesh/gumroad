@@ -34,6 +34,14 @@ describe SellerProfileSections::SaveService do
       )
     end
 
+    it "creates a posts section from the editor's payload without storing displayed_posts" do
+      post = create(:published_installment, installment_type: Installment::AUDIENCE_TYPE, seller:, shown_on_profile: true)
+      section = service.create!(section_params(type: "SellerProfilePostsSection", header: "Posts", shown_posts: [post.external_id], displayed_posts: [post.external_id], add_new_posts: true))
+
+      expect(section.reload).to have_attributes(shown_posts: [post.id], add_new_posts: true)
+      expect(section.json_data).not_to have_key("displayed_posts")
+    end
+
     it "derives hide_header from the header: a blank header hides the name" do
       with_name = service.create!(section_params(type: "SellerProfileSubscribeSection", header: "Subscribe", button_label: "Follow"))
       without_name = service.create!(section_params(type: "SellerProfileSubscribeSection", header: "", button_label: "Follow"))
@@ -83,6 +91,37 @@ describe SellerProfileSections::SaveService do
         service.create!(section_params(type: "SellerProfileFakeSection"))
       end.to raise_error(ActiveRecord::SubclassNotFound)
     end
+
+    # GUMROAD-2HM: the create payload carried featured_product_id (a field only a featured-product
+    # section has) and no usable type, so the model's attribute writer raised UnknownAttributeError
+    # (a NoMethodError) that no controller rescued: a 500 instead of a validation error.
+    it "names a field that belongs to another section type instead of raising UnknownAttributeError" do
+      expect do
+        service.create!(section_params(type: "SellerProfileProductsSection", header: "Hi", shown_products: [], default_product_sort: "page_layout", show_filters: false, add_new_products: true, featured_product_id: ""))
+      end.to raise_error(ActiveRecord::RecordInvalid, /featured_product_id is not a field of this section/)
+
+      expect(seller.seller_profile_sections.count).to eq(0)
+    end
+
+    it "names a field that belongs to another section type when the type is omitted" do
+      expect do
+        service.create!(section_params(shown_products: [""], featured_product_id: ""))
+      end.to raise_error(ActiveRecord::RecordInvalid, /featured_product_id is not a field of this section/)
+
+      expect(seller.seller_profile_sections.count).to eq(0)
+    end
+
+    it "stores the default products type when the type is blank" do
+      section = service.create!(section_params(type: "", header: "Hi", shown_products: [], default_product_sort: "page_layout", show_filters: false, add_new_products: true))
+
+      expect(section.reload.type).to eq("SellerProfileProductsSection")
+    end
+
+    it "rejects the base class as a section type" do
+      expect do
+        service.create!(section_params(type: "SellerProfileSection", header: "Hi"))
+      end.to raise_error(ActiveRecord::SubclassNotFound)
+    end
   end
 
   describe "#update!" do
@@ -125,6 +164,27 @@ describe SellerProfileSections::SaveService do
       expect(posts_section.reload).to have_attributes(shown_posts: [post.id], header: "B!")
     end
 
+    it "keeps a scheduled post the editor cannot list when shown_posts is saved" do
+      published = create(:published_installment, installment_type: Installment::AUDIENCE_TYPE, seller:, shown_on_profile: true)
+      scheduled = create(:installment, installment_type: Installment::AUDIENCE_TYPE, seller:, shown_on_profile: true, published_at: nil)
+      posts_section = create(:seller_profile_posts_section, seller:, shown_posts: [published.id, scheduled.id])
+
+      service.update!(posts_section, section_params(shown_posts: [published.external_id], header: "B!"), allow_shown_posts: true)
+
+      expect(posts_section.reload).to have_attributes(shown_posts: [published.id, scheduled.id], header: "B!")
+    end
+
+    it "drops ids whose post is gone when shown_posts is saved" do
+      published = create(:published_installment, installment_type: Installment::AUDIENCE_TYPE, seller:, shown_on_profile: true)
+      deleted = create(:installment, installment_type: Installment::AUDIENCE_TYPE, seller:, shown_on_profile: true, published_at: nil)
+      posts_section = create(:seller_profile_posts_section, seller:, shown_posts: [published.id, deleted.id])
+      deleted.update!(deleted_at: Time.current)
+
+      service.update!(posts_section, section_params(shown_posts: [published.external_id]), allow_shown_posts: true)
+
+      expect(posts_section.reload.shown_posts).to eq([published.id])
+    end
+
     it "processes rich text content with the existing content as old content" do
       product = create(:product, user: seller)
       upsell = create(:upsell, seller:, product:, is_content_upsell: true)
@@ -158,6 +218,14 @@ describe SellerProfileSections::SaveService do
       expect do
         service.update!(section, section_params(show_filters: "nope"))
       end.to raise_error(ActiveRecord::RecordInvalid, /show_filters/)
+    end
+
+    it "names a field that belongs to another section type instead of raising UnknownAttributeError" do
+      expect do
+        service.update!(section, section_params(header: "B!", featured_product_id: "abc"))
+      end.to raise_error(ActiveRecord::RecordInvalid, /featured_product_id is not a field of this section/)
+
+      expect(section.reload.header).to eq("A!")
     end
   end
 
@@ -195,6 +263,56 @@ describe SellerProfileSections::SaveService do
 
       expect(other_section.reload.header).to eq("Theirs")
       expect(seller.seller_profile_products_sections.sole.header).to eq("Mine")
+    end
+  end
+
+  describe "#upsert! with guard_products_list" do
+    let!(:known_a) { create(:product, user: seller) }
+    let!(:known_b) { create(:product, user: seller) }
+    let!(:limit) { seller.links.maximum(:id) }
+    let(:section) { create(:seller_profile_products_section, seller:, header: "Section", shown_products: [known_a.id, known_b.id], add_new_products: true) }
+    let(:loaded_list_version) { SellerProfileProductsSection.products_version([known_a.id, known_b.id]) }
+
+    it "keeps a product the import added since the page loaded, after the order the editor sends" do
+      imported = create(:product, user: seller)
+      section.update!(shown_products: section.shown_products + [imported.id])
+
+      service.upsert!(section_params(id: section.external_id, shown_products: [known_b.external_id], shown_products_version: loaded_list_version), keep_products_after: limit, guard_products_list: true)
+
+      expect(section.reload.shown_products).to eq([known_b.id, imported.id])
+    end
+
+    it "refuses a list another editor changed since the page loaded" do
+      section.update!(shown_products: [known_a.id])
+
+      expect do
+        service.upsert!(section_params(id: section.external_id, shown_products: [known_a.external_id, known_b.external_id], shown_products_version: loaded_list_version), keep_products_after: limit, guard_products_list: true)
+      end.to raise_error(described_class::StaleProductsListError)
+
+      expect(section.reload.shown_products).to eq([known_a.id])
+    end
+
+    it "refuses a save with no list version that would drop a product it cannot account for" do
+      expect do
+        service.upsert!(section_params(id: section.external_id, shown_products: [known_a.external_id]), keep_products_after: limit, guard_products_list: true)
+      end.to raise_error(described_class::StaleProductsListError)
+    end
+
+    it "accepts a save with no list version that drops nothing" do
+      imported = create(:product, user: seller)
+      section.update!(shown_products: section.shown_products + [imported.id])
+
+      service.upsert!(section_params(id: section.external_id, header: "Renamed", shown_products: [known_a.external_id, known_b.external_id]), keep_products_after: limit, guard_products_list: true)
+
+      expect(section.reload).to have_attributes(header: "Renamed", shown_products: [known_a.id, known_b.id, imported.id])
+    end
+
+    it "does not guard a section that is not add-new-products" do
+      section.update!(add_new_products: false)
+
+      service.upsert!(section_params(id: section.external_id, shown_products: []), keep_products_after: limit, guard_products_list: true)
+
+      expect(section.reload.shown_products).to eq([])
     end
   end
 end

@@ -369,6 +369,67 @@ describe ReceiptPresenter::PaymentInfo do
         end
       end
 
+      context "when the membership is free" do
+        let(:purchase) { create(:membership_purchase, price_cents: 0, total_transaction_cents: 0) }
+
+        it "has no payment section" do
+          expect(payment_info.present?).to be(false)
+          expect(upcoming_payment_attributes).to eq([])
+          expect(today_payment_attributes).to eq([])
+        end
+      end
+
+      context "when a free first charge is followed by paid renewals" do
+        let(:purchase) { create(:membership_purchase, price_cents: 0, total_transaction_cents: 0) }
+
+        before do
+          allow_any_instance_of(Subscription).to receive(:current_subscription_price_cents).and_return(1_499)
+          allow_any_instance_of(Subscription).to receive(:next_charge_price_cents).and_return(1_499)
+        end
+
+        it "keeps the payment section" do
+          expect(payment_info.present?).to be(true)
+          expect(upcoming_payment_attributes).not_to be_empty
+        end
+      end
+
+      context "when a limited discount makes the next renewal free too" do
+        let(:purchase) { create(:membership_purchase, price_cents: 0, total_transaction_cents: 0) }
+
+        before do
+          purchase.create_purchase_offer_code_discount(
+            offer_code: create(:offer_code, user: purchase.seller, products: [purchase.link]),
+            offer_code_amount: 100,
+            offer_code_is_percent: true,
+            pre_discount_minimum_price_cents: 1_499,
+            duration_in_billing_cycles: 2,
+          )
+        end
+
+        it "keeps the payment section" do
+          expect(payment_info.present?).to be(true)
+          expect(upcoming_payment_attributes).not_to be_empty
+        end
+      end
+
+      context "when a 100%-off discount makes every renewal free" do
+        let(:purchase) { create(:membership_purchase, price_cents: 0, total_transaction_cents: 0) }
+
+        before do
+          purchase.create_purchase_offer_code_discount(
+            offer_code: create(:offer_code, user: purchase.seller, products: [purchase.link]),
+            offer_code_amount: 100,
+            offer_code_is_percent: true,
+            pre_discount_minimum_price_cents: 1_499,
+          )
+        end
+
+        it "has no payment section" do
+          expect(payment_info.present?).to be(false)
+          expect(upcoming_payment_attributes).to eq([])
+        end
+      end
+
       context "when is not a membership purchase" do
         context "when the purchase is free" do
           let(:purchase) { create(:free_purchase) }
@@ -658,6 +719,19 @@ describe ReceiptPresenter::PaymentInfo do
             ]
           )
         end
+
+        context "when the listing is in EUR" do
+          before do
+            purchase.update_columns(displayed_price_currency_type: Currency::EUR, displayed_price_cents: 645, price_cents: 731, rate_converted_to_usd: "0.882")
+            purchase.reload
+          end
+
+          it "states the balance in EUR" do
+            expect(payment_info.upcoming_payment_attributes).to include(
+              { label: "The Works of Edgar Gumstein", value: "€6.45 on completion" }
+            )
+          end
+        end
       end
     end
 
@@ -932,10 +1006,31 @@ describe ReceiptPresenter::PaymentInfo do
           expect(payment_info.send(:credit_card_note)).to be_nil
         end
       end
+
+      context "when the card_type is Multibanco" do
+        before { purchase.update!(card_type: CardType::MULTIBANCO, card_visual: nil) }
+
+        it "shows no credit-card statement line" do
+          expect(payment_info.send(:credit_card_note)).to be_nil
+        end
+      end
+
+      context "when the card_type is MB WAY" do
+        before { purchase.update!(card_type: CardType::MB_WAY, card_visual: nil) }
+
+        it "shows no credit-card statement line" do
+          expect(payment_info.send(:credit_card_note)).to be_nil
+        end
+      end
     end
 
     context "with a Purchase" do
       it_behaves_like "credit card note"
+
+      it "names Multibanco on the receipt without a card number" do
+        purchase.update!(card_type: CardType::MULTIBANCO, card_visual: nil)
+        expect(payment_info.payment_method_attribute[:value]).to eq("Multibanco")
+      end
     end
 
     context "with a Charge", :vcr do

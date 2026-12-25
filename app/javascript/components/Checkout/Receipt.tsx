@@ -5,12 +5,14 @@ import { createAccount, CreateAccountPayload } from "$app/data/account";
 import type { ErrorLineItemResult, LineItemResult, SuccessfulLineItemResult } from "$app/data/purchase";
 import { trackUserProductAction } from "$app/data/user_action_event";
 import { classNames } from "$app/utils/classNames";
+import { freeSignupSummary } from "$app/utils/purchaseConfirmation";
 import { assertResponseError } from "$app/utils/request";
 
 import { Button, NavigationButton } from "$app/components/Button";
-import { CartItem } from "$app/components/Checkout/cartState";
+import { CartItem, usesFreeTrial } from "$app/components/Checkout/cartState";
 import { useState } from "$app/components/Checkout/payment";
 import { DiscordButton } from "$app/components/DiscordButton";
+import { useDomains } from "$app/components/DomainSettings";
 import { useLoggedInUser } from "$app/components/LoggedInUser";
 import { showAlert } from "$app/components/server-components/Alert";
 import { Alert } from "$app/components/ui/Alert";
@@ -18,6 +20,7 @@ import { Card, CardContent } from "$app/components/ui/Card";
 import { Fieldset, FieldsetDescription, FieldsetTitle } from "$app/components/ui/Fieldset";
 import { Input } from "$app/components/ui/Input";
 import { Label } from "$app/components/ui/Label";
+import { useOriginalLocation } from "$app/components/useOriginalLocation";
 
 export const LineItem = ({
   name,
@@ -49,8 +52,27 @@ export const LineItemResultEntry = ({ name, result }: { name: string; result: Li
     <FailedLineItemResultEntry name={name} result={result} />
   );
 
+const OwnerSignInRemedy = () => {
+  const { appDomain } = useDomains();
+  const location = useOriginalLocation();
+  return (
+    <p>
+      If you own this product,{" "}
+      {/* _top: a checkout framed on another site never keeps the login cookie, so sign in in the top window (as CtaButton does). */}
+      <a href={Routes.login_url({ host: appDomain, next: location })} target="_top">
+        sign in to Gumroad
+      </a>{" "}
+      and try again.
+    </p>
+  );
+};
+
 const FailedLineItemResultEntry = ({ name, result }: { name: string; result: ErrorLineItemResult }) => {
+  const { appDomain } = useDomains();
   const message = result.error_message ?? "Sorry, something went wrong.";
+  // Only the server knows whether the cart survived; every line can fail after a paid one cleared it.
+  const backToCheckout =
+    "new_customer_offer_code_refused" in result && !!result.new_customer_offer_code_refused && !!result.cart_retained;
   return (
     <CardContent asChild details>
       <section className="space-y-3">
@@ -63,7 +85,12 @@ const FailedLineItemResultEntry = ({ name, result }: { name: string; result: Err
         </div>
         <Alert variant="warning">
           <div dangerouslySetInnerHTML={{ __html: message }} />
+          {"owner_sign_in_remedy" in result && result.owner_sign_in_remedy ? <OwnerSignInRemedy /> : null}
+          {backToCheckout ? <p>Go back to checkout to continue without this code.</p> : null}
         </Alert>
+        {backToCheckout ? (
+          <NavigationButton href={Routes.checkout_url({ host: appDomain })}>Back to checkout</NavigationButton>
+        ) : null}
       </section>
     </CardContent>
   );
@@ -93,10 +120,11 @@ const SuccessfulLineItemResultEntry = ({ name, result }: { name: string; result:
                 card
               />
             </CardContent>
-            {result.enabled_integrations.discord ? (
+            {result.enabled_integrations.discord && result.redirect_token ? (
               <CardContent>
                 <DiscordButton
                   purchaseId={result.id}
+                  token={result.redirect_token}
                   connected={false}
                   redirectSettings={{ host: result.domain, protocol: result.protocol }}
                   customState={JSON.stringify({
@@ -144,16 +172,19 @@ const SuccessfulLineItemResultEntry = ({ name, result }: { name: string; result:
               </CardContent>
             ) : null}
             <CardContent>
-              <div className="generate-invoice grow text-muted">
-                Need an invoice for this?{" "}
-                <a
-                  target="_blank"
-                  href={Routes.new_purchase_invoice_path(result.id, { email: result.email })}
-                  rel="noreferrer"
-                >
-                  Generate
-                </a>
-              </div>
+              {/* A button, not the subdued inline link this used to be: the download page
+                  already promotes the same action, and the inline text was easy to miss on
+                  the one screen every buyer sees after paying. Same target, same new tab.
+                  Shown on every line, free ones included: the invoice page renders for a $0
+                  purchase too (a business buyer still needs the paperwork for it). */}
+              <NavigationButton
+                href={Routes.new_purchase_invoice_path(result.id, { email: result.email })}
+                target="_blank"
+                rel="noreferrer"
+                className="grow basis-0"
+              >
+                Generate invoice
+              </NavigationButton>
             </CardContent>
           </section>
         </Card>
@@ -244,7 +275,7 @@ export const CreateAccountForm = ({
             </FieldsetTitle>
             <Input
               type="password"
-              placeholder="Enter password"
+              autoComplete="new-password"
               value={password}
               onChange={(evt) => setPassword(evt.target.value)}
               id={`${uid}password`}
@@ -285,6 +316,7 @@ export const Receipt = ({
   const user = useLoggedInUser();
   const [state] = useState();
   if (state.status.type !== "finished") return null;
+  const freeSignup = freeSignupSummary(results);
   return (
     <Card className="mx-auto my-8 max-w-2xl">
       <CardContent asChild>
@@ -299,19 +331,24 @@ export const Receipt = ({
       </CardContent>
       <CardContent asChild details>
         <header className="space-y-1">
-          <h2>{results.some(({ result }) => !result.success) ? "Summary" : "Your purchase was successful!"}</h2>
+          <h2>
+            {results.some(({ result }) => !result.success)
+              ? "Summary"
+              : freeSignup.free
+                ? `You signed up${freeSignup.sellerName ? ` with ${freeSignup.sellerName}` : ""} for free`
+                : "Your purchase was successful!"}
+          </h2>
 
           {results.some(({ result }) => result.success) ? (
             <p className="text-muted">
               {results.some(
                 ({ result, item }) =>
-                  result.success &&
-                  result.non_formatted_price > 0 &&
-                  !item.product.is_preorder &&
-                  !item.product.free_trial,
+                  result.success && result.non_formatted_price > 0 && !item.product.is_preorder && !usesFreeTrial(item),
               )
                 ? `We charged your card and sent a receipt to ${state.email}`
-                : `We sent a receipt to ${state.email}`}
+                : freeSignup.free
+                  ? `We emailed the details to ${state.email}`
+                  : `We sent a receipt to ${state.email}`}
             </p>
           ) : null}
         </header>

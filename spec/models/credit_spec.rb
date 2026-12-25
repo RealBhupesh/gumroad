@@ -59,6 +59,23 @@ describe Credit do
       Credit.create_for_credit!(user:, amount_cents: 1000, crediting_user: User.first)
       expect(user.reload.comments.last.content).to eq("issued $10 credit.")
     end
+
+    it "emails the seller for a positive credit, whichever surface created it" do
+      mailer = double
+      expect(mailer).to receive(:deliver_later).with(queue: "critical").once
+      expect(ContactingCreatorMailer).to receive(:credit_notification)
+        .with(user.id, 1000, "Goodwill for reported checkout bug")
+        .and_return(mailer).once
+
+      Credit.create_for_credit!(user:, amount_cents: 1000, crediting_user: User.first, reason: "Goodwill for reported checkout bug")
+    end
+
+    it "stays silent for a clawback or a zero-amount correction" do
+      expect(ContactingCreatorMailer).not_to receive(:credit_notification)
+
+      Credit.create_for_credit!(user:, amount_cents: -500, crediting_user: User.first, reason: "Clawback: unspent goodwill")
+      Credit.create_for_credit!(user:, amount_cents: 0, crediting_user: User.first, reason: "Engineering script leftover")
+    end
   end
 
   describe "#notify_user" do
@@ -66,7 +83,8 @@ describe Credit do
 
     it "sends the credit notification including the reason" do
       credit = Credit.create_for_credit!(user:, amount_cents: 1000, crediting_user: User.first, reason: "Goodwill for reported checkout bug")
-      mailer = double(deliver_later: true)
+      mailer = double
+      expect(mailer).to receive(:deliver_later).with(queue: "critical").once
       expect(ContactingCreatorMailer).to receive(:credit_notification).with(user.id, 1000, "Goodwill for reported checkout bug").and_return(mailer)
       credit.notify_user
     end
@@ -297,14 +315,50 @@ describe Credit do
     let!(:purchase) { create(:purchase, succeeded_at: 3.days.ago, link: create(:product, user: creator), merchant_account:) }
     let!(:refund) { create(:refund, purchase:, fee_cents: 100) }
 
+    before do
+      # Collection runs after the refund transaction commits (Purchase#debit_processor_fee_from_merchant_account!).
+      expect(StripeChargeProcessor).not_to receive(:debit_stripe_account_for_refund_fee)
+    end
+
+    context "for Stripe-held funds" do
+      let!(:merchant_account) { create(:merchant_account, user: creator, country: "BG", currency: "usd") }
+
+      it "books the credit and balance debit and leaves the Stripe collection pending" do
+        expect(ErrorNotifier).not_to receive(:notify)
+
+        credit = Credit.create_for_refund_fee_retention!(refund:)
+
+        expect(credit.reload.amount_cents).to eq(-33)
+        expect(credit.balance_transaction.issued_amount_net_cents).to eq(-33)
+        expect(credit.balance_transaction.holding_amount_net_cents).to eq(-33)
+        expect(credit.balance).to eq(credit.balance_transaction.balance)
+        expect(creator.reload.unpaid_balance_cents).to eq(-33)
+        expect(refund.reload.fee_retention_pending).to be(true)
+        expect(refund.retained_fee_cents).to eq(33)
+      end
+    end
+
     it "assigns the refund as fee_retention_refund" do
-      expect(Stripe::Transfer).to receive(:create).and_call_original
       credit = Credit.create_for_refund_fee_retention!(refund:)
       expect(credit.fee_retention_refund).to eq(refund)
     end
 
+    context "US Gumroad-managed account" do
+      let!(:merchant_account) { create(:merchant_account, user: creator, country: "US", currency: "usd") }
+
+      it "marks the fee pending without debiting the Stripe account" do
+        expect(Stripe::Transfer).not_to receive(:create)
+
+        credit = Credit.create_for_refund_fee_retention!(refund:)
+
+        expect(credit.amount_cents).to eq(-33)
+        expect(refund.reload.debited_stripe_transfer).to be_nil
+        expect(refund.fee_retention_pending).to be(true)
+        expect(refund.fee_retention_recoverable).to be(true)
+      end
+    end
+
     it "updates the unpaid_balance_cents for the seller" do
-      expect(Stripe::Transfer).to receive(:create).and_call_original
       expect(creator.unpaid_balance_cents).to eq(0)
 
       credit = Credit.create_for_refund_fee_retention!(refund:)
@@ -314,7 +368,6 @@ describe Credit do
     end
 
     it "creates a balance record after credit" do
-      expect(Stripe::Transfer).to receive(:create).and_call_original
       credit = Credit.create_for_refund_fee_retention!(refund:)
       expect(credit.balance).to eq(Balance.last)
     end
@@ -322,7 +375,6 @@ describe Credit do
     it "applies the credit to the oldest unpaid balance and not the unpaid balance from purchase date" do
       oldest_balance = create(:balance, user: creator, amount_cents: 1000, merchant_account:, date: purchase.succeeded_at.to_date - 2.days)
       create(:balance, user: creator, amount_cents: 2000, merchant_account:, date: purchase.succeeded_at.to_date)
-      expect(Stripe::Transfer).to receive(:create).and_call_original
       expect(creator.unpaid_balance_cents).to eq(3000)
 
       credit = Credit.create_for_refund_fee_retention!(refund:)
@@ -344,7 +396,7 @@ describe Credit do
           oldest_balance = create(:balance, user: creator, merchant_account: non_us_stripe_account, amount_cents: 1000, holding_currency: "aud", date: purchase.succeeded_at.to_date - 2.days)
           create(:balance, user: creator, merchant_account: non_us_stripe_account, amount_cents: 2000,
                            holding_currency: "aud", date: purchase.succeeded_at.to_date)
-          expect(Stripe::Transfer).to receive(:create_reversal).and_call_original
+          expect(Stripe::Transfer).not_to receive(:create_reversal)
           expect(creator.unpaid_balance_cents).to eq(3000)
 
           credit = Credit.create_for_refund_fee_retention!(refund:)
@@ -353,7 +405,8 @@ describe Credit do
           expect(credit.balance).to eq(oldest_balance)
           expect(credit.balance.merchant_account).to eq(non_us_stripe_account)
           expect(credit.balance_transaction.issued_amount_net_cents).to eq(-33)
-          expect(credit.balance_transaction.holding_amount_net_cents).to eq(-52)
+          # FX estimate from lib/currency/backup_rates.json; recovery books the delta to the collected amount.
+          expect(credit.balance_transaction.holding_amount_net_cents).to eq(-32)
           expect(creator.reload.unpaid_balance_cents).to eq(2967) # 3000 - 33
         end
       end

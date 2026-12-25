@@ -20,9 +20,15 @@ class OfferCode < ApplicationRecord
 
   stripped_fields :code
 
-  has_and_belongs_to_many :products, class_name: "Link", join_table: "offer_codes_products", association_foreign_key: "product_id", after_add: :note_applicability_change, after_remove: [:note_applicability_change, :note_removed_product, :reindex_removed_product]
+  has_and_belongs_to_many :products, class_name: "Link", join_table: "offer_codes_products", association_foreign_key: "product_id", after_add: [:note_applicability_change, :reindex_removed_product], after_remove: [:note_applicability_change, :note_removed_product, :reindex_removed_product]
   has_and_belongs_to_many :ownership_products, class_name: "Link", join_table: "offer_codes_ownership_products", association_foreign_key: "product_id"
-  has_and_belongs_to_many :excluded_products, class_name: "Link", join_table: "offer_codes_excluded_products", association_foreign_key: "product_id", after_add: [:invalidate_excluded_product_cache, :note_applicability_change], after_remove: [:invalidate_excluded_product_cache, :note_applicability_change]
+  has_and_belongs_to_many :excluded_products, class_name: "Link", join_table: "offer_codes_excluded_products", association_foreign_key: "product_id", after_add: [:invalidate_excluded_product_cache, :note_applicability_change, :reindex_removed_product], after_remove: [:invalidate_excluded_product_cache, :note_applicability_change, :reindex_removed_product]
+  # Options (variants) the code is limited to. No rows means every option, which is how every code
+  # created before option scoping existed keeps working.
+  has_and_belongs_to_many :variants, class_name: "BaseVariant", join_table: "offer_codes_variants", association_foreign_key: "variant_id"
+  # Options the buyer must already own. A row in ownership_products counts any option of that
+  # product; a row here counts only that option.
+  has_and_belongs_to_many :ownership_variants, class_name: "BaseVariant", join_table: "offer_codes_ownership_variants", association_foreign_key: "variant_id"
   belongs_to :user
   has_many :purchases
   has_many :purchases_that_count_towards_offer_code_uses, -> { counts_towards_offer_code_uses }, class_name: "Purchase"
@@ -32,32 +38,51 @@ class OfferCode < ApplicationRecord
   alias_attribute :duration_in_billing_cycles, :duration_in_months
 
   MAX_OWNERSHIP_DURATION_TIERS = 10
+  MAX_SALE_LABEL_LENGTH = 32
+  DEFAULT_SALE_LABEL = "Sale"
+  # duration_in_months is a 32-bit integer column; outside these bounds the INSERT/UPDATE bind
+  # serialization raises ActiveModel::RangeError after validation, so the save can only answer
+  # "something went wrong".
+  MIN_DURATION_IN_MONTHS = -2_147_483_648
+  MAX_DURATION_IN_MONTHS = 2_147_483_647
   # Enough for the seller to recognise the products without an unbounded message.
   NAMED_DEFAULT_DISCOUNT_PRODUCTS = 3
-  PRODUCT_REINDEX_BATCH_SIZE = 1_000
 
   # Regex modified from https://stackoverflow.com/a/26900132
   validates :code, presence: true, format: { with: /\A[A-Za-zÀ-ÖØ-öø-ÿ0-9\-_]*\z/, message: "can only contain numbers, letters, dashes, and underscores." }, unless: -> { is_cancellation_discount? || upsell.present? }
   validate :max_purchase_count_is_greater_than_or_equal_to_inventory_sold
   validate :expires_at_is_after_valid_at
-  validate :price_validation
+  # Ending a code only stops it applying, and the editor always lets a creator remove one, so an
+  # expiry save must not be refused by a price check the current product prices already fail.
+  validate :price_validation, unless: -> { validation_context == :expiring }
   validate :validate_cancellation_discount_uniqueness
   validate :validate_cancellation_discount_product_type
   validate :validate_not_used_as_default_discount
   validate :validate_existing_customer_settings
+  validate :validate_new_customer_settings
   validate :validate_ownership_duration_tiers
   validate :validate_excluded_products
   validate :validate_default_discount_remains_applicable
+  validate :validate_option_scope
+  validate :validate_auto_apply
+  validate :validate_sale_label
+  validate :duration_in_billing_cycles_must_be_within_storage_range
 
+
+  before_validation :normalize_sale_label
+  # Before validate_auto_apply, so concurrent auto-apply saves for one seller serialize on the
+  # seller row. A raw locking read: `user.lock!` reloads the seller, or raises on unsaved changes.
+  before_validation :lock_seller_for_auto_apply, if: :auto_apply?
+  before_validation { self.auto_apply = false if auto_apply.nil? }
 
   after_save :invalidate_product_cache
+  after_save :forget_auto_apply_offer_code
   after_save :reindex_associated_products
   after_save :note_column_applicability_changes
-  before_update :reindex_previous_universal_products
   after_commit :repair_detached_default_discounts, if: -> { @applicability_changed }
   after_rollback :forget_applicability_changes
-  before_destroy :capture_associated_product_ids
-  after_destroy :reindex_captured_products
+  before_destroy :capture_reindex_product_ids
+  after_destroy :reindex_associated_products
 
   validates_uniqueness_of :code, scope: %i[user_id deleted_at], if: :universal?, unless: :deleted?, message: "must be unique."
   validate :code_validation, unless: lambda { |offer_code| offer_code.deleted? || offer_code.universal? || offer_code.upsell.present? }
@@ -67,17 +92,29 @@ class OfferCode < ApplicationRecord
   # nil currency_type is a percentage offer code
   scope :universal_with_matching_currency, ->(currency_type) { where("universal = 1 and (currency_type = ? or currency_type is null)", currency_type) }
 
-  # Public: Search offer codes by name
-  scope :search_by_name, ->(query, limit: 20, reverse: false) {
+  # Public: Search offer codes by name or code. Sellers see both on the Discounts page and a
+  # discount may have no name at all, so a query matches either one.
+  scope :search_by_name_or_code, ->(query, limit: 20, reverse: false) {
     query = query.to_s.strip.downcase
     return none if query.blank?
-    relation = where("LOWER(name) LIKE ?", "%#{query}%").limit(limit)
+    pattern = "%#{sanitize_sql_like(query)}%"
+    relation = where("LOWER(offer_codes.name) LIKE :pattern OR LOWER(offer_codes.code) LIKE :pattern", pattern:).limit(limit)
     reverse ? relation.order(created_at: :desc) : relation.order(created_at: :asc)
   }
   scope :universal, -> { where(universal: true) }
   scope :renewal_eligible, -> { where("existing_customers_only = ? OR JSON_LENGTH(ownership_duration_tiers) > 0", true) }
   scope :not_excluding_product, ->(product) {
     where("NOT EXISTS (SELECT 1 FROM offer_codes_excluded_products WHERE offer_codes_excluded_products.offer_code_id = offer_codes.id AND offer_codes_excluded_products.product_id = ?)", product.id)
+  }
+  # Inside its validity window now, as the half-open interval [valid_at, expires_at): a code ending
+  # exactly when the next starts has handed over, so at most one auto-applied code is ever open at an
+  # instant. That is the same interval `overlapping` lets a seller schedule.
+  scope :active, -> { where("valid_at IS NULL OR valid_at <= ?", Time.current).where("expires_at IS NULL OR expires_at > ?", Time.current) }
+  # Codes whose window can be open at the same instant as [from, to). A nil bound is unbounded on
+  # that side, so it overlaps everything; windows that only touch do not overlap.
+  scope :overlapping, ->(from, to) {
+    where("offer_codes.valid_at IS NULL OR :to IS NULL OR offer_codes.valid_at < :to", to:)
+      .where("offer_codes.expires_at IS NULL OR :from IS NULL OR offer_codes.expires_at > :from", from:)
   }
 
   # Codes may contain accented Latin characters (see the format validation above), so NFC-normalize
@@ -159,6 +196,8 @@ class OfferCode < ApplicationRecord
         max_purchase_count:,
         minimum_amount_cents:,
         universal: universal?,
+        auto_apply:,
+        sale_label:,
         times_used:
       }
 
@@ -172,7 +211,10 @@ class OfferCode < ApplicationRecord
     end
   end
 
-  def as_json_for_api
+  # `times_used` is precomputed for a whole page by OfferCode.times_used_by_id, which otherwise
+  # makes the API index's query count scale with the number of codes it renders.
+  def as_json_for_api(times_used: nil)
+    times_used ||= self.times_used
     json = {
       id: external_id,
       # The `code` is returned as `name` for backwards compatibility of the API
@@ -180,6 +222,11 @@ class OfferCode < ApplicationRecord
       max_purchase_count:,
       minimum_amount_cents:,
       universal: universal?,
+      auto_apply:,
+      sale_label:,
+      valid_at: valid_at&.iso8601,
+      expires_at: expires_at&.iso8601,
+      currency_type:,
       times_used:
     }
 
@@ -237,6 +284,26 @@ class OfferCode < ApplicationRecord
     ) if excluding_once_per_cart_allocation_ids.present?
     allocation_uses = allocation_uses.distinct.count("purchase_offer_code_discounts.once_per_cart_allocation_id")
     per_item + legacy_per_cart + allocation_uses
+  end
+
+  # The page-level counterpart of `times_used`: one grouped pass per usage mode, keyed by code id.
+  def self.times_used_by_id(codes)
+    code_ids = codes.map(&:id)
+    return {} if code_ids.empty?
+
+    uses = Purchase.counts_towards_offer_code_uses.where(offer_code_id: code_ids)
+    per_item = uses.left_joins(:purchase_offer_code_discount)
+                   .where(purchase_offer_code_discounts: { once_per_cart: [false, nil] })
+                   .group(:offer_code_id).sum(:quantity)
+    legacy_per_cart = uses.joins(:purchase_offer_code_discount)
+                          .where(purchase_offer_code_discounts: { once_per_cart: true, once_per_cart_allocation_id: nil })
+                          .group(:offer_code_id).count
+    allocation_uses = Purchase.completed_once_per_cart_allocation_uses.where(offer_code_id: code_ids)
+                            .group(:offer_code_id)
+                            .distinct.count("purchase_offer_code_discounts.once_per_cart_allocation_id")
+    used = per_item.merge(legacy_per_cart) { |_id, item_uses, cart_uses| item_uses + cart_uses }
+                   .merge(allocation_uses) { |_id, completed_uses, allocation_count| completed_uses + allocation_count }
+    code_ids.index_with { |id| used.fetch(id, 0) }
   end
 
   def active_once_per_cart_reservations(excluding_purchase: nil, excluding_purchases: nil, excluding_order: nil, excluding_once_per_cart_allocation_ids: nil, lock: false)
@@ -314,8 +381,63 @@ class OfferCode < ApplicationRecord
     end
   end
 
+  # An automatic sale is over at its expiry instant, as in `active`, so a sale starting then is the
+  # only one open at the handover. Other codes still redeem through their expiry instant.
   def inactive?
-    !!(valid_at&.future? || expires_at&.past?)
+    now = Time.current
+    return true if valid_at.present? && valid_at > now
+    return false if expires_at.nil?
+
+    auto_apply? ? expires_at <= now : expires_at < now
+  end
+
+  # Deleted options must retain the product restriction until the seller changes it.
+  def restricted_variants_for(product)
+    variants.select { |variant| variant.owning_product_id == product.id }
+  end
+
+  def option_ids_by_product
+    variants.group_by(&:owning_product_id).to_h do |product_id, options|
+      [ObfuscateIds.encrypt(product_id), options.map(&:external_id)]
+    end
+  end
+
+  def ownership_option_ids_by_product
+    ownership_variants.group_by(&:owning_product_id).to_h do |product_id, options|
+      [ObfuscateIds.encrypt(product_id), options.map(&:external_id)]
+    end
+  end
+
+  # Blank is ineligible here: purchase enforcement must fail closed if the chosen option is missing.
+  # Preview omits the id and lets the client filter the returned discount.
+  def applicable_to_variant?(link, variant)
+    restricted = restricted_variants_for(link)
+    return true if restricted.empty?
+    return false if variant.blank?
+
+    if variant.is_a?(BaseVariant)
+      restricted.any? { |restricted_variant| restricted_variant.id == variant.id }
+    else
+      restricted.any? { |restricted_variant| restricted_variant.external_id == variant.to_s }
+    end
+  end
+
+  # Every picked option in a limited category must be in scope, so a tampered request cannot carry a
+  # second option into a discounted line. Options in categories the code does not limit are ignored.
+  def applicable_to_variants?(link, variants)
+    restricted = restricted_variants_for(link)
+    return true if restricted.empty?
+
+    restricted_ids = restricted.map(&:id)
+    restricted_category_ids = restricted.map(&:variant_category_id).uniq
+    selected = Array(variants).filter_map do |variant|
+      next variant if variant.is_a?(BaseVariant)
+
+      link.base_variants.find { |base_variant| base_variant.external_id == variant.to_s }
+    end
+    scoped = selected.select { |variant| restricted_category_ids.include?(variant.variant_category_id) }
+
+    scoped.present? && scoped.all? { |variant| restricted_ids.include?(variant.id) }
   end
 
   def discount
@@ -333,6 +455,11 @@ class OfferCode < ApplicationRecord
       }
     )
     json[:excluded_product_ids] = excluded_products.map(&:external_id) if universal? && excluded_products.present?
+    json[:option_ids_by_product] = option_ids_by_product if variants.any?
+    # Display only, so the product page can state the condition; checkout still decides eligibility.
+    json[:new_customers_only] = true if new_customers_only?
+    json[:existing_customers_only] = true if existing_customers_only?
+    json[:gift_percents] = matching_tier_for(0)&.fetch("amount_percentage") if tiered? && !existing_customers_only?
     if is_cents? && once_per_cart?
       json[:once_per_cart] = true
       json[:once_per_cart_id] = external_id
@@ -376,13 +503,12 @@ class OfferCode < ApplicationRecord
     end.sort_by { it["months"] }
   end
 
-  def evaluate_for_buyer(buyer, product: nil, fallback_purchase: nil)
-    reference = ownership_reference_products(product)
-    months = ownership_months_for(buyer, reference) if existing_customers_only? || tiered?
+  def evaluate_for_buyer(buyer, product: nil, fallback_purchase: nil, as_of: nil)
+    months = ownership_months_for(buyer, ownership_reference_products(product), ownership_variants, as_of:) if existing_customers_only? || tiered?
     return nil if existing_customers_only? && months.nil?
 
     if tiered?
-      months ||= months_since(fallback_purchase&.created_at)
+      months ||= months_since(fallback_purchase&.created_at, as_of:)
       tier = matching_tier_for(months || 0)
       return nil if tier.nil?
       return discount.merge(type: "percent", percents: tier["amount_percentage"])
@@ -405,9 +531,12 @@ class OfferCode < ApplicationRecord
   # not been proven to belong to the signed-in user, so trusting it would let
   # someone sign up with a stranger's email and inherit that stranger's
   # existing-customer discounts.
-  def ownership_months_for(buyer, products)
+  def ownership_months_for(buyer, products, variants = nil, as_of: nil)
     return nil if buyer.nil?
-    return nil if products.blank?
+
+    variants = Array(variants)
+    product_ids = Array(products).map(&:id)
+    return nil if product_ids.empty? && variants.empty?
 
     ownership_condition = if buyer.email.present? && buyer.confirmed?
       ["purchases.purchaser_id = ? OR purchases.email = ?", buyer.id, buyer.email]
@@ -415,24 +544,34 @@ class OfferCode < ApplicationRecord
       ["purchases.purchaser_id = ?", buyer.id]
     end
 
-    oldest = Purchase
-      .all_success_states
-      .not_is_additional_contribution
-      .not_recurring_charge
-      .not_is_gift_sender_purchase
-      .not_fully_refunded
-      .not_chargedback_or_chargedback_reversed
-      .not_is_access_revoked
-      .where(link_id: products.map(&:id))
-      .where(*ownership_condition)
-      .order(:created_at)
-      .pick(:created_at)
-    months_since(oldest)
+    # An option row counts only purchases of that option, so owning a sibling option of the same
+    # product does not qualify. Both branches are the same qualifying set, on different indexes.
+    oldest = [
+      (qualifying_ownership_purchases.where(link_id: product_ids).where(*ownership_condition).order(:created_at).pick(:created_at) if product_ids.any?),
+      (qualifying_ownership_purchases.joins(:variant_attributes).where(base_variants: { id: variants.map(&:id) }).where(*ownership_condition).order(:created_at).pick(:created_at) if variants.any?),
+    ].compact.min
+    months_since(oldest, as_of:)
   end
 
-  def months_since(timestamp)
+  # Whether any of these accounts or emails already holds a purchase from this seller, in any
+  # product, by the same rules ownership_months_for counts. Eligibility for a new-customers-only
+  # code is decided here, not in evaluate_for_buyer, which also prices renewals and the manage page
+  # for people who are customers by then. Unlike the ownership lookup an email needs no
+  # confirmation: it can only withhold a discount, and the checkout email is what the buyer typed.
+  # Two lookups so each stays on its own index.
+  def returning_customer?(purchaser_ids: [], emails: [], excluding_purchase: nil)
+    purchases = qualifying_ownership_purchases.where(seller_id: user_id)
+    purchases = purchases.where.not(id: excluding_purchase.id) if excluding_purchase&.persisted?
+
+    purchaser_ids = purchaser_ids.compact.uniq
+    emails = emails.compact_blank.uniq
+    (purchaser_ids.any? && purchases.where(purchaser_id: purchaser_ids).exists?) ||
+      (emails.any? && purchases.where(email: emails).exists?)
+  end
+
+  def months_since(timestamp, as_of: nil)
     return nil if timestamp.nil?
-    now = Time.current
+    now = as_of || Time.current
     months = (now.year * 12 + now.month) - (timestamp.year * 12 + timestamp.month)
     months -= 1 if timestamp.advance(months:) > now
     [months, 0].max
@@ -460,8 +599,19 @@ class OfferCode < ApplicationRecord
   end
 
   private
+    def qualifying_ownership_purchases
+      Purchase
+        .all_success_states
+        .not_is_additional_contribution
+        .not_recurring_charge
+        .not_is_gift_sender_purchase
+        .not_fully_refunded
+        .not_chargedback_or_chargedback_reversed
+        .not_is_access_revoked
+    end
+
     def ownership_reference_products(product = nil)
-      return ownership_products if ownership_products.present?
+      return ownership_products if ownership_products.present? || ownership_variants.present?
       return [product] if product
       applicable_products
     end
@@ -478,6 +628,13 @@ class OfferCode < ApplicationRecord
       if (valid_at.present? && expires_at.present? && expires_at <= valid_at) || (valid_at.blank? && expires_at.present?)
         errors.add(:base, "The discount code's start date must be earlier than its end date.")
       end
+    end
+
+    def duration_in_billing_cycles_must_be_within_storage_range
+      return if duration_in_months.nil?
+      return if duration_in_months.between?(MIN_DURATION_IN_MONTHS, MAX_DURATION_IN_MONTHS)
+
+      errors.add(:base, duration_in_months.positive? ? "Sorry, the duration entered is too large." : "Sorry, the duration entered is too low.")
     end
 
     def price_validation
@@ -511,6 +668,9 @@ class OfferCode < ApplicationRecord
       return unless product.is_tiered_membership? && duration_in_billing_cycles.present?
 
       return if product.available_price_cents.none? do |price_cents|
+        # A tier that is already free stays free without the code, so the code does not make it free.
+        next false if price_cents <= 0
+
         eligible_price_cents = price_cents * once_per_cart_eligible_quantity
         eligible_price_cents - amount_off(eligible_price_cents) <= 0
       end
@@ -555,7 +715,7 @@ class OfferCode < ApplicationRecord
     def note_column_applicability_changes
       return if previously_new_record?
 
-      @applicability_changed ||= saved_changes.keys.intersect?(%w[universal currency_type deleted_at code])
+      @applicability_changed ||= saved_changes.keys.intersect?(%w[universal currency_type deleted_at code new_customers_only])
     end
 
     def forget_applicability_changes
@@ -613,56 +773,93 @@ class OfferCode < ApplicationRecord
       end
     end
 
-    def reindex_associated_products(products_to_reindex: applicable_products + excluded_products)
-      # A universal code's applicable set is every alive product, so running the
-      # per-product index updates inline after_commit blows the request timeout
-      # for large catalogs. Enqueue them as background jobs after the row commits.
-      AfterCommitEverywhere.after_commit do
-        enqueue_offer_code_document_updates(products_to_reindex)
-      end
-    end
-
-    def enqueue_offer_code_document_updates(products_to_reindex)
-      if products_to_reindex.is_a?(ActiveRecord::Relation)
-        products_to_reindex.in_batches(of: PRODUCT_REINDEX_BATCH_SIZE) do |batch|
-          enqueue_offer_code_document_ids(batch.ids)
-        end
+    def reindex_associated_products
+      catalogue = universal? || universal_before_last_save
+      seller_id = user_id
+      seller_ids = [seller_id, user_id_before_last_save].compact.uniq
+      # Targeted path uses Link.where(id:), covering unpublished rows the alive
+      # catalogue scan skips (exclusions and universal→product-specific picks).
+      targeted_ids = if destroyed?
+        Array(@reindex_product_ids) + Array(@reindex_excluded_product_ids)
       else
-        enqueue_offer_code_document_ids(Array(products_to_reindex).map(&:id))
+        products.ids + (catalogue ? excluded_products.ids : [])
       end
-    end
-
-    def enqueue_offer_code_document_ids(product_ids)
-      return if product_ids.empty?
-
-      SendToElasticsearchWorker.perform_bulk(
-        product_ids.map { |product_id| [product_id, "update", ["offer_codes"]] }
-      )
+      AfterCommitEverywhere.after_commit do
+        seller_ids.each { ReindexSellerOfferCodesJob.enqueue(_1) } if catalogue
+        ReindexSellerOfferCodesJob.enqueue_products(seller_id, targeted_ids) if targeted_ids.any?
+      end
     end
 
     def reindex_removed_product(product)
-      reindex_associated_products(products_to_reindex: [product])
+      seller_id, product_id = product.user_id, product.id
+      AfterCommitEverywhere.after_commit { ReindexSellerOfferCodesJob.enqueue_products(seller_id, [product_id]) }
     end
 
-    def reindex_previous_universal_products
-      return unless universal_in_database && (will_save_change_to_universal? || will_save_change_to_currency_type?)
-
-      products = Link.alive.where(user_id: user_id_in_database)
-      products = products.where(price_currency_type: currency_type_in_database) if currency_type_in_database.present?
-      reindex_associated_products(products_to_reindex: products)
+    def capture_reindex_product_ids
+      @reindex_product_ids = products.ids
+      @reindex_excluded_product_ids = excluded_products.ids if universal?
     end
 
-    def capture_associated_product_ids
-      @product_ids_to_reindex = applicable_products.ids
+    # A label belongs to the auto-applied sale; clearing it here keeps API writes in line with the dashboard.
+    def normalize_sale_label
+      self.sale_label = auto_apply? ? sale_label.to_s.strip.presence : nil
     end
 
-    def reindex_captured_products
-      reindex_associated_products(products_to_reindex: Link.where(id: @product_ids_to_reindex)) if @product_ids_to_reindex.present?
+    def validate_sale_label
+      return if sale_label.blank?
+
+      if sale_label.length > MAX_SALE_LABEL_LENGTH
+        errors.add(:base, "The sale label can be at most #{MAX_SALE_LABEL_LENGTH} characters.")
+      elsif sale_label.match?(/[<>]/)
+        errors.add(:base, "The sale label must be plain text.")
+      end
+    end
+
+    def forget_auto_apply_offer_code
+      Current.auto_apply_offer_codes = nil
+      association(:user).target&.association(:auto_apply_offer_code)&.reset
+    end
+
+    def lock_seller_for_auto_apply
+      return if user_id.blank? || deleted_at.present?
+
+      User.where(id: user_id).lock.pick(:id)
+    end
+
+    # A seller's shop-wide auto-applied codes must never be open at the same instant, and each must
+    # be a plain "all products" discount. A conflict never clears the other code silently: the seller
+    # turns it off or moves its dates first.
+    def validate_auto_apply
+      return unless auto_apply?
+      return if deleted_at.present?
+
+      errors.add(:base, "Only a discount that applies to all products can be applied automatically.") unless universal?
+      errors.add(:base, "A cancellation or upsell discount cannot be applied automatically.") if is_cancellation_discount? || upsell.present?
+      # Checkout keeps automatic codes on the cart with no way to remove them, so a returning buyer could not pay.
+      errors.add(:base, "A discount limited to new customers cannot be applied automatically.") if new_customers_only?
+      return if user_id.blank?
+
+      # Only what is left of each window can collide: an ended code never applies again, so a nil or
+      # past start must not reach back into it.
+      from = [valid_at, Time.current].compact.max
+      return if expires_at.present? && expires_at <= from
+
+      # `update` assigns associations before the seller lock, fixing the REPEATABLE READ snapshot,
+      # so it needs a current read. A create's first read is the seller lock; locking here too would
+      # take gap locks that can deadlock two sellers' concurrent inserts.
+      other = OfferCode.alive.where(user_id:, auto_apply: true)
+      other = other.where.not(id:).lock if persisted?
+      if (existing = other.overlapping(from, expires_at).first)
+        errors.add(:base, "Another discount (#{existing.code}) is already applied automatically. Turn it off first.")
+      end
     end
 
     def validate_not_used_as_default_discount
       return unless deleted_at_changed? && deleted_at.present?
       return unless persisted? # Skip validation for new records (id is nil)
+      # A lapsed code prices nothing, and the products still pointing at it are detached in
+      # the same delete (repair_detached_default_discounts), so it can be deleted outright.
+      return if inactive?
 
       if Link.visible.where(default_offer_code_id: id).exists?
         errors.add(:base, "This discount code is currently set as the default discount for one or more active or archived products. Please remove it from all products before deleting.")
@@ -673,9 +870,27 @@ class OfferCode < ApplicationRecord
       return if deleted_at.present?
       return unless existing_customers_only?
 
-      if ownership_products.empty?
+      if ownership_products.empty? && ownership_variants.empty?
         errors.add(:base, "Pick at least one product the customer must already own.")
       end
+    end
+
+    # New-customers-only is the inverse of the existing-customer gate, so both cannot be on at once,
+    # and duration tiers key off how long the buyer has owned something.
+    def validate_new_customer_settings
+      return if deleted_at.present?
+      return unless new_customers_only?
+
+      errors.add(:base, "A discount code can't be limited to new customers and existing customers at the same time.") if existing_customers_only?
+      errors.add(:base, "Tiering by ownership duration requires the buyer to already own the product.") if tiered?
+      return unless persisted? && new_customers_only_changed?
+
+      # A product default applies itself at checkout, where the buyer cannot remove it.
+      blocked = Link.visible.where(default_offer_code_id: id)
+      names = blocked.order(:id).limit(NAMED_DEFAULT_DISCOUNT_PRODUCTS).pluck(:name)
+      return if names.empty?
+
+      errors.add(:base, "This code is applied automatically on #{to_product_sentence(names, blocked.count)}. Turn off “Automatically apply discount code” in #{names.one? ? "that product’s editor" : "those products’ editors"} (under Pricing, or Tiers for memberships), then try again.")
     end
 
     def validate_excluded_products
@@ -733,6 +948,16 @@ class OfferCode < ApplicationRecord
       # edit is recorded by after_remove but ends up attached, so it detaches
       # nothing.
       @removed_product_ids - products.map(&:id)
+    end
+
+    # Options are only meaningful for products the code already applies to: a variant list left
+    # behind by an edit that removed its product would discount nothing and read as a bug to the
+    # next editor, so reject it here instead.
+    def validate_option_scope
+      return if variants.empty?
+
+      scoped_to_other_products = variants.reject { |variant| applicable?(variant.link) }
+      errors.add(:base, "Options can only be limited for products the discount applies to.") if scoped_to_other_products.any?
     end
 
     def to_product_sentence(names, total)

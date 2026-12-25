@@ -2,15 +2,16 @@ import { ArrowLeft, ArrowRight, X } from "@boxicons/react";
 import { Deferred, Link, router, usePage } from "@inertiajs/react";
 import { range } from "lodash-es";
 import * as React from "react";
-import typia from "typia";
 
 import { SearchRequest, SearchResults } from "$app/data/search";
 import { useScrollToElement } from "$app/hooks/useScrollToElement";
 import { CardProduct } from "$app/parsers/product";
 import { last } from "$app/utils/array";
+import { cast } from "$app/utils/cast";
 import { classNames } from "$app/utils/classNames";
 import { CurrencyCode, formatPriceCentsWithCurrencySymbol } from "$app/utils/currency";
 import { discoverTitleGenerator, Taxonomy } from "$app/utils/discover";
+import { isString } from "$app/utils/guards";
 
 import { Layout } from "$app/components/Discover/Layout";
 import { RecentlyViewed, RecentlyViewedProps } from "$app/components/Discover/RecentlyViewed";
@@ -50,6 +51,9 @@ type Props = {
   } | null;
 };
 
+// Keep equal to the noscript heading DiscoverController renders for the Discover root.
+const ROOT_HEADING = "Discover digital products from independent creators";
+
 const sortTitles = {
   curated: "Curated for you",
   trending: "On the market",
@@ -57,9 +61,12 @@ const sortTitles = {
   best_sellers: "Best selling products",
 };
 
+const isSortKey = (sort: unknown): sort is keyof typeof sortTitles =>
+  isString(sort) && Object.prototype.hasOwnProperty.call(sortTitles, sort);
+
 const ProductsCarousel = ({ products, title }: { products: CardProduct[]; title: string }) => {
   const [active, setActive] = React.useState(0);
-  const { itemsRef, handleScroll } = useScrollableCarousel(active, setActive);
+  const { itemsRef, handleScroll, getPreviousIndex } = useScrollableCarousel(active, setActive);
   const [dragStart, setDragStart] = React.useState<number | null>(null);
 
   return (
@@ -68,14 +75,16 @@ const ProductsCarousel = ({ products, title }: { products: CardProduct[]; title:
         <h2>{title}</h2>
         <div className="flex items-center gap-2">
           <button
+            aria-label="Previous product"
             className="cursor-pointer all-unset"
-            onClick={() => setActive((active + products.length - 1) % products.length)}
+            onClick={() => setActive(getPreviousIndex(products.length))}
           >
             <ArrowLeft className="size-6" />
           </button>
           {active + 1} / {products.length}
           <button
             className="cursor-pointer all-unset"
+            aria-label="Next product"
             onClick={() => setActive((active + products.length + 1) % products.length)}
           >
             <ArrowRight className="size-6" />
@@ -84,7 +93,7 @@ const ProductsCarousel = ({ products, title }: { products: CardProduct[]; title:
       </header>
       <div className="relative">
         <div
-          className="override grid min-h-96 auto-cols-[min(20rem,60vw)] grid-flow-col gap-6 overflow-x-auto pb-1 [scrollbar-width:none] lg:auto-cols-[40rem] [&::-webkit-scrollbar]:hidden"
+          className="override grid min-h-96 [scrollbar-width:none] auto-cols-[min(20rem,60vw)] grid-flow-col gap-6 overflow-x-auto pb-1 lg:auto-cols-[44rem] [&::-webkit-scrollbar]:hidden"
           ref={itemsRef}
           style={{ scrollSnapType: dragStart != null ? "none" : undefined }}
           onScroll={handleScroll}
@@ -114,7 +123,7 @@ const ProductsCarouselSkeleton = () => (
     <header>
       <h2>Featured products</h2>
     </header>
-    <div className="override grid min-h-96 auto-cols-[min(20rem,60vw)] grid-flow-col gap-6 overflow-x-auto pb-1 [scrollbar-width:none] lg:auto-cols-[40rem] [&::-webkit-scrollbar]:hidden">
+    <div className="override grid min-h-96 [scrollbar-width:none] auto-cols-[min(20rem,60vw)] grid-flow-col gap-6 overflow-x-auto pb-1 lg:auto-cols-[44rem] [&::-webkit-scrollbar]:hidden">
       {Array.from({ length: 3 }, (_, index) => (
         <Skeleton key={index} className="h-96" />
       ))}
@@ -122,12 +131,11 @@ const ProductsCarouselSkeleton = () => (
   </section>
 );
 
-const BlackFridayBanner = ({
+// Exported for tests.
+export const BlackFridayBanner = ({
   stats,
-  currencyCode,
 }: {
   stats: { active_deals_count: number; revenue_cents: number; average_discount_percentage: number };
-  currencyCode: CurrencyCode;
 }) => (
   <div className="flex h-full shrink-0 items-center gap-x-4 [&>*]:flex-shrink-0">
     <span className="mx-2 inline-block text-lg text-black">✦</span>
@@ -147,7 +155,7 @@ const BlackFridayBanner = ({
         <span className="mx-2 inline-block text-lg text-black">✦</span>
         <span className="flex items-center text-xl font-medium text-black">
           <span className="mr-1.5 font-bold">
-            {formatPriceCentsWithCurrencySymbol(currencyCode, stats.revenue_cents, { symbolFormat: "short" })}
+            {formatPriceCentsWithCurrencySymbol("usd", stats.revenue_cents, { symbolFormat: "short" })}
           </span>
           IN SALES SO FAR
         </span>
@@ -242,7 +250,7 @@ const parseUrlParams = (href: string, curatedProductIds: string[], defaultSortOr
 };
 
 function DiscoverIndex() {
-  const props = typia.assert<Props>(usePage().props);
+  const props = cast<Props>(usePage().props);
   const defaultSortOrder = props.curated_product_ids.length > 0 ? "curated" : undefined;
 
   const initialParsed = parseUrlParams(window.location.href, props.curated_product_ids, defaultSortOrder);
@@ -250,6 +258,7 @@ function DiscoverIndex() {
   // the implicit curated default — used to keep the SEO title suffix off a page the user
   // explicitly navigated to with `?sort=curated`, even though that equals the default value.
   const sortWasExplicitRef = React.useRef(initialParsed.sortWasExplicit);
+  const ratingFilterName = React.useId();
 
   const [state, dispatch] = useSearchReducer({
     params: addInitialOffset(initialParsed.params),
@@ -381,6 +390,7 @@ function DiscoverIndex() {
         taxonomyPath={taxonomyPath}
         taxonomiesForNav={props.taxonomies_for_nav}
         showTaxonomy
+        rootHeading={state.params.query?.trim() || state.params.tags?.some(Boolean) ? undefined : ROOT_HEADING}
         onTaxonomyChange={handleTaxonomyChange}
         query={state.params.query}
         setQuery={(query) => dispatch({ type: "set-params", params: { query, taxonomy: taxonomyPath } })}
@@ -424,9 +434,7 @@ function DiscoverIndex() {
                   <>
                     {(() => {
                       const stats = props.black_friday_stats;
-                      return Array.from({ length: 5 }, (_, i) => (
-                        <BlackFridayBanner key={i} stats={stats} currencyCode={props.currency_code} />
-                      ));
+                      return Array.from({ length: 5 }, (_, i) => <BlackFridayBanner key={i} stats={stats} />);
                     })()}
                   </>
                 ) : null}
@@ -457,7 +465,7 @@ function DiscoverIndex() {
                   ? state.results?.products.length
                     ? `Showing 1-${state.results.products.length} of ${state.results.total} products`
                     : null
-                  : sortTitles[typia.is<keyof typeof sortTitles>(state.params.sort) ? state.params.sort : "trending"]}
+                  : sortTitles[isSortKey(state.params.sort) ? state.params.sort : "trending"]}
               </h2>
               {state.params.query || hasOfferCode ? null : (
                 <Tabs>
@@ -525,6 +533,7 @@ function DiscoverIndex() {
                               wrapperClassName="ml-auto"
                               value={number}
                               aria-label={`${number} ${number === 1 ? "star" : "stars"} and up`}
+                              name={ratingFilterName}
                               checked={number === state.params.rating}
                               readOnly
                               onClick={() =>

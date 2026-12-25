@@ -112,6 +112,84 @@ describe PayoutEstimates do
 
       expect(described_class.estimate_gumroad_held_stripe_cents(date)).to eq(150_00)
     end
+
+    it "applies each seller's country minimum once local minimums are on" do
+      Redis::Namespace.new(:currencies, redis: $redis).set("NGN", "1398")
+      { "Nigeria" => 30_00, "United States" => 40_00 }.each do |country, amount_cents|
+        small_seller = create(:compliant_user)
+        create(:user_compliance_info_empty, user: small_seller, country:)
+        create(:ach_account, user: small_seller, stripe_bank_account_id: "ba_#{country.parameterize}")
+        create(:balance, user: small_seller, date: date - 1, amount_cents:, merchant_account: gumroad_ma)
+      end
+      expect(described_class.estimate_gumroad_held_stripe_cents(date)).to eq(150_00)
+
+      Feature.activate(:local_payout_minimums)
+      expect(described_class.estimate_gumroad_held_stripe_cents(date)).to eq(180_00)
+    end
+  end
+
+  describe "split_gumroad_held_stripe_cents_by_weekday" do
+    let(:date) { Date.today }
+    let(:gumroad_ma) { create(:merchant_account, user: nil, charge_processor_id: StripeChargeProcessor.charge_processor_id) }
+
+    def seller_paid_on(bank_account_type, amount_cents)
+      seller = create(:user_with_compliance_info)
+      create(bank_account_type, user: seller)
+      create(:balance, user: seller, date: date - 1, amount_cents:, merchant_account: gumroad_ma)
+    end
+
+    def split
+      described_class.split_gumroad_held_stripe_cents_by_weekday(
+        described_class.estimate_gumroad_held_stripe_cents_per_user(date)
+      )
+    end
+
+    it "splits the estimate by the weekday each seller's rail is paid on" do
+      seller_paid_on(:armenia_bank_account, 100_00) # cross-border bank rail, Tuesday
+      seller_paid_on(:ach_account, 200_00)          # US bank rail, Thursday
+
+      expect(split).to eq(tuesday: 100_00, thursday: 200_00)
+    end
+
+    it "totals the same amount as the unsplit estimate" do
+      seller_paid_on(:armenia_bank_account, 100_00)
+      seller_paid_on(:ach_account, 200_00)
+
+      expect(split.values.sum).to eq(described_class.estimate_gumroad_held_stripe_cents(date))
+    end
+
+    it "looks bank accounts up in Payouts-sized slices and still maps every seller" do
+      stub_const("Payouts::BANK_ACCOUNT_LOOKUP_BATCH_SIZE", 1)
+      seller_paid_on(:armenia_bank_account, 100_00)
+      seller_paid_on(:ach_account, 200_00)
+      per_user_cents = described_class.estimate_gumroad_held_stripe_cents_per_user(date)
+
+      lookups = 0
+      count_lookups = ->(*, payload) { lookups += 1 if payload[:sql].include?("FROM `bank_accounts`") }
+      split = ActiveSupport::Notifications.subscribed(count_lookups, "sql.active_record") do
+        described_class.split_gumroad_held_stripe_cents_by_weekday(per_user_cents)
+      end
+
+      expect(split).to eq(tuesday: 100_00, thursday: 200_00)
+      expect(lookups).to eq(2)
+    end
+
+    it "is empty when nobody is payable from the Stripe balance" do
+      expect(split).to eq({})
+    end
+  end
+
+  describe "drop_sellers_not_due_by_cadence" do
+    it "keeps weekly sellers and monthly or quarterly sellers only on their cadence's last Friday" do
+      weekly = create(:user)
+      monthly = create(:user, payout_frequency: User::PayoutSchedule::MONTHLY)
+      quarterly = create(:user, payout_frequency: User::PayoutSchedule::QUARTERLY)
+      per_user = { weekly.id => 1_00, monthly.id => 2_00, quarterly.id => 3_00 }
+
+      expect(described_class.drop_sellers_not_due_by_cadence(per_user, Date.new(2026, 12, 11))).to eq(weekly.id => 1_00)
+      expect(described_class.drop_sellers_not_due_by_cadence(per_user, Date.new(2026, 11, 27))).to eq(weekly.id => 1_00, monthly.id => 2_00)
+      expect(described_class.drop_sellers_not_due_by_cadence(per_user, Date.new(2026, 12, 25))).to eq(per_user)
+    end
   end
 
   describe "estimate_payments_for_balances_up_to_date_for_users" do

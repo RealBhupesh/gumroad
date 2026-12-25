@@ -6,7 +6,14 @@ class Thumbnail < ApplicationRecord
 
   DISPLAY_THUMBNAIL_DIMENSION = 600
   MAX_FILE_SIZE = 5.megabytes
-  ALLOW_CONTENT_TYPES = /jpeg|gif|png|jpg/i
+
+  # The URL thumbnail fetch runs on the request thread like AssetPreview's cover fetch, so it takes
+  # the same bound: Net::HTTP's 60s defaults times the gem's 10 redirect hops outlive Rack::Timeout.
+  FETCH_OPEN_TIMEOUT_SECONDS = 5
+  FETCH_READ_TIMEOUT_SECONDS = 10
+  FETCH_MAX_REDIRECTS = 3
+
+  ALLOW_CONTENT_TYPES = /jpeg|gif|png|jpg|webp/i
   RemoteFileTooLarge = Class.new(StandardError)
 
   # `touch: true` bumps the product's updated_at whenever a thumbnail is created, replaced or
@@ -53,6 +60,7 @@ class Thumbnail < ApplicationRecord
     new_uri = URI.parse(new_url)
     raise URI::InvalidURIError.new("URL '#{new_url}' is not a web url") unless new_uri.scheme.in?(["http", "https"])
     raise URI::InvalidURIError.new("URL must include a valid host") if new_uri.host.blank?
+    raise URI::InvalidURIError.new("URL host is not a valid DNS name") unless DnsHostname.valid?(new_uri.hostname)
     new_url = new_uri.to_s
     filename = File.basename(new_uri.path)
     filename = "thumbnail" if filename.blank? || filename == "/"
@@ -60,7 +68,14 @@ class Thumbnail < ApplicationRecord
     blob = nil
     tempfile = Tempfile.new(binmode: true)
     begin
-      response = SsrfFilter.get(new_url) do |http_response|
+      response = SsrfFilter.get(
+        new_url,
+        max_redirects: FETCH_MAX_REDIRECTS,
+        http_options: {
+          open_timeout: FETCH_OPEN_TIMEOUT_SECONDS,
+          read_timeout: FETCH_READ_TIMEOUT_SECONDS,
+        }
+      ) do |http_response|
         raise RemoteFileTooLarge if http_response["content-length"].to_i > MAX_FILE_SIZE
 
         write_file = http_response.is_a?(Net::HTTPSuccess)

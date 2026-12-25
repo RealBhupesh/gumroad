@@ -1,7 +1,8 @@
 import { ArrowInDownSquareHalf, Link } from "@boxicons/react";
 import { router, useForm, usePage } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
+
+import { cast } from "$app/utils/cast";
 
 import { Button } from "$app/components/Button";
 import { CopyToClipboard } from "$app/components/CopyToClipboard";
@@ -38,7 +39,7 @@ type Props = {
 };
 
 export default function FollowersPage() {
-  const { followers, total_count, page, has_more, email } = typia.assert<Props>(usePage().props);
+  const { followers, total_count, page, has_more, email } = cast<Props>(usePage().props);
   const userAgentInfo = useUserAgentInfo();
 
   const [isLoadingMore, setIsLoadingMore] = React.useState(false);
@@ -52,21 +53,24 @@ export default function FollowersPage() {
   const updateSearch = useDebouncedCallback((email: string) => {
     router.reload({
       data: { email: email || undefined, page: 1 },
+      only: ["followers", "has_more", "page", "email"],
       reset: ["followers", "has_more"],
       preserveUrl: true,
     });
   }, 500);
 
   React.useEffect(() => {
-    if (searchQuery !== email) {
-      updateSearch(searchQuery);
+    // The server strips the term, so an untrimmed comparison would search again once the response sets `email`.
+    const query = searchQuery.trim();
+    if (query !== email) {
+      updateSearch(query);
     }
   }, [searchQuery, email, updateSearch]);
 
   const loadMore = () => {
     if (!has_more || isLoadingMore) return;
     router.reload({
-      data: { email: searchQuery || undefined, page: page + 1 },
+      data: { email: email || undefined, page: page + 1 },
       only: ["followers", "has_more", "page"],
       preserveUrl: true,
       onStart: () => setIsLoadingMore(true),
@@ -88,6 +92,7 @@ export default function FollowersPage() {
   return (
     <EmailsLayout
       selectedTab="subscribers"
+      empty={!hasSearchableContent}
       actions={
         <div className="flex flex-wrap gap-2">
           {isSearchVisible.current ? (

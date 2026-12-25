@@ -2,25 +2,40 @@ import { Bank, CreditCard, Paypal, Stripe } from "@boxicons/react";
 import { router, useForm, usePage } from "@inertiajs/react";
 import parsePhoneNumberFromString, { CountryCode } from "libphonenumber-js";
 import * as React from "react";
-import typia from "typia";
 
 import { CardPayoutError, prepareCardTokenForPayouts, type CardPayoutToken } from "$app/data/card_payout_data";
 import { SavedCreditCard } from "$app/parsers/card";
 import { SettingPage } from "$app/parsers/settings";
 import type { ComplianceInfo, PayoutMethod, FormFieldName, User, PayoutDebitCardData } from "$app/types/payments";
+import { cast } from "$app/utils/cast";
 import { COLOMBIA_ID_NUMBER_ERROR_MESSAGE, isValidColombiaIdNumber } from "$app/utils/colombiaIdNumbers";
 import { formatPriceCentsWithCurrencySymbol, formatPriceCentsWithoutCurrencySymbol } from "$app/utils/currency";
+import {
+  DOMINICAN_REPUBLIC_CIE_BLANK_ERROR_MESSAGE,
+  DOMINICAN_REPUBLIC_CIE_ERROR_MESSAGE,
+  isValidDominicanRepublicCie,
+} from "$app/utils/dominicanRepublicCie";
+import { GUATEMALA_NIT_ERROR_MESSAGE, isValidGuatemalaNit } from "$app/utils/guatemalaNit";
 import { accountNumberFormatError } from "$app/utils/payoutAccountNumbers";
+import {
+  normalizeUsTaxId,
+  personalTaxIdError,
+  usesHongKongPassport,
+  usesUsTaxId,
+  usEntityWithForeignRepresentative,
+} from "$app/utils/personalTaxId";
 import { countryRequiresPostalCode } from "$app/utils/postalCodes";
 import { asyncVoid } from "$app/utils/promise";
 
 import { Button } from "$app/components/Button";
 import { ConfirmBalanceForfeitOnPayoutMethodChangeModal } from "$app/components/ConfirmBalanceForfeitOnPayoutMethodChangeModal";
 import { CountrySelectionModal } from "$app/components/CountrySelectionModal";
+import { FeeInfoDetails, type FeeInfo } from "$app/components/FeeInfo";
+import type { AutomaticPayoutHold } from "$app/components/Payouts";
 import { PriceInput } from "$app/components/PriceInput";
 import { CreditCardForm } from "$app/components/Settings/AdvancedPage/CreditCardForm";
 import { Layout } from "$app/components/Settings/Layout";
-import AccountDetailsSection from "$app/components/Settings/PaymentsPage/AccountDetailsSection";
+import AccountDetailsSection, { getBusinessTypes } from "$app/components/Settings/PaymentsPage/AccountDetailsSection";
 import AccountStatusSection, { type AccountStatus } from "$app/components/Settings/PaymentsPage/AccountStatusSection";
 import AusBackTaxesSection, { type AusBacktaxDetails } from "$app/components/Settings/PaymentsPage/AusBackTaxesSection";
 import BankAccountSection, {
@@ -59,11 +74,79 @@ const GAMBIA_SWIFT_BIC_REGEX = /^[0-9A-Za-z]{8,11}$/u;
 // the difference between `014` and `BCA`. Stripe resolves the ID bank from its 3-digit Sandi Bank
 // directory, so a letter code saves here and then fails bank-sync with routing_number_invalid.
 const INDONESIA_BANK_CODE_REGEX = /^[0-9]{3}$/u;
+const BANGLADESH_BANK_CODE_REGEX = /^[0-9]{9}$/u;
+
+const BIC_EXAMPLE_MESSAGE = "That is the form's example, not a real code. Enter your own bank's SWIFT / BIC code.";
+
+// Example codes these fields have shown as placeholders. None is a real bank, so a copied one saves a payout
+// row that can never link. Keep the BIC entries in sync with BankAccount::EXAMPLE_BANK_CODES.
+const COPIED_EXAMPLE_ERRORS: Partial<
+  Record<BankAccount["type"], { field: "bank_code" | "branch_code"; example: string; message: string }[]>
+> = {
+  TaiwanBankAccount: [{ field: "bank_code", example: "AAAATWTXXXX", message: BIC_EXAMPLE_MESSAGE }],
+  MoroccoBankAccount: [{ field: "bank_code", example: "AAAAMAMAXXX", message: BIC_EXAMPLE_MESSAGE }],
+  AntiguaAndBarbudaBankAccount: [{ field: "bank_code", example: "AAAAAGAGXYZ", message: BIC_EXAMPLE_MESSAGE }],
+  SaintLuciaBankAccount: [{ field: "bank_code", example: "AAAALCLCXYZ", message: BIC_EXAMPLE_MESSAGE }],
+  TanzaniaBankAccount: [{ field: "bank_code", example: "AAAATZTXXXX", message: BIC_EXAMPLE_MESSAGE }],
+  NamibiaBankAccount: [{ field: "bank_code", example: "AAAANANXXYZ", message: BIC_EXAMPLE_MESSAGE }],
+  RwandaBankAccount: [{ field: "bank_code", example: "AAAARWRWXXX", message: BIC_EXAMPLE_MESSAGE }],
+  EcuadorBankAccount: [{ field: "bank_code", example: "AAAAECE1XXX", message: BIC_EXAMPLE_MESSAGE }],
+  BotswanaBankAccount: [{ field: "bank_code", example: "AAAABWBWXXX", message: BIC_EXAMPLE_MESSAGE }],
+  OmanBankAccount: [{ field: "bank_code", example: "AAAAOMOMXXX", message: BIC_EXAMPLE_MESSAGE }],
+  MadagascarBankAccount: [{ field: "bank_code", example: "AAAAMGMGXXX", message: BIC_EXAMPLE_MESSAGE }],
+  MoldovaBankAccount: [{ field: "bank_code", example: "AAAAMDMDXXX", message: BIC_EXAMPLE_MESSAGE }],
+  PanamaBankAccount: [{ field: "bank_code", example: "AAAAPAPAXXX", message: BIC_EXAMPLE_MESSAGE }],
+  NigeriaBankAccount: [{ field: "bank_code", example: "AAAANGLAXXX", message: BIC_EXAMPLE_MESSAGE }],
+  ArmeniaBankAccount: [{ field: "bank_code", example: "AAAAAMNNXXX", message: BIC_EXAMPLE_MESSAGE }],
+  EthiopiaBankAccount: [{ field: "bank_code", example: "AAAAETETXXX", message: BIC_EXAMPLE_MESSAGE }],
+  BruneiBankAccount: [{ field: "bank_code", example: "AAAABNBBXXX", message: BIC_EXAMPLE_MESSAGE }],
+  NorthMacedoniaBankAccount: [{ field: "bank_code", example: "AAAAMK2XXXX", message: BIC_EXAMPLE_MESSAGE }],
+  BhutanBankAccount: [{ field: "bank_code", example: "AAAABTBTXXX", message: BIC_EXAMPLE_MESSAGE }],
+  LaosBankAccount: [{ field: "bank_code", example: "AAAALALAXXX", message: BIC_EXAMPLE_MESSAGE }],
+  MozambiqueBankAccount: [{ field: "bank_code", example: "AAAAMZMXXXX", message: BIC_EXAMPLE_MESSAGE }],
+  GabonBankAccount: [{ field: "bank_code", example: "AAAAGAGAXXX", message: BIC_EXAMPLE_MESSAGE }],
+  BahamasBankAccount: [{ field: "bank_code", example: "AAAABSNSXXX", message: BIC_EXAMPLE_MESSAGE }],
+  MongoliaBankAccount: [{ field: "bank_code", example: "AAAAMNUBXXX", message: BIC_EXAMPLE_MESSAGE }],
+  AlgeriaBankAccount: [{ field: "bank_code", example: "AAAADZDZXXX", message: BIC_EXAMPLE_MESSAGE }],
+  MacaoBankAccount: [{ field: "bank_code", example: "AAAAMOMXXXX", message: BIC_EXAMPLE_MESSAGE }],
+  ElSalvadorBankAccount: [{ field: "bank_code", example: "AAAASVS1XXX", message: BIC_EXAMPLE_MESSAGE }],
+  PakistanBankAccount: [{ field: "bank_code", example: "AAAAPKKAXXX", message: BIC_EXAMPLE_MESSAGE }],
+  GuatemalaBankAccount: [{ field: "bank_code", example: "AAAAGTGCXYZ", message: BIC_EXAMPLE_MESSAGE }],
+  MauritiusBankAccount: [{ field: "bank_code", example: "AAAAMUMUXYZ", message: BIC_EXAMPLE_MESSAGE }],
+  KazakhstanBankAccount: [{ field: "bank_code", example: "AAAAKZKZXXX", message: BIC_EXAMPLE_MESSAGE }],
+  AlbaniaBankAccount: [{ field: "bank_code", example: "AAAAALTXXXX", message: BIC_EXAMPLE_MESSAGE }],
+  BahrainBankAccount: [{ field: "bank_code", example: "AAAABHBMXYZ", message: BIC_EXAMPLE_MESSAGE }],
+  JordanBankAccount: [{ field: "bank_code", example: "AAAAJOJOXXX", message: BIC_EXAMPLE_MESSAGE }],
+  AngolaBankAccount: [{ field: "bank_code", example: "AAAAAOAOXXX", message: BIC_EXAMPLE_MESSAGE }],
+  KuwaitBankAccount: [{ field: "bank_code", example: "AAAAKWKWXYZ", message: BIC_EXAMPLE_MESSAGE }],
+  TurkeyBankAccount: [{ field: "bank_code", example: "AAAAPKKAXXX", message: BIC_EXAMPLE_MESSAGE }],
+  BangladeshBankAccount: [
+    { field: "bank_code", example: "123456789", message: "Enter your own bank's 9-digit BEFTN routing number." },
+  ],
+  VietnamBankAccount: [
+    { field: "bank_code", example: "12345678", message: "Enter the 8-digit code of your own bank." },
+  ],
+  JamaicaBankAccount: [
+    { field: "bank_code", example: "123", message: "Enter the 3-digit code of your own bank." },
+    { field: "branch_code", example: "12345", message: "Enter the 5-digit branch code of your own bank branch." },
+  ],
+  AzerbaijanBankAccount: [
+    { field: "bank_code", example: "123456", message: "Enter the 6-digit code of your own bank." },
+    { field: "branch_code", example: "234567", message: "Enter the 6-digit branch code of your own bank branch." },
+  ],
+};
+
+// Same reason as Gambia above. 123456 is not a Ghanaian sort code: Stripe has no bank for it, so the
+// payout account can never link.
+const GHANA_NOT_A_SORT_CODE = "123456";
 
 const KANA_NAME_ERROR = "may only contain katakana characters, spaces, dashes, and dots.";
 const KANA_ADDRESS_ERROR = "may only contain katakana, latin characters, digits, spaces, dashes, and dots.";
 
+// Keep ideographic spaces in the romaji check; the server ignores space-only edits.
 const HAS_JAPANESE_CHARS = /[\u3000-\u303F\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\uFF65-\uFF9F]/u;
+// Require a base letter: script properties also include iteration marks, radicals, and enclosed kana.
+const HAS_JAPANESE_LETTERS = /(?=\p{Lo})[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const HAS_KATAKANA = /[\u30A0-\u30FF\u31F0-\u31FF\uFF65-\uFF9F]/u;
 
 const PAYOUT_FREQUENCIES = ["daily", "weekly", "monthly", "quarterly"] as const;
@@ -154,7 +237,7 @@ const missingFieldsErrorMessageFromDom = (form: HTMLElement, fieldNames: Set<For
       continue;
     }
     const label = field.id ? form.querySelector(`label[for="${CSS.escape(field.id)}"]`) : null;
-    const text = label?.textContent?.trim();
+    const text = label?.textContent.trim();
     if (text) labels.push(text);
   }
 
@@ -177,22 +260,26 @@ type PaymentsPageProps = {
   settings_pages: SettingPage[];
   is_form_disabled: boolean;
   should_show_country_modal: boolean;
+  country_change_warning: string | null;
   aus_backtax_details: AusBacktaxDetails & {
     show_au_backtax_prompt: boolean;
   };
   countries: Record<string, string>;
+  person_countries: Record<string, string>;
+  representative_countries: Record<string, string>;
   ip_country_code: string | null;
   bank_account_details: BankAccountDetails;
   paypal_address: string | null;
+  paypal_connect_email: string | null;
   stripe_connect: StripeConnect;
   fee_info: {
-    card_fee_info_text: string;
-    paypal_fee_info_text: string;
-    connect_account_fee_info_text: string;
+    merchant_account_fee_info: FeeInfo;
+    connect_account_fee_info: FeeInfo;
   };
   min_dob_year: number;
   user: User;
   compliance_info: ComplianceInfo;
+  us_business_types: { code: string; name: string }[];
   uae_business_types: { code: string; name: string }[];
   india_business_types: { code: string; name: string }[];
   canada_business_types: { code: string; name: string }[];
@@ -209,13 +296,16 @@ type PaymentsPageProps = {
   saved_card: SavedCreditCard | null;
   formatted_balance_to_forfeit_on_country_change: string | null;
   formatted_balance_to_forfeit_on_payout_method_change: string | null;
+  paypal_switch_loses_bank_rail: boolean;
   payouts_paused_internally: boolean;
+  automatic_payout_hold: AutomaticPayoutHold | null;
   payouts_paused_by: "stripe" | "admin" | "system" | "user" | null;
-  payout_reserve_percent?: number | null;
   account_status: AccountStatus;
   payouts_paused_by_user: boolean;
   payout_threshold_cents: number;
   minimum_payout_threshold_cents: number;
+  // Set when the minimum is defined in the seller's payout currency, such as "$10 (based on ₹1,000)".
+  formatted_minimum_payout_threshold?: string;
   payout_country_name: string | null;
   payout_frequency: PayoutFrequency;
   payout_frequency_daily_supported: boolean;
@@ -228,6 +318,8 @@ type PaymentsPageProps = {
   legal_guardian: LegalGuardianProps;
   errors?: {
     base?: string[];
+    field?: string;
+    status?: "info";
   };
 };
 
@@ -236,10 +328,12 @@ type ErrorMessageInfo = {
   code?: string | null;
 };
 
+const isFormFieldName = (value: string): value is FormFieldName => value in FIELD_LABELS;
+
 export default function PaymentsPage() {
   const page = usePage();
-  const props = typia.assert<PaymentsPageProps>(page.props);
-  const errors = typia.assert<{ base?: string[] } | undefined>(page.props.errors);
+  const props = cast<PaymentsPageProps>(page.props);
+  const errors = cast<{ base?: string[]; field?: string; status?: "info" } | undefined>(page.props.errors);
 
   const [clientErrorMessage, setClientErrorMessage] = React.useState<ErrorMessageInfo | null>(null);
   const formRef = React.useRef<HTMLDivElement & HTMLFormElement>(null);
@@ -248,9 +342,16 @@ export default function PaymentsPage() {
   // well as in state because validateForm both writes it (through markFieldInvalid, from a dozen
   // nested helpers) and reads it back within the same synchronous call, before React has re-rendered.
   const errorFieldNamesRef = React.useRef(errorFieldNames);
+  // Reasons shown beside the (Kanji) variation fields. Focusing the first invalid field scrolls the
+  // banner out of view, so without these the seller sees a red border and no reason. They clear with
+  // the highlights so a reason never outlives its field's aria-invalid.
+  const [fieldErrorMessages, setFieldErrorMessages] = React.useState(() => new Map<FormFieldName, string>());
+  const setFieldErrorMessage = (fieldName: FormFieldName, message: string) =>
+    setFieldErrorMessages((messages) => new Map(messages).set(fieldName, message));
   const resetErrorFieldNames = () => {
     errorFieldNamesRef.current = new Set();
     setErrorFieldNames(errorFieldNamesRef.current);
+    setFieldErrorMessages(new Map());
   };
   // Counts failed save attempts. The scroll-to-first-invalid-field effect keys off this rather than
   // off errorFieldNames, so it fires once per press of "Update settings" and never again while the
@@ -260,9 +361,23 @@ export default function PaymentsPage() {
     errorFieldNamesRef.current = new Set(errorFieldNamesRef.current).add(fieldName);
     setErrorFieldNames(errorFieldNamesRef.current);
   };
+
+  // The redirect carries the warning only once. A failed retry must not clear it.
+  const [countryChangeWarning, setCountryChangeWarning] = React.useState(props.country_change_warning);
+  const countryChangeWarningRef = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (!countryChangeWarning) return;
+    // Wait for Inertia to restore the previous scroll position.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => countryChangeWarningRef.current?.scrollIntoView({ block: "start" }));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [countryChangeWarning]);
+
   const [isUpdateCountryConfirmed, setIsUpdateCountryConfirmed] = React.useState(false);
   const [isPayoutMethodChangeConfirmed, setIsPayoutMethodChangeConfirmed] = React.useState(false);
   const [saveCounter, setSaveCounter] = React.useState(0);
+  const [hasIdDocumentAlternativeFromOwners, setHasIdDocumentAlternativeFromOwners] = React.useState(false);
 
   const form = useForm<{
     user: ComplianceInfo;
@@ -283,6 +398,14 @@ export default function PaymentsPage() {
     bank_account: props.bank_account_details.bank_account,
     payment_address: props.paypal_address,
   });
+
+  // Only a US company's non-US representative may save without the full SSN, so only they are offered
+  // the document instead. The sync also opens document requests for other fields, hence the SSN pairing.
+  const hasIdDocumentAlternative =
+    (usEntityWithForeignRepresentative(form.data.user) &&
+      props.user.has_outstanding_identity_document_requirement &&
+      props.user.has_outstanding_full_ssn_requirement) ||
+    hasIdDocumentAlternativeFromOwners;
 
   const [selectedPayoutMethod, setSelectedPayoutMethod] = React.useState<PayoutMethod>(() =>
     props.stripe_connect.has_connected_stripe
@@ -322,7 +445,9 @@ export default function PaymentsPage() {
   };
 
   const updateBankAccount = (newBankAccount: Partial<BankAccount>) => {
-    form.setData("bank_account", { ...form.data.bank_account, ...newBankAccount });
+    // Merge into the latest data, not this render's copy: when autofill fills several bank fields
+    // before a re-render, each change would otherwise overwrite the one before it.
+    form.setData((data) => ({ ...data, bank_account: { ...data.bank_account, ...newBankAccount } }));
     resetErrorFieldNames();
   };
 
@@ -388,16 +513,39 @@ export default function PaymentsPage() {
     }
   }, [props.compliance_info.country, props.compliance_info.business_country]);
 
+  // A save can move the seller's minimum, such as a switch from bank to PayPal. Follow it unless they
+  // edited the field; otherwise the old minimum looks like their edit and the next save stores it.
+  const previousPayoutThresholdRef = React.useRef(props.payout_threshold_cents);
+  React.useEffect(() => {
+    if (form.data.payout_threshold_cents === previousPayoutThresholdRef.current)
+      form.setData("payout_threshold_cents", props.payout_threshold_cents);
+    previousPayoutThresholdRef.current = props.payout_threshold_cents;
+  }, [props.payout_threshold_cents]);
+
   // Sync showNewBankAccount when bank account details change (e.g., after successful save or country change)
   React.useEffect(() => {
     setShowNewBankAccount(!props.bank_account_details.account_number_visual);
   }, [props.bank_account_details.account_number_visual]);
 
+  // A server-side rejection that names a field (the bank code Stripe's directory could not resolve)
+  // is flagged on that input like a client-side failure, and counted as a failed attempt so the
+  // scroll effect below runs again once the input carries aria-invalid.
+  React.useEffect(() => {
+    if (!errors?.field || !isFormFieldName(errors.field)) return;
+    markFieldInvalid(errors.field);
+    setFailedSaveAttempts((count) => count + 1);
+  }, [errors]);
+
   React.useEffect(() => {
     const hasServerError = Boolean(errors?.base && errors.base.length > 0);
-    // failedSaveAttempts only ever increments on a client-side validation failure, so a non-zero
-    // value here means the last press of "Update settings" was rejected before it left the browser.
+    // failedSaveAttempts increments on a client-side validation failure, or on a server error that
+    // names a field, so a non-zero value here means the last press of "Update settings" was rejected.
     if (!hasServerError && !clientErrorMessage && failedSaveAttempts === 0) return;
+    // The effect above has flagged the server-named field, but the input only carries aria-invalid
+    // after the re-render that flag causes; this effect runs again then, via failedSaveAttempts.
+    const serverNamedField = errors?.field && isFormFieldName(errors.field) ? errors.field : null;
+    const firstInvalidField = formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
+    if (serverNamedField && !firstInvalidField) return;
 
     // The individual checks in validateForm set a specific message for the cases they know about
     // (P.O. Box address, phone format, Kana character sets, and so on). When none of them did, fill
@@ -415,21 +563,26 @@ export default function PaymentsPage() {
     // any field clears that set (see updateComplianceInfo), which would re-run this effect with no
     // invalid field left and scroll the seller back to the top of the form mid-keystroke — away from
     // the very field the banner just told them to fill in.
-    const firstInvalidField = formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
-    if (firstInvalidField) {
-      firstInvalidField.scrollIntoView({ behavior: "smooth", block: "center" });
-      firstInvalidField.focus({ preventScroll: true });
-    } else {
-      formRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
+    //
+    // The scroll waits two frames: a server-rejected save arrives through an Inertia visit that
+    // restores the preserved scroll position a frame after this effect, cancelling an earlier scroll.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        if (firstInvalidField) firstInvalidField.scrollIntoView({ behavior: "smooth", block: "center" });
+        else formRef.current?.scrollIntoView({ behavior: "smooth" });
+      });
+    });
+    firstInvalidField?.focus({ preventScroll: true });
+    return () => cancelAnimationFrame(frame);
     // errorFieldNames is deliberately NOT a dependency — see the comment above.
   }, [errors, clientErrorMessage, failedSaveAttempts]);
 
+  // Mirrors PoBoxAddress.match? in app/services/po_box_address.rb — the two have to stay in step.
   const isStreetAddressPOBox = (input: string) =>
     input
       .replace(/[^\w]*/gu, "")
       .toLocaleLowerCase()
-      .includes("pobox");
+      .includes("pobox") || /post[^a-z0-9]*office[^a-z0-9]*box(?![a-z])/iu.test(input);
 
   const poBoxAddressErrorMessage = (countryCode: CountryCode) => {
     if (countryCode === "US") {
@@ -449,7 +602,7 @@ export default function PaymentsPage() {
     countryRequiresPhysicalAddress(countryCode) && isStreetAddressPOBox(input);
 
   const validatePhoneNumber = (input: string | null, country_code: string | null) => {
-    const countryCode: CountryCode = typia.assert<CountryCode>(country_code);
+    const countryCode: CountryCode = cast<CountryCode>(country_code);
     // Use isPossible() (length/structure) rather than isValid() (exact allocated-range
     // membership). isValid() depends on bundled libphonenumber-js metadata that lags the
     // real numbering plan, so legitimately-allocated numbers in newly-added ranges (e.g.
@@ -468,6 +621,17 @@ export default function PaymentsPage() {
     if (value && !regex.test(value)) {
       markFieldInvalid(fieldName);
       setClientErrorMessage({ message: `${label} ${errorSuffix}` });
+    }
+  };
+
+  // Each (Kanji) field is Stripe's Japanese-script variation of the value beside it, and an account
+  // whose variation carries no Japanese character is refused later, naming neither the field nor the
+  // rule. Kana counts: a seller whose name has no kanji form can use its katakana rendering.
+  const validateJapaneseScriptField = (fieldName: FormFieldName, value: string | null | undefined, label: string) => {
+    if (value && !HAS_JAPANESE_LETTERS.test(value)) {
+      markFieldInvalid(fieldName);
+      setClientErrorMessage({ message: `${label} must include Japanese characters.` });
+      setFieldErrorMessage(fieldName, "Must include Japanese characters.");
     }
   };
 
@@ -616,6 +780,9 @@ export default function PaymentsPage() {
     if (form.data.bank_account.type === "ColombiaBankAccount" && !form.data.bank_account.account_type) {
       markFieldInvalid("account_type");
     }
+    if (form.data.bank_account.type === "PeruBankAccount" && !form.data.bank_account.account_type) {
+      markFieldInvalid("account_type");
+    }
     if (form.data.bank_account.type === "SaudiArabiaBankAccount" && !form.data.bank_account.bank_code) {
       markFieldInvalid("bank_code");
     }
@@ -653,10 +820,15 @@ export default function PaymentsPage() {
       markFieldInvalid("branch_code");
     }
     if (form.data.bank_account.type === "BoliviaBankAccount" && !form.data.bank_account.bank_code) {
-      markFieldInvalid("branch_code");
-    }
-    if (form.data.bank_account.type === "GhanaBankAccount" && !form.data.bank_account.bank_code) {
       markFieldInvalid("bank_code");
+    }
+    if (form.data.bank_account.type === "GhanaBankAccount") {
+      if (!form.data.bank_account.bank_code) {
+        markFieldInvalid("bank_code");
+      } else if (form.data.bank_account.bank_code === GHANA_NOT_A_SORT_CODE) {
+        markFieldInvalid("bank_code");
+        setClientErrorMessage({ message: "Enter the 6-digit sort code of your own bank branch." });
+      }
     }
     if (form.data.bank_account.type === "AlbaniaBankAccount" && !form.data.bank_account.bank_code) {
       markFieldInvalid("bank_code");
@@ -703,8 +875,25 @@ export default function PaymentsPage() {
     if (form.data.bank_account.type === "SriLankaBankAccount" && !form.data.bank_account.branch_code) {
       markFieldInvalid("branch_code");
     }
-    if (form.data.bank_account.type === "BangladeshBankAccount" && !form.data.bank_account.bank_code) {
-      markFieldInvalid("bank_code");
+    const account = form.data.bank_account;
+    for (const { field, example, message } of (account.type && COPIED_EXAMPLE_ERRORS[account.type]) || []) {
+      if (
+        Object.entries<unknown>(account).some(
+          ([key, value]) => key === field && typeof value === "string" && value.trim().toUpperCase() === example,
+        )
+      ) {
+        markFieldInvalid(field);
+        // A country can match both fields: keep the first one's reason.
+        setClientErrorMessage((current: ErrorMessageInfo | null) => current ?? { message });
+      }
+    }
+    if (form.data.bank_account.type === "BangladeshBankAccount") {
+      if (!form.data.bank_account.bank_code) {
+        markFieldInvalid("bank_code");
+      } else if (!BANGLADESH_BANK_CODE_REGEX.test(form.data.bank_account.bank_code)) {
+        markFieldInvalid("bank_code");
+        setClientErrorMessage({ message: "Enter your bank's 9-digit BEFTN routing number, digits only." });
+      }
     }
     if (form.data.bank_account.type === "BhutanBankAccount" && !form.data.bank_account.bank_code) {
       markFieldInvalid("bank_code");
@@ -756,7 +945,9 @@ export default function PaymentsPage() {
       const formatError = accountNumberFormatError(props.user.country_code, form.data.bank_account.account_number);
       if (formatError) {
         markFieldInvalid("account_number");
-        setClientErrorMessage({ message: formatError });
+        // Keep a reason an earlier check already set for a field above this one: the banner and the
+        // scroll-to-first-invalid-field both address that first field, not this one.
+        setClientErrorMessage((current: ErrorMessageInfo | null) => current ?? { message: formatError });
       }
     }
     if (!form.data.bank_account.account_number_confirmation) {
@@ -784,14 +975,19 @@ export default function PaymentsPage() {
       if (!form.data.user.building_number) {
         markFieldInvalid("building_number");
       }
+      if (!form.data.user.building_number_kana?.trim()) {
+        markFieldInvalid("building_number_kana");
+      }
       if (!form.data.user.street_address_kanji) {
         markFieldInvalid("street_address_kanji");
+        setFieldErrorMessage("street_address_kanji", "Required.");
       }
       if (!form.data.user.street_address_kana) {
         markFieldInvalid("street_address_kana");
       }
       if (!form.data.user.city) {
         markFieldInvalid("city");
+        setFieldErrorMessage("city", "Required.");
       }
       if (!form.data.user.city_kana) {
         markFieldInvalid("city_kana");
@@ -839,19 +1035,28 @@ export default function PaymentsPage() {
         "City (Kana)",
         "must include katakana characters.",
       );
+      if (!form.data.user.first_name_kanji) {
+        markFieldInvalid("first_name_kanji");
+        setFieldErrorMessage("first_name_kanji", "Required.");
+      }
+      if (!form.data.user.last_name_kanji) {
+        markFieldInvalid("last_name_kanji");
+        setFieldErrorMessage("last_name_kanji", "Required.");
+      }
+      validateJapaneseScriptField("first_name_kanji", form.data.user.first_name_kanji, "First name (Kanji)");
+      validateJapaneseScriptField("last_name_kanji", form.data.user.last_name_kanji, "Last name (Kanji)");
+      validateJapaneseScriptField("street_address_kanji", form.data.user.street_address_kanji, "Town/Cho-me (Kanji)");
+      validateJapaneseScriptField("city", form.data.user.city, "City/Ward (Kanji)");
     } else if (
       !form.data.user.street_address ||
       (streetAddressValidationContextChanged &&
         form.data.user.country !== null &&
-        isPhysicalAddressRequiredAndPOBox(
-          typia.assert<CountryCode>(form.data.user.country),
-          form.data.user.street_address,
-        ))
+        isPhysicalAddressRequiredAndPOBox(cast<CountryCode>(form.data.user.country), form.data.user.street_address))
     ) {
       markFieldInvalid("street_address");
       if (form.data.user.street_address) {
         setClientErrorMessage({
-          message: poBoxAddressErrorMessage(typia.assert<CountryCode>(form.data.user.country)),
+          message: poBoxAddressErrorMessage(cast<CountryCode>(form.data.user.country)),
         });
       }
     }
@@ -896,6 +1101,11 @@ export default function PaymentsPage() {
     ) {
       markFieldInvalid("individual_tax_id");
     }
+    const taxIdError = personalTaxIdError(form.data.user, props.user, form.data.user.individual_tax_id ?? "");
+    if (taxIdError) {
+      markFieldInvalid("individual_tax_id");
+      setClientErrorMessage({ message: taxIdError });
+    }
     // Stripe's id_number requirement follows the account country — business_country for
     // businesses (same rule as the Peru DNI check below).
     const ssnRequirementCountry = form.data.user.is_business ? form.data.user.business_country : form.data.user.country;
@@ -903,8 +1113,12 @@ export default function PaymentsPage() {
       const typedSsnDigits = (form.data.user.individual_tax_id ?? "").replace(/\D/gu, "");
       // Only last-4 (or nothing) on file can never satisfy Stripe's id_number requirement, so the
       // seller must type a fresh full SSN; and any newly typed value must itself be 9 digits so a
-      // fresh 4-digit entry can't be saved into a full-SSN requirement.
-      const mustReenterFullSsn = props.user.individual_tax_id_is_last_four || !props.user.individual_tax_id_entered;
+      // fresh 4-digit entry can't be saved into a full-SSN requirement. A US company's non-US
+      // representative has no number Stripe would accept, so they are not held to it — Stripe's
+      // alternative for that account is a verification document, offered next to the field.
+      const mustReenterFullSsn =
+        !usEntityWithForeignRepresentative(form.data.user) &&
+        (props.user.individual_tax_id_is_last_four || !props.user.individual_tax_id_entered);
       if ((mustReenterFullSsn || form.data.user.individual_tax_id) && typedSsnDigits.length !== FULL_SSN_DIGIT_COUNT) {
         markFieldInvalid("individual_tax_id");
         setClientErrorMessage({
@@ -912,9 +1126,19 @@ export default function PaymentsPage() {
         });
       }
     }
-    const peruDniRequired = form.data.user.is_business
-      ? form.data.user.business_country === "PE"
-      : form.data.user.country === "PE";
+    // A personal tax ID belongs to the representative, so its shape is only knowable from the
+    // representative's country — the same pairing UpdateUserComplianceInfo enforces. An SG
+    // business whose representative lives elsewhere has no NRIC/FIN to enter.
+    const representativeCountry = form.data.user.country ?? props.compliance_info.country;
+    const individualIdCountryMatches = (country: string) =>
+      representativeCountry === country && (!form.data.user.is_business || form.data.user.business_country === country);
+
+    if (usesHongKongPassport(form.data.user) && form.data.user.individual_tax_id && !form.data.user.nationality) {
+      markFieldInvalid("nationality");
+      setClientErrorMessage({ message: "Choose the country that issued your passport." });
+    }
+
+    const peruDniRequired = individualIdCountryMatches("PE");
     if (
       peruDniRequired &&
       form.data.user.individual_tax_id &&
@@ -925,9 +1149,7 @@ export default function PaymentsPage() {
         message: "Your DNI must include the verification digit (for example, 12345678-9).",
       });
     }
-    const singaporeNricRequired = form.data.user.is_business
-      ? form.data.user.business_country === "SG"
-      : form.data.user.country === "SG";
+    const singaporeNricRequired = individualIdCountryMatches("SG");
     if (
       singaporeNricRequired &&
       form.data.user.individual_tax_id &&
@@ -939,9 +1161,7 @@ export default function PaymentsPage() {
           "Your NRIC/FIN must start with S, T, F, G or M and end with a letter (for example, S1234567A). Please enter it exactly as it appears on your ID.",
       });
     }
-    const colombiaIdRequired = form.data.user.is_business
-      ? form.data.user.business_country === "CO"
-      : form.data.user.country === "CO";
+    const colombiaIdRequired = individualIdCountryMatches("CO");
     if (
       colombiaIdRequired &&
       form.data.user.individual_tax_id &&
@@ -950,8 +1170,32 @@ export default function PaymentsPage() {
       markFieldInvalid("individual_tax_id");
       setClientErrorMessage({ message: COLOMBIA_ID_NUMBER_ERROR_MESSAGE });
     }
+    if (
+      individualIdCountryMatches("GT") &&
+      form.data.user.individual_tax_id &&
+      !isValidGuatemalaNit(form.data.user.individual_tax_id)
+    ) {
+      markFieldInvalid("individual_tax_id");
+      setClientErrorMessage({ message: GUATEMALA_NIT_ERROR_MESSAGE });
+    }
+    if (individualIdCountryMatches("DO")) {
+      const cie = form.data.user.individual_tax_id;
+      if (cie && !isValidDominicanRepublicCie(cie)) {
+        markFieldInvalid("individual_tax_id");
+        setClientErrorMessage({ message: DOMINICAN_REPUBLIC_CIE_ERROR_MESSAGE });
+      } else if (!cie && !props.user.individual_tax_id_entered && selectedPayoutMethod !== "paypal") {
+        markFieldInvalid("individual_tax_id");
+        setClientErrorMessage({ message: DOMINICAN_REPUBLIC_CIE_BLANK_ERROR_MESSAGE });
+      }
+    }
     if (form.data.user.is_business) {
-      if (!form.data.user.business_type) {
+      const businessTypes = getBusinessTypes(form.data.user.business_country, {
+        US: props.us_business_types,
+        AE: props.uae_business_types,
+        IN: props.india_business_types,
+        CA: props.canada_business_types,
+      });
+      if (!businessTypes.some(({ code }) => code === form.data.user.business_type)) {
         markFieldInvalid("business_type");
       }
       if (!form.data.user.business_name) {
@@ -960,6 +1204,7 @@ export default function PaymentsPage() {
       if (form.data.user.business_country === "JP") {
         if (!form.data.user.business_name_kanji) {
           markFieldInvalid("business_name_kanji");
+          setFieldErrorMessage("business_name_kanji", "Required.");
         }
         if (!form.data.user.business_name_kana) {
           markFieldInvalid("business_name_kana");
@@ -967,14 +1212,19 @@ export default function PaymentsPage() {
         if (!form.data.user.business_building_number) {
           markFieldInvalid("business_building_number");
         }
+        if (!form.data.user.business_building_number_kana?.trim()) {
+          markFieldInvalid("business_building_number_kana");
+        }
         if (!form.data.user.business_street_address_kanji) {
           markFieldInvalid("business_street_address_kanji");
+          setFieldErrorMessage("business_street_address_kanji", "Required.");
         }
         if (!form.data.user.business_street_address_kana) {
           markFieldInvalid("business_street_address_kana");
         }
         if (!form.data.user.business_city) {
           markFieldInvalid("business_city");
+          setFieldErrorMessage("business_city", "Required.");
         }
         if (!form.data.user.business_city_kana) {
           markFieldInvalid("business_city_kana");
@@ -1021,6 +1271,13 @@ export default function PaymentsPage() {
           "Business city (Kana)",
           "must include katakana characters.",
         );
+        validateJapaneseScriptField("business_name_kanji", form.data.user.business_name_kanji, "Business Name (Kanji)");
+        validateJapaneseScriptField(
+          "business_street_address_kanji",
+          form.data.user.business_street_address_kanji,
+          "Business town/Cho-me (Kanji)",
+        );
+        validateJapaneseScriptField("business_city", form.data.user.business_city, "Business city/Ward (Kanji)");
         if (form.data.user.business_name && HAS_JAPANESE_CHARS.test(form.data.user.business_name)) {
           markFieldInvalid("business_name");
           setClientErrorMessage({
@@ -1032,14 +1289,14 @@ export default function PaymentsPage() {
         (businessStreetAddressValidationContextChanged &&
           form.data.user.business_country !== null &&
           isPhysicalAddressRequiredAndPOBox(
-            typia.assert<CountryCode>(form.data.user.business_country),
+            cast<CountryCode>(form.data.user.business_country),
             form.data.user.business_street_address,
           ))
       ) {
         markFieldInvalid("business_street_address");
         if (form.data.user.business_street_address) {
           setClientErrorMessage({
-            message: poBoxAddressErrorMessage(typia.assert<CountryCode>(form.data.user.business_country)),
+            message: poBoxAddressErrorMessage(cast<CountryCode>(form.data.user.business_country)),
           });
         }
       }
@@ -1073,6 +1330,20 @@ export default function PaymentsPage() {
     }
   };
 
+  // A threshold stored before the platform minimum rose sits below it forever and changes no
+  // payout (`minimum_payout_amount_cents` takes the max server-side), so flag it only once the
+  // seller edits the field too low — otherwise it blocks every unrelated save with a red box.
+  const payoutThresholdEdited = form.data.payout_threshold_cents !== props.payout_threshold_cents;
+  const payoutThresholdBelowMinimum =
+    form.data.payout_threshold_cents != null && form.data.payout_threshold_cents < props.minimum_payout_threshold_cents;
+  const payoutThresholdError = payoutThresholdEdited && payoutThresholdBelowMinimum;
+  const formattedMinimumPayoutThreshold =
+    props.formatted_minimum_payout_threshold ??
+    formatPriceCentsWithCurrencySymbol("usd", props.minimum_payout_threshold_cents, { symbolFormat: "long" });
+
+  // Sending the Connect email on an unrelated save would pin it as the payout address.
+  const paypalEmailAddress = form.data.payment_address ?? props.paypal_connect_email;
+
   const validateForm = () => {
     setClientErrorMessage(null);
     // Start from a clean slate every attempt. Not every input clears the set as it changes (the
@@ -1080,13 +1351,23 @@ export default function PaymentsPage() {
     // previous attempt would otherwise block a save and name a field the seller has since filled in.
     resetErrorFieldNames();
 
-    if (isUpdateCountryConfirmed) {
+    // The country-change confirmation and the mobile-app save call handleSave past the disabled
+    // button, so a below-minimum edit has to be refused here too.
+    if (payoutThresholdError) return false;
+
+    // The confirmed country change only saves the country (the server stops there), so it skips the
+    // field checks while that change is still pending. Once the props carry the new country, later
+    // saves are checked again; skipping them let a bank save with no account number through
+    // (gumroad-private#6228).
+    const countryChangePending =
+      !!form.data.user.updated_country_code && form.data.user.updated_country_code !== props.user.country_code;
+    if (isUpdateCountryConfirmed && countryChangePending) {
       return true;
     }
 
     if (selectedPayoutMethod === "bank" && showNewBankAccount) {
       validateBankAccountFields();
-    } else if (selectedPayoutMethod === "paypal" && !form.data.payment_address) {
+    } else if (selectedPayoutMethod === "paypal" && !paypalEmailAddress) {
       markFieldInvalid("paypal_email_address");
     }
 
@@ -1126,7 +1407,7 @@ export default function PaymentsPage() {
     } else if (
       selectedPayoutMethod === "paypal" &&
       props.bank_account_details.account_number_visual !== null &&
-      props.formatted_balance_to_forfeit_on_payout_method_change !== null &&
+      (props.formatted_balance_to_forfeit_on_payout_method_change !== null || props.paypal_switch_loses_bank_rail) &&
       !isPayoutMethodChangeConfirmed
     ) {
       setShowPayoutMethodChangeConfirmationModal(true);
@@ -1135,20 +1416,30 @@ export default function PaymentsPage() {
 
     form.transform((data) => {
       const transformed: Record<string, unknown> = {
-        user: data.user,
+        user: {
+          ...data.user,
+          ...(usesUsTaxId(data.user, props.user) && data.user.individual_tax_id
+            ? { individual_tax_id: normalizeUsTaxId(data.user.individual_tax_id) }
+            : {}),
+        },
         payouts_paused_by_user: data.payouts_paused_by_user,
-        payout_threshold_cents: data.payout_threshold_cents,
         payout_frequency: data.payout_frequency,
         disable_buyer_local_currency: data.disable_buyer_local_currency,
         disable_buyer_currency_rounding: data.disable_buyer_currency_rounding,
       };
+
+      // The minimum can move above a stored threshold. Submitting an untouched one would fail the save
+      // or replace the seller's choice.
+      if (payoutThresholdEdited) transformed.payout_threshold_cents = data.payout_threshold_cents;
 
       if (selectedPayoutMethod === "bank") {
         transformed.bank_account = data.bank_account;
       } else if (selectedPayoutMethod === "card") {
         transformed.card = cardData;
       } else if (selectedPayoutMethod === "paypal") {
-        transformed.payment_address = data.payment_address;
+        if (data.payment_address !== null) transformed.payment_address = data.payment_address;
+        // The server refuses a rail-losing switch without this (UpdatePayoutMethod).
+        if (props.paypal_switch_loses_bank_rail) transformed.confirm_bank_rail_loss = isPayoutMethodChangeConfirmed;
       }
 
       return transformed;
@@ -1156,7 +1447,10 @@ export default function PaymentsPage() {
 
     form.put(Routes.settings_payments_path(), {
       preserveScroll: true,
-      onSuccess: () => setSaveCounter((counter) => counter + 1),
+      onSuccess: (page) => {
+        setCountryChangeWarning(cast<PaymentsPageProps>(page.props).country_change_warning);
+        setSaveCounter((counter) => counter + 1);
+      },
     });
   });
 
@@ -1194,22 +1488,23 @@ export default function PaymentsPage() {
     }
   }, [isPayoutMethodChangeConfirmed]);
 
-  const payoutThresholdError =
-    form.data.payout_threshold_cents != null && form.data.payout_threshold_cents < props.minimum_payout_threshold_cents;
-
   const handlePayoutThresholdBlur = () => {
     if (!form.data.payout_threshold_cents) {
       form.setData("payout_threshold_cents", props.minimum_payout_threshold_cents);
     }
   };
 
+  const hold = props.automatic_payout_hold;
+  const reserveAvailable = hold?.reason === "chargeback_rate" && hold.reserve_percent != null;
+  const isPayoutsPausedToggleLocked = props.payouts_paused_internally && !reserveAvailable;
+
   const payoutsPausedToggle = (
     <Fieldset>
       <Switch
-        checked={form.data.payouts_paused_by_user || props.payouts_paused_internally}
+        checked={form.data.payouts_paused_by_user}
         onChange={(e) => form.setData("payouts_paused_by_user", e.target.checked)}
         aria-label="Pause payouts"
-        disabled={props.is_form_disabled || props.payouts_paused_internally}
+        disabled={props.is_form_disabled || isPayoutsPausedToggleLocked}
         label="Pause payouts"
       />
       <FieldsetDescription>
@@ -1241,6 +1536,8 @@ export default function PaymentsPage() {
       {showPayoutMethodChangeConfirmationModal ? (
         <ConfirmBalanceForfeitOnPayoutMethodChangeModal
           balance={props.formatted_balance_to_forfeit_on_payout_method_change}
+          losesBankRail={props.paypal_switch_loses_bank_rail}
+          bankAccountNumberVisual={props.bank_account_details.account_number_visual}
           open={showPayoutMethodChangeConfirmationModal}
           onConfirm={confirmPayoutMethodChange}
           onClose={cancelPayoutMethodChange}
@@ -1250,7 +1547,9 @@ export default function PaymentsPage() {
         <AccountStatusSection
           accountStatus={props.account_status}
           payoutsPausedBy={props.payouts_paused_by}
-          payoutReservePercent={props.payout_reserve_percent ?? null}
+          hold={hold}
+          pausedByUser={props.payouts_paused_by_user}
+          canEditSettings={!props.is_form_disabled}
         />
 
         {props.aus_backtax_details.show_au_backtax_prompt ? (
@@ -1272,7 +1571,7 @@ export default function PaymentsPage() {
             inset further than the content on mobile. */}
         {(errors?.base && errors.base.length > 0) || clientErrorMessage ? (
           <div className="p-4! md:p-8!">
-            <Alert variant="danger" role="status">
+            <Alert variant={errors?.status === "info" ? "info" : "danger"} role="status">
               {errors?.base?.[0] ?? clientErrorMessage?.message}
             </Alert>
           </div>
@@ -1283,10 +1582,7 @@ export default function PaymentsPage() {
               <h2>Payout schedule</h2>
               <p>
                 Payouts will only happen on your chosen schedule once the minimum balance of{" "}
-                {formatPriceCentsWithCurrencySymbol("usd", props.minimum_payout_threshold_cents, {
-                  symbolFormat: "long",
-                })}{" "}
-                is reached.
+                {formattedMinimumPayoutThreshold} is reached.
               </p>
             </>
           }
@@ -1338,24 +1634,26 @@ export default function PaymentsPage() {
               />
               <FieldsetDescription>
                 The minimum payout threshold for {props.payout_country_name ?? "your country"} is{" "}
-                {formatPriceCentsWithCurrencySymbol("usd", props.minimum_payout_threshold_cents, {
-                  symbolFormat: "long",
-                })}
-                .
+                {formattedMinimumPayoutThreshold}.
+                {payoutThresholdBelowMinimum && !payoutThresholdEdited
+                  ? " Until you enter a higher amount, your payouts use that minimum."
+                  : null}
               </FieldsetDescription>
             </Fieldset>
-            {props.payouts_paused_internally ? (
+            {isPayoutsPausedToggleLocked ? (
               <WithTooltip
                 tip={
                   props.payouts_paused_by === "stripe"
                     ? "Your payouts have been paused by Stripe."
                     : props.payouts_paused_by === "admin"
                       ? "Your payouts have been paused by Gumroad."
-                      : props.payouts_paused_by === "system" && props.payout_reserve_percent
-                        ? "Payout pausing is managed automatically while the reserve hold is active."
-                        : props.payouts_paused_by === "system"
-                          ? "Your payouts have been paused for a security review."
-                          : null
+                      : hold?.reason === "failed_payout"
+                        ? "We paused payouts after a payout failed."
+                        : hold?.reason === "chargeback_rate"
+                          ? "We paused payouts because of your chargeback rate."
+                          : props.payouts_paused_by === "system"
+                            ? "Your payouts have been paused for a security review."
+                            : null
                 }
               >
                 {payoutsPausedToggle}
@@ -1417,7 +1715,7 @@ export default function PaymentsPage() {
           }
         >
           <section className="grid gap-8">
-            <Tabs variant="buttons" className="gap-4" role="radiogroup">
+            <Tabs variant="buttons" className="gap-4" role="radiogroup" aria-label="Payout method">
               {props.bank_account_details.show_bank_account ? (
                 <>
                   <Tab key="bank" isSelected={selectedPayoutMethod === "bank"} asChild>
@@ -1485,15 +1783,36 @@ export default function PaymentsPage() {
                 </Tab>
               ) : null}
             </Tabs>
+            {selectedPayoutMethod === "paypal" && props.user.is_charged_paypal_payout_fee ? (
+              <Alert role="status" variant="info">
+                PayPal payouts have a 2% payout fee.
+              </Alert>
+            ) : null}
+            <FeeInfoDetails
+              feeInfo={
+                selectedPayoutMethod === "stripe"
+                  ? props.fee_info.connect_account_fee_info
+                  : props.fee_info.merchant_account_fee_info
+              }
+            />
+            {countryChangeWarning ? (
+              <Alert ref={countryChangeWarningRef} variant="warning" className="scroll-mt-4">
+                <strong className="block">{countryChangeWarning}</strong>
+                Enter your payout and personal details again. Then select <strong>Update settings</strong>.
+              </Alert>
+            ) : null}
             {selectedPayoutMethod === "bank" ? (
               <BankAccountSection
+                // A saved country change resets the form's bank details to the props. Remounting sets the
+                // new country's account type again and clears the bank inputs that are not controlled,
+                // which otherwise keep showing digits the form no longer holds (gumroad-private#6228).
+                key={props.user.country_code ?? ""}
                 bankAccountDetails={props.bank_account_details}
                 bankAccount={form.data.bank_account}
                 updateBankAccount={updateBankAccount}
-                hasConnectedStripe={props.stripe_connect.has_connected_stripe}
+                isBlockedByStripeConnect={props.stripe_connect.blocks_managed_account}
                 user={props.user}
                 isFormDisabled={props.is_form_disabled}
-                feeInfoText={props.fee_info.card_fee_info_text}
                 showNewBankAccount={showNewBankAccount}
                 setShowNewBankAccount={setShowNewBankAccount}
                 errorFieldNames={errorFieldNames}
@@ -1501,20 +1820,17 @@ export default function PaymentsPage() {
             ) : selectedPayoutMethod === "card" ? (
               <DebitCardSection
                 isFormDisabled={props.is_form_disabled}
-                hasConnectedStripe={props.stripe_connect.has_connected_stripe}
-                feeInfoText={props.fee_info.card_fee_info_text}
+                isBlockedByStripeConnect={props.stripe_connect.blocks_managed_account}
                 savedCard={props.bank_account_details.card}
                 setDebitCard={setDebitCard}
               />
             ) : selectedPayoutMethod === "paypal" ? (
               <PayPalEmailSection
                 canSetupBankPayouts={props.bank_account_details.show_bank_account}
-                showPayPalPayoutsFeeNote={props.user.is_charged_paypal_payout_fee}
                 isFormDisabled={props.is_form_disabled}
-                paypalEmailAddress={form.data.payment_address}
+                paypalEmailAddress={paypalEmailAddress}
                 setPaypalEmailAddress={(value) => form.setData("payment_address", value)}
                 hasConnectedStripe={props.stripe_connect.has_connected_stripe}
-                feeInfoText={props.fee_info.paypal_fee_info_text}
                 updatePayoutMethod={updatePayoutMethod}
                 errorFieldNames={errorFieldNames}
                 user={props.user}
@@ -1529,19 +1845,20 @@ export default function PaymentsPage() {
                 minDobYear={props.min_dob_year}
                 isFormDisabled={props.is_form_disabled}
                 countries={props.countries}
+                personCountries={props.person_countries}
+                representativeCountries={props.representative_countries}
+                usBusinessTypes={props.us_business_types}
                 uaeBusinessTypes={props.uae_business_types}
                 indiaBusinessTypes={props.india_business_types}
                 canadaBusinessTypes={props.canada_business_types}
                 states={props.states}
                 errorFieldNames={errorFieldNames}
+                fieldErrorMessages={fieldErrorMessages}
                 saveCounter={saveCounter}
+                hasIdDocumentAlternative={hasIdDocumentAlternative}
               />
             ) : (
-              <StripeConnectSection
-                stripeConnect={props.stripe_connect}
-                isFormDisabled={props.is_form_disabled}
-                connectAccountFeeInfoText={props.fee_info.connect_account_fee_info_text}
-              />
+              <StripeConnectSection stripeConnect={props.stripe_connect} isFormDisabled={props.is_form_disabled} />
             )}
           </section>
           {/* Not tied to the selected payout tab: the guardian requirement is a property of the
@@ -1556,9 +1873,10 @@ export default function PaymentsPage() {
           />
           {selectedPayoutMethod !== "stripe" && props.can_manage_beneficial_owners ? (
             <BeneficialOwnersSection
-              countries={props.countries}
+              countries={props.person_countries}
               states={props.states}
               defaultCountry={form.data.user.business_country ?? form.data.user.country}
+              onIdDocumentAlternativeChange={setHasIdDocumentAlternativeFromOwners}
               minDobYear={props.min_dob_year}
               isFormDisabled={props.is_form_disabled}
             />

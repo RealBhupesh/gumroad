@@ -52,30 +52,12 @@ describe ProfilePresenter do
     end
 
 
-    it "includes the YouTube channel id on the public profile and the handle only on settings props" do
+    it "includes the YouTube channel id on the public profile without the handle" do
       create(:user_youtube_identity, user: seller, channel_id: "UC123", handle: "googledevelopers")
       seller.reload
 
       expect(described_class.new(pundit_user: SellerContext.logged_out, seller:).creator_profile).not_to have_key(:youtube_handle)
       expect(described_class.new(pundit_user: SellerContext.logged_out, seller:).creator_profile[:youtube_channel_id]).to eq("UC123")
-      expect(described_class.new(pundit_user:, seller:).profile_settings_props(request:)[:youtube_handle]).to eq("googledevelopers")
-      expect(described_class.new(pundit_user:, seller:).profile_settings_props(request:)[:youtube_connected]).to eq(true)
-    end
-
-    it "reports Instagram connected from the live identity, not a dormant verification row" do
-      create(:social_connect_verification, user: seller, platform: "instagram", uid: "17841400000000000", handle: "oldhandle")
-      seller.reload
-
-      props = described_class.new(pundit_user:, seller:).profile_settings_props(request:)
-      expect(props[:instagram_connected]).to eq(false)
-      expect(props[:instagram_handle]).to be_nil
-
-      create(:user_instagram_identity, user: seller, instagram_user_id: "17841400000000000", handle: "gumroad")
-      seller.reload
-
-      props = described_class.new(pundit_user:, seller:).profile_settings_props(request:)
-      expect(props[:instagram_connected]).to eq(true)
-      expect(props[:instagram_handle]).to eq("gumroad")
     end
 
     it "includes hide_follow_form when the seller has turned it on" do
@@ -308,26 +290,27 @@ describe ProfilePresenter do
             font: seller.seller_profile.font,
             background_color: seller.seller_profile.background_color,
             highlight_color: seller.seller_profile.highlight_color,
+            border_radius: "small",
+            button_hover: "lift",
             profile_picture_blob_id: nil,
             product_page_storefront_enabled: seller.product_page_storefront_enabled?,
             hide_follow_form: seller.hide_follow_form?,
           },
           editable_profile: {
-            **ProfileSectionsPresenter.new(seller:, query: seller.seller_profile_sections.on_profile).props(request:, pundit_user:, seller_custom_domain_url: nil),
+            **ProfileSectionsPresenter.new(seller:, query: seller.seller_profile_sections.on_profile).props(request:, pundit_user:, seller_custom_domain_url: nil, known_product_id_limit: seller.links.maximum(:id)),
             bio: "Bio",
             tabs: encrypted_tabs,
           },
           memberships: [ProductPresenter.card_for_web(product: membership_product, show_seller: false)],
           profile_version: a_kind_of(String),
+          known_product_id_limit: a_kind_of(Integer),
           seller_fonts_css_source: SellerProfile.seller_fonts_css_source,
+          theme_options: {
+            border_radii: SellerProfile::BORDER_RADIUS_CHOICES.symbolize_keys,
+            button_hover_offsets: SellerProfile::BUTTON_HOVER_OFFSETS.symbolize_keys,
+          },
           email_confirmation: nil,
           custom_html_pages_enabled: false,
-          youtube_connect_enabled: false,
-          youtube_connected: false,
-          youtube_handle: nil,
-          instagram_connect_enabled: false,
-          instagram_connected: false,
-          instagram_handle: nil,
           has_custom_landing_page: false,
           username: seller.username,
           # seller_analytics is only added to the public profile_props — the settings
@@ -336,6 +319,19 @@ describe ProfilePresenter do
         }
       )
       expect(props[:profile_settings]).not_to have_key(:username)
+    end
+
+    it "hands the editor a version of each add-new-products section's list" do
+      props = presenter.profile_settings_props(request:)
+      editor_section = props[:editable_profile][:sections].find { _1[:type] == "SellerProfileProductsSection" }
+
+      # Digest of the ids in the same payload, so the save can tell an import append from another
+      # editor's edit to this list.
+      expect(editor_section[:shown_products_version]).to eq(
+        SellerProfileProductsSection.products_version([membership_product.id, simple_product.id])
+      )
+      # The visitor/preview shape carries no editor-only keys.
+      expect(props[:sections].first).not_to have_key(:shown_products_version)
     end
 
     describe "email_confirmation" do
@@ -362,10 +358,20 @@ describe ProfilePresenter do
         expect(presenter.profile_settings_props(request:)[:email_confirmation]).to be_nil
       end
 
-      it "doesn't allow resending for a non-owner team member" do
+      it "allows an admin team member to resend" do
         seller.update_columns(confirmed_at: nil)
 
-        expect(presenter.profile_settings_props(request:)[:email_confirmation][:can_resend]).to eq(false)
+        expect(presenter.profile_settings_props(request:)[:email_confirmation][:can_resend]).to eq(true)
+      end
+
+      it "doesn't allow resending for a team member who isn't an admin" do
+        seller.update_columns(confirmed_at: nil)
+        logged_in_user.user_memberships.find_by(seller:).update!(role: TeamMembership::ROLE_MARKETING)
+        marketing_pundit_user = SellerContext.new(user: logged_in_user.reload, seller:)
+
+        props = described_class.new(pundit_user: marketing_pundit_user, seller: seller.reload).profile_settings_props(request:)
+
+        expect(props[:email_confirmation][:can_resend]).to eq(false)
       end
 
       it "names the pending address when an unconfirmed seller also has an email change in flight" do

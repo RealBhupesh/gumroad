@@ -259,7 +259,7 @@ describe Cart do
     end
   end
 
-  describe ".purchased_product_ids_by_cart_id" do
+  describe ".purchased_cart_products_by_cart_id" do
     it "attributes each buyer's purchases to their own cart without querying per cart" do
       product = create(:product)
       buyer1 = create(:user)
@@ -275,7 +275,7 @@ describe Cart do
         purchase_queries += 1 if payload[:sql].include?("FROM `purchases`")
       end
       begin
-        result = Cart.purchased_product_ids_by_cart_id([cart1.reload, cart2.reload])
+        result = Cart.purchased_cart_products_by_cart_id([cart1.reload, cart2.reload])
       ensure
         ActiveSupport::Notifications.unsubscribe(subscriber)
       end
@@ -283,19 +283,24 @@ describe Cart do
       # Two statements per product-id slice (one per recipient column), not one per cart: the
       # abandoned-cart run passes a 500-cart batch through here.
       expect(purchase_queries).to eq(2)
-      expect(result[cart1.id]).to eq([product.id])
+      expect(result[cart1.id].map(&:product_id)).to eq([product.id])
       expect(result[cart2.id]).to be_empty
     end
 
-    it "slices the product-id IN list so a large batch cannot fall off MySQL's range-optimizer cliff" do
-      product = create(:product)
+    it "keeps every product-id IN list under the size where MySQL stops using the email/purchaser index" do
+      expect(Cart::PURCHASE_LOOKUP_IN_LIST_BATCH_SIZE).to be < Cart::MAX_ALLOWED_CART_PRODUCTS
+    end
+
+    it "finds owned products across slices of the product-id IN list" do
+      owned_by_email, owned_by_purchaser, not_owned = create_list(:product, 3)
       buyer = create(:user)
       cart = create(:cart, user: buyer)
-      create(:cart_product, cart:, product:)
-      create(:purchase, link: product, email: buyer.email, purchaser: buyer)
+      [owned_by_email, owned_by_purchaser, not_owned].each { create(:cart_product, cart:, product: _1) }
+      create(:purchase, link: owned_by_email, email: buyer.email, purchaser: nil)
+      create(:purchase, link: owned_by_purchaser, email: "other@example.com", purchaser: buyer)
       stub_const("Cart::PURCHASE_LOOKUP_IN_LIST_BATCH_SIZE", 1)
 
-      expect(Cart.purchased_product_ids_by_cart_id([cart.reload])[cart.id]).to eq([product.id])
+      expect(Cart.purchased_cart_products_by_cart_id([cart.reload])[cart.id].map(&:product_id)).to contain_exactly(owned_by_email.id, owned_by_purchaser.id)
     end
 
     it "reads each cart's user from the preload instead of querying per cart" do
@@ -312,7 +317,7 @@ describe Cart do
         user_queries += 1 if payload[:sql].include?("FROM `users`")
       end
       begin
-        Cart.purchased_product_ids_by_cart_id(preloaded)
+        Cart.purchased_cart_products_by_cart_id(preloaded)
       ensure
         ActiveSupport::Notifications.unsubscribe(subscriber)
       end
@@ -329,7 +334,7 @@ describe Cart do
 
       expect(WithMaxExecutionTime).to receive(:timeout_queries).with(seconds: Cart::PURCHASE_LOOKUP_TIME_BUDGET).and_call_original
 
-      Cart.purchased_product_ids_by_cart_id([cart.reload])
+      Cart.purchased_cart_products_by_cart_id([cart.reload])
     end
   end
 

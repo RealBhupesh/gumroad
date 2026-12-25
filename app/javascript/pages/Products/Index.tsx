@@ -14,6 +14,7 @@ import placeholder from "$assets/images/product_nudge.svg";
 
 type ProductsIndexPageProps = ProductsPageProps & {
   archived_products_count: number;
+  piracy_reports_tab_visible: boolean;
 };
 
 const ProductsContent = ({
@@ -67,7 +68,11 @@ const ProductsContent = ({
 };
 
 const ProductsIndexPage = () => {
-  const { archived_products_count: archivedProductsCount } = usePage<ProductsIndexPageProps>().props;
+  const {
+    archived_products_count: archivedProductsCount,
+    piracy_reports_tab_visible: piracyReportsTabVisible,
+    has_products: hasProducts,
+  } = usePage<ProductsIndexPageProps>().props;
   const [enableArchiveTab, setEnableArchiveTab] = React.useState(archivedProductsCount > 0);
 
   const { query, setQuery } = useProductsSearch();
@@ -77,7 +82,9 @@ const ProductsIndexPage = () => {
       selectedTab="products"
       title="Products"
       archivedTabVisible={enableArchiveTab}
-      ctaButton={<HeaderButtons query={query} setQuery={setQuery} />}
+      piracyReportsTabVisible={piracyReportsTabVisible}
+      ctaButton={<HeaderButtons showPdfStamping query={query} setQuery={setQuery} />}
+      empty={!hasProducts}
     >
       <Deferred data={["memberships_data", "products_data"]} fallback={<ProductsContentLoading />}>
         <ProductsContent query={query} setEnableArchiveTab={setEnableArchiveTab} />

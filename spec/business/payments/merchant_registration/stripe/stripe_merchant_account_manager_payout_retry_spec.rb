@@ -5,7 +5,6 @@ require "spec_helper"
 describe StripeMerchantAccountManager do
   include_context "with Stripe API stubs"
 
-  let(:passphrase) { "1234" }
   let(:user) { create(:user) }
   let!(:tos_agreement) { create(:tos_agreement, user:) }
   let!(:bank_account) { create(:ach_account, user:) }
@@ -21,15 +20,16 @@ describe StripeMerchantAccountManager do
 
       it "records a postal code rejection payout note and re-raises" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(payout_notes(StripeMerchantAccountManager::POSTAL_CODE_FAILURE_NOTE_PREFIX).count).to eq(1)
+        expect(payout_notes(StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX)).to be_empty
       end
 
       it "does not record a payout note when notify is false" do
         expect do
-          described_class.create_account(user, passphrase:, notify: false)
+          described_class.create_account(user, notify: false)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(payout_notes(StripeMerchantAccountManager::POSTAL_CODE_FAILURE_NOTE_PREFIX)).to be_empty
@@ -45,7 +45,7 @@ describe StripeMerchantAccountManager do
         )
         unrelated = user.add_payout_note(content: "Scheduled payouts paused on May 1, 2026")
 
-        described_class.create_account(user, passphrase:)
+        described_class.create_account(user)
 
         expect(stale.reload).not_to be_alive
         expect(unrelated.reload).to be_alive
@@ -75,7 +75,7 @@ describe StripeMerchantAccountManager do
 
       it "records the rejected field and code as a private payout note, and re-raises" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         note = rejection_notes.last
@@ -87,7 +87,7 @@ describe StripeMerchantAccountManager do
 
       it "keeps the note private to staff" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(rejection_notes.last.json_data["seller_visible"]).to be false
@@ -95,7 +95,7 @@ describe StripeMerchantAccountManager do
 
       it "does not record a note when notify is false" do
         expect do
-          described_class.create_account(user, passphrase:, notify: false)
+          described_class.create_account(user, notify: false)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(rejection_notes).to be_empty
@@ -107,7 +107,7 @@ describe StripeMerchantAccountManager do
 
       it "leaves only the dedicated postal-code note, which drives the automatic retry" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(rejection_notes).to be_empty
@@ -126,7 +126,7 @@ describe StripeMerchantAccountManager do
 
       it "leaves only the dedicated bank sync note" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(rejection_notes).to be_empty
@@ -156,12 +156,768 @@ describe StripeMerchantAccountManager do
 
           it "records no rejection note and re-raises" do
             expect do
-              described_class.create_account(user, passphrase:)
+              described_class.create_account(user)
             end.to raise_error(build_error.call.class)
 
             expect(rejection_notes).to be_empty
           end
         end
+      end
+
+      {
+        "an unknown Stripe API error" => -> { Stripe::APIError.new("An unknown error occurred") },
+        "a connection failure" => -> { Stripe::APIConnectionError.new("Unexpected error communicating with Stripe") },
+        "rate limiting" => -> { Stripe::RateLimitError.new("Too many requests") },
+      }.each do |description, build_error|
+        it "records one internal no-verdict note and schedules an early retry on #{description}" do
+          allow(Stripe::Account).to receive(:create).and_raise(build_error.call)
+          allow(ErrorNotifier).to receive(:notify)
+
+          2.times do
+            expect { described_class.create_account(user) }.to raise_error(build_error.call.class)
+          end
+
+          notes = payout_notes(StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX)
+          expect(notes.count).to eq(1)
+          expect(notes.first.json_data).to include("no_verdict" => true, "error_class" => build_error.call.class.name)
+          expect(user.reload.latest_seller_visible_payout_note).to be_nil
+          expect(RetryStripeRejectedPayoutSetupForSellerJob).to have_enqueued_sidekiq_job(user.id)
+        end
+      end
+
+      it "records no no-verdict note for a bad API key, which is ours to fix and not retryable" do
+        allow(Stripe::Account).to receive(:create).and_raise(Stripe::AuthenticationError.new("Invalid API Key provided"))
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user) }.to raise_error(Stripe::AuthenticationError)
+
+        expect(payout_notes(StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX)).to be_empty
+      end
+
+      it "stores the idempotency key before calling Stripe" do
+        allow(Stripe::Account).to receive(:create) do
+          note = payout_notes(StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX).first
+          expect(note&.json_data&.[](StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY)).to be_present
+          raise Stripe::APIConnectionError.new("lost")
+        end
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+      end
+
+      it "stores the idempotency key on a quiet retry, so the next attempt does not open a second account" do
+        keys = []
+        allow(Stripe::Account).to receive(:create) do |_params, opts = nil|
+          keys << opts[:idempotency_key]
+          raise Stripe::APIError.new("An unknown error occurred")
+        end
+        allow(ErrorNotifier).to receive(:notify)
+
+        2.times do
+          expect { described_class.create_account(user, notify: false) }.to raise_error(Stripe::APIError)
+        end
+
+        expect(keys.uniq).to eq([keys.first])
+        expect(payout_notes(StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX).count).to eq(1)
+      end
+
+      it "records one internal note on a quiet retry and does not add another on the next attempt" do
+        allow(Stripe::Account).to receive(:create).and_raise(Stripe::APIError.new("An unknown error occurred"))
+        allow(ErrorNotifier).to receive(:notify)
+
+        2.times do
+          expect { described_class.create_account(user, notify: false) }.to raise_error(Stripe::APIError)
+        end
+
+        expect(payout_notes(StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX).count).to eq(1)
+      end
+
+      it "replays one idempotency key when the create response is lost" do
+        keys = []
+        allow(Stripe::Account).to receive(:create) do |_params, opts = nil|
+          keys << opts[:idempotency_key]
+          raise Stripe::APIConnectionError.new("Unexpected error communicating with Stripe")
+        end
+        allow(ErrorNotifier).to receive(:notify)
+        expect(Stripe::Account).not_to receive(:list)
+
+        2.times do
+          expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+        end
+
+        expect(keys.size).to eq(2)
+        expect(keys.uniq).to eq([keys.first])
+        note = payout_notes(StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX).first
+        expect(note.json_data[StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY]).to eq(keys.first)
+      end
+
+      it "adopts the account from the lost response instead of creating another after the idempotency window" do
+        allow(Stripe::Account).to receive(:create).and_raise(Stripe::APIConnectionError.new("Unexpected error communicating with Stripe"))
+        allow(ErrorNotifier).to receive(:notify)
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+
+        note = payout_notes(StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX).first
+        note.update!(
+          created_at: 25.hours.ago,
+          json_data: note.json_data.merge(
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          )
+        )
+        listed = Stripe::Account.construct_from(
+          id: "acct_recovered",
+          object: "account",
+          type: "custom",
+          metadata: { "user_id" => user.external_id }
+        )
+        recovered = Stripe::Account.construct_from(
+          id: "acct_recovered",
+          object: "account",
+          type: "custom",
+          metadata: { "user_id" => user.external_id },
+          external_accounts: {
+            object: "list",
+            data: [{
+              id: "ba_recovered",
+              object: "bank_account",
+              fingerprint: "fp_recovered",
+              last4: bank_account.account_number_last_four,
+              routing_number: bank_account.stripe_external_account_routing_number,
+              currency: bank_account.stripe_external_account_currency,
+              country: bank_account.stripe_external_account_country
+            }]
+          }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [listed], has_more: false)
+        )
+        allow(Stripe::Account).to receive(:retrieve).with("acct_recovered").and_return(recovered)
+        expect(Stripe::Account).not_to receive(:create)
+
+        merchant_account = described_class.create_account(user, notify: false)
+
+        expect(merchant_account.charge_processor_merchant_id).to eq("acct_recovered")
+        expect(bank_account.reload.stripe_bank_account_id).to eq("ba_recovered")
+      end
+
+      it "does not create a second account when recovery finds more than one match" do
+        allow(Stripe::Account).to receive(:create).and_raise(Stripe::APIConnectionError.new("Unexpected error communicating with Stripe"))
+        allow(ErrorNotifier).to receive(:notify)
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+
+        note = payout_notes(StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX).first
+        note.update!(
+          created_at: 25.hours.ago,
+          json_data: note.json_data.merge(
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          )
+        )
+        matches = 2.times.map do |index|
+          Stripe::Account.construct_from(
+            id: "acct_match_#{index}",
+            object: "account",
+            type: "custom",
+            metadata: { "user_id" => user.external_id }
+          )
+        end
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: matches, has_more: false)
+        )
+        expect(Stripe::Account).not_to receive(:create)
+
+        expect { described_class.create_account(user, notify: false) }.to raise_error(Stripe::APIError)
+        expect(user.reload.stripe_account).to be_nil
+      end
+
+      it "updates the bank on a recovered account instead of linking the old payout destination" do
+        allow(Stripe::Account).to receive(:create).and_raise(Stripe::IdempotencyError.new("Keys for idempotent requests can only be used with the same parameters"))
+        allow(ErrorNotifier).to receive(:notify)
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: Stripe::APIConnectionError — lost",
+          seller_visible: false,
+          json_data: {
+            "no_verdict" => true,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "stored-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        old_account = Stripe::Account.construct_from(
+          id: "acct_old_bank",
+          object: "account",
+          type: "custom",
+          metadata: { "user_id" => user.external_id },
+          external_accounts: {
+            object: "list",
+            has_more: false,
+            data: [{
+              id: "ba_old",
+              object: "bank_account",
+              last4: "9999",
+              routing_number: bank_account.stripe_external_account_routing_number,
+              currency: bank_account.stripe_external_account_currency,
+              country: bank_account.stripe_external_account_country
+            }]
+          }
+        )
+        refreshed = Stripe::Account.construct_from(
+          id: "acct_old_bank",
+          object: "account",
+          type: "custom",
+          external_accounts: {
+            object: "list",
+            data: [{ id: "ba_current", object: "bank_account", fingerprint: "fp_current" }]
+          }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [old_account], has_more: false)
+        )
+        allow(Stripe::Account).to receive(:retrieve).with("acct_old_bank").and_return(old_account)
+        allow(old_account).to receive(:refresh).and_return(refreshed)
+        expect(Stripe::Account).to receive(:update).with("acct_old_bank", hash_including(:bank_account)).and_return(refreshed)
+
+        merchant_account = described_class.create_account(user, notify: false)
+
+        expect(merchant_account.charge_processor_merchant_id).to eq("acct_old_bank")
+        expect(bank_account.reload.stripe_bank_account_id).to eq("ba_current")
+      end
+
+      it "searches around the later create attempt, not the original note" do
+        attempted_at = 25.hours.ago
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: Stripe::APIConnectionError — lost",
+          seller_visible: false,
+          json_data: {
+            "no_verdict" => true,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => attempted_at.iso8601
+          }
+        ).update!(created_at: 30.hours.ago)
+        listed_filters = nil
+        allow(Stripe::Account).to receive(:list) do |filters|
+          listed_filters = filters
+          Stripe::ListObject.construct_from(object: "list", data: [], has_more: false)
+        end
+        allow(Stripe::Account).to receive(:create).and_raise(Stripe::APIConnectionError.new("Unexpected error communicating with Stripe"))
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user, notify: false) }.to raise_error(Stripe::APIConnectionError)
+
+        expect(listed_filters[:created][:gte]).to eq((attempted_at - StripeMerchantAccountManager::ACCOUNT_RECOVERY_WINDOW).to_i)
+        expect(listed_filters[:created][:lte]).to eq((attempted_at + StripeMerchantAccountManager::ACCOUNT_RECOVERY_WINDOW).to_i)
+      end
+
+      it "mints a new key after an empty search, so a cached Stripe error is not replayed" do
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: Stripe::APIError — lost",
+          seller_visible: false,
+          json_data: {
+            "no_verdict" => true,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "cached-error-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        keys = []
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [], has_more: false)
+        )
+        allow(Stripe::Account).to receive(:create) do |_params, opts = nil|
+          keys << opts[:idempotency_key]
+          raise Stripe::APIError.new("An unknown error occurred")
+        end
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user, notify: false) }.to raise_error(Stripe::APIError)
+
+        expect(keys).to eq([keys.first])
+        expect(keys.first).to be_present
+        expect(keys.first).not_to eq("cached-error-key")
+      end
+
+      it "does not create when the replacement key cannot be saved" do
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: Stripe::APIError — lost",
+          seller_visible: false,
+          json_data: {
+            "no_verdict" => true,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "cached-error-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [], has_more: false)
+        )
+        allow_any_instance_of(Comment).to receive(:save!).and_raise(ActiveRecord::RecordNotSaved)
+        allow(ErrorNotifier).to receive(:notify)
+        expect(Stripe::Account).not_to receive(:create)
+
+        expect { described_class.create_account(user, notify: false) }.to raise_error(Stripe::APIError)
+      end
+
+      it "does not link a replacement bank that only shares the last four digits" do
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: Stripe::APIConnectionError — lost",
+          seller_visible: false,
+          json_data: {
+            "no_verdict" => true,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "stored-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        old_account = Stripe::Account.construct_from(
+          id: "acct_same_last4",
+          object: "account",
+          type: "custom",
+          metadata: { "user_id" => user.external_id, "bank_account_id" => "old-bank-row" },
+          external_accounts: {
+            object: "list",
+            has_more: false,
+            data: [{
+              id: "ba_old",
+              object: "bank_account",
+              last4: bank_account.account_number_last_four,
+              routing_number: bank_account.stripe_external_account_routing_number,
+              currency: bank_account.stripe_external_account_currency,
+              country: bank_account.stripe_external_account_country
+            }]
+          }
+        )
+        refreshed = Stripe::Account.construct_from(
+          id: "acct_same_last4",
+          object: "account",
+          type: "custom",
+          external_accounts: {
+            object: "list",
+            data: [{ id: "ba_current", object: "bank_account", fingerprint: "fp_current" }]
+          }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [old_account], has_more: false)
+        )
+        allow(Stripe::Account).to receive(:retrieve).with("acct_same_last4").and_return(old_account)
+        allow(old_account).to receive(:refresh).and_return(refreshed)
+        expect(Stripe::Account).to receive(:update).with("acct_same_last4", hash_including(:bank_account)).and_return(refreshed)
+        allow(ErrorNotifier).to receive(:notify)
+
+        merchant_account = described_class.create_account(user, notify: false)
+
+        expect(merchant_account.charge_processor_merchant_id).to eq("acct_same_last4")
+        expect(bank_account.reload.stripe_bank_account_id).to eq("ba_current")
+      end
+
+      it "removes a recovered bank when the seller no longer has a bank row" do
+        bank_account.mark_deleted!
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: Stripe::APIConnectionError — lost",
+          seller_visible: false,
+          json_data: {
+            "no_verdict" => true,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "stored-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        recovered = Stripe::Account.construct_from(
+          id: "acct_removed_bank",
+          object: "account",
+          type: "custom",
+          metadata: { "user_id" => user.external_id },
+          external_accounts: {
+            object: "list",
+            has_more: false,
+            data: [{ id: "ba_removed", object: "bank_account" }]
+          }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [recovered], has_more: false)
+        )
+        allow(Stripe::Account).to receive(:retrieve).with("acct_removed_bank").and_return(recovered)
+        expect(Stripe::Account).to receive(:delete_external_account).with("acct_removed_bank", "ba_removed")
+        allow(ErrorNotifier).to receive(:notify)
+
+        merchant_account = described_class.create_account(user, notify: false)
+
+        expect(merchant_account.charge_processor_merchant_id).to eq("acct_removed_bank")
+      end
+
+      it "does not finish recovery while Stripe still holds the removed default bank" do
+        bank_account.mark_deleted!
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: Stripe::APIConnectionError — lost",
+          seller_visible: false,
+          json_data: {
+            "no_verdict" => true,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "stored-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        recovered = Stripe::Account.construct_from(
+          id: "acct_default_bank",
+          object: "account",
+          type: "custom",
+          metadata: { "user_id" => user.external_id },
+          external_accounts: {
+            object: "list",
+            has_more: false,
+            data: [{ id: "ba_default", object: "bank_account", default_for_currency: true }]
+          }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [recovered], has_more: false)
+        )
+        allow(Stripe::Account).to receive(:retrieve).with("acct_default_bank").and_return(recovered)
+        expect(Stripe::Account).not_to receive(:delete_external_account)
+        expect(Stripe::Account).not_to receive(:create)
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user, notify: false) }.to raise_error(Stripe::APIError)
+        expect(user.reload.stripe_account).to be_nil
+      end
+
+      it "reuses an abandoned note's key so a later create does not open a second account" do
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: lost",
+          json_data: {
+            "no_verdict" => true,
+            "abandoned_at" => 1.hour.ago.iso8601,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "abandoned-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 2.hours.ago.iso8601
+          }
+        )
+        keys = []
+        allow(Stripe::Account).to receive(:create) do |_params, opts = nil|
+          keys << opts[:idempotency_key]
+          raise Stripe::APIConnectionError.new("lost")
+        end
+
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+
+        expect(keys).to eq(["abandoned-key"])
+      end
+
+      it "does not replay an abandoned key after that account is deleted" do
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: lost",
+          json_data: {
+            "no_verdict" => true,
+            "abandoned_at" => 1.hour.ago.iso8601,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "abandoned-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 2.hours.ago.iso8601
+          }
+        )
+        created = Stripe::Account.construct_from(id: "acct_abandoned", object: "account", type: "custom", external_accounts: { object: "list", data: [] })
+        keys = []
+        calls = 0
+        allow(Stripe::Account).to receive(:create) do |_params, opts = nil|
+          keys << opts[:idempotency_key]
+          calls += 1
+          calls == 1 ? created : Stripe::Account.construct_from(id: "acct_fresh", object: "account", type: "custom", external_accounts: { object: "list", data: [] })
+        end
+        allow(Stripe::Account).to receive(:create_person).and_raise(Stripe::APIConnectionError.new("person lost"))
+        allow(Stripe::Account).to receive(:delete)
+        allow(Stripe::Account).to receive(:list).and_return(Stripe::ListObject.construct_from(object: "list", data: [], has_more: false))
+        allow_any_instance_of(UserComplianceInfo).to receive(:is_business?).and_return(true)
+        user_compliance_info.update_columns(deleted_at: Time.current)
+        create(:user_compliance_info_business, user:, zip_code: "94107")
+
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+        user.comments.with_type_payout_note.alive.each do |note|
+          next if note.json_data["abandoned_at"].present?
+
+          note.json_data["abandoned_at"] = Time.current.iso8601
+          note.save!
+        end
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+
+        expect(keys.first).to eq("abandoned-key")
+        expect(keys.last).not_to eq("abandoned-key")
+      end
+
+      it "does not adopt a recovered account whose country no longer matches" do
+        user_compliance_info.update_columns(deleted_at: Time.current)
+        create(:user_compliance_info_canada, user:)
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: lost",
+          json_data: {
+            "no_verdict" => true,
+            "abandoned_at" => 1.hour.ago.iso8601,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "old-country-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        old_account = Stripe::Account.construct_from(
+          id: "acct_old_country",
+          object: "account",
+          type: "custom",
+          country: "US",
+          metadata: { "user_id" => user.external_id },
+          external_accounts: { object: "list", data: [] }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [old_account], has_more: false)
+        )
+        allow(Stripe::Account).to receive(:retrieve).and_return(old_account)
+        deleted = []
+        allow(Stripe::Account).to receive(:delete) { |id| deleted << id }
+        keys = []
+        allow(Stripe::Account).to receive(:create) do |_params, opts = nil|
+          keys << opts[:idempotency_key]
+          raise Stripe::APIConnectionError.new("lost")
+        end
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+
+        expect(deleted).to eq(["acct_old_country"])
+        expect(keys.first).to be_present
+        expect(keys.first).not_to eq("old-country-key")
+        expect(MerchantAccount.alive.stripe.find_by(charge_processor_merchant_id: "acct_old_country")).to be_nil
+      end
+
+      it "deletes an old-country account and opens one for the current country" do
+        user_compliance_info.update_columns(deleted_at: Time.current)
+        create(:user_compliance_info_canada, user:)
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: lost",
+          json_data: {
+            "no_verdict" => true,
+            "abandoned_at" => 1.hour.ago.iso8601,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "old-country-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 2.hours.ago.iso8601
+          }
+        )
+        old_account = Stripe::Account.construct_from(
+          id: "acct_old_country",
+          object: "account",
+          type: "custom",
+          country: "US",
+          metadata: { "user_id" => user.external_id },
+          external_accounts: { object: "list", data: [] }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [old_account], has_more: false)
+        )
+        allow(Stripe::Account).to receive(:retrieve).and_return(old_account)
+        keys = []
+        allow(Stripe::Account).to receive(:create) do |_params, opts = nil|
+          keys << opts[:idempotency_key]
+          raise Stripe::IdempotencyError.new("Keys for idempotent requests can only be used with the same parameters") if keys.size == 1
+
+          raise Stripe::APIConnectionError.new("lost")
+        end
+        deleted = []
+        allow(Stripe::Account).to receive(:delete) { |id| deleted << id }
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+
+        expect(deleted).to eq(["acct_old_country"])
+        expect(keys.first).to eq("old-country-key")
+        expect(keys.last).not_to eq("old-country-key")
+        expect(MerchantAccount.alive.stripe.find_by(charge_processor_merchant_id: "acct_old_country")).to be_nil
+      end
+
+      it "does not open a second account when the old-country account cannot be deleted" do
+        user_compliance_info.update_columns(deleted_at: Time.current)
+        create(:user_compliance_info_canada, user:)
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: lost",
+          json_data: {
+            "no_verdict" => true,
+            "abandoned_at" => 1.hour.ago.iso8601,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "old-country-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        old_account = Stripe::Account.construct_from(
+          id: "acct_old_country", object: "account", type: "custom", country: "US",
+          metadata: { "user_id" => user.external_id }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [old_account], has_more: false)
+        )
+        allow(Stripe::Account).to receive(:delete).and_raise(Stripe::APIConnectionError.new("delete lost"))
+        expect(Stripe::Account).not_to receive(:create)
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user) }.to raise_error(
+          Stripe::APIError, "Uncertain Stripe account creation could not be reconciled"
+        )
+      end
+
+      it "does not delete a linked old-country account or open a second one" do
+        user_compliance_info.update_columns(deleted_at: Time.current)
+        create(:user_compliance_info_canada, user:)
+        # A seller retry stops once any local Stripe row exists. An admin retry still
+        # reaches recovery, and must not delete that linked account or open another.
+        create(
+          :merchant_account,
+          user:,
+          charge_processor_merchant_id: "acct_old_country",
+          charge_processor_alive_at: nil
+        )
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: lost",
+          json_data: {
+            "no_verdict" => true,
+            "abandoned_at" => 1.hour.ago.iso8601,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "old-country-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        old_account = Stripe::Account.construct_from(
+          id: "acct_old_country", object: "account", type: "custom", country: "US",
+          metadata: { "user_id" => user.external_id }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [old_account], has_more: false)
+        )
+        expect(Stripe::Account).not_to receive(:delete)
+        expect(Stripe::Account).not_to receive(:create)
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user, from_admin: true) }.to raise_error(
+          Stripe::APIError, "Uncertain Stripe account creation could not be reconciled"
+        )
+        expect(MerchantAccount.alive.stripe.find_by(charge_processor_merchant_id: "acct_old_country")).to be_present
+      end
+
+      it "does not delete a soft-deleted linked account or open a second one" do
+        user_compliance_info.update_columns(deleted_at: Time.current)
+        create(:user_compliance_info_canada, user:)
+        linked = create(:merchant_account, user:, charge_processor_merchant_id: "acct_old_country")
+        linked.delete_charge_processor_account!
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: lost",
+          json_data: {
+            "no_verdict" => true,
+            "abandoned_at" => 1.hour.ago.iso8601,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "old-country-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        old_account = Stripe::Account.construct_from(
+          id: "acct_old_country", object: "account", type: "custom", country: "US",
+          metadata: { "user_id" => user.external_id }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [old_account], has_more: false)
+        )
+        expect(Stripe::Account).not_to receive(:delete)
+        expect(Stripe::Account).not_to receive(:create)
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user) }.to raise_error(
+          Stripe::APIError, "Uncertain Stripe account creation could not be reconciled"
+        )
+        expect(MerchantAccount.alive.stripe.find_by(charge_processor_merchant_id: "acct_old_country")).to be_nil
+        expect(MerchantAccount.unscoped.find(linked.id).charge_processor_merchant_id).to eq("acct_old_country")
+      end
+
+      it "adopts the matching-country account when an older country is in the same window" do
+        user_compliance_info.update_columns(deleted_at: Time.current)
+        create(:user_compliance_info_canada, user:)
+        user.add_payout_note(
+          content: "#{StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX}: lost",
+          json_data: {
+            "no_verdict" => true,
+            "abandoned_at" => 1.hour.ago.iso8601,
+            StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY => "old-country-key",
+            StripeMerchantAccountManager::ACCOUNT_CREATION_ATTEMPTED_AT => 25.hours.ago.iso8601
+          }
+        )
+        old_account = Stripe::Account.construct_from(
+          id: "acct_old_country", object: "account", type: "custom", country: "US",
+          metadata: { "user_id" => user.external_id }
+        )
+        current = Stripe::Account.construct_from(
+          id: "acct_ca", object: "account", type: "custom", country: "CA",
+          metadata: { "user_id" => user.external_id, "bank_account_id" => bank_account.external_id },
+          external_accounts: {
+            object: "list",
+            data: [{
+              id: "ba_ca", object: "bank_account", fingerprint: "fp_ca",
+              last4: bank_account.account_number_last_four,
+              routing_number: bank_account.stripe_external_account_routing_number,
+              currency: bank_account.stripe_external_account_currency,
+              country: bank_account.stripe_external_account_country
+            }]
+          }
+        )
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [old_account, current], has_more: false)
+        )
+        allow(Stripe::Account).to receive(:retrieve).with("acct_ca").and_return(current)
+        expect(Stripe::Account).not_to receive(:create)
+
+        merchant_account = described_class.create_account(user, notify: false)
+
+        expect(merchant_account.charge_processor_merchant_id).to eq("acct_ca")
+      end
+
+      it "replaces a bank link that still points at an older Stripe account" do
+        create(:merchant_account_stripe, user:, charge_processor_merchant_id: "acct_new")
+        bank_account.update!(stripe_bank_account_id: "ba_old", stripe_connect_account_id: "acct_old")
+        refreshed = Stripe::Account.construct_from(
+          id: "acct_new",
+          object: "account",
+          metadata: { "bank_account_id" => bank_account.external_id },
+          external_accounts: {
+            object: "list",
+            data: [{
+              id: "ba_new",
+              object: "bank_account",
+              fingerprint: "fp_new",
+              last4: bank_account.account_number_last_four,
+              routing_number: bank_account.stripe_external_account_routing_number,
+              currency: bank_account.stripe_external_account_currency,
+              country: bank_account.stripe_external_account_country
+            }]
+          }
+        )
+        allow(Stripe::Account).to receive(:retrieve).and_return(refreshed)
+        allow(Stripe::Account).to receive(:update).and_return(refreshed)
+        allow(refreshed).to receive(:refresh).and_return(refreshed)
+
+        expect(described_class.update_bank_account(user)).to eq(:synced)
+        expect(bank_account.reload.stripe_connect_account_id).to eq("acct_new")
+        expect(bank_account.stripe_bank_account_id).to eq("ba_new")
+      end
+
+      it "does not replay a key after a later failure deletes the created account" do
+        user_compliance_info.update_columns(deleted_at: Time.current)
+        create(:user_compliance_info_business, user:, zip_code: "94107")
+        keys = []
+        creates = 0
+        allow(Stripe::Account).to receive(:create) do |_params, opts = nil|
+          keys << opts[:idempotency_key]
+          creates += 1
+          raise Stripe::APIConnectionError.new("Unexpected error communicating with Stripe") if creates == 1
+
+          Stripe::Account.construct_from(
+            id: "acct_attempt_#{creates}",
+            object: "account",
+            type: "custom",
+            external_accounts: { object: "list", data: [] }
+          )
+        end
+        allow(Stripe::Account).to receive(:create_person).and_raise(
+          Stripe::APIConnectionError.new("Unexpected error communicating with Stripe")
+        )
+        allow(Stripe::Account).to receive(:delete)
+        allow(Stripe::Account).to receive(:list).and_return(
+          Stripe::ListObject.construct_from(object: "list", data: [], has_more: false)
+        )
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+        note = payout_notes(StripeMerchantAccountManager::NO_VERDICT_FAILURE_NOTE_PREFIX).first
+        expect(note.json_data[StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY]).to eq(keys.first)
+
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+        expect(Stripe::Account).to have_received(:delete).with("acct_attempt_2")
+        expect(note.reload.json_data).not_to have_key(StripeMerchantAccountManager::ACCOUNT_CREATION_IDEMPOTENCY_KEY)
+
+        expect { described_class.create_account(user) }.to raise_error(Stripe::APIConnectionError)
+        expect(keys.size).to eq(3)
+        expect(keys.last).to be_present
+        expect(keys.last).not_to eq(keys.first)
       end
     end
 
@@ -170,14 +926,20 @@ describe StripeMerchantAccountManager do
         allow(Stripe::Account).to receive(:create).and_raise(
           Stripe::InvalidRequestError.new("Invalid value for individual[id_number]", "individual[id_number]")
         )
-        allow_any_instance_of(User).to receive(:add_payout_note).and_raise(StandardError, "note write failed")
+        writes = 0
+        allow_any_instance_of(User).to receive(:add_payout_note).and_wrap_original do |method, *args, **kwargs|
+          writes += 1
+          raise StandardError, "note write failed" if writes > 1
+
+          method.call(*args, **kwargs)
+        end
       end
 
       it "still raises Stripe's error rather than ours" do
         allow(ErrorNotifier).to receive(:notify)
 
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError, /individual\[id_number\]/)
       end
     end
@@ -197,7 +959,7 @@ describe StripeMerchantAccountManager do
 
       it "records a bank sync failure note and re-raises" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX).count).to eq(1)
@@ -208,7 +970,7 @@ describe StripeMerchantAccountManager do
         # indistinguishable from a legacy one and falls back to a timestamp comparison, which a
         # rejection landing after the seller re-saved details wins — blaming the new row.
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         note = payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX).last
@@ -216,9 +978,8 @@ describe StripeMerchantAccountManager do
       end
 
       it "carries the attribution from the note's first save, never a follow-up write" do
-        # The note is readable the moment it is inserted, so an id written by a second save leaves
-        # a window in which the banner treats it as unattributed. Assert the shape, not the odds:
-        # one INSERT and no UPDATE means there is no such window.
+        # The bank note is inserted once, with the bank id. The earlier insert is the idempotency
+        # key, and the update discards that pending row after Stripe returns a verdict.
         statements = []
         subscriber = ActiveSupport::Notifications.subscribe("sql.active_record") do |*, payload|
           statements << payload[:sql] if payload[:sql]&.match?(/\A(INSERT INTO|UPDATE) `comments`/)
@@ -226,14 +987,14 @@ describe StripeMerchantAccountManager do
 
         begin
           expect do
-            described_class.create_account(user, passphrase:)
+            described_class.create_account(user)
           end.to raise_error(Stripe::InvalidRequestError)
         ensure
           ActiveSupport::Notifications.unsubscribe(subscriber)
         end
 
-        expect(statements.grep(/\AINSERT INTO `comments`/).count).to eq(1)
-        expect(statements.grep(/\AUPDATE `comments`/)).to be_empty
+        expect(statements.grep(/\AINSERT INTO `comments`/).count).to eq(2)
+        expect(statements.grep(/\AUPDATE `comments`/).count).to eq(1)
         # Asserted here too, so this example pins atomic ATTRIBUTION rather than just "no comment
         # updates happened".
         expect(payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX).last.json_data["bank_account_id"]).to eq(bank_account.id)
@@ -241,7 +1002,7 @@ describe StripeMerchantAccountManager do
 
       it "does not record a payout note when notify is false" do
         expect do
-          described_class.create_account(user, passphrase:, notify: false)
+          described_class.create_account(user, notify: false)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX)).to be_empty
@@ -251,7 +1012,7 @@ describe StripeMerchantAccountManager do
         allow(ErrorNotifier).to receive(:notify)
 
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(ErrorNotifier).not_to have_received(:notify)
@@ -271,7 +1032,7 @@ describe StripeMerchantAccountManager do
         allow(ErrorNotifier).to receive(:notify)
 
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(ErrorNotifier).not_to have_received(:notify)
@@ -279,10 +1040,43 @@ describe StripeMerchantAccountManager do
 
       it "does not record a bank sync failure payout note" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX)).to be_empty
+      end
+    end
+
+    context "when Stripe rejects the SSN last 4 as a disallowed placeholder value" do
+      before do
+        allow(Stripe::Account).to receive(:create).and_raise(
+          Stripe::InvalidRequestError.new(
+            "Invalid SSN last 4. 0000 is not an allowed value.", nil
+          )
+        )
+      end
+
+      it "does not report the rejection to Sentry (expected seller-input error) and re-raises" do
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect do
+          described_class.create_account(user)
+        end.to raise_error(Stripe::InvalidRequestError)
+
+        expect(ErrorNotifier).not_to have_received(:notify)
+      end
+
+      it "does not report the rejection when only the field name identifies it" do
+        allow(Stripe::Account).to receive(:create).and_raise(
+          Stripe::InvalidRequestError.new("Invalid value.", "individual[ssn_last_4]")
+        )
+        allow(ErrorNotifier).to receive(:notify)
+
+        expect do
+          described_class.create_account(user)
+        end.to raise_error(Stripe::InvalidRequestError)
+
+        expect(ErrorNotifier).not_to have_received(:notify)
       end
     end
 
@@ -299,7 +1093,7 @@ describe StripeMerchantAccountManager do
         allow(ErrorNotifier).to receive(:notify)
 
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(ErrorNotifier).not_to have_received(:notify)
@@ -307,7 +1101,7 @@ describe StripeMerchantAccountManager do
 
       it "does not record a bank sync failure payout note" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX)).to be_empty
@@ -327,7 +1121,7 @@ describe StripeMerchantAccountManager do
         allow(ErrorNotifier).to receive(:notify)
 
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(ErrorNotifier).not_to have_received(:notify)
@@ -335,7 +1129,7 @@ describe StripeMerchantAccountManager do
 
       it "does not record a bank sync failure payout note" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX)).to be_empty
@@ -355,7 +1149,7 @@ describe StripeMerchantAccountManager do
         allow(ErrorNotifier).to receive(:notify)
 
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(ErrorNotifier).not_to have_received(:notify)
@@ -375,7 +1169,7 @@ describe StripeMerchantAccountManager do
         allow(ErrorNotifier).to receive(:notify)
 
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(ErrorNotifier).not_to have_received(:notify)
@@ -395,7 +1189,7 @@ describe StripeMerchantAccountManager do
         allow(ErrorNotifier).to receive(:notify)
 
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(ErrorNotifier).not_to have_received(:notify)
@@ -403,7 +1197,7 @@ describe StripeMerchantAccountManager do
 
       it "records a bank sync failure note" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX).count).to eq(1)
@@ -423,7 +1217,7 @@ describe StripeMerchantAccountManager do
         allow(ErrorNotifier).to receive(:notify)
 
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(ErrorNotifier).not_to have_received(:notify)
@@ -431,7 +1225,7 @@ describe StripeMerchantAccountManager do
 
       it "records a postal code failure note" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(payout_notes(StripeMerchantAccountManager::POSTAL_CODE_FAILURE_NOTE_PREFIX).count).to eq(1)
@@ -447,7 +1241,7 @@ describe StripeMerchantAccountManager do
 
       it "records a bank sync failure note and re-raises" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::CardError)
 
         notes = payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX)
@@ -465,7 +1259,7 @@ describe StripeMerchantAccountManager do
 
       it "does not record a bank sync failure note" do
         expect do
-          described_class.create_account(user, passphrase:)
+          described_class.create_account(user)
         end.to raise_error(Stripe::InvalidRequestError)
 
         expect(payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX)).to be_empty
@@ -478,7 +1272,7 @@ describe StripeMerchantAccountManager do
           content: "#{StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX}: routing_number_invalid — We couldn't find the bank for that routing number."
         )
 
-        described_class.create_account(user, passphrase:)
+        described_class.create_account(user)
 
         expect(stale.reload).not_to be_alive
       end
@@ -489,7 +1283,7 @@ describe StripeMerchantAccountManager do
     let(:zip_code) { "94107" }
 
     before do
-      described_class.create_account(user, passphrase:)
+      described_class.create_account(user)
       user.reload
       merchant_id = user.stripe_account.charge_processor_merchant_id
       allow(Stripe::Account).to receive(:retrieve).with(merchant_id).and_return(
@@ -503,7 +1297,7 @@ describe StripeMerchantAccountManager do
     it "suppresses the seller email and failure note when notify is false" do
       result = nil
       expect do
-        result = described_class.update_bank_account(user, passphrase:, notify: false)
+        result = described_class.update_bank_account(user, notify: false)
       end.not_to have_enqueued_mail(ContactingCreatorMailer, :invalid_bank_account)
 
       expect(result).to eq(:invalid_bank_account)
@@ -512,7 +1306,7 @@ describe StripeMerchantAccountManager do
 
     it "emails the seller and records a failure note by default" do
       expect do
-        described_class.update_bank_account(user, passphrase:)
+        described_class.update_bank_account(user)
       end.to have_enqueued_mail(ContactingCreatorMailer, :invalid_bank_account)
         .with(user.id, StripeMerchantAccountManager::BANK_REJECTION_KIND_FORMAT, "Invalid account number", user.active_bank_account.id)
 
@@ -524,7 +1318,7 @@ describe StripeMerchantAccountManager do
     let(:zip_code) { "94107" }
 
     before do
-      described_class.create_account(user, passphrase:)
+      described_class.create_account(user)
       user.reload
       merchant_id = user.stripe_account.charge_processor_merchant_id
       allow(Stripe::Account).to receive(:retrieve).with(merchant_id).and_return(
@@ -542,7 +1336,7 @@ describe StripeMerchantAccountManager do
 
       result = nil
       expect do
-        result = described_class.update_bank_account(user, passphrase:)
+        result = described_class.update_bank_account(user)
       end.to have_enqueued_mail(ContactingCreatorMailer, :invalid_bank_account)
         .with(user.id, nil, "We couldn't find the bank for that BIC", user.active_bank_account.id)
 
@@ -563,7 +1357,7 @@ describe StripeMerchantAccountManager do
         raise Stripe::InvalidRequestError.new("We couldn't find the bank for that BIC", "bank_account[routing_number]")
       end
 
-      described_class.update_bank_account(user, passphrase:)
+      described_class.update_bank_account(user)
 
       note = payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX).last
       expect(note.json_data["bank_account_id"]).to eq(bank_account.id)
@@ -578,7 +1372,7 @@ describe StripeMerchantAccountManager do
     end
 
     before do
-      described_class.create_account(user, passphrase:)
+      described_class.create_account(user)
       user.reload
       merchant_id = user.stripe_account.charge_processor_merchant_id
       allow(Stripe::Account).to receive(:retrieve).with(merchant_id).and_return(
@@ -592,7 +1386,7 @@ describe StripeMerchantAccountManager do
     it "tells the mailer this is a terminal rejection so the seller is asked for a different account" do
       result = nil
       expect do
-        result = described_class.update_bank_account(user, passphrase:)
+        result = described_class.update_bank_account(user)
       end.to have_enqueued_mail(ContactingCreatorMailer, :invalid_bank_account)
         .with(user.id, StripeMerchantAccountManager::BANK_REJECTION_KIND_TERMINAL, error_message, user.active_bank_account.id)
 
@@ -600,7 +1394,7 @@ describe StripeMerchantAccountManager do
     end
 
     it "records the error details and marks the note so the retry loop knows the seller was told" do
-      described_class.update_bank_account(user, passphrase:)
+      described_class.update_bank_account(user)
 
       note = payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX).last
       expect(note.json_data["stripe_error_code"]).to eq("bank_account_unusable")
@@ -646,6 +1440,38 @@ describe StripeMerchantAccountManager do
 
       expect(described_class.bank_details_terminal_rejection?(error)).to be(false)
       expect(described_class.bank_rejection_kind_for(error)).to eq(StripeMerchantAccountManager::BANK_REJECTION_KIND_FORMAT)
+    end
+
+    it "calls a bank code Stripe refuses as one of its own test accounts a format rejection" do
+      message = "Known test bank accounts cannot be used in live mode."
+      error = Stripe::InvalidRequestError.new(
+        message, nil,
+        http_status: 400,
+        http_headers: { "request-id" => "req_2610" },
+        json_body: { error: { message:, type: "invalid_request_error" } },
+      )
+
+      # The classifier compares `message`, which is the raw text even on a decorated error.
+      expect(error.to_s).to start_with("(Status 400)")
+      expect(described_class.bank_details_format_rejection?(error)).to be(true)
+      expect(described_class.bank_rejection_kind_for(error)).to eq(StripeMerchantAccountManager::BANK_REJECTION_KIND_FORMAT)
+    end
+
+    # Exact match on purpose: a classifier that accepted any of these near misses would email
+    # sellers about a code that is not the problem.
+    it "leaves every other rejection unclassified" do
+      [
+        "Known test bank accounts cannot be used in live mode",
+        "Known test bank account cannot be used in live mode.",
+        "Known test bank accounts cannot be used in test mode.",
+        "The bank account provided cannot be used because it is a known test bank account.",
+        "An unknown error occurred while processing this request.",
+      ].each do |message|
+        error = Stripe::InvalidRequestError.new(message, nil)
+
+        expect(described_class.bank_details_format_rejection?(error)).to be(false)
+        expect(described_class.bank_rejection_kind_for(error)).to be_nil
+      end
     end
 
     it "leaves a directory miss unclassified so the wait-and-re-check copy is used" do
@@ -749,7 +1575,7 @@ describe StripeMerchantAccountManager do
     end
 
     before do
-      described_class.create_account(user, passphrase:)
+      described_class.create_account(user)
       user.reload
       merchant_id = user.stripe_account.charge_processor_merchant_id
       allow(Stripe::Account).to receive(:retrieve).with(merchant_id).and_return(
@@ -763,7 +1589,7 @@ describe StripeMerchantAccountManager do
     it "tells the mailer this is a format rejection and passes Stripe's expected-format message" do
       result = nil
       expect do
-        result = described_class.update_bank_account(user, passphrase:)
+        result = described_class.update_bank_account(user)
       end.to have_enqueued_mail(ContactingCreatorMailer, :invalid_bank_account)
         .with(user.id, StripeMerchantAccountManager::BANK_REJECTION_KIND_FORMAT, error_message, user.active_bank_account.id)
 
@@ -771,7 +1597,7 @@ describe StripeMerchantAccountManager do
     end
 
     it "records the error details and marks the note so the retry loop knows the seller was told" do
-      described_class.update_bank_account(user, passphrase:)
+      described_class.update_bank_account(user)
 
       note = payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX).last
       expect(note.json_data["stripe_error_code"]).to eq("routing_number_invalid")
@@ -788,7 +1614,7 @@ describe StripeMerchantAccountManager do
     end
 
     before do
-      described_class.create_account(user, passphrase:)
+      described_class.create_account(user)
       user.reload
       merchant_id = user.stripe_account.charge_processor_merchant_id
       allow(Stripe::Account).to receive(:retrieve).with(merchant_id).and_return(
@@ -804,7 +1630,7 @@ describe StripeMerchantAccountManager do
     it "tells the mailer this is a block, not a format rejection, so the seller is asked for a different account" do
       result = nil
       expect do
-        result = described_class.update_bank_account(user, passphrase:)
+        result = described_class.update_bank_account(user)
       end.to have_enqueued_mail(ContactingCreatorMailer, :invalid_bank_account)
         .with(user.id, StripeMerchantAccountManager::BANK_REJECTION_KIND_BLOCKED, error_message, user.active_bank_account.id)
 
@@ -814,13 +1640,13 @@ describe StripeMerchantAccountManager do
     it "treats the rejection as expected seller-input without paging Sentry" do
       allow(ErrorNotifier).to receive(:notify)
 
-      described_class.update_bank_account(user, passphrase:)
+      described_class.update_bank_account(user)
 
       expect(ErrorNotifier).not_to have_received(:notify)
     end
 
     it "records the error details and marks the note so the retry loop knows the seller was told" do
-      described_class.update_bank_account(user, passphrase:)
+      described_class.update_bank_account(user)
 
       note = payout_notes(StripeMerchantAccountManager::BANK_SYNC_FAILURE_NOTE_PREFIX).last
       expect(note.json_data["stripe_error_message"]).to eq(error_message)
@@ -833,7 +1659,7 @@ describe StripeMerchantAccountManager do
     let(:zip_code) { "94107" }
 
     before do
-      described_class.create_account(user, passphrase:)
+      described_class.create_account(user)
       user.reload
       merchant_id = user.stripe_account.charge_processor_merchant_id
       allow(Stripe::Account).to receive(:retrieve).with(merchant_id).and_return(
@@ -847,7 +1673,7 @@ describe StripeMerchantAccountManager do
     it "emails the seller but records no retryable failure note, since a name mismatch never self-heals" do
       result = nil
       expect do
-        result = described_class.update_bank_account(user, passphrase:)
+        result = described_class.update_bank_account(user)
       end.to have_enqueued_mail(ContactingCreatorMailer, :invalid_account_holder_name).with(user.id)
 
       expect(result).to eq(:invalid_account_holder_name)
@@ -859,7 +1685,7 @@ describe StripeMerchantAccountManager do
     let(:zip_code) { "94107" }
 
     before do
-      described_class.create_account(user, passphrase:)
+      described_class.create_account(user)
       user.reload
       merchant_id = user.stripe_account.charge_processor_merchant_id
       allow(Stripe::Account).to receive(:retrieve).with(merchant_id).and_return(
@@ -878,7 +1704,7 @@ describe StripeMerchantAccountManager do
 
       result = nil
       expect do
-        result = described_class.update_bank_account(user, passphrase:)
+        result = described_class.update_bank_account(user)
       end.not_to have_enqueued_mail(ContactingCreatorMailer, :invalid_bank_account)
 
       expect(result).to eq(:account_blocked_by_platform)
@@ -886,13 +1712,23 @@ describe StripeMerchantAccountManager do
     end
   end
 
+  # The default stub's representative is blank, which the refill would populate (address included).
+  # These examples are about the diff, so Stripe's person holds what we last synced.
+  def stub_representative_holding_synced_details
+    synced = described_class.send(:person_hash, user.alive_user_compliance_info)
+    allow(Stripe::Account).to receive(:list_persons).and_return(
+      "data" => [Stripe::Person.construct_from(synced.merge(id: "person_synced", object: "person"))]
+    )
+  end
+
   describe "forcing an address resync on an automated retry" do
     let(:zip_code) { "94107" }
     let!(:business_compliance_info) { create(:user_compliance_info_business, user:) }
 
     before do
-      described_class.create_account(user, passphrase:)
+      described_class.create_account(user)
       user.reload
+      stub_representative_holding_synced_details
     end
 
     def captured_address_postal_codes
@@ -917,7 +1753,7 @@ describe StripeMerchantAccountManager do
 
     it "diffs out the unchanged postal code without the flag" do
       account_postals, person_postals = captured_address_postal_codes do
-        described_class.update_account(user, passphrase:)
+        described_class.update_account(user)
       end
 
       expect(account_postals).to be_empty
@@ -926,7 +1762,7 @@ describe StripeMerchantAccountManager do
 
     it "re-sends the company and representative postal codes when force_address_resync is set" do
       account_postals, person_postals = captured_address_postal_codes do
-        described_class.update_account(user, passphrase:, force_address_resync: true)
+        described_class.update_account(user, force_address_resync: true)
       end
 
       expect(account_postals).to be_present
@@ -939,8 +1775,9 @@ describe StripeMerchantAccountManager do
     let!(:business_compliance_info) { create(:user_compliance_info_business, user:) }
 
     before do
-      described_class.create_account(user, passphrase:)
+      described_class.create_account(user)
       user.reload
+      stub_representative_holding_synced_details
     end
 
     it "keeps the postal-code note when the account update succeeds but a later person update fails for an unrelated reason" do
@@ -951,7 +1788,7 @@ describe StripeMerchantAccountManager do
         Stripe::InvalidRequestError.new("Representative information is invalid", "person")
       )
 
-      expect { described_class.update_account(user, passphrase:) }.to raise_error(Stripe::InvalidRequestError)
+      expect { described_class.update_account(user) }.to raise_error(Stripe::InvalidRequestError)
       expect(note.reload).to be_alive
     end
 
@@ -963,7 +1800,7 @@ describe StripeMerchantAccountManager do
         Stripe::InvalidRequestError.new("The postal code you entered is not valid.", "person[address][postal_code]", code: "postal_code_invalid")
       )
 
-      expect { described_class.update_account(user, passphrase:, notify: false) }.to raise_error(Stripe::InvalidRequestError)
+      expect { described_class.update_account(user, notify: false) }.to raise_error(Stripe::InvalidRequestError)
       expect(note.reload).to be_alive
     end
 
@@ -972,7 +1809,7 @@ describe StripeMerchantAccountManager do
         content: "#{StripeMerchantAccountManager::POSTAL_CODE_FAILURE_NOTE_PREFIX}: postal_code_invalid — The postal code you entered is not valid."
       )
 
-      described_class.update_account(user, passphrase:)
+      described_class.update_account(user)
 
       expect(note.reload).to be_alive
     end
@@ -982,7 +1819,7 @@ describe StripeMerchantAccountManager do
         content: "#{StripeMerchantAccountManager::POSTAL_CODE_FAILURE_NOTE_PREFIX}: postal_code_invalid — The postal code you entered is not valid."
       )
 
-      described_class.update_account(user, passphrase:, force_address_resync: true)
+      described_class.update_account(user, force_address_resync: true)
 
       expect(note.reload).not_to be_alive
     end
@@ -993,7 +1830,7 @@ describe StripeMerchantAccountManager do
       )
       create(:user_compliance_info_business, user:, zip_code: "10001")
 
-      described_class.update_account(user, passphrase:)
+      described_class.update_account(user)
 
       expect(note.reload).not_to be_alive
     end

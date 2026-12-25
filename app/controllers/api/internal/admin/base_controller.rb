@@ -6,7 +6,14 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
 
   ADMIN_AUDIT_REDACTED_PARAM_PATTERN = /password|secret|token|two_factor|otp|webhook_url|license_key|email/i
   ADMIN_AUDIT_ACTION_REDACTED_PARAM_KEYS = {
-    "purchases.reassign" => %w[from to]
+    "purchases.reassign" => %w[from to],
+    # The counter-notice carries the counter-notifier's name and address; the report keeps it.
+    "piracy_reports.counter_notice" => %w[body],
+    # The id is the buyer's access token; target_external_id already names the redirect.
+    "url_redirects.grant_download" => %w[id],
+    "url_redirects.revoke_download" => %w[id],
+    # A signed authorization; the audit row keeps the snapshot's request id instead.
+    "low_balance_probation_recoveries.execute" => %w[snapshot]
   }.freeze
   # Some params match the redaction pattern above but are the very thing the
   # audit row exists to record. For SendGrid suppression removal the email
@@ -14,10 +21,17 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
   # that says a suppression was removed without saying for whom.
   ADMIN_AUDIT_ACTION_UNREDACTED_PARAM_KEYS = {
     "sendgrid_emails.remove_suppression" => %w[email],
-    "stranded_buyers.recover" => %w[email]
+    "stranded_buyers.recover" => %w[email],
+    # The law firm's address is what the notice is about: an audit row that hid it would record
+    # that a seller was notified without recording who the notice points them at.
+    "stripe_restraint_notices.create" => %w[firm_email]
   }.freeze
   ADMIN_AUDIT_ACTIONS_ALLOWING_NULL_TARGET = %w[
+    low_balance_probation_recoveries.execute
+    low_balance_probation_recoveries.preview
     products.file_download_url
+    products.hold_sales
+    products.release_sales_hold
     purchases.reassign
     purchases.resend_all_receipts
     sendgrid_emails.remove_suppression
@@ -29,6 +43,11 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
     "Use /internal/admin/users/info to look up the user_id by email or username."
   private_constant :USER_LOOKUP_BAD_REQUEST_MESSAGE, :USER_ID_REQUIRED_MESSAGE
 
+  # Each controller accepts tokens of exactly one scope, so a narrow-scope token (the piracy
+  # agent's) can never reach the general admin endpoints, and the reverse. Narrow-scope tokens are
+  # minted from the console, but auth#revoke and auth#rotate can kill or replace one by external id.
+  class_attribute :required_token_scope, default: AdminApiToken::ADMIN_SCOPE
+
   skip_before_action :verify_authenticity_token
   before_action :verify_authorization_header!
   before_action :authorize_admin_token!
@@ -38,9 +57,18 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
       token = bearer_token
       admin_api_token = AdminApiToken.authenticate(token)
       return render_invalid_authorization unless admin_api_token
+      # Closing an account revokes the actor's tokens, but a token can also outlive a closure that
+      # did not run through User#deactivate!, so the actor itself is checked on every request.
+      return render_invalid_authorization unless admin_api_token.actor_user&.alive?
+      return render_insufficient_scope unless admin_api_token.scope == required_token_scope
 
       set_current_admin_actor!(admin_api_token.actor_user, admin_token: admin_api_token)
-      admin_api_token.record_used!
+      admin_api_token.record_used! if record_admin_token_use?
+    end
+
+    # A controller can skip the usage stamp for requests that must write nothing, such as previews.
+    def record_admin_token_use?
+      true
     end
 
     def require_per_actor_token!
@@ -60,6 +88,10 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
 
     def render_invalid_authorization
       render json: { success: false, message: "authorization is invalid" }, status: :unauthorized
+    end
+
+    def render_insufficient_scope
+      render json: { success: false, message: "token scope does not allow this endpoint" }, status: :forbidden
     end
 
     def serialize_admin_actor(admin_actor)
@@ -125,7 +157,9 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
       render json: { success: false, message: USER_ID_REQUIRED_MESSAGE }, status: :bad_request
     end
 
-    def record_admin_write(action:, target: nil)
+    # `undo_record` is a callable, read after the write, that returns what the write changed.
+    # It is stored without redaction, so it must not hold personal data.
+    def record_admin_write(action:, target: nil, undo_record: nil)
       validate_admin_audit_target!(action:, target:)
 
       error = nil
@@ -135,7 +169,7 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
         error = e
         raise
       ensure
-        write_admin_audit_log(action:, target:, error:)
+        write_admin_audit_log(action:, target:, error:, undo_record: undo_record&.call)
       end
     end
 
@@ -145,7 +179,7 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
       raise ArgumentError, "admin write audit target is required for #{action.presence || "unknown action"}"
     end
 
-    def write_admin_audit_log(action:, target:, error:)
+    def write_admin_audit_log(action:, target:, error:, undo_record: nil)
       return if Current.admin_actor.blank? || Current.admin_token.blank?
 
       attributes = {
@@ -155,9 +189,9 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
         target_type: admin_audit_target_type(target),
         target_id: target&.id,
         target_external_id: admin_audit_target_external_id(target),
-        route: request.path,
+        route: admin_audit_route,
         http_method: request.request_method,
-        params_snapshot: admin_audit_params_snapshot(action),
+        params_snapshot: admin_audit_params_snapshot(action).except("undo_record").merge({ "undo_record" => undo_record.presence }.compact),
         request_id: request.request_id,
         response_status: error.present? ? Rack::Utils.status_code(:internal_server_error) : response.status,
         error_class: error&.class&.name,
@@ -169,6 +203,10 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
       rescue => e
         handle_admin_audit_log_failure(e, attributes)
       end
+    end
+
+    def admin_audit_route
+      request.path
     end
 
     def admin_audit_target_type(target)
@@ -233,7 +271,7 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
       end
     end
 
-    def serialize_purchase(purchase, with_clusters: false, stripe_risk_level: nil)
+    def serialize_purchase(purchase, with_clusters: false, stripe_risk_level: nil, with_ping_deliveries: false)
       {
         id: purchase.external_id_numeric.to_s,
         email: purchase.email,
@@ -268,6 +306,7 @@ class Api::Internal::Admin::BaseController < Api::Internal::BaseController
         payload[:refund_amount] = refund_amount if refund_amount.positive?
         payload[:refund_date] = latest_refund(purchase)&.created_at&.as_json if payload[:refund_status].present?
         payload[:clusters] = serialize_purchase_clusters(purchase) if with_clusters
+        payload[:ping_deliveries] = purchase.ping_deliveries.recent.limit(PingDelivery::MAX_RECENT).map(&:as_props) if with_ping_deliveries
       end
     end
 

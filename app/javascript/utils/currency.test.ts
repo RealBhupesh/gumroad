@@ -16,6 +16,15 @@ describe("findCurrencyByCode", () => {
     expect(usd.isSingleUnit).toBe(false);
   });
 
+  it("includes VND with a whole-dong minimum and display name", () => {
+    expect(currencyCodeList).toContain("vnd");
+    expect(getIsSingleUnitCurrency("vnd")).toBe(true);
+    expect(getMinPriceCents("vnd")).toBe(25618);
+    expect(findCurrencyByCode("vnd").longSymbol).toBe("₫");
+    expect(findCurrencyByCode("vnd").displayFormat).toBe("₫ (Vietnamese Dong)");
+    expect(formatMinorUnitPriceWithIntl("vnd", 25618, 1)).toBe("₫25,618");
+  });
+
   it("marks JPY as a single-unit currency", () => {
     const jpy = findCurrencyByCode("jpy");
     expect(jpy.isSingleUnit).toBe(true);
@@ -50,6 +59,35 @@ describe("currencyCodeList", () => {
   it("includes usd, pinning the config/currencies.json wiring through the JSON import", () => {
     expect(currencyCodeList).toContain("usd");
   });
+
+  it("includes Nordic, Mexican and the eight new buyer currencies with 100 subunits and configured floors", () => {
+    const added = [
+      { code: "sek", min: 999, longSymbol: "kr", displayFormat: "kr (Swedish Krona)" },
+      { code: "nok", min: 949, longSymbol: "kr", displayFormat: "kr (Norwegian Krone)" },
+      { code: "dkk", min: 649, longSymbol: "kr", displayFormat: "kr (Danish Krone)" },
+      { code: "mxn", min: 1699, longSymbol: "MX$", displayFormat: "MX$ (Mexican Peso)" },
+      { code: "sar", min: 372, longSymbol: "SAR", displayFormat: "SAR (Saudi Riyal)" },
+      { code: "aed", min: 364, longSymbol: "AED", displayFormat: "AED (UAE Dirham)" },
+      { code: "try", min: 4812, longSymbol: "₺", displayFormat: "₺ (Turkish Lira)" },
+      { code: "cop", min: 307474, longSymbol: "COL$", displayFormat: "COL$ (Colombian Peso)" },
+      { code: "ron", min: 449, longSymbol: "lei", displayFormat: "lei (Romanian Leu)" },
+      { code: "thb", min: 3270, longSymbol: "฿", displayFormat: "฿ (Thai Baht)" },
+      { code: "myr", min: 403, longSymbol: "RM", displayFormat: "RM (Malaysian Ringgit)" },
+      { code: "idr", min: 1743007, longSymbol: "Rp", displayFormat: "Rp (Indonesian Rupiah)" },
+    ] as const;
+
+    for (const { code, min, longSymbol, displayFormat } of added) {
+      expect(currencyCodeList).toContain(code);
+      expect(getIsSingleUnitCurrency(code)).toBe(false);
+      expect(getMinPriceCents(code)).toBe(min);
+      expect(findCurrencyByCode(code).longSymbol).toBe(longSymbol);
+      expect(findCurrencyByCode(code).displayFormat).toBe(displayFormat);
+    }
+
+    expect(findCurrencyByCode("mxn").shortSymbol).toBe("$");
+    expect(findCurrencyByCode("cop").shortSymbol).toBe("$");
+    expect(findCurrencyByCode("sek").shortSymbol).toBe("kr");
+  });
 });
 
 describe("formatMinorUnitPriceWithIntl", () => {
@@ -65,5 +103,14 @@ describe("formatMinorUnitPriceWithIntl", () => {
 
   it("uses the currency convention when an internal 100-subunit amount is fractional", () => {
     expect(formatMinorUnitPriceWithIntl("krw", 1_343_250, 100)).toBe("₩13,433");
+  });
+
+  it("shows cents on a whole amount when the caller is matching a column that has them", () => {
+    expect(formatMinorUnitPriceWithIntl("usd", 1_000, 100, { noCentsIfWhole: false })).toBe("$10.00");
+    expect(formatMinorUnitPriceWithIntl("usd", 1_000, 100)).toBe("$10");
+  });
+
+  it("keeps a zero-decimal currency whole even when the caller asks for cents", () => {
+    expect(formatMinorUnitPriceWithIntl("krw", 1_000_000, 100, { noCentsIfWhole: false })).toBe("₩10,000");
   });
 });

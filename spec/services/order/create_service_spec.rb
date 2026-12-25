@@ -260,6 +260,19 @@ describe Order::CreateService, :vcr do
         ]
       end
 
+      it "rejects a gift before allocating a fixed discount for existing customers" do
+        buyer = create(:user)
+        create(:purchase, purchaser: buyer, seller: seller_1, link: product_3)
+        offer_code.update!(existing_customers_only: true, ownership_products: [product_3])
+        params.merge!(is_gift: true, giftee_email: "recipient@example.com", email: buyer.email)
+        params[:line_items] = [params[:line_items].first]
+
+        order, responses = described_class.new(params:, buyer:).perform
+
+        expect(responses.fetch("unique-id-0")).to include(success: false, error_code: "offer_code_invalid")
+        expect(order.purchases.sole.purchase_offer_code_discount).to be_nil
+      end
+
       it "matches the quoted allocation when building purchases" do
         order, purchase_responses = Order::CreateService.new(params:).perform
 
@@ -443,6 +456,61 @@ describe Order::CreateService, :vcr do
         expect(purchase.offer_code).to eq(offer_code)
         expect(purchase.purchase_offer_code_discount.offer_code).to eq(offer_code)
         expect(cross_sell_code.quantity_left).to eq(1)
+      end
+
+      # A cross-sell that offers the buyer's selection offers a version that need not be the
+      # cross-sell's own `variant`; a guard applying the discount only for that configured variant
+      # fails only this example.
+      it "buys the version a matched cross-sell offered, not the cross-sell's configured version" do
+        source_product = create(:product, user: seller_1, price_cents: 10_00)
+        offered_product = create(:product, user: seller_1, price_cents: 10_00)
+        source_category = create(:variant_category, title: "License", link: source_product)
+        offered_category = create(:variant_category, title: "License", link: offered_product)
+        source_versions = ["Single License", "Studio License"].map do |name|
+          create(:variant, variant_category: source_category, name:)
+        end
+        offered_versions = ["Single License", "Studio License"].map do |name|
+          create(:variant, variant_category: offered_category, name:)
+        end
+        cross_sell_code = create(:offer_code, user: seller_1, products: [offered_product], code: "MATCHED", amount_cents: 1_00)
+        cross_sell = create(:upsell, seller: seller_1, product: offered_product, selected_products: [source_product],
+                                     variant: offered_versions.first, offer_matching_version: true, cross_sell: true,
+                                     offer_code: cross_sell_code)
+
+        offered_cart_item = CheckoutPresenter.new(logged_in_user: nil, ip: "127.0.0.1").checkout_product(
+          source_product,
+          source_product.cart_item({ option: source_versions.second.external_id }),
+          {}
+        )[:product][:cross_sells].first[:offered_product]
+        # The checkout client copies this payload into the cart when the buyer accepts the offer.
+        expect(offered_cart_item[:option_id]).to eq(offered_versions.second.external_id)
+
+        params[:line_items] = [
+          {
+            uid: "unique-id-0",
+            permalink: source_product.unique_permalink,
+            price_cents: 10_00,
+            perceived_price_cents: 10_00,
+            quantity: 1,
+            variants: [source_versions.second.external_id],
+          },
+          {
+            uid: "unique-id-1",
+            permalink: offered_product.unique_permalink,
+            price_cents: 10_00,
+            perceived_price_cents: 9_00,
+            quantity: 1,
+            variants: [offered_cart_item[:option_id]],
+            accepted_offer: { id: cross_sell.external_id, original_product_id: source_product.external_id },
+          },
+        ]
+
+        order, purchase_responses = Order::CreateService.new(params:).perform
+
+        expect(purchase_responses).to be_empty
+        purchase = order.purchases.find_by(link: offered_product)
+        expect(purchase.variant_attributes).to eq([offered_versions.second])
+        expect(purchase.offer_code).to eq(cross_sell_code)
       end
 
       it "allocates the cart discount away from a smaller accepted-offer discount" do
@@ -781,6 +849,48 @@ describe Order::CreateService, :vcr do
         expect(order.purchases.order(:id).map(&:offer_code_id)).to eq([nil, offer_code.id])
       end
 
+      it "does not count ineligible options toward the code minimum" do
+        category = create(:variant_category, link: product_1)
+        eligible = create(:variant, variant_category: category)
+        ineligible = create(:variant, variant_category: category)
+        offer_code.update!(minimum_quantity: 2, variants: [eligible])
+        params[:line_items] = [eligible, ineligible].each_with_index.map do |variant, index|
+          {
+            uid: "option-#{index}",
+            permalink: product_1.unique_permalink,
+            perceived_price_cents: price_1 - 1_00,
+            quantity: 1,
+            variants: [variant.external_id],
+            discount_code: offer_code.code,
+          }
+        end
+
+        order, purchase_responses = described_class.new(params:).perform
+
+        expect(order.purchases.successful).to be_empty
+        expect(purchase_responses.fetch("option-0")[:error_code]).to eq(PurchaseErrorCode::OFFER_CODE_INSUFFICIENT_QUANTITY)
+      end
+
+      it "counts an eligible option toward the code minimum amount" do
+        category = create(:variant_category, link: product_1)
+        eligible = create(:variant, variant_category: category)
+        offer_code.update!(universal: false, products: [product_1], minimum_amount_cents: price_1 - 1_00, variants: [eligible])
+        params[:line_items] = [{
+          uid: "option-0",
+          permalink: product_1.unique_permalink,
+          perceived_price_cents: price_1 - 1_00,
+          price_cents: price_1,
+          quantity: 1,
+          variants: [eligible.external_id],
+          discount_code: offer_code.code,
+        }]
+
+        order, purchase_responses = described_class.new(params:).perform
+
+        expect(purchase_responses).to be_empty
+        expect(order.purchases.sole.offer_code).to eq(offer_code)
+      end
+
       it "combines variant quantities when checking the minimum" do
         offer_code.update!(minimum_quantity: 2)
         variant_category = create(:variant_category, link: product_1)
@@ -936,7 +1046,8 @@ describe Order::CreateService, :vcr do
       params[:line_items].each do |line_item_params|
         expect(Purchase::CreateService).to receive(:new).with(product: Link.find_by(unique_permalink: line_item_params[:permalink]),
                                                               params: hash_including(is_part_of_combined_charge: true),
-                                                              buyer: nil).and_call_original
+                                                              buyer: nil,
+                                                              manage_cookie_verifier: nil).and_call_original
       end
 
       order, _ = Order::CreateService.new(params:).perform
@@ -967,6 +1078,35 @@ describe Order::CreateService, :vcr do
       order, _ = Order::CreateService.new(params:, buyer:).perform
 
       expect(order.purchaser).to eq buyer
+    end
+
+    context "when a discounted pay-what-you-want line is refused" do
+      let(:offer_code) { create(:percentage_offer_code, user: seller_1, products: [product_1], amount_percentage: 90) }
+
+      before do
+        seller_1.update!(tipping_enabled: true)
+        product_1.update!(price_cents: 10_00, customizable_price: true, max_purchase_count: 1)
+        params[:line_items] = [{
+          uid: "unique-id-0",
+          permalink: product_1.unique_permalink,
+          price_cents: 50_00 * 2 + 3_00,
+          perceived_price_cents: 5_00 * 2 + 3_00,
+          tip_cents: 3_00,
+          quantity: 2,
+          discount_code: offer_code.code,
+        }]
+      end
+
+      it "returns the buyer's undiscounted unit price for the retry, before tip" do
+        order, purchase_responses = Order::CreateService.new(params:).perform
+
+        expect(purchase_responses["unique-id-0"]).to include(success: false, error_message: "You have chosen a quantity that exceeds what is available.")
+        expect(purchase_responses["unique-id-0"][:updated_product][:price]).to eq(50_00)
+
+        purchase = Purchase.find(order.purchases.sole.id)
+        expect(purchase.purchase_offer_code_discount.offer_code).to eq(offer_code)
+        expect(Class.new { include Order::ResponseHelpers }.new.send(:error_response, "Declined", purchase:)[:updated_product][:price]).to eq(50_00)
+      end
     end
 
     describe "recording the payment flow" do
@@ -1108,6 +1248,38 @@ describe Order::CreateService, :vcr do
       end
     end
 
+    describe "a same-currency membership signup from the server-confirm Payment Element" do
+      let(:membership) { create(:membership_product, user: seller_1, price_currency_type: "eur", price_cents: 15_00) }
+      let(:membership_params) do
+        {
+          line_items: [{ uid: "unique-id-m", permalink: membership.unique_permalink, perceived_price_cents: 15_00, quantity: 1, price_id: membership.prices.alive.first.external_id }],
+          payment_details_source: "payment_element",
+          stripe_payment_method_id: "pm_123",
+          payment_element_mount_currency: "eur",
+        }.merge(common_order_params_without_payment)
+      end
+
+      before { allow_any_instance_of(Purchase).to receive(:charge!) }
+
+      it "accepts the order when the element reports the listed mount with its signed rate token" do
+        membership_params[:payment_method_list_token] = Checkout::PaymentMethodListToken.issue(
+          payment_method_types: ["card"], sellers: [seller_1], quoted_payment_method_types: [],
+          inr_payment_method_types: nil, direct_listed_currency: "eur", direct_listed_currency_rate: 0.8
+        )
+
+        order, responses = Order::CreateService.new(params: membership_params).perform
+
+        expect(responses["unique-id-m"]).to be_nil
+        expect(order.purchases.sole).to be_in_progress
+      end
+
+      it "refuses the order when the listed mount arrives without a signed rate" do
+        _order, responses = Order::CreateService.new(params: membership_params).perform
+
+        expect(responses["unique-id-m"]).to include(success: false, error_message: described_class::LISTED_CURRENCY_RATE_EXPIRED_MESSAGE)
+      end
+    end
+
     it_behaves_like "order association with cart post checkout" do
       let(:user) { create(:buyer_user) }
       let(:sign_in_user_action) { @signed_in = true }
@@ -1204,6 +1376,48 @@ describe Order::CreateService, :vcr do
       expect(cart.order).to eq(order)
     end
 
+    it "keeps a returning guest's cart and flags the refused new-customer code without its refused price" do
+      create(:offer_code, :for_new_customers, user: seller_1, products: [product_1], code: "firstorder", amount_cents: nil, amount_percentage: 100)
+      create(:purchase, link: product_2, purchaser: nil, email: "repeat.buyer@example.com")
+      cart = create(:cart, user: nil, browser_guid:)
+      guest_params = {
+        line_items: [{ uid: "unique-id-0", permalink: product_1.unique_permalink, perceived_price_cents: 0, quantity: 1, discount_code: "firstorder" }]
+      }.merge(common_order_params_without_payment).merge(email: "repeat.buyer@example.com")
+
+      order, purchase_responses, _ = Order::CreateService.new(params: guest_params).perform
+
+      expect(order.purchases.map(&:purchase_state)).to eq(["failed"])
+      expect(purchase_responses["unique-id-0"]).to include(
+        success: false,
+        error_message: "This code is only for new customers of this store. The account or email used for this order has a previous purchase.",
+        new_customer_offer_code_refused: true,
+        formatted_price: nil,
+        cart_retained: true
+      )
+      expect(cart.reload).to be_alive
+    end
+
+    # The paid line is still being charged when the cart is decided, so the cart goes even if that
+    # charge later fails and every line ends up refused or declined.
+    it "offers no way back to the cart when a paid line in the same order is still being charged" do
+      create(:offer_code, :for_new_customers, user: seller_1, products: [product_1], code: "firstorder", amount_cents: nil, amount_percentage: 100)
+      create(:purchase, link: product_2, purchaser: nil, email: "repeat.buyer@example.com")
+      cart = create(:cart, user: nil, browser_guid:)
+      guest_params = {
+        line_items: [
+          { uid: "unique-id-0", permalink: product_1.unique_permalink, perceived_price_cents: 0, quantity: 1, discount_code: "firstorder" },
+          { uid: "unique-id-1", permalink: product_3.unique_permalink, perceived_price_cents: product_3.price_cents, quantity: 1 },
+        ]
+      }.merge(common_order_params_without_payment).merge(email: "repeat.buyer@example.com")
+
+      order, purchase_responses, _ = Order::CreateService.new(params: guest_params).perform
+
+      expect(order.purchases.map(&:purchase_state)).to contain_exactly("failed", "in_progress")
+      expect(purchase_responses["unique-id-0"]).to include(success: false, new_customer_offer_code_refused: true)
+      expect(purchase_responses["unique-id-0"]).not_to have_key(:cart_retained)
+      expect(cart.reload).to be_deleted
+    end
+
     it "creates an order along with the associated purchases in progress when merchant account is a Brazilian Stripe Connect account" do
       seller_2.update!(check_merchant_account_is_linked: true)
       create(:merchant_account_stripe_connect, charge_processor_merchant_id: "acct_1QADdCGy0w4tFIUe", country: "BR", user: seller_2)
@@ -1237,6 +1451,8 @@ describe Order::CreateService, :vcr do
         sub
       end
 
+      let(:restart_intent) { Checkout::RestartIntentToken.issue(product: membership_product, buyer:) }
+
       let(:params_with_membership) do
         {
           line_items: [
@@ -1245,7 +1461,8 @@ describe Order::CreateService, :vcr do
               permalink: membership_product.unique_permalink,
               perceived_price_cents: membership_product.price_cents,
               quantity: 1,
-              price_id: membership_product.prices.alive.first.external_id
+              price_id: membership_product.prices.alive.first.external_id,
+              restart_intent:
             },
             {
               uid: "unique-id-1",
@@ -1257,6 +1474,11 @@ describe Order::CreateService, :vcr do
         }.merge(common_order_params_without_payment)
       end
 
+      # The saved cart line a buyer left behind before cancelling: it reaches the server with no intent.
+      let(:params_with_stale_membership_line) do
+        params_with_membership.deep_dup.tap { _1[:line_items].first.delete(:restart_intent) }
+      end
+
       it "treats submitted checkout payment data as a new card during subscription restart in a multi-seller cart" do
         multi_seller_params = {
           line_items: [
@@ -1265,7 +1487,8 @@ describe Order::CreateService, :vcr do
               permalink: membership_product.unique_permalink,
               perceived_price_cents: membership_product.price_cents,
               quantity: 1,
-              price_id: membership_product.prices.alive.first.external_id
+              price_id: membership_product.prices.alive.first.external_id,
+              restart_intent:
             },
             {
               uid: "unique-id-1",
@@ -1290,7 +1513,8 @@ describe Order::CreateService, :vcr do
           ),
           logged_in_user: buyer,
           gumroad_guid: browser_guid,
-          remote_ip: anything
+          remote_ip: anything,
+          manage_cookie_verified: false
         ).and_return(updater_service)
         allow(updater_service).to receive(:perform).and_return({ success: true, success_message: "Membership restarted" })
 
@@ -1303,6 +1527,29 @@ describe Order::CreateService, :vcr do
         # The regular product from seller_2 should still be in the order
         expect(order.purchases.in_progress.count).to eq(1)
         expect(order.purchases.first.link).to eq(product_4)
+      end
+
+      it "tells the restart whether the checkout holds the membership's manage cookie" do
+        updater_service = instance_double(Subscription::UpdaterService, perform: { success: true, success_message: "Membership restarted" })
+        checked_subscriptions = []
+        verifier = ->(checked) { checked_subscriptions << checked; checked == subscription }
+        expect(Subscription::UpdaterService).to receive(:new)
+          .with(hash_including(subscription:, manage_cookie_verified: true))
+          .and_return(updater_service)
+
+        _, purchase_responses, _ = Order::CreateService.new(params: params_with_membership, buyer:, manage_cookie_verifier: verifier).perform
+
+        expect(purchase_responses["unique-id-0"]).to include(success: true)
+        expect(checked_subscriptions).to eq([subscription])
+      end
+
+      it "does not treat the checkout as holding the manage cookie when the cookie does not match" do
+        updater_service = instance_double(Subscription::UpdaterService, perform: { success: true, success_message: "Membership restarted" })
+        expect(Subscription::UpdaterService).to receive(:new)
+          .with(hash_including(subscription:, manage_cookie_verified: false))
+          .and_return(updater_service)
+
+        Order::CreateService.new(params: params_with_membership, buyer:, manage_cookie_verifier: ->(_) { false }).perform
       end
 
       it "does not add the restarted subscription's original purchase to the order" do
@@ -1329,6 +1576,149 @@ describe Order::CreateService, :vcr do
 
         expect(order.purchases.count).to eq(1)
         expect(order.purchases.first.link).to eq(product_2)
+      end
+
+      context "when the membership line was accepted from a cross-sell" do
+        let(:cross_sell) { create(:upsell, seller: seller_1, product: membership_product, selected_products: [product_2], cross_sell: true) }
+
+        let(:params_with_accepted_cross_sell) do
+          params_with_membership.deep_dup.tap do |params|
+            params[:line_items].first[:accepted_offer] = { id: cross_sell.external_id, original_product_id: product_2.external_id }
+          end
+        end
+
+        it "restarts the cancelled membership once and orders the unrelated product once when the offered line carries the signed intent" do
+          updater_service = instance_double(Subscription::UpdaterService)
+          expect(Subscription::UpdaterService).to receive(:new).once.and_return(updater_service)
+          expect(updater_service).to receive(:perform).once.and_return({ success: true, success_message: "Membership restarted" })
+
+          order, purchase_responses, _ = Order::CreateService.new(params: params_with_accepted_cross_sell, buyer:).perform
+
+          expect(purchase_responses["unique-id-0"]).to include(success: true)
+          expect(order.purchases.map(&:link)).to eq([product_2])
+        end
+
+        it "refuses the accepted line without charging when it carries no intent, while the unrelated product is ordered once" do
+          params_with_accepted_cross_sell[:line_items].first.delete(:restart_intent)
+          expect(Subscription::UpdaterService).not_to receive(:new)
+          before_counts = [Purchase.where(link: membership_product).count, Subscription.where(link: membership_product).count]
+
+          order, purchase_responses, _ = Order::CreateService.new(params: params_with_accepted_cross_sell, buyer:).perform
+
+          expect(purchase_responses["unique-id-0"]).to include(success: false, error_message: Purchase::CreateService.restart_not_requested_message(membership_product))
+          expect(order.purchases.map(&:link)).to eq([product_2])
+          expect([Purchase.where(link: membership_product).count, Subscription.where(link: membership_product).count]).to eq(before_counts)
+          expect(subscription.reload).not_to be_alive
+        end
+      end
+
+      context "when the restart intent has expired" do
+        let(:expired_restart_intent) do
+          travel_to((Checkout::RestartIntentToken::TTL + 1.minute).ago) { Checkout::RestartIntentToken.issue(product: membership_product, buyer:) }
+        end
+
+        it "refuses with a link to the product page and charges nothing for the membership, then restarts from a fresh arrival" do
+          updater_service = instance_double(Subscription::UpdaterService, perform: { success: true, success_message: "Membership restarted" })
+          allow(Subscription::UpdaterService).to receive(:new).and_return(updater_service)
+          params_with_membership[:line_items].first[:restart_intent] = expired_restart_intent
+
+          order, purchase_responses, _ = Order::CreateService.new(params: params_with_membership, buyer:).perform
+
+          message = purchase_responses["unique-id-0"][:error_message]
+          expect(purchase_responses["unique-id-0"]).to include(success: false)
+          expect(message).to eq(Purchase::CreateService.restart_not_requested_message(membership_product))
+          expect(Capybara.string(message).find_link("product page")[:href]).to eq(membership_product.long_url)
+          expect(order.purchases.map(&:link)).to eq([product_2])
+          expect(Subscription::UpdaterService).not_to have_received(:new)
+          expect(subscription.reload).not_to be_alive
+
+          # Following that link and choosing the membership arrives at checkout with a freshly signed intent.
+          params_with_membership[:line_items].first[:restart_intent] = Checkout::RestartIntentToken.issue(product: membership_product, buyer:)
+
+          _, retry_responses, _ = Order::CreateService.new(params: params_with_membership, buyer:).perform
+
+          expect(retry_responses["unique-id-0"]).to include(success: true)
+          expect(Subscription::UpdaterService).to have_received(:new).once
+        end
+      end
+
+      context "when the membership line is a stale cart line with no restart intent" do
+        it "refuses the line and orders only the unrelated product, without restarting or re-buying the membership" do
+          expect(Subscription::UpdaterService).not_to receive(:new)
+
+          membership_purchases = -> { Purchase.where(link: membership_product).count }
+          membership_subscriptions = -> { Subscription.where(link: membership_product).count }
+          before_counts = [membership_purchases.call, membership_subscriptions.call]
+
+          order, purchase_responses, _ = Order::CreateService.new(params: params_with_stale_membership_line, buyer:).perform
+
+          expect(purchase_responses["unique-id-0"]).to include(
+            success: false,
+            error_message: Purchase::CreateService.restart_not_requested_message(membership_product)
+          )
+          expect(order.purchases.map(&:link)).to eq([product_2])
+          expect([membership_purchases.call, membership_subscriptions.call]).to eq(before_counts)
+
+          expect(subscription.reload).not_to be_alive
+          expect(subscription.deactivated_at).to be_present
+        end
+
+        %i[ended admin_cancelled].each do |state|
+          it "refuses a stale line for a #{state} membership and orders only the unrelated product" do
+            subscription.update!(cancelled_at: nil, cancelled_by_buyer: false, deactivated_at: 1.day.ago)
+            state == :ended ? subscription.update!(ended_at: 1.day.ago) : subscription.update!(cancelled_at: 1.day.ago, cancelled_by_admin: true)
+            expect(Subscription::UpdaterService).not_to receive(:new)
+            before_counts = [Purchase.where(link: membership_product).count, Subscription.where(link: membership_product).count]
+
+            order, purchase_responses, _ = Order::CreateService.new(params: params_with_stale_membership_line, buyer:).perform
+
+            expect(purchase_responses["unique-id-0"]).to include(success: false, error_message: Purchase::CreateService.restart_not_requested_message(membership_product))
+            expect(order.purchases.map(&:link)).to eq([product_2])
+            expect([Purchase.where(link: membership_product).count, Subscription.where(link: membership_product).count]).to eq(before_counts)
+          end
+        end
+
+        it "keeps the cart when only the stale line is submitted, so the buyer can remove it" do
+          cart = create(:cart, user: buyer, browser_guid:)
+          stale_only_params = params_with_stale_membership_line.deep_dup.tap { _1[:line_items].pop }
+
+          order, purchase_responses, _ = Order::CreateService.new(params: stale_only_params, buyer:).perform
+
+          expect(order).not_to be_persisted
+          expect(purchase_responses["unique-id-0"]).to include(success: false)
+          expect(cart.reload).not_to be_deleted
+          expect(subscription.reload).not_to be_alive
+        end
+
+        it "refuses a restart intent issued for a different product" do
+          other_membership = create(:membership_product, user: seller_1)
+          params_with_stale_membership_line[:line_items].first[:restart_intent] = Checkout::RestartIntentToken.issue(product: other_membership, buyer:)
+          expect(Subscription::UpdaterService).not_to receive(:new)
+
+          _, purchase_responses, _ = Order::CreateService.new(params: params_with_stale_membership_line, buyer:).perform
+
+          expect(purchase_responses["unique-id-0"]).to include(success: false)
+        end
+
+        it "refuses a restart intent issued before the subscription was cancelled" do
+          token = travel_to(2.days.ago) { Checkout::RestartIntentToken.issue(product: membership_product, buyer:) }
+          params_with_stale_membership_line[:line_items].first[:restart_intent] = token
+          expect(Subscription::UpdaterService).not_to receive(:new)
+
+          _, purchase_responses, _ = Order::CreateService.new(params: params_with_stale_membership_line, buyer:).perform
+
+          expect(purchase_responses["unique-id-0"]).to include(success: false)
+        end
+
+        it "lets the buyer pick a brand-new subscription explicitly with force_new_subscription" do
+          params_with_stale_membership_line[:line_items].first[:force_new_subscription] = true
+          expect(Subscription::UpdaterService).not_to receive(:new)
+
+          order, purchase_responses, _ = Order::CreateService.new(params: params_with_stale_membership_line, buyer:).perform
+
+          expect(purchase_responses["unique-id-0"]).not_to include(error_message: Purchase::CreateService.restart_not_requested_message(membership_product))
+          expect(order.purchases.map(&:link)).to match_array([membership_product, product_2])
+        end
       end
 
       it "passes through SCA data when the restart requires card action" do
@@ -1394,7 +1784,8 @@ describe Order::CreateService, :vcr do
               permalink: membership_product.unique_permalink,
               perceived_price_cents: membership_product.price_cents,
               quantity: 1,
-              price_id: membership_product.prices.alive.first.external_id
+              price_id: membership_product.prices.alive.first.external_id,
+              restart_intent:
             }
           ]
         }.merge(common_order_params_without_payment)

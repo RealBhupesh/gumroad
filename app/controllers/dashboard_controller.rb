@@ -9,14 +9,21 @@ class DashboardController < Sellers::BaseController
 
   def index
     authorize :dashboard
+    session.delete(:social_connect_return)
 
     if current_seller.suspended_for_tos_violation?
       redirect_to products_url
     else
       LargeSeller.create_if_warranted(current_seller)
-      presenter = CreatorHomePresenter.new(pundit_user)
+      props = CreatorHomePresenter.new(pundit_user).creator_home_props
+      SocialConnectFunnel.record_offers!(
+        user: current_seller,
+        connections: props[:social_connections],
+        surface: "getting_started",
+        skip: impersonating?,
+      )
       render inertia: "Dashboard/Index",
-             props: { creator_home: presenter.creator_home_props }
+             props: { creator_home: props }
     end
   end
 
@@ -63,16 +70,6 @@ class DashboardController < Sellers::BaseController
     authorize :dashboard
 
     current_seller.update!(has_dismissed_getting_started_checklist: true)
-
-    head :ok
-  end
-
-  def dismiss_gumhead_promo
-    authorize :dashboard
-
-    # Atomic bit write: `update!` would persist the whole in-memory flags integer and could
-    # clobber a concurrent flag change on this row (payout, 2FA, and moderation bits live there).
-    current_seller.update_flag!(:has_dismissed_gumhead_promo, true, true)
 
     head :ok
   end

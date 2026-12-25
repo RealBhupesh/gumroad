@@ -1,20 +1,25 @@
 import { Check, ChevronDown, ChevronRight, Cog, Dropbox as DropboxIcon, Folder, Pencil } from "@boxicons/react";
 import { Node as TiptapNode } from "@tiptap/core";
-import { Node as ProseMirrorNode } from "@tiptap/pm/model";
-import { NodeSelection } from "@tiptap/pm/state";
+import { Fragment, Node as ProseMirrorNode, Slice } from "@tiptap/pm/model";
+import { Plugin } from "@tiptap/pm/state";
 import { NodeViewContent, NodeViewProps, NodeViewWrapper, ReactNodeViewRenderer } from "@tiptap/react";
 import * as React from "react";
-import typia from "typia";
 
-import { getFolderArchiveDownloadUrl, getProductFileDownloadInfos } from "$app/data/products";
+import {
+  folderArchiveFailedMessage,
+  getFolderArchiveDownloadUrl,
+  getProductFileDownloadInfos,
+} from "$app/data/products";
 import { isTuple } from "$app/utils/array";
 import { classNames } from "$app/utils/classNames";
+import { assertString } from "$app/utils/guards";
 import GuidGenerator from "$app/utils/guid_generator";
 import { assertResponseError } from "$app/utils/request";
 
 import { Button, NavigationButton } from "$app/components/Button";
 import { LoadingSpinner } from "$app/components/LoadingSpinner";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "$app/components/Popover";
+import { endOfNodeWithUid, selectionAfterInsertedNode } from "$app/components/RichTextEditor";
 import { showAlert } from "$app/components/server-components/Alert";
 import { NodeActionsMenu, NodeActionsWrapper } from "$app/components/TiptapExtensions/NodeActionsMenu";
 import { Input } from "$app/components/ui/Input";
@@ -64,6 +69,7 @@ const FileEmbedGroupNodeView = ({
   config,
   extension,
   selected,
+  getPos,
 }: NodeViewProps & { config: FileGroupConfig }) => {
   const [expanded, setExpanded] = React.useState(false);
   const [downloading, setDownloading] = React.useState(false);
@@ -79,7 +85,7 @@ const FileEmbedGroupNodeView = ({
     downloadableFiles.length > 0 &&
     !downloadableFiles.some((file) => file.pdf_stamp_enabled) &&
     downloadableFiles.reduce((total, file) => total + (file.file_size ?? 0), 0) < ARCHIVE_SIZE_LIMIT_IN_BYTES;
-  const folderId = typia.assert<string>(node.attrs.uid);
+  const folderId = assertString(node.attrs.uid);
 
   const inputRef = React.useRef<HTMLInputElement>(null);
   useRunOnce(() => {
@@ -107,6 +113,9 @@ const FileEmbedGroupNodeView = ({
       );
       if (archive.url) {
         window.location.href = archive.url;
+        setDownloading(false);
+      } else if (archive.status === "failed") {
+        showAlert(folderArchiveFailedMessage(archive), "error");
         setDownloading(false);
       } else setTimeout(() => void downloadArchive(), 5000);
     } catch (e) {
@@ -154,6 +163,7 @@ const FileEmbedGroupNodeView = ({
             {editor.isEditable ? (
               <NodeActionsMenu
                 editor={editor}
+                getPos={getPos}
                 actions={[
                   {
                     item: () => (
@@ -189,6 +199,7 @@ const FileEmbedGroupNodeView = ({
                   placeholder="Folder name"
                   onClick={(e) => e.stopPropagation()}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return; // IME composition
                     if (e.key === "Enter") {
                       updateName(e.currentTarget.value);
                     }
@@ -307,6 +318,59 @@ export const FileEmbedGroup = TiptapNode.create<{ getConfig: () => FileGroupConf
   parseHTML: () => [{ tag: "file-embed-group" }],
   renderHTML: ({ HTMLAttributes }) => ["file-embed-group", HTMLAttributes, 0],
   addStorage: () => ({ lastCreatedUid: null }),
+  // A slice arriving from outside (paste, drag or browser drop) carries the source folder's `uid`,
+  // its identity wherever it is looked up, so a copy of a folder already on the page gets a fresh
+  // one. A folder the drag is moving keeps its own: `transformCopied` reparses the dragged slice,
+  // so a moved node is no longer the object the page holds.
+  addProseMirrorPlugins() {
+    // Uids the drag in flight is moving rather than copying.
+    let movingUids = new Set<string>();
+    return [
+      new Plugin({
+        props: {
+          // The drop event reaches this prop before ProseMirror applies the drop, so `view.dragging`
+          // still holds the drag and its move flag.
+          handleDOMEvents: {
+            drop: (view) => {
+              movingUids = new Set<string>();
+              if (!view.dragging?.move) return false;
+              view.dragging.slice.content.descendants((node) => {
+                if (node.type.name === FileEmbedGroup.name) movingUids.add(assertString(node.attrs.uid));
+              });
+              return false;
+            },
+            // A drop ProseMirror never transforms must not leave uids behind for a later paste.
+            dragend: () => {
+              movingUids = new Set<string>();
+              return false;
+            },
+          },
+          transformPasted: (slice, view) => {
+            const moving = movingUids;
+            movingUids = new Set<string>();
+            const onPage = new Map<string, ProseMirrorNode>();
+            view.state.doc.descendants((node) => {
+              if (node.type.name === FileEmbedGroup.name) onPage.set(assertString(node.attrs.uid), node);
+            });
+            const rewrite = (node: ProseMirrorNode): ProseMirrorNode => {
+              if (node.childCount === 0) return node;
+              const children: ProseMirrorNode[] = [];
+              for (let i = 0; i < node.childCount; i++) children.push(rewrite(node.child(i)));
+              const content = Fragment.fromArray(children);
+              if (node.type.name !== FileEmbedGroup.name) return node.copy(content);
+              const uid = assertString(node.attrs.uid);
+              // Moved, not copied: this node is on the page and the drop is relocating it.
+              if (!onPage.get(uid) || moving.has(uid)) return node.copy(content);
+              return node.type.create({ ...node.attrs, uid: GuidGenerator.generate() }, content, node.marks);
+            };
+            const children: ProseMirrorNode[] = [];
+            for (let i = 0; i < slice.content.childCount; i++) children.push(rewrite(slice.content.child(i)));
+            return new Slice(Fragment.fromArray(children), slice.openStart, slice.openEnd);
+          },
+        },
+      }),
+    ];
+  },
   addNodeView() {
     const renderer = ReactNodeViewRenderer((props: NodeViewProps) =>
       FileEmbedGroupNodeView({
@@ -330,10 +394,11 @@ export const FileEmbedGroup = TiptapNode.create<{ getConfig: () => FileGroupConf
           const uid = GuidGenerator.generate();
           const node = this.type.create({ uid }, content);
           this.storage.lastCreatedUid = uid;
-          const insertAt = Math.min(Math.max(pos - 1, 0), transaction.doc.content.size);
+          const insertAt = Math.min(Math.max(pos, 0), transaction.doc.content.size);
           transaction.insert(insertAt, node);
-          if (transaction.doc.nodeAt(insertAt))
-            transaction.setSelection(NodeSelection.create(transaction.doc, insertAt));
+          // A block inserted inside a text block splits it, so the group can land after `insertAt`.
+          const insertedEnd = endOfNodeWithUid(transaction.doc, uid) ?? insertAt + node.nodeSize;
+          transaction.setSelection(selectionAfterInsertedNode(transaction.doc, insertedEnd));
           dispatch?.(transaction);
           return true;
         },

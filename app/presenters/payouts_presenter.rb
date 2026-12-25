@@ -14,19 +14,40 @@ class PayoutsPresenter
     @params = params
   end
 
+  def automatic_payout_hold(include_progress: false)
+    if seller.payouts_paused_for_chargeback_rate?
+      hold = {
+        reason: "chargeback_rate",
+        limit_percent: User::MAX_CHARGEBACK_RATE_ALLOWED_FOR_PAYOUTS,
+        reserve_percent: seller.chargeback_rate_payout_reserve_available? ? User::CHARGEBACK_RATE_PAYOUT_RESERVE_PERCENT : nil,
+      }
+      hold[:progress] = chargeback_progress if include_progress
+      hold
+    elsif (failure = seller.repeated_failed_payouts_hold)
+      hold = { reason: "failed_payout" }
+      hold[:bank_update_received] = true if seller.bank_update_review_for(failure)
+      hold
+    end
+  end
+
   def past_payout_period_data
     past_payouts.map { payout_period_data(seller, _1) }
   end
 
   def next_payout_period_data
-    payout_periods[:next_payout_period_data]&.merge(
-      has_stripe_connect: seller.stripe_connect_account.present?
+    period = payout_periods[:next_payout_period_data]&.merge(
+      stripe_connect_routing_active: seller.has_stripe_account_connected?
     )
+    return period unless period&.dig(:payout_reserve_percent) && period[:payout_cents].to_i.positive?
+
+    # A cached amount can outlive the seller's eligibility or payout schedule.
+    period[:payout_date_formatted] = "" unless reserve_payout_expected?(period)
+    period
   end
 
   def processing_payout_periods_data
     payout_periods[:processing_payout_periods_data].map do |item|
-      item.merge(has_stripe_connect: seller.stripe_connect_account.present?)
+      item.merge(stripe_connect_routing_active: seller.has_stripe_account_connected?)
     end
   end
 
@@ -38,6 +59,8 @@ class PayoutsPresenter
       # frontend so the fee shown to the creator is always the rate the Stripe
       # payout processor deducts, rather than a separately maintained constant.
       instant_payout_fee_percent: StripePayoutProcessor::INSTANT_PAYOUT_FEE_PERCENT,
+      payout_frequency: seller.payout_frequency,
+      standard_payout_frequency: seller.standard_payout_frequency,
       payable_amount_cents: seller.instantly_payable_unpaid_balance_cents,
       unpaid_amount_cents: seller.instant_payout_unsettled_balance_cents,
       payable_balances: seller.instantly_payable_unpaid_balances.sort_by(&:date).reverse.map do |balance|
@@ -59,6 +82,40 @@ class PayoutsPresenter
   end
 
   private
+    def reserve_payout_expected?(period)
+      return false unless seller.chargeback_rate_payout_reserve_active?
+
+      # A Connect-only address needs a network request. A cached address cannot confirm the destination.
+      case period[:payout_method_type]
+      when "paypal"
+        return false if seller.payment_address.blank? || seller.payment_address != period[:paypal_address]
+        processor = PayoutProcessorType::PAYPAL
+      when "bank"
+        bank = seller.active_bank_account
+        return false unless bank && bank.currency == period[:payout_currency]
+        details = bank.to_hash
+        return false unless period[:bank_name] == details[:bank_name] && details.all? { |key, value| period[key] == value }
+
+        processor = PayoutProcessorType::STRIPE
+      else
+        return false
+      end
+
+      date = seller.next_payout_date
+      return false unless date && period[:payout_date_formatted] == formatted_payout_date(date)
+
+      Payouts.reserve_payout_matches?(seller, current_payout_end_date(seller), processor, period[:payout_cents])
+    end
+
+    # Use the release job's window and rounded volume, never the lifetime
+    # percentage or the share of orders. Keep the page usable on a slow query.
+    def chargeback_progress
+      volume = WithMaxExecutionTime.timeout_queries(seconds: 1) { seller.lost_chargebacks_for_payout_gate[:volume] }
+      { volume: volume == "NA" ? nil : volume, window_days: User::PAYOUT_CHARGEBACK_RATE_WINDOW.in_days.to_i }
+    rescue WithMaxExecutionTime::QueryTimeoutError
+      nil
+    end
+
     def payout_periods
       @payout_periods ||= UserBalanceStatsService.new(user: seller).fetch_payout_periods
     end

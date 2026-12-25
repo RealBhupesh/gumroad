@@ -2,7 +2,7 @@
 
 class Bundles::ContentController < Bundles::BaseController
   def edit
-    props = BundlePresenter.new(bundle: @bundle).edit_content_props
+    props = BundlePresenter.new(bundle: @bundle).edit_content_props(pundit_user:)
 
     props[:search_data] = InertiaRails.defer(merge: true) { search_results }
 
@@ -14,6 +14,14 @@ class Bundles::ContentController < Bundles::BaseController
   def update
     authorize @bundle
 
+    products = content_permitted_params
+    # A form-encoded submit sends products[0][product_id], which Strong Parameters reads as a
+    # hash the service cannot parse — and an empty list would delete the bundle's current
+    # products. Answer it the way the API does instead of raising.
+    unless products.is_a?(Array)
+      return redirect_to edit_bundle_content_path(@bundle.external_id), alert: "Products must be an array."
+    end
+
     should_publish = params[:publish].present? && !@bundle.published?
     should_unpublish = params[:unpublish].present? && @bundle.published?
 
@@ -21,7 +29,7 @@ class Bundles::ContentController < Bundles::BaseController
     ActiveRecord::Base.transaction do
       @bundle.is_bundle = true
       @bundle.native_type = Link::NATIVE_TYPE_BUNDLE
-      bundle = Bundle::UpdateProductsService.new(bundle: @bundle, products: content_permitted_params).perform
+      bundle = Bundle::UpdateProductsService.new(bundle: @bundle, products:).perform
 
       bundle.publish! if should_publish
       bundle.unpublish! if should_unpublish
@@ -42,10 +50,16 @@ class Bundles::ContentController < Bundles::BaseController
   end
 
   def update_purchases_content
-    if @bundle.has_outdated_purchases?
-      @bundle.update!(has_outdated_purchases: false)
-      UpdateBundlePurchasesContentJob.perform_async(@bundle.id)
-      redirect_to edit_bundle_content_path(@bundle.external_id), notice: "Queued an update to the content of all outdated purchases.", status: :see_other
+    include_earlier = params[:include_pre_bundle_purchases].to_s == "true"
+    if @bundle.is_bundle? && (@bundle.has_outdated_purchases? || (include_earlier && @bundle.pre_bundle_purchases.exists?))
+      @bundle.update!(has_outdated_purchases: false) if @bundle.has_outdated_purchases?
+      UpdateBundlePurchasesContentJob.perform_async(@bundle.id, include_earlier)
+      notice = if include_earlier
+        "We're giving your customers access. Until we finish, this page may still ask you to update. Check back later for anyone we couldn't include."
+      else
+        "Queued an update to the content of all outdated purchases."
+      end
+      redirect_to edit_bundle_content_path(@bundle.external_id), notice:, status: :see_other
     else
       redirect_to edit_bundle_content_path(@bundle.external_id), alert: "This bundle has no purchases with outdated content."
     end

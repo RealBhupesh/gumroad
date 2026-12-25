@@ -13,15 +13,17 @@
 class Checkout::PaymentMethodResolver
   # Buyer-present single-seller dynamic set. Apple Pay / Google Pay ride on "card" in the Payment
   # Element, so they are not separate types here.
-  ONE_TIME_PAYMENT_METHOD_TYPES = %w[card link klarna afterpay_clearpay affirm ideal bancontact upi pix cashapp us_bank_account alipay].freeze
+  ONE_TIME_PAYMENT_METHOD_TYPES = %w[card link klarna afterpay_clearpay affirm ideal bancontact upi pix blik multibanco mb_way cashapp us_bank_account alipay].freeze
   # Dropped on the general recurring lifecycle:
-  #   - afterpay_clearpay, affirm, upi: buyer-present only. The narrowly scoped UPI Autopay
+  #   - afterpay_clearpay, affirm, upi, multibanco: buyer-present only. The narrowly scoped UPI Autopay
   #     registration path below replaces this set with card + UPI.
-  #   - ideal, bancontact, pix: one-shot bank approvals with no stored mandate. Re-billing
-  #     iDEAL/Bancontact needs a SEPA Direct Debit mandate we don't collect; Pix cannot re-bill.
+  #   - ideal, bancontact, pix, blik: one-shot bank approvals with no stored mandate. Re-billing
+  #     iDEAL/Bancontact needs a SEPA Direct Debit mandate we don't collect; Pix cannot re-bill;
+  #     BLIK has the buyer approve each charge in their banking app (its recurring mode needs a
+  #     separate mandate flow we do not build).
   #   - alipay: Stripe gates recurring Alipay behind approval and excludes it from subscription mode.
   #   - klarna: a launch decision, not a capability limit (gumroad-private#933).
-  RECURRING_INELIGIBLE_PAYMENT_METHOD_TYPES = %w[afterpay_clearpay affirm upi pix klarna alipay ideal bancontact].freeze
+  RECURRING_INELIGIBLE_PAYMENT_METHOD_TYPES = %w[afterpay_clearpay affirm upi pix blik multibanco mb_way klarna alipay ideal bancontact].freeze
   # Always-on for the client-confirmed path; cashapp is still region-gated below. Everything else is
   # flag-gated instead: the forced-currency methods (LOCAL_METHOD_LAUNCH_FEATURES on
   # Checkout::BuyerCurrencyEligibility), Klarna and Alipay (KLARNA_/ALIPAY_LAUNCH_FEATURE). SEPA is
@@ -32,7 +34,8 @@ class Checkout::PaymentMethodResolver
   LAUNCHED_PAYMENT_METHOD_TYPES = %w[card link cashapp].freeze
   # Re-enabled per seller from checkout settings (User#ach_payments_enabled?), still subject to every
   # downstream gate, so opting in cannot widen the set past what the buyer could complete.
-  SELLER_OPT_IN_PAYMENT_METHOD_TYPES = %w[us_bank_account].freeze
+  ACH_PAYMENT_METHOD_TYPE = "us_bank_account"
+  SELLER_OPT_IN_PAYMENT_METHOD_TYPES = [ACH_PAYMENT_METHOD_TYPE].freeze
   LINK_PAYMENT_METHOD_TYPE = "link"
   UPI_PAYMENT_METHOD_TYPE = "upi"
   UPI_RECURRING_LAUNCH_FEATURE = :checkout_local_method_upi_recurring
@@ -40,6 +43,9 @@ class Checkout::PaymentMethodResolver
   UPI_RECURRING_SERVICING_FEATURE = :upi_autopay_renewals
   # Stripe caps each UPI recurring debit at INR 15,000. Gumroad stores INR in paise.
   UPI_RECURRING_MAX_INR_CENTS = 1_500_000
+  # Stripe rejects the whole Elements session/intent, card included, when UPI is listed above
+  # its one-time cap: https://docs.stripe.com/payments/upi#transaction-limits
+  UPI_MAX_INR_CENTS = 100_000_00
   # Per-seller Flipper flag so it can ramp and roll back independently (gumroad-private#933).
   # Klarna forces no presentment currency, so it rides the canonical-USD lane and is absent from
   # Checkout::BuyerCurrencyEligibility's forced-currency registry.
@@ -68,6 +74,14 @@ class Checkout::PaymentMethodResolver
   # Brazilian buyers on BRL PaymentIntents only — Pix settles over Brazil's domestic instant-payment
   # rails, so the buyer needs an account at a Brazilian bank. Unknown GeoIP fails safe.
   BR_LOCKED_PAYMENT_METHOD_TYPES = %w[pix].freeze
+  # Polish buyers on PLN PaymentIntents only — BLIK runs inside Polish banks' apps, and Stripe
+  # lists Poland as its only customer country. Unknown GeoIP fails safe.
+  PL_LOCKED_PAYMENT_METHOD_TYPES = %w[blik].freeze
+  # Multibanco vouchers can be used only by customers in Portugal. Unknown GeoIP fails safe.
+  PT_LOCKED_PAYMENT_METHOD_TYPES = %w[multibanco mb_way].freeze
+  # Withheld from buyers GeoIP places outside the eurozone. Offering one mounts the whole Element in
+  # EUR, so card and Link are billed in EUR too, a currency the product page never showed them.
+  EUR_LOCKED_PAYMENT_METHOD_TYPES = %w[ideal bancontact].freeze
   PIX_PAYMENT_METHOD_TYPE = "pix"
   # Stripe's Pix transaction window: at least 0.50 BRL, at most 3,000 USD per payment
   # (https://docs.stripe.com/payments/pix#transaction-limits). Each bound stays in the currency
@@ -79,6 +93,12 @@ class Checkout::PaymentMethodResolver
   # surfaces through payment_intent.payment_failed like any other decline.
   PIX_MIN_BRL_CHARGE_CENTS = 50
   PIX_MAX_USD_CHARGE_CENTS = 3_000_00
+  MULTIBANCO_PAYMENT_METHOD_TYPE = "multibanco"
+  MULTIBANCO_MIN_EUR_CHARGE_CENTS = 50
+  MULTIBANCO_MAX_EUR_CHARGE_CENTS = 99_999_00
+  MB_WAY_PAYMENT_METHOD_TYPE = "mb_way"
+  MB_WAY_MIN_EUR_CHARGE_CENTS = 50
+  MB_WAY_MAX_EUR_CHARGE_CENTS = 5_000_00
 
   # Never gated by the per-account capability check: card is the baseline capability of any
   # chargeable Stripe account, and an empty method list would just break the Payment Element mount.
@@ -88,13 +108,15 @@ class Checkout::PaymentMethodResolver
   US_ALPHA2 = "US"
   IN_ALPHA2 = "IN"
   BR_ALPHA2 = "BR"
+  PL_ALPHA2 = "PL"
+  PT_ALPHA2 = "PT"
   # PPP method matrix (U13): a PPP-discounted checkout may only offer methods whose funding country
   # Stripe exposes pre-charge (card.country, later sepa_debit.country). sepa_debit is wired but
   # dormant until SEPA launches post-FX.
   PPP_VERIFIABLE_PAYMENT_METHOD_TYPES = %w[card sepa_debit].freeze
   # Also allowed on a PPP checkout: region-locked methods, because the discount is based on the
   # buyer's GeoIP country and the region gates above already require it to be the lock country.
-  PPP_REGION_LOCKED_PAYMENT_METHOD_TYPES = (US_LOCKED_PAYMENT_METHOD_TYPES + IN_LOCKED_PAYMENT_METHOD_TYPES + BR_LOCKED_PAYMENT_METHOD_TYPES).freeze
+  PPP_REGION_LOCKED_PAYMENT_METHOD_TYPES = (US_LOCKED_PAYMENT_METHOD_TYPES + IN_LOCKED_PAYMENT_METHOD_TYPES + BR_LOCKED_PAYMENT_METHOD_TYPES + PL_LOCKED_PAYMENT_METHOD_TYPES + PT_LOCKED_PAYMENT_METHOD_TYPES).freeze
   # Multi-seller and other Lane A carts keep Gumroad's existing card + PayPal set.
   LANE_A_PAYMENT_METHOD_TYPES = %w[card paypal].freeze
 
@@ -109,6 +131,12 @@ class Checkout::PaymentMethodResolver
   # not re-append a method the resolver correctly dropped.
   def self.klarna_supported_merchant_account?(seller)
     us_based_merchant_account?(seller)
+  end
+
+  # Seller-complete keying: one seller's opt-out must not remove Link from another seller's buyers.
+  # Class-level because Checkout::StripePaymentPresenter gates the element's Link on the same rule.
+  def self.link_disabled_for?(sellers)
+    sellers.present? && sellers.all? { _1.present? && _1.link_disabled? }
   end
 
   # Same US-account rule as Klarna's, for a different reason: Stripe ties each Alipay presentment
@@ -140,7 +168,7 @@ class Checkout::PaymentMethodResolver
   # intent's FINAL amount, which can drift out of it after the Element mounts — that is
   # Order::PreparePaymentIntentService#block_klarna_final_amount_outside_window's job, not this
   # input's.
-  def initialize(sellers:, recurring: false, commission: false, setup_for_future: false, buyer_country: nil, ppp_discounted: false, cart_product_currency: nil, cart_total_usd_cents: nil, recurring_upi_registration: false)
+  def initialize(sellers:, recurring: false, commission: false, setup_for_future: false, buyer_country: nil, ppp_discounted: false, cart_product_currency: nil, cart_total_usd_cents: nil, recurring_upi_registration: false, limited_inventory: false)
     @sellers = sellers
     @recurring = recurring
     @commission = commission
@@ -150,6 +178,7 @@ class Checkout::PaymentMethodResolver
     @cart_product_currency = cart_product_currency
     @cart_total_usd_cents = cart_total_usd_cents
     @recurring_upi_registration = recurring_upi_registration
+    @limited_inventory = limited_inventory
   end
 
   def resolve
@@ -178,7 +207,7 @@ class Checkout::PaymentMethodResolver
   end
 
   private
-    attr_reader :sellers, :recurring, :commission, :setup_for_future, :buyer_country, :ppp_discounted, :cart_product_currency, :cart_total_usd_cents, :recurring_upi_registration
+    attr_reader :sellers, :recurring, :commission, :setup_for_future, :buyer_country, :ppp_discounted, :cart_product_currency, :cart_total_usd_cents, :recurring_upi_registration, :limited_inventory
 
     # The client-confirm cart-shape gates, including the narrow recurring UPI exception, are applied
     # as an ordered set of reasons so a blocked cart records *why* it stayed on Lane A.
@@ -207,6 +236,9 @@ class Checkout::PaymentMethodResolver
 
       methods = ONE_TIME_PAYMENT_METHOD_TYPES
       methods -= RECURRING_INELIGIBLE_PAYMENT_METHOD_TYPES if recurring
+      # An unpaid Multibanco voucher holds its purchase in_progress for up to 7 days, and
+      # in_progress purchases count against a sales cap, so capped carts never offer it.
+      methods -= [MULTIBANCO_PAYMENT_METHOD_TYPE] if limited_inventory
       methods
     end
 
@@ -216,17 +248,21 @@ class Checkout::PaymentMethodResolver
     # needs to know about capabilities, or capabilities about policy.
     def launched_method_set(eligible)
       launched = eligible & LAUNCHED_PAYMENT_METHOD_TYPES
+      # Sellers can switch Link off from checkout settings (the "save my information" block under
+      # the card fields is part of Link). Whole-cart only, for the same reason as the presenter's
+      # other seller-complete flags: one seller opting out must not change another's checkout.
+      launched -= [LINK_PAYMENT_METHOD_TYPE] if link_disabled?
       launched += seller_opt_in_methods(eligible)
-      forced = forced_currency_methods(eligible)
+      # Region-gate forced methods before the Klarna/Alipay check: one this buyer cannot see does
+      # not force a non-USD mount, so it must not withhold the USD-lane methods either.
+      forced = without_region_locked(forced_currency_methods(eligible))
       launched += forced
       # Klarna and Alipay never join a forced-currency element mount: a surviving forced-currency
       # method means the Element and the deferred intent are in EUR/INR, but both gates below vet
       # only for the canonical-USD lane, so the two surfaces stay mutually exclusive.
       launched += klarna_methods(eligible) if forced.empty?
       launched += alipay_methods(eligible) if forced.empty?
-      launched -= US_LOCKED_PAYMENT_METHOD_TYPES unless buyer_country == US_ALPHA2
-      launched -= IN_LOCKED_PAYMENT_METHOD_TYPES unless buyer_country == IN_ALPHA2
-      launched -= BR_LOCKED_PAYMENT_METHOD_TYPES unless buyer_country == BR_ALPHA2
+      launched = without_region_locked(launched)
       launched = ppp_method_matrix(launched) if ppp_discounted
       launched & account_supported_methods(launched)
     end
@@ -237,6 +273,27 @@ class Checkout::PaymentMethodResolver
       return [] unless sellers.one? && sellers.first&.ach_payments_enabled?
 
       eligible & SELLER_OPT_IN_PAYMENT_METHOD_TYPES
+    end
+
+    def without_region_locked(methods)
+      methods -= US_LOCKED_PAYMENT_METHOD_TYPES unless buyer_country == US_ALPHA2
+      methods -= IN_LOCKED_PAYMENT_METHOD_TYPES unless buyer_country == IN_ALPHA2
+      methods -= BR_LOCKED_PAYMENT_METHOD_TYPES unless buyer_country == BR_ALPHA2
+      methods -= PL_LOCKED_PAYMENT_METHOD_TYPES unless buyer_country == PL_ALPHA2
+      methods -= PT_LOCKED_PAYMENT_METHOD_TYPES unless buyer_country == PT_ALPHA2
+      methods -= EUR_LOCKED_PAYMENT_METHOD_TYPES unless eur_locked_methods_allowed?
+      methods
+    end
+
+    # Unlike the other locks, an unknown GeoIP keeps these: that buyer is shown the EUR listing as-is,
+    # so the EUR Element charges the price they saw.
+    def eur_locked_methods_allowed?
+      buyer_country.blank? || ISO3166::Country[buyer_country]&.currency_code == Currency::EUR.upcase
+    end
+
+    # Seller-complete keying: one seller's opt-out must not remove Link from another seller's buyers.
+    def link_disabled?
+      self.class.link_disabled_for?(sellers)
     end
 
     # No Stripe-test-mode bypass, unlike the forced-currency methods: the flag is the QA switch too

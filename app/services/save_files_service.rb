@@ -1,11 +1,10 @@
 # frozen_string_literal: true
 
 class SaveFilesService
-  # ProductFile.as_json (editor/internal serialization — not the smaller v2
-  # GET shape) includes these derived keys, but ProductFile cannot write them
-  # back. Keep writable flag-backed as_json attributes out of this list.
+  # The editor and v2 API return derived fields that clients cannot write back.
+  # Keep writable flag-backed attributes out of this list.
   UNWRITABLE_SERIALIZED_FILE_KEYS = %i[
-    file_size extension is_pdf is_streamable is_transcoding_in_progress attached_product_name status
+    extension filetype filegroup is_pdf is_streamable is_transcoding_in_progress attached_product_name status
   ].freeze
 
   delegate :product_files, to: :owner
@@ -55,11 +54,12 @@ class SaveFilesService
   #   * deletion happens only via explicit deleted_ids / clear-all (Rule 2)
   # With the flag off (contract.enforced? == false) behaviour is byte-identical
   # to the legacy path below.
-  def initialize(owner, params, rich_content_params = [], contract: nil)
+  def initialize(owner, params, rich_content_params = [], contract: nil, preserved_file_ids: [])
     @owner = owner
     @params = params
     @rich_content_params = rich_content_params
     @contract = contract
+    @preserved_file_ids = preserved_file_ids
   end
 
   def perform
@@ -73,9 +73,7 @@ class SaveFilesService
     # that path we keep the writes and drop the implicit deletion: the request
     # never asked for one, and not deleting is recoverable while deleting is
     # not. See Product::SaveContract#degraded?.
-    return owner.save_files!(save_files_params, rich_content_params, delete_missing: false) if contract&.degraded?
-
-    owner.save_files!(save_files_params, rich_content_params)
+    owner.save_files!(save_files_params, rich_content_params, delete_missing: !contract&.degraded?, preserved_file_ids: @preserved_file_ids)
   end
 
   private
@@ -85,16 +83,6 @@ class SaveFilesService
       # can never be swept up by a clear-all sent alongside them.
       preexisting_files = owner.alive_product_files.to_a
 
-      file_id_mappings = {}
-      if contract.submitted?(:files)
-        # The collection was actually submitted: apply creates/updates as
-        # before, but `delete_missing: false` — under the contract, a file
-        # missing from the payload is "no statement", not "delete me".
-        file_id_mappings = owner.save_files!(updated_file_params(params[:files]), rich_content_params, delete_missing: false)
-      end
-      # else: absent or [] means "this request isn't about files" (Rule 1) —
-      # there is nothing to create or update, and nothing gets deleted.
-
       files_to_delete =
         if contract.cleared?(:files)
           preexisting_files
@@ -102,6 +90,22 @@ class SaveFilesService
           ids = contract.deleted_ids(:files)
           ids.any? ? preexisting_files.select { ids.include?(_1.external_id) } : []
         end
+
+      file_id_mappings = {}
+      if contract.submitted?(:files)
+        # The collection was actually submitted: apply creates/updates as
+        # before, but `delete_missing: false` — under the contract, a file
+        # missing from the payload is "no statement", not "delete me".
+        # A row about to be deleted is not a dedupe target: reusing it would
+        # point the new upload at a row this same request then removes.
+        file_id_mappings = owner.save_files!(
+          updated_file_params(params[:files]), rich_content_params,
+          delete_missing: false, unreusable_external_ids: files_to_delete.map(&:external_id), preserved_file_ids: @preserved_file_ids
+        )
+      end
+      # else: absent or [] means "this request isn't about files" (Rule 1) —
+      # there is nothing to create or update, and nothing gets deleted.
+
       return file_id_mappings if files_to_delete.empty?
 
       # An id that is both kept in the payload and listed in deleted_ids is
@@ -116,7 +120,7 @@ class SaveFilesService
     def updated_file_params(all_file_params)
       all_file_params = all_file_params.is_a?(Array) ? all_file_params : all_file_params.values
       all_file_params.each do |file_params|
-        file_params[:filetype] = "link" if file_params.delete(:extension) == "URL"
+        extension = file_params.delete(:extension) || file_params.delete("extension")
         if file_params.key?(:name)
           file_params[:display_name] ||= file_params[:name]
           file_params.delete(:name)
@@ -132,6 +136,10 @@ class SaveFilesService
           file_params.delete(key)
           file_params.delete(key.to_s)
         end
+        file_params[:filetype] = "link" if extension == "URL"
+        # `file_size` is the editor's name for ProductFile#size.
+        client_file_size = file_params.delete(:file_size) || file_params.delete("file_size")
+        file_params[:size] ||= client_file_size if client_file_size.is_a?(Integer) && !client_file_size.negative?
       end
     end
 end

@@ -11,6 +11,7 @@ class RichContent < ApplicationRecord
   BULLET_LIST_NODE_TYPE = "bulletList"
   LIST_ITEM_NODE_TYPE = "listItem"
   BLOCKQUOTE_NODE_TYPE = "blockquote"
+  BUTTON_NODE_TYPE = "button"
   LICENSE_KEY_NODE_TYPE = "licenseKey"
   POSTS_NODE_TYPE = "posts"
   SHORT_ANSWER_NODE_TYPE = "shortAnswer"
@@ -22,6 +23,10 @@ class RichContent < ApplicationRecord
   CUSTOM_FIELD_NODE_TYPES = [SHORT_ANSWER_NODE_TYPE, LONG_ANSWER_NODE_TYPE, FILE_UPLOAD_NODE_TYPE].freeze
   COMMON_CONTAINER_NODE_TYPES = [ORDERED_LIST_NODE_TYPE, BULLET_LIST_NODE_TYPE, LIST_ITEM_NODE_TYPE, BLOCKQUOTE_NODE_TYPE].freeze
   FILE_EMBED_CONTAINER_NODE_TYPES = [FILE_EMBED_GROUP_NODE_TYPE, *COMMON_CONTAINER_NODE_TYPES].freeze
+
+  LAYOUT_LIST = "list"
+  LAYOUT_GRID = "grid"
+  LAYOUTS = [LAYOUT_LIST, LAYOUT_GRID].freeze
 
   # Nodes that occupy space in the editor but do not, by themselves, mean the
   # buyer receives anything. Each one is a single click to insert and costs the
@@ -96,7 +101,7 @@ class RichContent < ApplicationRecord
   # them client-side too (validateUrl in app/javascript/components/RichTextEditor.tsx); this is the
   # backstop for anything writing rich content through the API.
   BLOCKED_HREF_SCHEMES = %w[javascript data vbscript file blob].freeze
-  LINK_NODE_TYPES = ["link", "tiptap-link", "button"].freeze
+  LINK_NODE_TYPES = ["link", "tiptap-link", BUTTON_NODE_TYPE].freeze
   # Not every node keeps its click-through URL under `attrs.href`. An image stores it in
   # `attrs.link` and a media embed in `attrs.url`, and both renderers turn that value straight into
   # an anchor's `href` on the content page, so all of them need the same scheme check. Keep this map
@@ -104,7 +109,7 @@ class RichContent < ApplicationRecord
   URL_ATTRS_BY_NODE_TYPE = {
     "link" => "href",
     "tiptap-link" => "href",
-    "button" => "href",
+    BUTTON_NODE_TYPE => "href",
     "image" => "link",
     "mediaEmbed" => "url",
   }.freeze
@@ -115,6 +120,23 @@ class RichContent < ApplicationRecord
   validates :description, json: { schema: DESCRIPTION_JSON_SCHEMA, message: :invalid }
   validate :embedded_files_belong_to_product, if: :will_save_change_to_description?
   validate :link_hrefs_use_permitted_schemes, if: :will_save_change_to_description?
+  validate :layout_is_known
+
+  # Link queues the backfill on the product's is_licensed false -> true transition, which a version
+  # that gains the block after its siblings never sees — the product is already licensed. Queue it
+  # from the page instead. The worker is idempotent and skips content without a block.
+  after_commit :enqueue_license_backfill, on: %i[create update]
+
+  # Pages saved before the column existed hold NULL and keep the one-column list.
+  def layout = self[:layout] == LAYOUT_GRID ? LAYOUT_GRID : LAYOUT_LIST
+
+  # The default is stored as NULL, so an editor save that sends "list" for an untouched page leaves
+  # the row clean: no updated_at bump for the stale-write guard to trip on, no paper_trail version.
+  def layout=(value)
+    super(value.presence == LAYOUT_LIST ? nil : value.presence)
+  end
+
+  def grid? = layout == LAYOUT_GRID
 
   def embedded_product_file_ids_in_order
     embedded_product_file_ids_in(description)
@@ -144,6 +166,10 @@ class RichContent < ApplicationRecord
   # NODE_TYPES_WITHOUT_OWN_CONTENT for the set the moderation code passes and
   # why.
   def has_body_content?(excluding_node_types: [])
+    self.class.has_body_content?(description, excluding_node_types:)
+  end
+
+  def self.has_body_content?(description, excluding_node_types: [])
     description.present? && description.any? { node_has_content?(_1, excluding_node_types:) }
   end
 
@@ -250,11 +276,41 @@ class RichContent < ApplicationRecord
     select_custom_field_nodes(description).uniq
   end
 
-  def has_license_key?
+  # The same walk as #has_license_key?, for a value the callback below reads from before the save.
+  def self.has_license_key_in?(nodes)
+    return false unless nodes.is_a?(Array)
+
     contains_license_key_node = ->(node) do
       node["type"] == LICENSE_KEY_NODE_TYPE || (node["type"].in?(COMMON_CONTAINER_NODE_TYPES) && node["content"].to_s.include?(LICENSE_KEY_NODE_TYPE) && node["content"].any? { |child_node| contains_license_key_node.(child_node) })
     end
-    description.any? { |node| contains_license_key_node.(node) }
+    nodes.any? { |node| contains_license_key_node.(node) }
+  end
+
+  def has_license_key?
+    self.class.has_license_key_in?(description)
+  end
+
+  def enqueue_license_backfill
+    return unless starts_offering_license_key?
+
+    product = owning_product
+    return unless product&.is_licensed?
+
+    CreateLicensesForExistingCustomersWorker.perform_in(5.seconds, product.id)
+  end
+
+  # The save that starts this page offering a license key to its product's existing buyers: creating
+  # it with the block, or adding the block to it. The stored row is compared with the submitted one
+  # so that re-saving an unchanged page does not re-queue the backfill.
+  def starts_offering_license_key?
+    return false unless deleted_at.nil? && self.class.has_license_key_in?(description)
+
+    was_offering = attribute_before_last_save("deleted_at").nil? &&
+      attribute_before_last_save("entity_type") == entity_type &&
+      attribute_before_last_save("entity_id") == entity_id &&
+      self.class.has_license_key_in?(attribute_before_last_save("description"))
+
+    !was_offering
   end
 
   def has_posts?
@@ -269,6 +325,13 @@ class RichContent < ApplicationRecord
   end
 
   private
+    # Reads the stored value: #layout already folds anything unknown into the list.
+    def layout_is_known
+      return if self[:layout].nil? || self[:layout].in?(LAYOUTS)
+
+      errors.add(:layout, "must be one of: #{LAYOUTS.join(', ')}")
+    end
+
     def link_hrefs_use_permitted_schemes
       return unless description.is_a?(Array)
 
@@ -388,7 +451,7 @@ class RichContent < ApplicationRecord
     # text, media/embed nodes (which have no "content" array), or a container
     # with at least one contentful child. A bare `{"type" => "paragraph"}` — the
     # editor's blank placeholder — is not content.
-    def node_has_content?(node, excluding_node_types: [])
+    def self.node_has_content?(node, excluding_node_types: [])
       return false unless node.is_a?(Hash)
       return false if node["type"].in?(excluding_node_types)
       return true if node["text"].present?
@@ -403,4 +466,5 @@ class RichContent < ApplicationRecord
         !node["type"].in?(%w[paragraph heading])
       end
     end
+    private_class_method :node_has_content?
 end

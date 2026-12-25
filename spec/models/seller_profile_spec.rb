@@ -3,6 +3,101 @@
 require "spec_helper"
 
 describe SellerProfile do
+  describe "SEO fields" do
+    let(:seller_profile) { create(:user).seller_profile }
+
+    it "squishes whitespace and stores a blank value as nil" do
+      seller_profile.update!(seo_title: "  Hand-lettered   posters ", seo_description: " ")
+
+      expect(seller_profile.seo_title).to eq("Hand-lettered posters")
+      expect(seller_profile.seo_description).to be_nil
+    end
+
+    it "limits the SEO title and description to what a search result shows" do
+      seller_profile.assign_attributes(seo_title: "a" * (Page::MAX_SEO_TITLE_LENGTH + 1),
+                                       seo_description: "a" * (Page::MAX_SEO_DESCRIPTION_LENGTH + 1))
+
+      expect(seller_profile).not_to be_valid
+      expect(seller_profile.errors[:seo_title]).to be_present
+      expect(seller_profile.errors[:seo_description]).to be_present
+    end
+  end
+
+  describe "share image" do
+    let(:seller_profile) { create(:user).seller_profile }
+
+    def attach_share_image(fixture: "smilie.png", content_type: "image/png")
+      seller_profile.share_image.attach(
+        io: File.open(Rails.root.join("spec", "support", "fixtures", fixture)),
+        filename: fixture,
+        content_type:
+      )
+    end
+
+    it "resolves no URL until the seller uploads one" do
+      expect(seller_profile.share_image_url).to be_nil
+    end
+
+    it "resolves the uploaded image's URL" do
+      attach_share_image
+      seller_profile.save!
+
+      expect(seller_profile.share_image_url).to eq(seller_profile.share_image.url)
+    end
+
+    it "resolves no URL when the storage URL cannot be built" do
+      attach_share_image
+      seller_profile.save!
+      allow(seller_profile.share_image).to receive(:url).and_raise(Aws::Sigv4::Errors::MissingCredentialsError)
+
+      expect(seller_profile.share_image_url).to be_nil
+    end
+
+    it "rejects a file that is not a JPG or PNG" do
+      attach_share_image(fixture: "test.pdf", content_type: "application/pdf")
+
+      expect(seller_profile).not_to be_valid
+      expect(seller_profile.errors[:base]).to include(a_string_matching(/JPG or PNG/))
+    end
+
+    it "rejects a blob already attached to another record" do
+      other_user = create(:user)
+      other_user.avatar.attach(
+        io: File.open(Rails.root.join("spec", "support", "fixtures", "smilie.png")),
+        filename: "smilie.png",
+        content_type: "image/png"
+      )
+      seller_profile.share_image = other_user.avatar.blob
+
+      expect(seller_profile).not_to be_valid
+      expect(seller_profile.errors[:base]).to include(a_string_matching(/already used elsewhere/))
+    end
+
+    it "accepts its own share image again" do
+      attach_share_image
+      seller_profile.save!
+      seller_profile.share_image = seller_profile.share_image.blob
+
+      expect(seller_profile).to be_valid
+    end
+
+    it "rejects an image over the size limit" do
+      # Nothing is uploaded for this one: the size check reads the byte count
+      # off the blob, so an identified blob is enough to exercise it.
+      blob = ActiveStorage::Blob.create!(
+        filename: "huge.png",
+        byte_size: described_class::MAXIMUM_SHARE_IMAGE_FILE_SIZE + 1,
+        checksum: Digest::MD5.base64digest("pixels"),
+        content_type: "image/png",
+        identified: true
+      )
+      seller_profile.share_image.attach(blob)
+
+      expect(seller_profile).not_to be_valid
+      expect(seller_profile.errors[:base]).to include(a_string_matching(/smaller than/))
+    end
+  end
+
   describe "#custom_styles" do
     subject { create(:seller_profile, highlight_color: "#009a49", font: "Roboto Mono", background_color: "#000000") }
 
@@ -34,6 +129,18 @@ describe SellerProfile do
       expect(Rails.cache.exist?(subject.custom_style_cache_name)).to eq(false)
       expect(subject.custom_styles).to include("--font-family: \"ABC Favorit\", \"ABC Favorit\", sans-serif")
       expect(Rails.cache.exist?(subject.custom_style_cache_name)).to eq(true)
+    end
+
+    it "sets the radius and button hover tokens, with stock values by default" do
+      expect(subject.custom_styles).to include("--radius: 0.25rem;--button-hover-offset: 0.25rem")
+
+      subject.update!(border_radius: "large")
+      expect(Rails.cache.exist?(subject.custom_style_cache_name)).to eq(false)
+      expect(subject.custom_styles).to include("--radius: 1rem")
+
+      subject.update!(button_hover: "none")
+      expect(Rails.cache.exist?(subject.custom_style_cache_name)).to eq(false)
+      expect(subject.custom_styles).to include("--button-hover-offset: 0rem")
     end
 
     it "keeps cached CSS until the theme update commits" do
@@ -93,6 +200,15 @@ describe SellerProfile do
       expect(subject.reload.custom_styles).to eq("")
     end
 
+    it "does not compile an unknown stored radius or button hover value" do
+      subject.custom_styles
+      subject.update_column(:border_radius, "1rem; } body { display: none }")
+      expect(subject.reload.custom_styles).to eq("")
+
+      subject.update_columns(border_radius: "small", button_hover: "0; } body { display: none }")
+      expect(subject.reload.custom_styles).to eq("")
+    end
+
     it "does not return cached CSS for an unsafe stored font" do
       subject.custom_styles
       subject.update_column(:font, "Roboto Mono; } body { display: none }")
@@ -108,6 +224,14 @@ describe SellerProfile do
       subject.save!
 
       expect(subject).to have_attributes(background_color: "#ffffff", highlight_color: "#00ff00")
+    end
+
+    it "rejects a radius or button hover outside the choices" do
+      subject = build(:seller_profile, border_radius: "huge", button_hover: "bounce")
+
+      expect(subject).not_to be_valid
+      expect(subject.errors[:border_radius]).to include("is not included in the list")
+      expect(subject.errors[:button_hover]).to include("is not included in the list")
     end
 
     it "rejects a colour with a valid first line and trailing content" do
@@ -134,6 +258,49 @@ describe SellerProfile do
     it "picks text that contrasts with the body text colour for filled primary surfaces" do
       # --primary is the body text colour, so --contrast-primary sits on top of that.
       expect(subject.text_color_on_primary).to eq("#000000")
+    end
+
+    it "fills an email button with the accent and borders it with the accent too" do
+      expect(subject.email_primary_button_style).to eq("background-color: #19ff1d; color: #000000; border-color: #19ff1d; mso-border-alt: solid #19ff1d 8pt;")
+    end
+
+    it "gives an email button a visible border when its accent matches the surface behind it" do
+      profile = build(:seller_profile, highlight_color: "#ffffff", background_color: "#ffffff")
+
+      expect(profile.email_primary_button_style).to start_with("background-color: #ffffff; color: #000000; border-color: #")
+      expect(profile.email_primary_button_style).not_to include("border-color: #ffffff")
+      expect(profile.email_primary_button_style(surface: "#000000")).to end_with("border-color: #ffffff; mso-border-alt: solid #ffffff 8pt;")
+    end
+
+    it "repeats the theme for a post email's wrapper, with a font list that is safe inside a style attribute" do
+      expect(subject.email_body_style).to eq(%(background-color: #0a0a0a; color: #ffffff; font-family: '#{subject.font}', 'ABC Favorit', sans-serif;))
+    end
+
+    it "gives the email footer the wordmark that stays visible on the background" do
+      expect(subject.email_wordmark_image_path).to eq("email/wordmark_logo_light.png")
+      expect(build(:seller_profile, background_color: "#ffffff").email_wordmark_image_path).to eq("email/wordmark_logo.png")
+    end
+
+    describe "#email_follows_reader_color_scheme?" do
+      let(:seller) { create(:user) }
+
+      it "is true for a seller on the default background once the feature is on for them" do
+        profile = build(:seller_profile, seller:, background_color: "#FFFFFF")
+        expect(profile.email_follows_reader_color_scheme?).to eq(false)
+
+        Feature.activate_user(:post_email_reader_color_scheme, seller)
+
+        expect(profile.email_follows_reader_color_scheme?).to eq(true)
+        expect(profile.email_wordmark_image_path).to eq("email/wordmark_logo_on_white.png")
+      end
+
+      it "is false for a seller who picked a background, so their look stays the same for every reader" do
+        Feature.activate_user(:post_email_reader_color_scheme, seller)
+        profile = build(:seller_profile, seller:, background_color: "#fafafa")
+
+        expect(profile.email_follows_reader_color_scheme?).to eq(false)
+        expect(profile.email_wordmark_image_path).to eq("email/wordmark_logo.png")
+      end
     end
   end
 

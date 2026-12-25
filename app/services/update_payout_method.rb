@@ -34,7 +34,7 @@ class UpdatePayoutMethod
     MexicoBankAccount.name => { class: MexicoBankAccount, permitted_params: [] },
     ArgentinaBankAccount.name => { class: ArgentinaBankAccount, permitted_params: [] },
     LiechtensteinBankAccount.name => { class: LiechtensteinBankAccount, permitted_params: [] },
-    PeruBankAccount.name => { class: PeruBankAccount, permitted_params: [] },
+    PeruBankAccount.name => { class: PeruBankAccount, permitted_params: [:account_type] },
     NorwayBankAccount.name => { class: NorwayBankAccount, permitted_params: [] },
     IndianBankAccount.name => { class: IndianBankAccount, permitted_params: [:ifsc] },
     VietnamBankAccount.name => { class: VietnamBankAccount, permitted_params: [:bank_code] },
@@ -121,20 +121,31 @@ class UpdatePayoutMethod
 
   def process
     credit_card = nil
+    replacement_bank_account = nil
     baseline_active_bank_id = nil
     if params[:card]
       baseline_active_bank_id = user.active_bank_account&.id
       credit_card, error = prepare_credit_card
       return error if error
+    elsif unsavable_bank_account_params?
+      # Answering success here would show "Thanks! You're all set." with no bank account saved
+      # (gumroad-private#6228).
+      return { error: :bank_account_error, data: "Your bank account wasn't saved. Reload the page and enter your details again." }
+    elsif bank_account_params_present? && params[:bank_account][:account_number].present?
+      # Built and checked against Stripe's directory before the lock, so a slow Stripe answer holds
+      # up this request rather than the row.
+      baseline_active_bank_id = user.active_bank_account&.id
+      replacement_bank_account, error = prepare_replacement_bank_account
+      return error if error
     end
 
     user.with_lock do
-      if credit_card
+      if credit_card || replacement_bank_account
         if user.active_bank_account&.id != baseline_active_bank_id
-          discard_prepared_credit_card!(credit_card)
+          discard_prepared_credit_card!(credit_card) if credit_card
           next { error: :concurrent_payout_method_change }
         end
-        process_card_params(credit_card)
+        credit_card ? process_card_params(credit_card) : process_full_bank_account_replacement(replacement_bank_account)
       elsif bank_account_params_present?
         process_bank_account_params
       elsif params[:payment_address].present?
@@ -153,6 +164,32 @@ class UpdatePayoutMethod
       params[:bank_account].present? &&
         params[:bank_account][:type].present? &&
         (params[:bank_account][:account_holder_full_name].present? || params[:bank_account][:account_number].present?)
+    end
+
+    def supported_bank_account_type?
+      params[:bank_account][:type].in?(BANK_ACCOUNT_TYPES)
+    end
+
+    def unsavable_bank_account_error
+      { error: :bank_account_error, data: "Your bank account wasn't saved. Reload the page and enter your details again." }
+    end
+
+    # Bank details that name no account type cannot be saved: an account number, or a holder name that
+    # would only rename an account already on file. Answering success for them stored nothing. A holder
+    # name that simply repeats the stored name stores nothing either, so let the rest of the save go on:
+    # the page sends that stored name whenever it cannot derive the account type (gumroad-private#6228).
+    def unsavable_bank_account_params?
+      bank_account = params[:bank_account]
+      return false if bank_account.blank? || bank_account[:type].present?
+      return true if bank_account[:account_number].present?
+
+      holder_name = bank_account[:account_holder_full_name]
+      return false if holder_name.blank?
+
+      current_active = user.active_bank_account
+      return true if current_active.blank? || current_active.is_a?(CardBankAccount)
+
+      holder_name != current_active.account_holder_full_name
     end
 
     def prepare_credit_card
@@ -181,11 +218,9 @@ class UpdatePayoutMethod
     end
 
     def process_bank_account_params
-      raise unless params[:bank_account][:type].in?(BANK_ACCOUNT_TYPES)
+      return unsavable_bank_account_error unless supported_bank_account_type?
 
-      if params[:bank_account][:account_number].present?
-        process_full_bank_account_replacement
-      elsif params[:bank_account][:account_holder_full_name].present?
+      if params[:bank_account][:account_holder_full_name].present?
         process_holder_name_update
       else
         { success: true }
@@ -196,11 +231,15 @@ class UpdatePayoutMethod
 
     ACCOUNT_NUMBER_SEPARATOR_CHARACTERS = /[[:space:]\p{Cf}-]/
 
-    def process_full_bank_account_replacement
+    # Returns [bank_account, nil] once the new record passes our validations and Stripe's directory
+    # check, or [nil, error]. Nothing is persisted here.
+    def prepare_replacement_bank_account
+      return [nil, unsavable_bank_account_error] unless supported_bank_account_type?
+
       account_number = normalize_account_number(params[:bank_account][:account_number])
       account_number_confirmation = normalize_account_number(params[:bank_account][:account_number_confirmation])
-      return { error: :account_number_does_not_match } if account_number != account_number_confirmation
-      return { error: :bank_account_error, data: "Account number is too long" } if account_number.length > MAX_ENCRYPTED_FIELD_LENGTH
+      return [nil, { error: :account_number_does_not_match }] if account_number != account_number_confirmation
+      return [nil, { error: :bank_account_error, data: "Account number is too long" }] if account_number.length > MAX_ENCRYPTED_FIELD_LENGTH
 
       bank_account = BANK_ACCOUNT_TYPES[params[:bank_account][:type]][:class].new(bank_account_params_for_bank_account_type)
       bank_account.user = user
@@ -208,25 +247,68 @@ class UpdatePayoutMethod
       bank_account.account_number = account_number
       bank_account.account_number_last_four = account_number.last(4)
       bank_account.account_type = params[:bank_account][:account_type] if params[:bank_account][:account_type].present?
-      return bank_account_error_for(bank_account) unless bank_account.valid?
+      return [nil, bank_account_error_for(bank_account)] unless bank_account.valid?
 
+      rejection = BankCodeDirectoryCheck.rejection_for(bank_account, previous_bank_account: user.active_bank_account)
+      return [nil, { error: :bank_account_error, data: rejection.message, field: rejection.field }] if rejection
+
+      [bank_account, nil]
+    end
+
+    def process_full_bank_account_replacement(bank_account)
       replace_active_bank_account_with_unvalidated_delete!(bank_account)
       clear_payment_address_and_invalidation!
+      request_failed_payout_review
       { success: true }
     end
 
     def process_holder_name_update
       current_active = user.active_bank_account
-      return { success: true } if current_active.blank? || current_active.is_a?(CardBankAccount)
+      # A name without an account number can only edit a bank account already on file. With none on
+      # file (or only a debit card), nothing would be saved, and answering success here showed the
+      # seller "Thanks! You're all set." with no payout method behind it (gumroad-private#6228).
+      if current_active.blank? || current_active.is_a?(CardBankAccount)
+        return { error: :bank_account_error, data: "Please enter your account number.", field: :account_number }
+      end
 
       current_active.account_holder_full_name = params[:bank_account][:account_holder_full_name]
       return bank_account_error_for(current_active) unless current_active.save
       return { success: true } if current_active.previous_changes["account_holder_full_name"].nil?
 
-      if StripeMerchantAccountManager.account_holder_name_synced_to_stripe?(user)
-        after_commit { HandleNewBankAccountWorker.perform_in(5.seconds, current_active.id) }
+      # TW resubmits on every name change, so a switch to a non-ASCII name clears the old one at Stripe.
+      if StripeMerchantAccountManager.account_holder_name_synced_to_stripe?(user, current_active) ||
+         StripeMerchantAccountManager.ascii_only_account_holder_name_sync?(user)
+        after_commit do
+          # JP/VN/ID/TW resubmit the bank. Only Ecuador companies update the holder name in place.
+          args = if StripeMerchantAccountManager.ecuador_company?(user)
+            [current_active.id, true]
+          else
+            [current_active.id]
+          end
+          HandleNewBankAccountWorker.perform_in(5.seconds, *args)
+        end
       end
+      request_failed_payout_review
       { success: true }
+    end
+
+    # The user lock in process serializes edits. Ask Risk to check the latest details once per
+    # hold, including a name-only edit. A save proves neither Stripe sync nor bank ownership.
+    def request_failed_payout_review
+      hold = user.repeated_failed_payouts_hold
+      return if hold.nil? || hold.deleted? || user.deleted?
+      # PayPal failures and the unaccounted-money hold share this author. Only recognize
+      # the bank message written by Payment#pause_payouts_after_repeated_failures.
+      return unless hold.content.match?(/\APayouts paused automatically after \d+ consecutive failed payouts to the same bank account\./)
+      return if user.bank_update_review_for(hold)
+
+      user.comments.create!(
+        author_name: User::BANK_UPDATE_REVIEW_AUTHOR,
+        comment_type: Comment::COMMENT_TYPE_NOTE,
+        content: "Bank update received after failed payouts. Check the latest details and any earlier review before considering a release.",
+        json_data: { "hold_id" => hold.id }
+      )
+      after_commit { AdminMailer.failed_payout_bank_update(user.id, hold.id).deliver_later }
     end
 
     def process_payment_address_params
@@ -243,6 +325,10 @@ class UpdatePayoutMethod
       if PaypalPayoutProcessor.terminal_failure_for_payout_email?(user, payment_address)
         return { error: :paypal_address_permanently_refused }
       end
+      # Irreversible where the rail cannot be re-created; the seller has to confirm it.
+      if user.paypal_switch_loses_bank_rail? && !bank_rail_loss_confirmed?
+        return { error: :paypal_switch_loses_bank_rail }
+      end
 
       user.payment_address = payment_address
       # The seller has chosen a payout method, so the record of the one we removed has done its job.
@@ -254,6 +340,9 @@ class UpdatePayoutMethod
       user.forfeit_unpaid_balance!(:payout_method_change)
       user.stripe_account&.delete_charge_processor_account!
       user.active_bank_account&.mark_deleted!
+      # No Stripe account is left to resubmit the field a rejection note names, so the pipeline's
+      # clear_stale_payout_setup_rejection_notes can never retire it from here.
+      user.retire_payout_setup_rejection_notes!
       user.user_compliance_info_requests.requested.find_each(&:mark_provided!)
       user.update!(payouts_paused_internally: false, payouts_paused_by: nil) if user.payouts_paused_by_source == User::PAYOUT_PAUSE_SOURCE_STRIPE && !user.flagged? && !user.suspended?
 
@@ -316,6 +405,10 @@ class UpdatePayoutMethod
 
     def paypal_payouts_supported?
       user.can_setup_paypal_payouts? || switching_to_uae_individual_account?
+    end
+
+    def bank_rail_loss_confirmed?
+      ActiveModel::Type::Boolean.new.cast(params[:confirm_bank_rail_loss]) == true
     end
 
     def switching_to_uae_individual_account?

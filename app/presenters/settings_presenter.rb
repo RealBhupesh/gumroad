@@ -14,11 +14,17 @@ class SettingsPresenter
     billing
     authorized_applications
     password
+    social_connections
     third_party_analytics
     advanced
   ).freeze
 
-  private_constant :ALL_PAGES
+  BUSINESS_STATE_FIELDS = [
+    UserComplianceInfoFields::LegalEntity::Address::STATE,
+    UserComplianceInfoFields::Business::Address::STATE,
+  ].freeze
+
+  private_constant :ALL_PAGES, :BUSINESS_STATE_FIELDS
 
   def initialize(pundit_user:)
     @pundit_user = pundit_user
@@ -30,7 +36,7 @@ class SettingsPresenter
       case page
       when "main", "payments", "password", "third_party_analytics", "advanced"
         Pundit.policy!(pundit_user, [:settings, page.to_sym, seller]).show?
-      when "billing"
+      when "billing", "social_connections"
         Pundit.policy!(pundit_user, [:settings, page.to_sym]).show?
       when "team"
         Pundit.policy!(pundit_user, [:settings, :team, seller]).show?
@@ -73,9 +79,11 @@ class SettingsPresenter
         enable_free_downloads_email: seller.enable_free_downloads_email,
         enable_free_downloads_push_notification: seller.enable_free_downloads_push_notification,
         announcement_notification_enabled: seller.announcement_notification_enabled,
+        feature_announcements: FeatureAnnouncementSubscription.state_for(seller),
         disable_comments_email: seller.disable_comments_email,
         disable_reviews_email: seller.disable_reviews_email,
         disable_review_reminders: seller.disable_review_reminders?,
+        review_reminder_message: seller.review_reminder_message.to_s,
         show_nsfw_products: seller.show_nsfw_products?,
         disable_affiliate_requests: seller.disable_affiliate_requests?,
         seller_refund_policy:,
@@ -113,6 +121,7 @@ class SettingsPresenter
       settings_pages: pages,
       user_id: ObfuscateIds.encrypt(seller.id),
       notification_endpoint: seller.notification_endpoint || "",
+      ping_signing_secret: seller.ping_signing_secret,
       blocked_customer_emails: seller.blocked_customer_objects.active.email.pluck(:object_value).join("\n"),
       custom_domain_verification_status:,
       custom_domain_name: seller.custom_domain&.domain || "",
@@ -125,6 +134,7 @@ class SettingsPresenter
       end,
       allow_deactivation: Pundit.policy!(pundit_user, [:user]).deactivate?,
       formatted_balance_to_forfeit_on_account_deletion: seller.formatted_balance_to_forfeit(:account_closure),
+      recent_ping_deliveries: seller.ping_deliveries.recent.limit(PingDelivery::MAX_RECENT).includes(:purchase).map(&:as_props),
     }
   end
 
@@ -163,6 +173,7 @@ class SettingsPresenter
       tiktok_pixel_id: seller.tiktok_pixel_id || "",
       skip_free_sale_analytics: seller.skip_free_sale_analytics,
       facebook_meta_tag: seller.facebook_meta_tag || "",
+      google_meta_tag: seller.google_meta_tag || "",
       enable_verify_domain_third_party_services: seller.enable_verify_domain_third_party_services,
       snippets: seller.third_party_analytics.alive.map do |third_party_analytic|
         {
@@ -173,6 +184,35 @@ class SettingsPresenter
           code: third_party_analytic.analytics_code,
         }
       end
+    }
+  end
+
+  def meta_conversions_props
+    return unless Feature.active?(:meta_conversions_api, seller)
+
+    setting = seller.meta_conversions_setting
+    {
+      token_saved: setting.present?,
+      token_rejected_at: setting&.token_rejected_at,
+    }
+  end
+
+  def social_connections_props
+    {
+      twitter_connected: seller.twitter_user_id.present?,
+      twitter_handle: seller.twitter_handle,
+      # A read-only token still reads as connected, so the row would show a green check for a
+      # connection that cannot post. Reconnecting is the fix, and only the seller can do it.
+      twitter_write_permission_missing: Marketing::Action.awaiting_reconnect.where(user: seller).exists?,
+      youtube_connect_enabled: Feature.active?(:youtube_connect, seller),
+      youtube_connected: seller.youtube_identity.present?,
+      youtube_handle: seller.youtube_identity&.handle,
+      instagram_connect_enabled: Feature.active?(:instagram_connect, seller),
+      instagram_connected: seller.instagram_identity.present?,
+      instagram_handle: seller.instagram_identity&.handle,
+      tiktok_connect_enabled: Feature.active?(:tiktok_connect, seller),
+      tiktok_connected: seller.tiktok_identity.present?,
+      tiktok_handle: seller.tiktok_identity&.handle,
     }
   end
 
@@ -235,13 +275,18 @@ class SettingsPresenter
       aus_backtax_details: aus_backtax_details(user_compliance_info),
       stripe_connect:,
       countries: Compliance::Countries.for_select_for_seller_compliance.to_h,
+      # People's addresses and nationalities are not compliance countries, so they keep the full list.
+      person_countries: Compliance::Countries.for_select.to_h,
+      representative_countries: Compliance::Countries.for_select_for_business_representative.to_h,
       ip_country_code: GeoIp.lookup(remote_ip)&.country_code,
       bank_account_details:,
-      paypal_address: seller.payment_address,
+      paypal_address: seller.payment_address.presence,
+      paypal_connect_email:,
       fee_info: fee_info(user_compliance_info),
       user: user_details(user_compliance_info),
       compliance_info: compliance_info_details(user_compliance_info),
       min_dob_year: Date.today.year - UserComplianceInfo::MINIMUM_DATE_OF_BIRTH_AGE,
+      us_business_types: UserComplianceInfo::BusinessTypes::BUSINESS_TYPES_US.map { |code, name| { code:, name: } },
       uae_business_types: UserComplianceInfo::BusinessTypes::BUSINESS_TYPES_UAE.map { |code, name| { code:, name: } },
       india_business_types: UserComplianceInfo::BusinessTypes::BUSINESS_TYPES_INDIA.map { |code, name| { code:, name: } },
       canada_business_types: UserComplianceInfo::BusinessTypes::BUSINESS_TYPES_CANADA.map { |code, name| { code:, name: } },
@@ -249,13 +294,15 @@ class SettingsPresenter
       saved_card: CheckoutPresenter.saved_card(seller.credit_card),
       formatted_balance_to_forfeit_on_country_change: seller.formatted_balance_to_forfeit(:country_change),
       formatted_balance_to_forfeit_on_payout_method_change: seller.formatted_balance_to_forfeit(:payout_method_change),
+      paypal_switch_loses_bank_rail: seller.paypal_switch_loses_bank_rail?,
       payouts_paused_internally: seller.payouts_paused_internally?,
+      automatic_payout_hold: PayoutsPresenter.new(seller:).automatic_payout_hold,
       payouts_paused_by: seller.payouts_paused_by_source,
-      payout_reserve_percent: seller.chargeback_rate_payout_reserve_active? ? User::CHARGEBACK_RATE_PAYOUT_RESERVE_PERCENT : nil,
       account_status: account_status_details(payments_policy),
       payouts_paused_by_user: seller.payouts_paused_by_user?,
-      payout_threshold_cents: seller.payout_threshold_cents,
+      payout_threshold_cents: seller.effective_payout_threshold_cents.to_i,
       minimum_payout_threshold_cents: seller.minimum_payout_threshold_cents,
+      **(seller.local_payout_minimum ? { formatted_minimum_payout_threshold: seller.formatted_payout_minimum(seller.minimum_payout_threshold_cents) } : {}),
       # Name lookup must not go through `for_select` — that list omits Stripe-restricted
       # countries, but a seller already recorded there still needs their country named
       # in payout-threshold / PayPal-rail copy (not the "your country" fallback).
@@ -406,17 +453,6 @@ class SettingsPresenter
         end
     end
 
-    def country_code_for_compliance_field(field, user_compliance_info)
-      case field
-      when UserComplianceInfoFields::Business::TAX_ID, UserComplianceInfoFields::Business::VAT_NUMBER
-        user_compliance_info.business_country_code
-      when UserComplianceInfoFields::Individual::TAX_ID
-        user_compliance_info.country_code
-      else
-        user_compliance_info.legal_entity_country_code
-      end
-    end
-
     def account_status_details(payments_policy)
       pending_compliance = seller.user_compliance_info_requests.requested.exists?
       is_suspended = seller.suspended?
@@ -498,7 +534,7 @@ class SettingsPresenter
           if request.verification_error_message.present?
             compliance_actions << { message: "#{request.verification_error_message.strip.sub(/[.!?]+\z/, "")}.", href: nil }
           else
-            country_code = country_code_for_compliance_field(request.field_needed, user_compliance_info)
+            country_code = user_compliance_info.country_code_for_field(request.field_needed)
             missing_fields << UserComplianceInfoFieldProperty.name_tag_for_field(request.field_needed, country: country_code)
           end
         end
@@ -554,8 +590,14 @@ class SettingsPresenter
         compliance_actions << { message: bank_message, href: nil } if bank_message.present?
       end
 
+      # Name the reason the review is open. "Under review" alone left sellers with nothing to
+      # read and nothing to do, which is the complaint in gumroad-private#5640: the reason is a
+      # category, never the rule or comment that fired (User#risk_review_reason), and the next
+      # step is the social-connection block rendered right below this status.
+      risk_review_reason = seller.risk_review_reason if is_under_review && !is_suspended
       gumroad_status = if is_under_review && !is_suspended
-        "Your account is under review and payouts are on hold until it's resolved."
+        ["Your account is under review and payouts are on hold until it's resolved.",
+         ("We're reviewing it because #{risk_review_reason}." if risk_review_reason.present?)].compact.join(" ")
       end
 
       show_section = is_suspended || is_under_review || payouts_paused_not_by_user || payouts_paused_by_user || compliance_actions.any? || stripe_rejected
@@ -567,11 +609,21 @@ class SettingsPresenter
         compliance_actions:,
         needs_id_upload:,
         gumroad_status:,
+        social_connections_for_review: (social_connections_for_review if is_under_review && !is_suspended),
         stripe_rejected:,
         stripe_rejected_balance_status:,
         stripe_rejected_formatted_balance:,
         stripe_rejected_payout_date:,
       }
+    end
+
+    def social_connections_for_review
+      return unless Pundit.policy!(pundit_user, [:settings, :profile]).manage_social_connections?
+
+      connections = [{ provider: "twitter", connected: seller.twitter_user_id.present? }]
+      connections << { provider: "youtube", connected: seller.youtube_identity.present? } if Feature.active?(:youtube_connect, seller)
+      connections << { provider: "tiktok", connected: seller.tiktok_identity.present? } if Feature.active?(:tiktok_connect, seller)
+      connections
     end
 
     def user_details(user_compliance_info)
@@ -610,6 +662,10 @@ class SettingsPresenter
         individual_tax_id_last_four: tax_id_last_four(user_compliance_info.individual_tax_id),
         individual_tax_id_is_last_four: tax_id_is_last_four_only?(user_compliance_info.individual_tax_id),
         has_outstanding_full_ssn_requirement: outstanding_full_ssn_requirement,
+        has_outstanding_identity_document_requirement: has_outstanding_identity_document_requirement?,
+        has_outstanding_nationality_requirement: has_outstanding_nationality_requirement?,
+        has_outstanding_state_requirement: has_outstanding_state_requirement?(UserComplianceInfoFields::Individual::Address::STATE),
+        has_outstanding_business_state_requirement: has_outstanding_state_requirement?(BUSINESS_STATE_FIELDS),
         business_tax_id_entered: user_compliance_info.business_tax_id.present?,
         business_tax_id_last_four: tax_id_last_four(user_compliance_info.business_tax_id),
         requires_credit_card: seller.requires_credit_card?,
@@ -618,7 +674,7 @@ class SettingsPresenter
       }
     end
 
-    # Strongbox decryption returns a BINARY (ASCII-8BIT) string, and older records can
+    # Tax IDs live in binary columns, so they come back BINARY (ASCII-8BIT), and older records can
     # contain Unicode whitespace (for example U+202F narrow no-break space from a
     # locale-formatted paste) that predates write-time normalization. Slicing such a
     # value with [-4..] operates on bytes and can cut a multi-byte character in half,
@@ -627,7 +683,7 @@ class SettingsPresenter
     # Unicode whitespace before taking the last four characters.
     def tax_id_last_four(encrypted_tax_id)
       return nil if encrypted_tax_id.blank?
-      decrypted = encrypted_tax_id.decrypt(GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD")).to_s
+      decrypted = encrypted_tax_id.to_s.dup
       decrypted.force_encoding(Encoding::UTF_8).scrub("").gsub(/[[:space:]]/, "")[-4..]
     end
 
@@ -643,12 +699,34 @@ class SettingsPresenter
             .exists?
     end
 
+    # A US company's representative can be asked for a full SSN (Stripe's `id_number`) that a person
+    # living outside the US does not have, and Stripe offers `verification.document` as the alternative.
+    # The sync flattens alternatives without their original field, so this row only says a document is
+    # due; the page pairs it with the open SSN request before offering the upload beside the tax ID.
+    def has_outstanding_identity_document_requirement?
+      seller.user_compliance_info_requests
+            .requested
+            .where(field_needed: UserComplianceInfoFields::Individual::STRIPE_IDENTITY_DOCUMENT_ID)
+            .exists?
+    end
+
+    def has_outstanding_nationality_requirement?
+      seller.user_compliance_info_requests
+            .requested
+            .where(field_needed: UserComplianceInfoFields::Individual::NATIONALITY_FIELDS)
+            .exists?
+    end
+
+    def has_outstanding_state_requirement?(field_needed)
+      seller.user_compliance_info_requests.requested.where(field_needed:).exists?
+    end
+
     # Stripe can require a full 9-digit SSN (individual.id_number) after onboarding, but sellers
     # who signed up when only ssn_last_4 was collected have just 4 digits on file — the sync job
     # can never satisfy the requirement, so the UI must force re-entry.
     def tax_id_is_last_four_only?(encrypted_tax_id)
       return false if encrypted_tax_id.blank?
-      decrypted = encrypted_tax_id.decrypt(GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD")).to_s
+      decrypted = encrypted_tax_id.to_s.dup
       decrypted.force_encoding(Encoding::UTF_8).scrub("").gsub(/\D/, "").length == 4
     end
 
@@ -695,6 +773,16 @@ class SettingsPresenter
       }
     end
 
+    # Only look up the live destination when PayPal Connect handles payouts.
+    def paypal_connect_email
+      return if seller.payment_address.present? || seller.active_bank_account.present? || seller.has_stripe_account_connected?
+
+      seller.paypal_payout_email
+    rescue => e
+      ErrorNotifier.notify(e)
+      nil
+    end
+
     def bank_account_details
       bank_account = seller.active_bank_account
 
@@ -736,6 +824,8 @@ class SettingsPresenter
       {
         has_connected_stripe: seller.stripe_connect_account.present?,
         stripe_connect_account_id: seller.stripe_connect_account&.charge_processor_merchant_id,
+        stripe_connect_routing_active: seller.has_stripe_account_connected?,
+        blocks_managed_account: seller.stripe_connect_blocks_managed_account?,
         stripe_disconnect_allowed: seller.stripe_disconnect_allowed?,
         supported_countries_help_text: "This feature is available in <a href='https://stripe.com/en-in/global'>all countries where Stripe operates</a>, except India, Indonesia, Malaysia, Mexico, Philippines, and Thailand.",
       }
@@ -755,28 +845,10 @@ class SettingsPresenter
     end
 
     def fee_info(user_compliance_info)
-      processor_fee_percent = (Purchase::PROCESSOR_FEE_PER_THOUSAND / 10.0).round(1)
-      processor_fee_percent = processor_fee_percent.to_i == processor_fee_percent ? processor_fee_percent.to_i : processor_fee_percent
-      processor_fee_fixed_cents = Purchase::PROCESSOR_FIXED_FEE_CENTS
-
-      discover_fee_percent = (Purchase::GUMROAD_DISCOVER_FEE_PER_THOUSAND / 10.0).round(1)
-      discover_fee_percent = discover_fee_percent.to_i == discover_fee_percent ? discover_fee_percent.to_i : discover_fee_percent
-      direct_fee_percent = (seller.gumroad_fee_per_thousand / 10.0).round(1)
-      direct_fee_percent = direct_fee_percent.to_i == direct_fee_percent ? direct_fee_percent.to_i : direct_fee_percent
-      fixed_fee_cents = Purchase::GUMROAD_FIXED_FEE_CENTS
-
-      if user_compliance_info&.country_code == Compliance::Countries::BRA.alpha2
-        {
-          card_fee_info_text: "All sales will incur fees based on how customers find your product:\n\n• Direct sales: #{direct_fee_percent}% + #{fixed_fee_cents}¢ Gumroad fee + #{processor_fee_percent}% + #{processor_fee_fixed_cents}¢ credit card fee.\n• Discover sales: #{discover_fee_percent}% flat\n",
-          connect_account_fee_info_text: "All sales will incur a 0% Gumroad fee.",
-          paypal_fee_info_text: "All sales will incur fees based on how customers find your product:\n\n• Direct sales: #{direct_fee_percent}% + #{fixed_fee_cents}¢ Gumroad fee + #{processor_fee_percent}% + #{processor_fee_fixed_cents}¢ PayPal fee.\n• Discover sales: #{discover_fee_percent}% flat\n"
-        }
-      else
-        {
-          card_fee_info_text: "All sales will incur fees based on how customers find your product:\n\n• Direct sales: #{direct_fee_percent}% + #{fixed_fee_cents}¢ Gumroad fee + #{processor_fee_percent}% + #{processor_fee_fixed_cents}¢ credit card fee.\n• Discover sales: #{discover_fee_percent}% flat\n",
-          connect_account_fee_info_text: "All sales will incur fees based on how customers find your product:\n\n• Direct sales: #{direct_fee_percent}% + #{fixed_fee_cents}¢\n• Discover sales: #{discover_fee_percent}% flat\n",
-          paypal_fee_info_text: "All sales will incur fees based on how customers find your product:\n\n• Direct sales: #{direct_fee_percent}% + #{fixed_fee_cents}¢ Gumroad fee + #{processor_fee_percent}% + #{processor_fee_fixed_cents}¢ PayPal fee.\n• Discover sales: #{discover_fee_percent}% flat\n",
-        }
-      end
+      presenter = FeeInfoPresenter.new(seller:, country_code: user_compliance_info&.country_code)
+      {
+        merchant_account_fee_info: presenter.merchant_account_fee_info,
+        connect_account_fee_info: presenter.connect_account_fee_info,
+      }
     end
 end

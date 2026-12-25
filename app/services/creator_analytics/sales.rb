@@ -11,7 +11,9 @@ class CreatorAnalytics::Sales
   # limited to short date ranges to keep Elasticsearch bucket counts sane.
   MAX_HOURLY_DATE_RANGE_DAYS = 7
 
-  def initialize(user:, products:, dates:, interval: "day")
+  # `products: nil` covers every product the user sells, filtering on seller_id instead of a list
+  # of product ids, so a caller that only ranks products needs no catalogue query first.
+  def initialize(user:, dates:, products: nil, interval: "day")
     raise ArgumentError, "interval must be one of: #{VALID_INTERVALS.join(", ")}" unless VALID_INTERVALS.include?(interval)
     if interval == "hour" && (dates.last - dates.first).to_i > MAX_HOURLY_DATE_RANGE_DAYS
       raise ArgumentError, "date range cannot exceed #{MAX_HOURLY_DATE_RANGE_DAYS} days for the hour interval"
@@ -21,8 +23,8 @@ class CreatorAnalytics::Sales
     @products = products
     @dates = dates
     @interval = interval
-    @query = PurchaseSearchService.new(SEARCH_OPTIONS).body[:query]
-    @query[:bool][:filter] << { terms: { product_id: @products.map(&:id) } }
+    @query = PurchaseSearchService.new(@products.nil? ? SEARCH_OPTIONS.merge(seller: @user) : SEARCH_OPTIONS).body[:query]
+    @query[:bool][:filter] << { terms: { product_id: @products.map(&:id) } } unless @products.nil?
     @query[:bool][:must] << CreatorAnalytics::DateQuery.day_range(field: :created_at, start_date: @dates.first, end_date: @dates.last, timezone: @user.timezone)
   end
 
@@ -109,10 +111,16 @@ class CreatorAnalytics::Sales
       after_key = nil
       body = build_body(sources)
       buckets = []
+      pages = 0
       loop do
+        # Out of budget means the walk cannot finish inside this request; stop rather than let
+        # Rack::Timeout SIGTERM the worker mid-page with the buckets half-converted.
+        raise CreatorAnalytics::Pagination::BudgetExceeded if CreatorAnalytics::Pagination.exhausted?(pages:)
+
         body[:aggs][:composite_agg][:composite][:after] = after_key if after_key
         response_agg = Purchase.search(body).aggregations.composite_agg
         buckets += response_agg.buckets
+        pages += 1
         break if response_agg.buckets.size < ES_MAX_BUCKET_SIZE
         after_key = response_agg["after_key"]
       end
@@ -134,6 +142,7 @@ class CreatorAnalytics::Sales
                 filter: { term: { not_chargedback_or_chargedback_reversed: false } },
                 aggs: {
                   price_cents_total: { sum: { field: "price_cents" } },
+                  amount_refunded_cents_total: { sum: { field: "amount_refunded_cents" } },
                 }
               },
               total: {
@@ -142,8 +151,10 @@ class CreatorAnalytics::Sales
                     price_cents_total: "price_cents_total",
                     amount_refunded_cents_total: "amount_refunded_cents_total",
                     chargedback_price_cents_total: "chargedback_agg>price_cents_total",
+                    chargedback_amount_refunded_cents_total: "chargedback_agg>amount_refunded_cents_total",
                   },
-                  script: "params.price_cents_total - params.amount_refunded_cents_total - params.chargedback_price_cents_total"
+                  # Refunds already removed from gross must not be removed again by a chargeback.
+                  script: "params.price_cents_total - params.amount_refunded_cents_total - params.chargedback_price_cents_total + params.chargedback_amount_refunded_cents_total"
                 }
               }
             }

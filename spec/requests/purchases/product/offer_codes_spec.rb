@@ -27,9 +27,13 @@ describe("Offer-code usage from product page", type: :system, js: true) do
     offer_code = create(:offer_code, products: [product], amount_cents: 350, name: "ÕËëæç")
     visit URI::DEFAULT_PARSER.escape("/l/#{product.unique_permalink}/#{offer_code.code}")
 
+    # A multi-option product no longer preselects the first SKU, so the purchase panel (and its
+    # price tag) only exists once the buyer picks one.
+    choose "Base"
+
     expect(page).to have_selector("[itemprop='price']", text: "$3.50 $0", visible: false)
 
-    expect(page).to have_selector("[role='status']", text: "$3.50 off will be applied at checkout (Code #{offer_code.code.upcase})")
+    expect(page).to have_selector("[role='status']", text: "$3.50 off will be applied at checkout")
     expect(page).to have_radio_button("Base", text: /\$3\.50\s+\$0/)
     expect(page).to have_radio_button("Premium", text: /\$4\.50\s+\$1/)
 
@@ -140,6 +144,10 @@ describe("Offer-code usage from product page", type: :system, js: true) do
 
     visit "#{product1.long_url}/#{offer_code1.code}"
     add_to_cart(product1, offer_code: offer_code1)
+    # Deliberate navigation must wait for the displayed discount to reach the saved cart.
+    wait_until_true(sleep_interval: CheckoutPresenter::CART_SAVE_DEBOUNCE_DURATION_IN_SECONDS) do
+      CartProduct.find_by(product: product1)&.cart&.discount_codes&.pluck("code") == [offer_code1.code]
+    end
 
     visit product2.long_url
     add_to_cart(product2)
@@ -148,6 +156,9 @@ describe("Offer-code usage from product page", type: :system, js: true) do
     click_on "Apply"
     expect(page).to_not have_selector("[aria-label='Discount code']", text: offer_code1.code)
     expect(page).to have_selector("[aria-label='Discount code']", text: offer_code2.code)
+    wait_until_true(sleep_interval: CheckoutPresenter::CART_SAVE_DEBOUNCE_DURATION_IN_SECONDS) do
+      CartProduct.find_by(product: product1)&.cart&.discount_codes&.pluck("code") == [offer_code2.code]
+    end
 
     visit product3.long_url
     add_to_cart(product3)
@@ -241,6 +252,53 @@ describe("Offer-code usage from product page", type: :system, js: true) do
     end
   end
 
+  context "when the first payment is declined" do
+    def decline_then_reload_checkout(product, **cart_options)
+      requests = []
+      subscriber = ActiveSupport::Notifications.subscribe("process_action.action_controller") do |*, payload|
+        requests << "#{payload[:controller]}##{payload[:action]}"
+      end
+
+      add_to_cart(product, **cart_options)
+      check_out(product, credit_card: { number: "4000000000009995" }, error: "Your card has insufficient funds.")
+      wait_until_true(sleep_interval: CheckoutPresenter::CART_SAVE_DEBOUNCE_DURATION_IN_SECONDS) do
+        last_order_request = requests.rindex { _1.start_with?("OrdersController#") }
+        last_order_request && requests.rindex("CheckoutController#update").to_i > last_order_request
+      end
+      visit current_path
+    ensure
+      ActiveSupport::Notifications.unsubscribe(subscriber) if subscriber
+    end
+
+    it "keeps the discount code for the retry" do
+      product = create(:product, price_cents: 10_00)
+      offer_code = create(:percentage_offer_code, products: [product], amount_percentage: 50)
+      visit "#{product.long_url}/#{offer_code.code}"
+
+      decline_then_reload_checkout(product, offer_code:)
+      expect(page).to have_selector("[aria-label='Discount code']", text: offer_code.code)
+      check_out(product)
+
+      purchase = product.sales.successful.sole
+      expect(purchase.price_cents).to eq(5_00)
+      expect(purchase.offer_code).to eq(offer_code)
+    end
+
+    it "charges a pay-what-you-want retry the price the buyer agreed to" do
+      product = create(:product, price_cents: 10_00, customizable_price: true)
+      offer_code = create(:percentage_offer_code, products: [product], amount_percentage: 90)
+      visit "#{product.long_url}/#{offer_code.code}"
+
+      decline_then_reload_checkout(product, pwyw_price: 5, offer_code:)
+      expect(product.sales.failed.sole.price_cents).to eq(5_00)
+      check_out(product)
+
+      purchase = product.sales.successful.sole
+      expect(purchase.price_cents).to eq(5_00)
+      expect(purchase.offer_code).to eq(offer_code)
+    end
+  end
+
   context "when purchasing a product with a quantity larger than 1" do
     it "displays the correct discount and the purchase succeeds" do
       product = create(:product, price_cents: 1000, quantity_enabled: true)
@@ -330,7 +388,10 @@ describe("Offer-code usage from product page", type: :system, js: true) do
 
       it "displays the duration notice and the purchase succeeds" do
         visit "#{product.long_url}/#{offer_code.code}"
-        expect(page).to have_selector("[role='status']", exact_text: "$1 off will be applied at checkout (Code SXSW) This discount will only apply to the first payment of your subscription.", normalize_ws: true)
+        # The duration notice sits in the purchase panel, which waits for a chosen tier now that a
+        # multi-option product no longer preselects the first SKU.
+        choose "First Tier"
+        expect(page).to have_selector("[role='status']", exact_text: "$1 off will be applied at checkout This discount will only apply to the first payment of your subscription.", normalize_ws: true)
         add_to_cart(product, option: "First Tier", offer_code:)
         check_out(product)
 
@@ -350,7 +411,7 @@ describe("Offer-code usage from product page", type: :system, js: true) do
 
       it "displays the duration notice and the purchase succeeds" do
         visit "#{product.long_url}/#{offer_code.code}"
-        expect(page).to have_selector("[role='status']", exact_text: "$1 off will be applied at checkout (Code SXSW) This discount will only apply to the first payment of your subscription.", normalize_ws: true)
+        expect(page).to have_selector("[role='status']", exact_text: "$1 off will be applied at checkout This discount will only apply to the first payment of your subscription.", normalize_ws: true)
         add_to_cart(product, offer_code:)
         check_out(product)
 
@@ -370,7 +431,7 @@ describe("Offer-code usage from product page", type: :system, js: true) do
 
       it "doesn't display the duration notice and the purchase succeeds" do
         visit "#{product.long_url}/#{offer_code.code}"
-        expect(page).to have_selector("[role='status']", exact_text: "$1 off will be applied at checkout (Code SXSW)", normalize_ws: true)
+        expect(page).to have_selector("[role='status']", exact_text: "$1 off will be applied at checkout", normalize_ws: true)
         add_to_cart(product, offer_code:)
         check_out(product)
 
@@ -391,7 +452,7 @@ describe("Offer-code usage from product page", type: :system, js: true) do
     context "when the cart has an insufficient amount" do
       it "doesn't apply the discount" do
         visit "#{product1.long_url}/#{offer_code.code}"
-        expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout (Code SXSW) This discount will apply when you spend $2 or more in selected products.", normalize_ws: true)
+        expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout This discount will apply when you spend $2 or more in selected products.", normalize_ws: true)
         add_to_cart(product1, offer_code:)
         expect(page).to have_selector("[aria-label='Discount code']", text: offer_code.code)
         expect(page).to have_text("Total US$1", normalize_ws: true)
@@ -406,7 +467,7 @@ describe("Offer-code usage from product page", type: :system, js: true) do
     context "when the cart has a sufficient amount" do
       it "applies the discount" do
         visit "#{product1.long_url}/#{offer_code.code}"
-        expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout (Code SXSW) This discount will apply when you spend $2 or more in selected products.", normalize_ws: true)
+        expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout This discount will apply when you spend $2 or more in selected products.", normalize_ws: true)
         add_to_cart(product1, offer_code:)
         expect(page).to have_selector("[aria-label='Discount code']", text: offer_code.code)
         expect(page).to have_text("Total US$1", normalize_ws: true)
@@ -417,7 +478,7 @@ describe("Offer-code usage from product page", type: :system, js: true) do
         expect(page).to have_text("Total US$2", normalize_ws: true)
 
         visit "#{product3.long_url}/#{offer_code.code}"
-        expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout (Code SXSW) This discount will apply when you spend $2 or more in selected products.", normalize_ws: true)
+        expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout This discount will apply when you spend $2 or more in selected products.", normalize_ws: true)
         add_to_cart(product3, offer_code:)
         expect(page).to have_selector("[aria-label='Discount code']", text: offer_code.code)
         expect(page).to have_text("Total US$1", normalize_ws: true)
@@ -466,7 +527,7 @@ describe("Offer-code usage from product page", type: :system, js: true) do
       context "when the cart has an insufficient amount" do
         it "doesn't apply the discount" do
           visit "#{product1.long_url}/#{offer_code.code}"
-          expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout (Code SXSW) This discount will apply when you spend $2 or more in Seller's products.", normalize_ws: true)
+          expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout This discount will apply when you spend $2 or more in Seller's products.", normalize_ws: true)
           add_to_cart(product1, offer_code:)
           expect(page).to have_selector("[aria-label='Discount code']", text: offer_code.code)
           expect(page).to have_text("Total US$1", normalize_ws: true)
@@ -481,19 +542,19 @@ describe("Offer-code usage from product page", type: :system, js: true) do
       context "when the cart has a sufficient amount" do
         it "applies the discount" do
           visit "#{product1.long_url}/#{offer_code.code}"
-          expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout (Code SXSW) This discount will apply when you spend $2 or more in Seller's products.", normalize_ws: true)
+          expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout This discount will apply when you spend $2 or more in Seller's products.", normalize_ws: true)
           add_to_cart(product1, offer_code:)
           expect(page).to have_selector("[aria-label='Discount code']", text: offer_code.code)
           expect(page).to have_text("Total US$1", normalize_ws: true)
 
           visit "#{product2.long_url}/#{offer_code.code}"
-          expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout (Code SXSW) This discount will apply when you spend $2 or more in Seller's products.", normalize_ws: true)
+          expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout This discount will apply when you spend $2 or more in Seller's products.", normalize_ws: true)
           add_to_cart(product2, offer_code:)
           expect(page).to have_selector("[aria-label='Discount code']", text: offer_code.code)
           expect(page).to have_text("Total US$0", normalize_ws: true)
 
           visit "#{product3.long_url}/#{offer_code.code}"
-          expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout (Code SXSW) This discount will apply when you spend $2 or more in Seller's products.", normalize_ws: true)
+          expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout This discount will apply when you spend $2 or more in Seller's products.", normalize_ws: true)
           add_to_cart(product3, offer_code:)
           expect(page).to have_selector("[aria-label='Discount code']", text: offer_code.code)
           expect(page).to have_text("Total US$0", normalize_ws: true)
@@ -520,7 +581,7 @@ describe("Offer-code usage from product page", type: :system, js: true) do
 
       it "displays the correct notice" do
         visit "#{product1.long_url}/#{offer_code.code}"
-        expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout (Code SXSW) This discount will apply when you spend $2 or more.", normalize_ws: true)
+        expect(page).to have_selector("[role='status']", text: "$1 off will be applied at checkout This discount will apply when you spend $2 or more.", normalize_ws: true)
       end
     end
   end

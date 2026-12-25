@@ -6,7 +6,7 @@ import { addPurchaseToLibrary } from "$app/data/account";
 import { deletePurchasedProduct } from "$app/data/library";
 import { signupAndAddPurchaseToLibrary } from "$app/data/open_in_app";
 import { asyncVoid } from "$app/utils/promise";
-import { assertResponseError, request } from "$app/utils/request";
+import { assertResponseError, RateLimitError, request, ResponseError } from "$app/utils/request";
 
 import { Button, NavigationButton } from "$app/components/Button";
 import { PageListLayout } from "$app/components/Download/PageListLayout";
@@ -47,7 +47,10 @@ export type LayoutProps = {
     id: string;
     receipt_purchase_id: string | null;
     email: string | null;
-    email_digest: string;
+    free: boolean;
+    seller_name: string;
+    // Null until the request clears the email gate; the review form needs it to save.
+    email_digest: string | null;
     is_archived: boolean;
     has_invoice: boolean;
     product_id: string | null;
@@ -60,6 +63,7 @@ export type LayoutProps = {
     product_available: boolean;
     disable_reviews_after_year: boolean;
     review: Review | null;
+    review_account_name: string | null;
     membership: {
       has_active_subscription: boolean;
       subscription_id: string;
@@ -79,6 +83,7 @@ export const Layout = ({
   content_unavailability_reason_code,
   is_mobile_app_web_view,
   purchase,
+  token,
   terms_page_url,
   add_to_library_option,
   headerActions,
@@ -92,17 +97,33 @@ export const Layout = ({
   const handleResendReceipt = asyncVoid(async (purchaseId: string) => {
     setIsResendingReceipt(true);
     try {
-      await request({
+      const response = await request({
         method: "POST",
         url: Routes.resend_receipt_purchase_path(purchaseId),
+        data: { download_token: token },
         accept: "json",
       });
+      if (!response.ok) throw new ResponseError();
       showAlert("Receipt resent", "success");
     } catch (e) {
       assertResponseError(e);
-      showAlert("Sorry, something went wrong. Please try again.", "error");
+      if (e instanceof RateLimitError && e.retryAfter) {
+        const minutes = Math.ceil(e.retryAfter / 60);
+        const wait = minutes >= 60 ? Math.ceil(minutes / 60) : minutes;
+        const unit = minutes >= 60 ? "hour" : "minute";
+        showAlert(
+          `You’ve reached the limit for this receipt. Try again in ${wait} ${unit}${wait === 1 ? "" : "s"}.`,
+          "error",
+        );
+      } else {
+        showAlert(
+          e instanceof RateLimitError ? e.message : "We couldn't resend your receipt. Please try again.",
+          "error",
+        );
+      }
+    } finally {
+      setIsResendingReceipt(false);
     }
-    setIsResendingReceipt(false);
   });
 
   const receiptPurchaseId = purchase?.receipt_purchase_id ?? purchase?.id;
@@ -125,13 +146,14 @@ export const Layout = ({
     <>
       {content_unavailability_reason_code !== "email_confirmation_required" ? (
         <>
-          {(purchase?.allows_review || disabledStatus) && purchase?.product_permalink ? (
+          {(purchase?.allows_review || disabledStatus) && purchase?.product_permalink && purchase.email_digest ? (
             <Card>
               <ReviewForm
                 permalink={purchase.product_permalink}
                 purchaseId={purchase.id}
                 purchaseEmailDigest={purchase.email_digest}
                 review={purchase.review}
+                accountName={purchase.review_account_name}
                 disabledStatus={disabledStatus}
                 className="flex flex-wrap items-center justify-between gap-4 p-4"
               />
@@ -414,7 +436,7 @@ const AddToLibrary = ({ add_to_library_option, terms_page_url, purchase_id, purc
       window.location.href = result.redirectLocation;
     } catch (error) {
       assertResponseError(error);
-      showAlert("Sorry, something went wrong. Please try again.", "error");
+      showAlert(error.message, "error");
     }
     setIsSubmitting(false);
   });
@@ -462,10 +484,11 @@ const AddToLibrary = ({ add_to_library_option, terms_page_url, purchase_id, purc
             <span>Create an account to access all of your purchases anytime.</span>
           </CardContent>
           <CardContent>
-            <form autoComplete="off" onSubmit={handleSignupAndAddPurchaseToLibrary} className="grid grow gap-4">
+            <form onSubmit={handleSignupAndAddPurchaseToLibrary} className="grid grow gap-4">
               <Fieldset>
                 <Input
                   type="password"
+                  autoComplete="new-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Your password"

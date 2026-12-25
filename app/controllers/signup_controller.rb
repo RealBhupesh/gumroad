@@ -19,7 +19,7 @@ class SignupController < Devise::RegistrationsController
     set_meta_tag(title: "Sign up for Gumroad")
     set_meta_tag(name: "description", content: "Create a free Gumroad account. Sell digital products, memberships, and courses with no monthly fee. Direct sales: 10% + 50¢. Discover: 30%.")
     set_meta_tag(tag_name: "link", rel: "canonical", href: "#{UrlService.domain_with_protocol}#{signup_path}", head_key: "canonical")
-    auth_presenter = AuthPresenter.new(params:, application: @application)
+    auth_presenter = AuthPresenter.new(params:, application: @application, partner_migration: @partner_migration)
     render inertia: "Signup/New", props: auth_presenter.signup_props.merge(is_gumroad_mobile_app: cookies[:is_gumroad_mobile_app].present?)
   end
 
@@ -46,7 +46,6 @@ class SignupController < Devise::RegistrationsController
       end
 
       attach_current_purchase_to_user(chargeable, card_data_handling_mode)
-      AttachPastPurchasesToUserWorker.perform_async(@user.id)
 
       @user.mark_as_invited(params[:referral]) if params[:referral].present?
 
@@ -78,11 +77,14 @@ class SignupController < Devise::RegistrationsController
   end
 
   def save_to_library
+    unless user_params?
+      return render json: { success: false, error_message: "Please provide a valid email address." }
+    end
+
     @user = build_user_with_params(permitted_params) if params[:user]
 
     if @user&.save
       attach_current_purchase_to_user(nil, nil)
-      AttachPastPurchasesToUserWorker.perform_async(@user.id)
       return render json: { success: true }
     end
 
@@ -95,11 +97,20 @@ class SignupController < Devise::RegistrationsController
   private
     def attach_current_purchase_to_user(chargeable, card_data_handling_mode)
       purchase = Purchase.find_by_external_id(params[:user][:purchase_id]) if params[:user][:purchase_id].present?
+      purchase = nil unless purchase_claimable_by_new_user?(purchase)
       purchase&.attach_to_user_and_card(@user, chargeable, card_data_handling_mode)
 
       if purchase.nil? && chargeable.present? && @user.credit_card.nil?
         save_credit_card_to_user(chargeable, card_data_handling_mode)
       end
+    end
+
+    # The purchase id alone must not move a purchase: ids are enumerable, so a sign-up that names
+    # someone else's purchase would take it out of their library.
+    def purchase_claimable_by_new_user?(purchase)
+      return false if purchase.nil?
+
+      purchase.purchaser_id.nil? && purchase.email.to_s.casecmp?(@user.email.to_s)
     end
 
     def save_credit_card_to_user(chargeable, card_data_handling_mode)
@@ -121,8 +132,14 @@ class SignupController < Devise::RegistrationsController
       )
     end
 
+    # A scalar `user` param (malformed or bot request) has no user fields to read, and `require`/`[]`
+    # raise on it: read it as no user params.
+    def user_params?
+      params[:user].is_a?(ActionController::Parameters)
+    end
+
     def handle_existing_users
-      if params[:user].present? && !params[:user].is_a?(ActionController::Parameters)
+      unless user_params?
         respond_to do |format|
           format.html { redirect_with_signup_error("Please provide a valid email address.") }
           format.json { render json: { success: false, error_message: "Please provide a valid email address." } }
@@ -155,7 +172,7 @@ class SignupController < Devise::RegistrationsController
     end
 
     def redirect_with_signup_error(message)
-      redirect_to signup_path, warning: message, status: :see_other
+      redirect_to signup_path(next: params[:next].presence), warning: message, status: :see_other
     end
 
     def build_user_with_params(user_params = nil)

@@ -11,15 +11,23 @@ class Event < ApplicationRecord
     add_product_mobile_app
     audience_callout_dismissal
     chargeback
+    checkout_recommendations_view
     delete_product_mobile_app
     edit_product_mobile_app
     first_purchase_on_profile_visit
     post_view
+    product_purchase_recovery_click
     product_refund_policy_fine_print_view
     purchase
+    refund
     service_charge
     settlement_declined
-    refund
+    social_connect_attempted
+    social_connect_connected
+    social_connect_failed
+    social_connect_hold_released
+    social_connect_offered
+    social_connect_reviewed
   ]
   PERMITTED_NAMES.each do |name|
     const_set("NAME_#{name.upcase}", name)

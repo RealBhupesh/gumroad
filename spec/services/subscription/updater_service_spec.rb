@@ -188,6 +188,26 @@ describe Subscription::UpdaterService, :vcr do
         end
       end
 
+      describe "an out-of-range submitted price" do
+        it "rejects it instead of raising ActiveModel::RangeError on the new purchase" do
+          over_limit = BasePrice::Shared::MAX_PRICE_CENTS + 1
+
+          result = Subscription::UpdaterService.new(
+            subscription: @subscription,
+            gumroad_guid: @gumroad_guid,
+            params: same_plan_params.merge(
+              price_range: over_limit,
+              perceived_price_cents: over_limit,
+              perceived_upgrade_price_cents: over_limit
+            ),
+            logged_in_user: @user,
+            remote_ip: @remote_ip,
+          ).perform
+
+          expect(result).to eq(success: false, error_message: "Sorry, the price entered is too large.")
+        end
+      end
+
       describe "restarting a membership" do
         before :each do
           travel_to(@originally_subscribed_at + 4.months)
@@ -532,6 +552,124 @@ describe Subscription::UpdaterService, :vcr do
 
             expect(last_purchase.id).not_to eq @original_purchase.id
             expect(last_purchase.displayed_price_cents).to eq new_price_cents
+          end
+        end
+
+        context "when an earlier plan change left another original purchase unarchived" do
+          let(:lowered_price_cents) { 2_99 }
+          let(:stale_price_cents) { 6_49 }
+          let(:lowered_price_params) do
+            existing_card_params.merge(perceived_price_cents: lowered_price_cents, perceived_upgrade_price_cents: lowered_price_cents)
+          end
+
+          # The stale original has its own price so the specs show which original sets the honored rate.
+          before do
+            @original_tier_quarterly_price.update!(price_cents: stale_price_cents)
+            @stale_original = @subscription.update_current_plan!(new_variants: [@original_tier], new_price: @quarterly_product_price)
+            @original_purchase.update_flag!(:is_archived_original_subscription_purchase, false, true)
+            @original_tier_quarterly_price.update!(price_cents: lowered_price_cents)
+            # update_current_plan! cached the original it archived; load the subscription fresh, as a request would.
+            @subscription.reload
+          end
+
+          def unarchived_originals
+            @subscription.reload.purchases.is_original_subscription_purchase.not_is_archived_original_subscription_purchase.order(:id).to_a
+          end
+
+          it "restarts at the lowered price and leaves only the restarted plan unarchived",
+             vcr: { cassette_name: "Subscription_UpdaterService/_perform/tiered_membership_subscription/restarting_a_membership/changing_plans/allows_upgrading_to_biyearly_recurrence_immediately" } do
+            expect(unarchived_originals).to eq [@original_purchase, @stale_original]
+            expect(@stale_original.displayed_price_cents).to eq stale_price_cents
+            expect(@subscription.current_subscription_price_cents).to eq @original_purchase.displayed_price_cents
+
+            result = Subscription::UpdaterService.new(
+              subscription: @subscription,
+              gumroad_guid: @gumroad_guid,
+              params: lowered_price_params,
+              logged_in_user: @user,
+              remote_ip: @remote_ip,
+            ).perform
+
+            expect(result[:success]).to eq true
+            expect(@subscription.reload).to be_alive
+            expect(@subscription.last_successful_charge.displayed_price_cents).to eq lowered_price_cents
+            expect(unarchived_originals).to eq [@subscription.original_purchase]
+            expect(@subscription.original_purchase.id).not_to be_in([@original_purchase.id, @stale_original.id])
+            expect(@subscription.current_subscription_price_cents).to eq lowered_price_cents
+          end
+
+          it "keeps both earlier originals unarchived when the restart charge fails",
+             vcr: { cassette_name: "Subscription_UpdaterService/_perform/tiered_membership_subscription/restarting_a_membership/using_the_existing_card/does_not_send_email_when_charge_user_fails" } do
+            service = Subscription::UpdaterService.new(
+              subscription: @subscription,
+              gumroad_guid: @gumroad_guid,
+              params: lowered_price_params,
+              logged_in_user: @user,
+              remote_ip: @remote_ip,
+            )
+            allow(service).to receive(:charge_user!).and_raise(Subscription::UpdateFailed, "Your card was declined.")
+
+            expect do
+              expect(service.perform).to eq(success: false, error_message: "Your card was declined.")
+            end.not_to change { @subscription.reload.purchases.count }
+
+            expect(unarchived_originals).to eq [@original_purchase, @stale_original]
+            expect(@subscription.current_subscription_price_cents).to eq @original_purchase.displayed_price_cents
+            expect(@subscription).not_to be_alive
+          end
+
+          it "restores both earlier originals when a restart within the paid period defers the price change",
+             vcr: { cassette_name: "Subscription_UpdaterService/_perform/tiered_membership_subscription/restarting_a_membership/using_the_existing_card/does_not_send_email_when_charge_user_fails" } do
+            travel_to(@originally_subscribed_at + 1.month)
+            @subscription.update!(cancelled_at: Time.current, deactivated_at: Time.current, cancelled_by_buyer: true)
+
+            result = Subscription::UpdaterService.new(
+              subscription: @subscription,
+              gumroad_guid: @gumroad_guid,
+              params: lowered_price_params.merge(perceived_upgrade_price_cents: 0),
+              logged_in_user: @user,
+              remote_ip: @remote_ip,
+            ).perform
+
+            expect(result[:success]).to eq true
+            expect(@subscription.reload).to be_alive
+            expect(unarchived_originals).to eq [@original_purchase, @stale_original]
+            expect(@subscription.current_subscription_price_cents).to eq @original_purchase.displayed_price_cents
+          end
+
+          it "reindexes the other archived originals so search no longer lists them as current",
+             vcr: { cassette_name: "Subscription_UpdaterService/_perform/tiered_membership_subscription/restarting_a_membership/changing_plans/allows_upgrading_to_biyearly_recurrence_immediately" } do
+            index_model_records(Purchase)
+            ElasticsearchIndexerWorker.jobs.clear
+
+            result = Subscription::UpdaterService.new(
+              subscription: @subscription,
+              gumroad_guid: @gumroad_guid,
+              params: lowered_price_params,
+              logged_in_user: @user,
+              remote_ip: @remote_ip,
+            ).perform
+            expect(result[:success]).to eq true
+
+            stale_jobs = ElasticsearchIndexerWorker.jobs.select { _1["args"].second["record_id"] == @stale_original.id }
+            expect(stale_jobs.map { _1["args"] }).to include(["update", { "record_id" => @stale_original.id, "class_name" => "Purchase", "fields" => Purchase::ATTRIBUTE_TO_SEARCH_FIELDS["flags"] }])
+            stale_jobs.each { ElasticsearchIndexerWorker.new.perform(*_1["args"]) }
+
+            document = EsClient.get(index: Purchase.index_name, id: @stale_original.id).fetch("_source")
+            expect(document["not_subscription_or_original_subscription_purchase"]).to eq false
+            expect(document["selected_flags"]).to include("is_archived_original_subscription_purchase")
+          end
+
+          it "keeps renewing an active membership at the honored price",
+             vcr: { cassette_name: "Subscription_UpdaterService/_perform/tiered_membership_subscription/restarting_a_membership/changing_plans/allows_upgrading_to_biyearly_recurrence_immediately" } do
+            @subscription.update!(cancelled_at: nil, cancelled_by_buyer: false)
+
+            renewal = @subscription.charge!
+
+            expect(renewal.displayed_price_cents).to eq @original_purchase.displayed_price_cents
+            expect(renewal.displayed_price_cents).not_to eq stale_price_cents
+            expect(renewal.displayed_price_cents).not_to eq lowered_price_cents
+            expect(unarchived_originals).to eq [@original_purchase, @stale_original]
           end
         end
 
@@ -1380,6 +1518,23 @@ describe Subscription::UpdaterService, :vcr do
           expect(@original_purchase.state).to eq "CA"
           expect(@original_purchase.zip_code).to eq "12345"
           expect(@original_purchase.country).to eq "United States"
+        end
+
+        it "keeps the saved country when contact info has no country" do
+          @original_purchase.update!(country: "Germany")
+
+          result = Subscription::UpdaterService.new(
+            subscription: @subscription,
+            gumroad_guid: @gumroad_guid,
+            params: same_plan_params.merge(contact_info: { email: }),
+            logged_in_user: @user,
+            remote_ip: @remote_ip,
+          ).perform
+
+          expect(result[:success]).to eq true
+          @original_purchase.reload
+          expect(@original_purchase.email).to eq email
+          expect(@original_purchase.country).to eq "Germany"
         end
 
         it "compares saved-card mandate terms from the stored billing address",
@@ -2812,6 +2967,656 @@ describe Subscription::UpdaterService, :vcr do
       ensure
         Feature.deactivate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, @product.user)
       end
+
+      # Same setup requests as the restart examples, so their cassette replays here.
+      describe "restarting with an Indian card whose mandate is still pending",
+               vcr: { cassette_name: "Subscription_UpdaterService/_perform/tiered_membership_subscription/restarting_a_membership/using_the_existing_card/does_not_send_email_when_charge_user_fails" } do
+        let(:merchant_account) do
+          create(:merchant_account, user: nil, charge_processor_id: StripeChargeProcessor.charge_processor_id, charge_processor_merchant_id: nil)
+        end
+        let(:replacement_card) do
+          create(
+            :indian_stripe_credit_card,
+            stripe_customer_id: "cus_replacement",
+            processor_payment_method_id: "pm_replacement",
+            stripe_fingerprint: "fingerprint_replacement",
+            stripe_setup_intent_id: "seti_replacement"
+          )
+        end
+        let(:stripe_chargeable) do
+          StripeChargeablePaymentMethod.new("pm_replacement", zip_code: "12345", product_permalink: @product.unique_permalink)
+        end
+        let(:restart_params) do
+          same_plan_params.merge(perceived_upgrade_price_cents: @original_tier_quarterly_price.price_cents)
+        end
+        let(:pending_message) { Subscription::UpdaterService::MANDATE_PENDING_RESTART_MESSAGE }
+        let(:rejected_message) { "We could not verify this card for recurring payments. Please try the card again or use a different payment method." }
+
+        # Terms are read when Stripe is asked, so they match whatever plan the updater has applied by then.
+        def stub_stripe_mandate
+          allow(ChargeProcessor).to receive(:get_setup_intent) do
+            terms = @subscription.reload.indian_card_mandate_terms
+            instance_double(
+              StripeSetupIntent,
+              succeeded?: true,
+              mandate: "mandate_pending",
+              payment_method_id: "pm_replacement",
+              customer_id: "cus_replacement",
+              usage: "off_session",
+              metadata: { gumroad_subscription_id: @subscription.external_id },
+              card_mandate_options: Stripe::StripeObject.construct_from(
+                amount_type: "maximum",
+                amount: terms[:amount],
+                currency: terms[:currency],
+                reference: StripeChargeProcessor.indian_card_mandate_reference(@subscription.external_id),
+                interval: terms[:interval],
+                interval_count: terms[:interval_count],
+                supported_types: ["india"]
+              )
+            )
+          end
+          allow(ChargeProcessor).to receive(:get_mandate) do
+            Stripe::Mandate.construct_from(id: "mandate_pending", status: @mandate_status, payment_method: "pm_replacement")
+          end
+        end
+
+        def restart_with_replacement_card(params = restart_params, logged_in_user: @user, manage_cookie_verified: false)
+          service = described_class.new(
+            subscription: @subscription,
+            gumroad_guid: @gumroad_guid,
+            params: params.except(:use_existing_card),
+            logged_in_user:,
+            remote_ip: @remote_ip,
+            manage_cookie_verified:,
+          )
+          allow(service).to receive(:get_chargeable) do
+            service.chargeable = instance_double(Chargeable, get_chargeable_for: stripe_chargeable)
+            nil
+          end
+          allow(CreditCard).to receive(:create) { replacement_card }
+          service.perform
+        end
+
+        def restart_with_saved_card(params = restart_params)
+          described_class.new(
+            subscription: @subscription.reload,
+            gumroad_guid: @gumroad_guid,
+            params:,
+            logged_in_user: @user,
+            remote_ip: @remote_ip,
+          ).perform
+        end
+
+        before do
+          allow(MerchantAccount).to receive(:gumroad).with(StripeChargeProcessor.charge_processor_id).and_return(merchant_account)
+          Feature.activate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, @product.user)
+          Feature.activate_user(Subscription::INDIA_CARD_MANDATE_PENDING_RESTART_FEATURE, @product.user)
+          @subscription.update!(cancelled_at: @originally_subscribed_at + 3.months, cancelled_by_buyer: true)
+          travel_to(@originally_subscribed_at + 4.months)
+          @purchase_count_before = @subscription.purchases.count
+          @mandate_status = "pending"
+          stub_stripe_mandate
+          allow_any_instance_of(Subscription).to receive(:send_restart_notifications!)
+          allow(Rails.logger).to receive(:info).and_call_original
+        end
+
+        after do
+          Feature.deactivate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, @product.user)
+          Feature.deactivate_user(Subscription::INDIA_CARD_MANDATE_PENDING_RESTART_FEATURE, @product.user)
+        end
+
+        it "keeps the card with renewal stopped, and neither restarts nor charges" do
+          expect_any_instance_of(described_class).not_to receive(:charge_user!)
+          # A fixing here would change the terms a checkout retry's reuse check expects.
+          expect(@subscription).not_to receive(:record_indian_card_mandate_presentment!)
+          plan_change = create(:subscription_plan_change, subscription: @subscription)
+
+          result = restart_with_replacement_card
+
+          expect(result).to eq(success: false, error_message: pending_message)
+          @subscription.reload
+          expect(@subscription).not_to be_alive(include_pending_cancellation: false)
+          expect(@subscription.credit_card).to eq(replacement_card)
+          expect(@subscription.stripe_mandate_id).to eq("mandate_pending")
+          expect(@subscription).to be_renewal_disabled_due_to_indian_card_mandate
+          expect(@subscription).not_to be_indian_card_mandate_hold_pending
+          expect(@subscription.purchases.count).to eq(@purchase_count_before)
+          expect(plan_change.reload).to be_alive
+          expect(Rails.logger).to have_received(:info).with("indian_card_mandate.pending_restart.held subscription_id=#{@subscription.id} mandate_id=mandate_pending path=restart card=new")
+        end
+
+        context "when the restart comes from someone other than the member" do
+          let(:guest_contact_info) do
+            { full_name: "Someone Else", email: "someone.else@example.com", street_address: "1 Other St", city: "Elsewhere", state: "CA", zip_code: "94107", country: "US" }
+          end
+          let(:guest_params) { restart_params.merge(contact_info: guest_contact_info) }
+
+          before do
+            allow_any_instance_of(Subscription).to receive(:indian_card_setup_intent_terms_match?).and_return(true)
+            @original_full_name = @subscription.original_purchase.full_name
+            @original_street_address = @subscription.original_purchase.street_address
+          end
+
+          it "saves nothing for a guest restart by email" do
+            result = restart_with_replacement_card(guest_params, logged_in_user: nil)
+
+            expect(result).to eq(success: false, error_message: rejected_message)
+            @subscription.reload
+            expect(@subscription).not_to be_alive(include_pending_cancellation: false)
+            expect(@subscription.credit_card).to eq(@credit_card)
+            expect(@subscription.stripe_mandate_id).to be_nil
+            expect(@subscription).not_to be_renewal_disabled_due_to_indian_card_mandate
+            expect(CreditCard.where(stripe_fingerprint: "fingerprint_replacement")).not_to exist
+            expect(@subscription.original_purchase.full_name).to eq(@original_full_name)
+            expect(@subscription.original_purchase.street_address).to eq(@original_street_address)
+            expect(Rails.logger).not_to have_received(:info).with(a_string_including("indian_card_mandate.pending_restart.held"))
+          end
+
+          it "saves nothing for a signed-in user who does not own the membership" do
+            result = restart_with_replacement_card(guest_params, logged_in_user: create(:user))
+
+            expect(result).to eq(success: false, error_message: rejected_message)
+            expect(@subscription.reload.credit_card).to eq(@credit_card)
+            expect(@subscription.stripe_mandate_id).to be_nil
+            expect(@subscription.original_purchase.full_name).to eq(@original_full_name)
+          end
+
+          it "holds the restart for a guest who holds the manage cookie" do
+            result = restart_with_replacement_card(guest_params, logged_in_user: nil, manage_cookie_verified: true)
+
+            expect(result).to eq(success: false, error_message: pending_message)
+            @subscription.reload
+            expect(@subscription).not_to be_alive(include_pending_cancellation: false)
+            expect(@subscription.credit_card).to eq(replacement_card)
+            expect(@subscription.stripe_mandate_id).to eq("mandate_pending")
+            expect(@subscription).to be_renewal_disabled_due_to_indian_card_mandate
+            expect(@subscription.original_purchase.full_name).to eq("Someone Else")
+          end
+        end
+
+        it "asks the buyer to wait when they retry on the saved card before the bank confirms" do
+          restart_with_replacement_card
+          expect_any_instance_of(described_class).not_to receive(:charge_user!)
+
+          result = restart_with_saved_card
+
+          expect(result).to eq(success: false, error_message: pending_message)
+          expect(@subscription.reload).not_to be_alive(include_pending_cancellation: false)
+          expect(@subscription).to be_renewal_disabled_due_to_indian_card_mandate
+          expect(Rails.logger).to have_received(:info).with("indian_card_mandate.pending_restart.held subscription_id=#{@subscription.id} mandate_id=mandate_pending path=restart card=saved")
+        end
+
+        it "restarts on the saved card once the bank confirms the mandate" do
+          restart_with_replacement_card
+          @mandate_status = "active"
+          allow_any_instance_of(described_class).to receive(:charge_user!).and_return(success: true)
+          # The hold skipped the fixing, and an INR renewal fails without one.
+          expect(@subscription).to receive(:record_indian_card_mandate_presentment!).and_call_original
+
+          result = restart_with_saved_card
+
+          expect(result[:success]).to be(true)
+          @subscription.reload
+          expect(@subscription).to be_alive(include_pending_cancellation: false)
+          expect(@subscription).not_to be_renewal_disabled_due_to_indian_card_mandate
+          expect(@subscription.credit_card).to eq(replacement_card)
+          expect(Rails.logger).to have_received(:info).with("indian_card_mandate.pending_restart.restarted subscription_id=#{@subscription.id} mandate_id=mandate_pending")
+        end
+
+        it "does not log the restart while the charge still needs card approval" do
+          restart_with_replacement_card
+          @mandate_status = "active"
+          allow_any_instance_of(described_class).to receive(:charge_user!).and_return(success: true, requires_card_action: true)
+
+          restart_with_saved_card
+
+          expect(Rails.logger).not_to have_received(:info).with(a_string_including("indian_card_mandate.pending_restart.restarted"))
+        end
+
+        it "still rejects a pending mandate when the restart also changes the plan" do
+          params = upgrade_tier_params.merge(perceived_upgrade_price_cents: @new_tier_quarterly_price.price_cents)
+
+          result = restart_with_replacement_card(params)
+
+          expect(result).to eq(success: false, error_message: rejected_message)
+          expect(@subscription.reload.credit_card).to eq(@credit_card)
+          expect(@subscription.stripe_mandate_id).to be_nil
+        end
+
+        it "still rejects a pending mandate when the feature is off" do
+          Feature.deactivate_user(Subscription::INDIA_CARD_MANDATE_PENDING_RESTART_FEATURE, @product.user)
+
+          result = restart_with_replacement_card
+
+          expect(result).to eq(success: false, error_message: rejected_message)
+          expect(@subscription.reload.credit_card).to eq(@credit_card)
+        end
+
+        it "reports which hold condition failed when it rejects a pending mandate" do
+          allow(ErrorNotifier).to receive(:notify)
+
+          restart_with_replacement_card(logged_in_user: create(:user))
+
+          expect(ErrorNotifier).to have_received(:notify).with(
+            "Indian card update rejected without an active e-mandate",
+            subscription: @subscription.external_id,
+            mandate_status: "pending",
+            is_resubscribing: true,
+            renewal_paused_for_mandate: false,
+            new_purchase_present: false,
+            member_verified: false,
+            customer_matches: true,
+            binding_matches: true,
+            terms_match: true,
+            hold_resumable: true
+          )
+        end
+
+        context "when the membership is live with renewals paused for the mandate" do
+          let(:live_pending_message) { Subscription::UpdaterService::MANDATE_PENDING_RENEWAL_MESSAGE }
+
+          before do
+            @subscription.update!(cancelled_at: nil, cancelled_by_buyer: false, renewal_disabled_due_to_indian_card_mandate: true)
+            expect(@subscription.reload).to be_alive(include_pending_cancellation: false)
+          end
+
+          it "keeps the card with renewal still paused, and does not charge" do
+            expect_any_instance_of(described_class).not_to receive(:charge_user!)
+            # A fixing here would change the terms a retry's reuse check expects.
+            expect(@subscription).not_to receive(:record_indian_card_mandate_presentment!)
+
+            result = restart_with_replacement_card
+
+            expect(result).to eq(success: false, error_message: live_pending_message)
+            @subscription.reload
+            expect(@subscription).to be_alive(include_pending_cancellation: false)
+            expect(@subscription.credit_card).to eq(replacement_card)
+            expect(@subscription.stripe_mandate_id).to eq("mandate_pending")
+            expect(@subscription).to be_renewal_disabled_due_to_indian_card_mandate
+            expect(@subscription).to be_indian_card_mandate_held
+            expect(@subscription.purchases.count).to eq(@purchase_count_before)
+            expect(Rails.logger).to have_received(:info).with("indian_card_mandate.pending_restart.held subscription_id=#{@subscription.id} mandate_id=mandate_pending path=live card=new")
+          end
+
+          it "lets the reuse check hand the held card back" do
+            restart_with_replacement_card
+            allow(ChargeProcessor).to receive(:get_setup_intent).and_return(
+              instance_double(StripeSetupIntent, succeeded?: true, mandate: "mandate_pending", customer_id: "cus_replacement", payment_method_id: "pm_replacement")
+            )
+            allow_any_instance_of(Subscription).to receive(:indian_card_setup_intent_terms_match?).and_return(true)
+
+            expect(@subscription.reload.reusable_pending_indian_card).to eq(replacement_card)
+          end
+
+          it "saves nothing for someone other than the member" do
+            result = restart_with_replacement_card(logged_in_user: nil)
+
+            expect(result).to eq(success: false, error_message: rejected_message)
+            @subscription.reload
+            expect(@subscription.credit_card).to eq(@credit_card)
+            expect(@subscription.stripe_mandate_id).to be_nil
+            expect(Rails.logger).not_to have_received(:info).with(a_string_including("indian_card_mandate.pending_restart.held"))
+          end
+
+          it "still rejects a pending mandate when the update also changes the plan" do
+            params = upgrade_tier_params.merge(perceived_upgrade_price_cents: @new_tier_quarterly_price.price_cents)
+
+            result = restart_with_replacement_card(params)
+
+            expect(result).to eq(success: false, error_message: rejected_message)
+            expect(@subscription.reload.credit_card).to eq(@credit_card)
+            expect(@subscription.stripe_mandate_id).to be_nil
+          end
+
+          it "asks the buyer to wait without claiming to save anything when they retry on the saved card" do
+            restart_with_replacement_card
+            original_name = @subscription.reload.original_purchase.full_name
+            expect_any_instance_of(described_class).not_to receive(:charge_user!)
+
+            result = restart_with_saved_card(restart_params.merge(contact_info: { full_name: "Changed Name" }))
+
+            expect(result).to eq(success: false, error_message: Subscription::UpdaterService::MANDATE_PENDING_SAVED_CARD_MESSAGE)
+            expect(@subscription.reload).to be_indian_card_mandate_held
+            expect(@subscription.credit_card).to eq(replacement_card)
+            expect(@subscription.original_purchase.full_name).to eq(original_name)
+            expect(Rails.logger).to have_received(:info).with("indian_card_mandate.pending_restart.held subscription_id=#{@subscription.id} mandate_id=mandate_pending path=live card=saved")
+          end
+
+          it "asks the buyer to come back once the bank confirms when the saved card is not held" do
+            restart_with_replacement_card
+            @subscription.reload.update!(indian_card_mandate_hold_pending: false)
+            expect_any_instance_of(described_class).not_to receive(:charge_user!)
+
+            result = restart_with_saved_card
+
+            expect(result).to eq(success: false, error_message: Subscription::UpdaterService::MANDATE_PENDING_SAVED_CARD_RETRY_MESSAGE)
+            expect(@subscription.reload).to be_renewal_disabled_due_to_indian_card_mandate
+            expect(@subscription).not_to be_indian_card_mandate_held
+          end
+
+          it "ends the hold and asks once for another card, without charging, when the saved card's mandate was approved in another currency" do
+            restart_with_replacement_card
+            @mandate_status = "active"
+            mail = instance_double(ActionMailer::MessageDelivery, deliver_later: true)
+            allow(CustomerLowPriorityMailer).to receive(:subscription_indian_card_mandate_invalid).and_return(mail)
+            allow(ChargeProcessor).to receive(:get_setup_intent).and_return(
+              instance_double(
+                StripeSetupIntent,
+                mandate: "mandate_pending",
+                metadata: { gumroad_subscription_id: @subscription.external_id },
+                card_mandate_options: Stripe::StripeObject.construct_from(currency: Currency::INR)
+              )
+            )
+            allow(ErrorNotifier).to receive(:notify)
+            expect_any_instance_of(described_class).not_to receive(:charge_user!)
+
+            result = restart_with_saved_card
+
+            expect(result).to eq(success: false, error_message: Subscription::UpdaterService::HELD_MANDATE_ENDED_MESSAGE)
+            @subscription.reload
+            expect(@subscription).to be_indian_card_mandate_requires_reauthorization
+            expect(@subscription.stripe_mandate_id).to be_nil
+            expect(@subscription).not_to be_indian_card_mandate_held
+            expect(@subscription.purchases.count).to eq(@purchase_count_before)
+            expect(CustomerLowPriorityMailer).to have_received(:subscription_indian_card_mandate_invalid).with(@subscription.id).once
+            expect(mail).to have_received(:deliver_later).with(queue: "low").once
+          end
+
+          it "says the plan has not changed when a plan change meets the pending saved card" do
+            restart_with_replacement_card
+            original_variants = @subscription.reload.original_purchase.variant_attributes.to_a
+            expect_any_instance_of(described_class).not_to receive(:charge_user!)
+
+            result = described_class.new(
+              subscription: @subscription.reload,
+              gumroad_guid: @gumroad_guid,
+              params: upgrade_tier_params.merge(perceived_upgrade_price_cents: @new_tier_quarterly_price.price_cents),
+              logged_in_user: @user,
+              remote_ip: @remote_ip,
+            ).perform
+
+            expect(result).to eq(success: false, error_message: Subscription::UpdaterService::MANDATE_PENDING_PLAN_CHANGE_MESSAGE)
+            expect(@subscription.reload.original_purchase.variant_attributes.to_a).to eq(original_variants)
+            expect(@subscription).to be_renewal_disabled_due_to_indian_card_mandate
+          end
+
+          it "saves nothing when an INR listing's mandate was approved in USD while INR is unavailable" do
+            @product.update_column(:price_currency_type, Currency::INR)
+            @subscription.original_purchase.update_columns(displayed_price_currency_type: Currency::INR, rate_converted_to_usd: nil)
+            Redis::Namespace.new(:currencies, redis: $redis).set("INR", "80")
+            allow_any_instance_of(Subscription).to receive(:indian_card_recovery_presentment_currency).and_return(nil)
+            expect(@subscription.reload.indian_card_mandate_terms[:currency]).to eq(Currency::USD)
+            allow(ErrorNotifier).to receive(:notify)
+
+            result = restart_with_replacement_card
+
+            expect(result).to eq(success: false, error_message: rejected_message)
+            @subscription.reload
+            expect(@subscription.credit_card).to eq(@credit_card)
+            expect(@subscription.stripe_mandate_id).to be_nil
+            expect(@subscription).not_to be_indian_card_mandate_held
+            expect(ErrorNotifier).to have_received(:notify).with(
+              "Indian card update rejected without an active e-mandate",
+              hash_including(subscription: @subscription.external_id, terms_match: true, hold_resumable: false)
+            )
+          end
+
+          it "saves nothing when an outdated price fixing would be left for the hold to resume on" do
+            @product.update_column(:price_currency_type, Currency::INR)
+            @subscription.original_purchase.update_columns(displayed_price_currency_type: Currency::INR, rate_converted_to_usd: nil)
+            Redis::Namespace.new(:currencies, redis: $redis).set("INR", "80")
+            fixing = @subscription.later_charge_presentments.create!(
+              processor: StripeChargeProcessor.charge_processor_id,
+              presentment_currency: Currency::INR,
+              presentment_price_cents: @subscription.current_subscription_price_cents + 1_000,
+              canonical_price_cents: LaterChargePresentment.canonical_price_cents_for(@subscription.original_purchase),
+              signup_currency_units_per_usd: BigDecimal("80"),
+              effective_from: 1.day.ago
+            )
+            expect(@subscription.reload.indian_card_presentment_in_force?(fixing)).to be(false)
+            expect(@subscription.indian_card_mandate_terms[:currency]).to eq(Currency::INR)
+            allow(ErrorNotifier).to receive(:notify)
+
+            result = restart_with_replacement_card
+
+            expect(result).to eq(success: false, error_message: rejected_message)
+            @subscription.reload
+            expect(@subscription.credit_card).to eq(@credit_card)
+            expect(@subscription.stripe_mandate_id).to be_nil
+            expect(@subscription).not_to be_indian_card_mandate_held
+            expect(@subscription).not_to be_indian_card_mandate_hold_pending
+            expect(@subscription.later_charge_presentments.to_a).to eq([fixing])
+            expect(ErrorNotifier).to have_received(:notify).with(
+              "Indian card update rejected without an active e-mandate",
+              hash_including(subscription: @subscription.external_id, terms_match: true, hold_resumable: false)
+            )
+          end
+
+          it "holds a USD listing's card whose mandate was approved in its INR fixing" do
+            canonical_price_cents = LaterChargePresentment.canonical_price_cents_for(@subscription.original_purchase)
+            @subscription.later_charge_presentments.create!(
+              processor: StripeChargeProcessor.charge_processor_id,
+              presentment_currency: Currency::INR,
+              presentment_price_cents: canonical_price_cents * 80,
+              canonical_price_cents:,
+              signup_currency_units_per_usd: BigDecimal("80"),
+              effective_from: 1.day.ago
+            )
+            expect(@subscription.reload.indian_card_mandate_terms[:currency]).to eq(Currency::INR)
+            expect(@subscription.indian_card_mandate_listing_currency).to eq(Currency::USD)
+
+            result = restart_with_replacement_card
+
+            expect(result).to eq(success: false, error_message: live_pending_message)
+            @subscription.reload
+            expect(@subscription.credit_card).to eq(replacement_card)
+            expect(@subscription.stripe_mandate_id).to eq("mandate_pending")
+            expect(@subscription).to be_indian_card_mandate_held
+          end
+
+          it "saves nothing when the mandate was approved in USD while its in-force INR fixing is briefly unavailable" do
+            canonical_price_cents = LaterChargePresentment.canonical_price_cents_for(@subscription.original_purchase)
+            fixing = @subscription.later_charge_presentments.create!(
+              processor: StripeChargeProcessor.charge_processor_id,
+              presentment_currency: Currency::INR,
+              presentment_price_cents: canonical_price_cents * 80,
+              canonical_price_cents:,
+              signup_currency_units_per_usd: BigDecimal("80"),
+              effective_from: 1.day.ago
+            )
+            expect(@subscription.reload.indian_card_presentment_in_force?(fixing)).to be(true)
+            allow_any_instance_of(MerchantAccount).to receive(:settlement_currency_mismatch_active?).and_return(true)
+            expect(@subscription.indian_card_mandate_terms[:currency]).to eq(Currency::USD)
+            allow(ErrorNotifier).to receive(:notify)
+
+            result = restart_with_replacement_card
+
+            expect(result).to eq(success: false, error_message: rejected_message)
+            @subscription.reload
+            expect(@subscription.credit_card).to eq(@credit_card)
+            expect(@subscription.stripe_mandate_id).to be_nil
+            expect(@subscription).not_to be_indian_card_mandate_held
+            expect(@subscription).not_to be_indian_card_mandate_hold_pending
+            expect(@subscription.later_charge_presentments.to_a).to eq([fixing])
+            expect(ErrorNotifier).to have_received(:notify).with(
+              "Indian card update rejected without an active e-mandate",
+              hash_including(subscription: @subscription.external_id, terms_match: true, hold_resumable: false)
+            )
+          end
+
+          context "with an INR listing" do
+            before do
+              @product.update_column(:price_currency_type, Currency::INR)
+              @subscription.original_purchase.update_columns(displayed_price_currency_type: Currency::INR, rate_converted_to_usd: nil)
+              Redis::Namespace.new(:currencies, redis: $redis).set("INR", "80")
+              restart_with_replacement_card
+              expect(@subscription.reload).to be_indian_card_mandate_held
+              @mandate_status = "active"
+            end
+
+            it "records the fixing the hold skipped before resuming renewals on the saved card" do
+              fixing_at_charge = nil
+              allow_any_instance_of(described_class).to receive(:charge_user!) do
+                fixing_at_charge = @subscription.later_charge_presentments.sole
+                { success: true }
+              end
+
+              result = restart_with_saved_card
+
+              expect(result[:success]).to be(true)
+              expect(fixing_at_charge).to have_attributes(
+                presentment_currency: Currency::INR,
+                presentment_price_cents: @subscription.reload.current_subscription_price_cents
+              )
+              expect(@subscription).not_to be_renewal_disabled_due_to_indian_card_mandate
+              expect(@subscription).not_to be_indian_card_mandate_hold_pending
+              expect(@subscription.credit_card).to eq(replacement_card)
+            end
+
+            it "ends the hold and asks once for another card, without charging, when an outdated price fixing appeared during the hold" do
+              fixing = @subscription.later_charge_presentments.create!(
+                processor: StripeChargeProcessor.charge_processor_id,
+                presentment_currency: Currency::INR,
+                presentment_price_cents: @subscription.current_subscription_price_cents + 1_000,
+                canonical_price_cents: LaterChargePresentment.canonical_price_cents_for(@subscription.original_purchase),
+                signup_currency_units_per_usd: BigDecimal("80"),
+                effective_from: 1.day.ago
+              )
+              expect(@subscription.reload.indian_card_presentment_in_force?(fixing)).to be(false)
+              mail = instance_double(ActionMailer::MessageDelivery, deliver_later: true)
+              allow(CustomerLowPriorityMailer).to receive(:subscription_indian_card_mandate_invalid).and_return(mail)
+              allow(ErrorNotifier).to receive(:notify)
+              expect_any_instance_of(described_class).not_to receive(:charge_user!)
+
+              result = restart_with_saved_card
+
+              expect(result).to eq(success: false, error_message: Subscription::UpdaterService::HELD_MANDATE_ENDED_MESSAGE)
+              @subscription.reload
+              expect(@subscription).to be_indian_card_mandate_requires_reauthorization
+              expect(@subscription).not_to be_indian_card_mandate_held
+              expect(@subscription.later_charge_presentments.to_a).to eq([fixing])
+              expect(CustomerLowPriorityMailer).to have_received(:subscription_indian_card_mandate_invalid).with(@subscription.id).once
+              expect(mail).to have_received(:deliver_later).with(queue: "low").once
+            end
+
+            it "resumes the hold on the unchanged plan before a plan change on the saved card" do
+              fixing = @subscription.later_charge_presentments.create!(
+                processor: StripeChargeProcessor.charge_processor_id,
+                presentment_currency: Currency::INR,
+                presentment_price_cents: @subscription.current_subscription_price_cents,
+                canonical_price_cents: LaterChargePresentment.canonical_price_cents_for(@subscription.original_purchase),
+                signup_currency_units_per_usd: BigDecimal("80"),
+                effective_from: 1.day.ago
+              )
+              expect(@subscription.reload.indian_card_presentment_in_force?(fixing)).to be(true)
+              original_variants = @subscription.original_purchase.variant_attributes.to_a
+              allow(ErrorNotifier).to receive(:notify)
+              allow_any_instance_of(described_class).to receive(:charge_user!).and_return(success: true)
+
+              result = described_class.new(
+                subscription: @subscription.reload,
+                gumroad_guid: @gumroad_guid,
+                params: upgrade_tier_params.merge(perceived_upgrade_price_cents: @new_tier_quarterly_price.price_cents),
+                logged_in_user: @user,
+                remote_ip: @remote_ip,
+              ).perform
+
+              # The plan change then follows the active-mandate path, which asks for a new mandate after charging.
+              expect(result[:success]).to be(true)
+              expect(ErrorNotifier).not_to have_received(:notify).with("Held Indian card mandate has an outdated price fixing", anything)
+              @subscription.reload
+              expect(@subscription).not_to be_indian_card_mandate_hold_pending
+              expect(@subscription.original_purchase.variant_attributes.to_a).not_to eq(original_variants)
+              expect(@subscription.later_charge_presentments.first).to eq(fixing)
+            end
+
+            context "with an in-force fixing and a plan change on the saved card" do
+              let(:plan_change_params) { upgrade_tier_params.merge(perceived_upgrade_price_cents: @new_tier_quarterly_price.price_cents) }
+              let(:plan_change) do
+                described_class.new(
+                  subscription: @subscription.reload,
+                  gumroad_guid: @gumroad_guid,
+                  params: plan_change_params,
+                  logged_in_user: @user,
+                  remote_ip: @remote_ip,
+                )
+              end
+
+              before do
+                @subscription.later_charge_presentments.create!(
+                  processor: StripeChargeProcessor.charge_processor_id,
+                  presentment_currency: Currency::INR,
+                  presentment_price_cents: @subscription.current_subscription_price_cents,
+                  canonical_price_cents: LaterChargePresentment.canonical_price_cents_for(@subscription.original_purchase),
+                  signup_currency_units_per_usd: BigDecimal("80"),
+                  effective_from: 1.day.ago
+                )
+                allow(ErrorNotifier).to receive(:notify)
+              end
+
+              it "keeps the buyer's contact edits after resuming the hold" do
+                allow_any_instance_of(described_class).to receive(:charge_user!).and_return(success: true)
+                plan_change_params[:contact_info] = { email: "edited@example.com", zip_code: "10001" }
+
+                expect(plan_change.perform[:success]).to be(true)
+
+                expect(@subscription.reload.original_purchase).to have_attributes(email: "edited@example.com", zip_code: "10001")
+              end
+
+              it "does not resume inside the plan change when resuming first did not finish" do
+                calls = 0
+                allow_any_instance_of(Subscription).to receive(:resume_held_indian_card_mandate!).and_wrap_original do |original, *args, **kwargs|
+                  calls += 1
+                  calls == 1 ? false : original.call(*args, **kwargs)
+                end
+                original_variants = @subscription.original_purchase.variant_attributes.to_a
+                expect_any_instance_of(described_class).not_to receive(:charge_user!)
+
+                result = plan_change.perform
+
+                expect(result).to eq(success: false, error_message: "There is a temporary problem, please try again (your card was not charged).")
+                expect(@subscription.reload).to be_indian_card_mandate_held
+                expect(@subscription.original_purchase.variant_attributes.to_a).to eq(original_variants)
+              end
+
+              it "queues the charge for an overdue paid membership when the update fails after resuming the hold" do
+                @subscription.reload
+                expect(@subscription.last_successful_purchase).to be_present
+                expect(@subscription).to be_overdue_for_charge
+                allow_any_instance_of(described_class).to receive(:charge_user!).and_raise(Subscription::UpdateFailed, "declined")
+                RecurringChargeWorker.jobs.clear
+
+                expect(plan_change.perform).to eq(success: false, error_message: "declined")
+
+                expect(@subscription.reload).not_to be_indian_card_mandate_held
+                expect(RecurringChargeWorker).to have_enqueued_sidekiq_job(@subscription.id).immediately
+              end
+            end
+
+            it "does not charge when the fixing cannot be recorded" do
+              allow_any_instance_of(Subscription).to receive(:indian_card_recovery_presentment_attributes).and_return(nil)
+              allow(ErrorNotifier).to receive(:notify)
+              expect_any_instance_of(described_class).not_to receive(:charge_user!)
+
+              result = restart_with_saved_card
+
+              expect(result).to eq(success: false, error_message: "There is a temporary problem, please try again (your card was not charged).")
+              expect(@subscription.reload).to be_indian_card_mandate_held
+              expect(@subscription.later_charge_presentments).to be_empty
+            end
+          end
+        end
+
+        it "still rejects a pending mandate on a live membership whose renewals are not paused" do
+          @subscription.update!(cancelled_at: nil, cancelled_by_buyer: false)
+
+          result = restart_with_replacement_card
+
+          expect(result).to eq(success: false, error_message: rejected_message)
+          expect(@subscription.reload.credit_card).to eq(@credit_card)
+          expect(@subscription.stripe_mandate_id).to be_nil
+        end
+      end
     end
 
     context "non-tiered membership subscription" do
@@ -3075,10 +3880,8 @@ describe Subscription::UpdaterService, :vcr do
       end
 
       it "uses the logged in user when checking whether the subscription price changed" do
-        service.original_purchase = instance_double(Purchase, quantity: 2)
         allow(service).to receive(:pwyw?).and_return(false)
-        allow(subscription).to receive(:send).with(:tier_price).and_return(instance_double(Price, price_cents: 6_17))
-        expect(subscription).to receive(:current_subscription_price_cents).with(authenticated_offer_code_buyer: logged_in_user).and_return(12_34)
+        expect(subscription).to receive(:changed_tier_price_cents).with(authenticated_offer_code_buyer: logged_in_user).and_return(nil)
 
         expect(service.send(:price_changed?)).to eq(false)
       end

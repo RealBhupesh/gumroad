@@ -35,16 +35,7 @@ class UserComplianceInfo < ApplicationRecord
   validate :guardian_is_only_attached_once_to_a_live_revision, on: :update
   validate :guardian_belongs_to_the_same_seller
 
-  encrypt_with_public_key :individual_tax_id,
-                          symmetric: :never,
-                          public_key: OpenSSL::PKey.read(GlobalConfig.get("STRONGBOX_GENERAL"),
-                                                         GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD")).public_key,
-                          private_key: GlobalConfig.get("STRONGBOX_GENERAL")
-  encrypt_with_public_key :business_tax_id,
-                          symmetric: :never,
-                          public_key: OpenSSL::PKey.read(GlobalConfig.get("STRONGBOX_GENERAL"),
-                                                         GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD")).public_key,
-                          private_key: GlobalConfig.get("STRONGBOX_GENERAL")
+  encrypts :individual_tax_id, :business_tax_id
   serialize :verticals, type: Array, coder: YAML
 
   validate :birthday_is_over_minimum_age
@@ -84,6 +75,11 @@ class UserComplianceInfo < ApplicationRecord
   attr_json_data_accessor :business_city_kana
   def is_individual?
     !is_business?
+  end
+
+  def nationality_resubmission_required?
+    is_individual? && nationality.present? &&
+      user.user_compliance_info_requests.requested.where(field_needed: UserComplianceInfoFields::Individual::NATIONALITY_FIELDS).exists?
   end
 
   # Public: Returns if the UserComplianceInfo record has all it's critical compliance related fields completed, these are:
@@ -244,6 +240,19 @@ class UserComplianceInfo < ApplicationRecord
     (business_country_code if is_business?) || country_code
   end
 
+  # The country whose label applies to a requested field: the representative's own tax ID follows
+  # their country, business tax IDs follow the business country, everything else the legal entity.
+  def country_code_for_field(field)
+    case field
+    when UserComplianceInfoFields::Business::TAX_ID, UserComplianceInfoFields::Business::VAT_NUMBER
+      business_country_code
+    when UserComplianceInfoFields::Individual::TAX_ID
+      country_code
+    else
+      legal_entity_country_code
+    end
+  end
+
   def legal_entity_tax_id
     is_business? ? business_tax_id : individual_tax_id
   end
@@ -259,8 +268,11 @@ class UserComplianceInfo < ApplicationRecord
   alias_method :has_business_tax_id, :has_business_tax_id?
 
   private
+    # Raising from an after_commit cannot undo the committed record, it only fails the request.
     def handle_stripe_compliance_info
       HandleNewUserComplianceInfoWorker.perform_in(5.seconds, id) unless skip_stripe_job_on_create
+    rescue *REDIS_TRANSPORT_ERRORS => e
+      ErrorNotifier.notify(e, user_compliance_info_id: id)
     end
 
     def handle_compliance_info_request
@@ -275,6 +287,8 @@ class UserComplianceInfo < ApplicationRecord
     # save transaction. See DetectLegalEntityCountryDriftJob.
     def detect_legal_entity_country_drift
       DetectLegalEntityCountryDriftJob.perform_async(id)
+    rescue *REDIS_TRANSPORT_ERRORS => e
+      ErrorNotifier.notify(e, user_compliance_info_id: id)
     end
 
     def kana_fields_format

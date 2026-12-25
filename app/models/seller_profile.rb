@@ -1,8 +1,16 @@
 # frozen_string_literal: true
 
 class SellerProfile < ApplicationRecord
+  include CdnUrlHelper
+
   FONT_CHOICES = ["ABC Favorit", "Inter", "Domine", "Merriweather", "Roboto Slab", "Roboto Mono"]
   DANGER_COLOR_CHOICES = ["#dc341e", "#9b1c12", "#ffb4ab"]
+  # "small" matches Gumroad's stock radius. Checkout also passes these values to Stripe's
+  # Appearance API, which cannot read CSS variables, so keep them literal lengths.
+  BORDER_RADIUS_CHOICES = { "none" => "0rem", "small" => "0.25rem", "medium" => "0.5rem", "large" => "1rem" }.freeze
+  BUTTON_HOVER_OFFSETS = { "lift" => "0.25rem", "none" => "0rem" }.freeze
+  ALLOWED_SHARE_IMAGE_CONTENT_TYPES = ["image/png", "image/jpeg", "image/jpg"].freeze
+  MAXIMUM_SHARE_IMAGE_FILE_SIZE = 5.megabytes
 
   def self.google_fonts_css_source(fonts)
     families = fonts.sort.map { "family=#{_1}:wght@400;600" }.join("&")
@@ -13,28 +21,60 @@ class SellerProfile < ApplicationRecord
     google_fonts_css_source(FONT_CHOICES.without("ABC Favorit"))
   end
 
+  DEFAULT_BACKGROUND_COLOR = "#ffffff"
+
   belongs_to :seller, class_name: "User"
 
   validates :font, inclusion: { in: FONT_CHOICES }
   validates :background_color, hex_color: true
   validates :highlight_color, hex_color: true
+  validates :border_radius, inclusion: { in: BORDER_RADIUS_CHOICES.keys }
+  validates :button_hover, inclusion: { in: BUTTON_HOVER_OFFSETS.keys }
   validate :validate_json_data, if: -> { self[:json_data].present? }
 
+  # The home page's search listing. Same limits as a storefront page's.
+  normalizes :seo_title, :seo_description, with: -> { _1.squish.presence }
+  validates :seo_title, length: { maximum: Page::MAX_SEO_TITLE_LENGTH }
+  validates :seo_description, length: { maximum: Page::MAX_SEO_DESCRIPTION_LENGTH }
+
+  # The storefront share image, served ahead of the generated subscribe card.
+  # Kept small: every crawl of the profile fetches it.
+  has_one_attached :share_image
+  validate :share_image_is_valid, if: -> { share_image.attached? && share_image.new_record? }
+
   before_validation :normalize_colors
-  after_commit :clear_custom_style_cache, if: -> { %w[highlight_color background_color font].any? { |prop| send(:"saved_change_to_#{prop}?") } }
+  after_commit :clear_custom_style_cache, if: -> { %w[highlight_color background_color font border_radius button_hover].any? { |prop| send(:"saved_change_to_#{prop}?") } }
 
   after_initialize do
     self.font ||= "ABC Favorit"
-    self.background_color ||= "#ffffff"
+    self.background_color ||= DEFAULT_BACKGROUND_COLOR
     self.highlight_color ||= "#ff90e8"
+    self.border_radius ||= "small"
+    self.button_hover ||= "lift"
   end
 
   # Fingerprint only the pages/sections editor's state. Theme saves update this row too, so using
-  # updated_at would falsely reject an otherwise current layout from another tab.
+  # updated_at would falsely reject an otherwise current layout from another tab. Section rows are
+  # hashed by content, not updated_at: Link#add_to_profile_sections rewrites auto-add sections on
+  # every product a partner import creates, so their shown_products is left out.
   def layout_version
-    section_updated_at = seller.seller_profile_sections.on_profile.maximum(:updated_at)
     tabs = Array(json_data["tabs"]).map { [_1["name"], Array(_1["sections"])] }
-    Digest::SHA256.hexdigest([tabs, section_updated_at&.iso8601(6)].to_json)
+    sections = seller.seller_profile_sections.on_profile.order(:id).map do |section|
+      data = section.json_data
+      data = data.except("shown_products") if data["add_new_products"]
+      [section.id, section.type, section.header, section.flags, data]
+    end
+    Digest::SHA256.hexdigest([tabs, sections].to_json)
+  end
+
+  # The share image as a CDN URL, or nil when the seller has not uploaded one.
+  # Deliberately nil rather than a placeholder: `avatar_url` always resolves, so
+  # a caller must be able to tell "no seller image" from "no image at all".
+  def share_image_url
+    cdn_url_for(share_image.url) if share_image.attached?
+  rescue => e
+    Rails.logger.warn("SellerProfile#share_image_url error (#{id}): #{e.class} => #{e.message}")
+    nil
   end
 
   def custom_styles
@@ -78,6 +118,42 @@ class SellerProfile < ApplicationRecord
     accessible_accent[:text]
   end
 
+  # Email clients cannot read the CSS variables in custom_styles, so filled email buttons get the
+  # accent as literal colours.
+  # The border is the accent itself unless that has vanished into the surface behind the button.
+  # mso-border-alt repeats it for Outlook on Windows, where the button's padding is drawn as a
+  # border (see `.button.primary` in the email stylesheet).
+  def email_primary_button_style(surface: background_color)
+    colors = accessible_accent
+    border = ContrastColor.visible_indicator(colors[:accent], surface)
+    "background-color: #{colors[:accent]}; color: #{colors[:text]}; border-color: #{border}; mso-border-alt: solid #{border} 8pt;"
+  end
+
+  # The theme again, for the post's own wrapper: a client that drops <body> (a forward, some Android
+  # apps) would otherwise show a dark theme's white wordmark and buttons on a white page.
+  def email_body_style
+    return "" unless HexColorValidator.safe_for_css?(background_color)
+
+    "background-color: #{background_color}; color: #{text_color_on_background}; font-family: #{font_family.tr('"', "'")};"
+  end
+
+  # A seller on the default white background has chosen no look for their emails, so a post follows
+  # the reader's colour scheme: light for a light-mode reader, dark for a dark-mode one. A seller
+  # who picked a background keeps it for every reader.
+  def email_follows_reader_color_scheme?
+    background_color.to_s.casecmp?(DEFAULT_BACKGROUND_COLOR) && Feature.active?(:post_email_reader_color_scheme, seller)
+  end
+
+  # The email footer wordmark is a fixed-colour PNG, so unlike text it cannot follow the theme:
+  # the dark asset disappears on a store whose background resolves to light text. Where the page
+  # can be white or dark by reader, the dark asset carries a white halo: unseen on white, and an
+  # outline on dark.
+  def email_wordmark_image_path
+    return "email/wordmark_logo_on_white.png" if email_follows_reader_color_scheme?
+
+    text_color_on_background == ContrastColor::WHITE ? "email/wordmark_logo_light.png" : "email/wordmark_logo.png"
+  end
+
   # The text colour for body copy sitting directly on the seller's background colour.
   def text_color_on_background
     ContrastColor.for(background_color)
@@ -116,6 +192,14 @@ class SellerProfile < ApplicationRecord
     %("#{font}", "ABC Favorit", #{fallback})
   end
 
+  def border_radius_css
+    BORDER_RADIUS_CHOICES.fetch(border_radius)
+  end
+
+  def button_hover_offset_css
+    BUTTON_HOVER_OFFSETS.fetch(button_hover)
+  end
+
   def font_css_source
     return if font == "ABC Favorit"
 
@@ -152,10 +236,31 @@ class SellerProfile < ApplicationRecord
     def custom_style_attributes_safe?
       HexColorValidator.safe_for_css?(highlight_color) &&
         HexColorValidator.safe_for_css?(background_color) &&
-        font.in?(FONT_CHOICES)
+        font.in?(FONT_CHOICES) &&
+        BORDER_RADIUS_CHOICES.key?(border_radius) &&
+        BUTTON_HOVER_OFFSETS.key?(button_hover)
     end
 
     def clear_custom_style_cache
       Rails.cache.delete custom_style_cache_name
+    end
+
+    def share_image_is_valid
+      # Signed ids of attached blobs reach other users (avatars, commission
+      # files). Re-sending this profile's own blob reuses its attachment, so
+      # this only runs for a blob new to the profile.
+      if share_image.blob.attachments.exists?
+        errors.add(:base, "That image is already used elsewhere. Please upload a new share image.")
+        return
+      end
+
+      if share_image.byte_size > MAXIMUM_SHARE_IMAGE_FILE_SIZE
+        errors.add(:base, "Please upload a share image smaller than #{ActiveSupport::NumberHelper.number_to_human_size(MAXIMUM_SHARE_IMAGE_FILE_SIZE)}.")
+        return
+      end
+
+      unless ALLOWED_SHARE_IMAGE_CONTENT_TYPES.include?(share_image.content_type.to_s.downcase)
+        errors.add(:base, "Please upload a share image in JPG or PNG format.")
+      end
     end
 end

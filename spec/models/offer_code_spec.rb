@@ -417,6 +417,26 @@ describe OfferCode do
     end
   end
 
+  describe "deleting a code that is a product's default discount" do
+    it "refuses while the code still prices the product" do
+      code = create(:offer_code, user: @product.user, products: [@product], valid_at: 1.day.ago, expires_at: 1.day.from_now)
+      @product.update!(default_offer_code_id: code.id)
+
+      expect(code.mark_deleted).to eq(false)
+      expect(code.errors.full_messages).to include("This discount code is currently set as the default discount for one or more active or archived products. Please remove it from all products before deleting.")
+    end
+
+    it "deletes a lapsed code and detaches the products that defaulted to it" do
+      code = create(:offer_code, user: @product.user, products: [@product], valid_at: 2.days.ago, expires_at: 1.day.ago)
+      # Link#default_offer_code_must_be_valid refuses assigning a lapsed code; this is the shape
+      # a product is already in when the code's expiry passes.
+      @product.update_column(:default_offer_code_id, code.id)
+
+      expect { code.mark_deleted! }.to change { code.reload.deleted_at }.from(nil)
+      expect(@product.reload.default_offer_code_id).to be_nil
+    end
+  end
+
   describe "a product currency change detaching a universal default discount" do
     let(:universal_offer_code) { create(:universal_offer_code, user: @product.user, currency_type: "usd") }
 
@@ -781,6 +801,245 @@ describe OfferCode do
     end
   end
 
+  describe "shop-wide auto apply and sale label" do
+    let(:seller) { @product.user }
+
+    def universal_code(attrs = {})
+      seller.offer_codes.build({ code: "bf#{SecureRandom.hex(3)}", amount_percentage: 30, universal: true, products: [] }.merge(attrs))
+    end
+
+    it "allows an alive universal code to auto apply" do
+      expect(universal_code(auto_apply: true)).to be_valid
+    end
+
+    it "rejects auto apply on a product-specific code" do
+      code = seller.offer_codes.build(code: "single", amount_percentage: 30, products: [@product], auto_apply: true)
+
+      expect(code).not_to be_valid
+      expect(code.errors.full_messages).to include("Only a discount that applies to all products can be applied automatically.")
+    end
+
+    it "rejects auto apply on a cancellation discount" do
+      code = universal_code(auto_apply: true)
+      code.is_cancellation_discount = true
+      allow(code).to receive(:validate_cancellation_discount_product_type)
+      allow(code).to receive(:validate_cancellation_discount_uniqueness)
+
+      expect(code).not_to be_valid
+      expect(code.errors.full_messages).to include("A cancellation or upsell discount cannot be applied automatically.")
+    end
+
+    it "allows only one alive auto-applied code per seller and never clears the other" do
+      first = universal_code(auto_apply: true)
+      first.save!
+
+      second = universal_code(auto_apply: true)
+      expect(second).not_to be_valid
+      expect(second.errors.full_messages.first).to include("is already applied automatically")
+      expect(first.reload.auto_apply).to be(true)
+    end
+
+    it "allows a second auto-applied code whose window does not overlap the first" do
+      universal_code(auto_apply: true, valid_at: 1.week.from_now, expires_at: 2.weeks.from_now).save!
+
+      expect(universal_code(auto_apply: true, valid_at: Time.current, expires_at: 3.days.from_now)).to be_valid
+    end
+
+    it "rejects a second auto-applied code whose window overlaps the first" do
+      universal_code(auto_apply: true, valid_at: Time.current, expires_at: 2.weeks.from_now).save!
+
+      overlapping = universal_code(auto_apply: true, valid_at: 1.week.from_now, expires_at: 3.weeks.from_now)
+      expect(overlapping).not_to be_valid
+      expect(overlapping.errors.full_messages.first).to include("is already applied automatically")
+    end
+
+    it "allows a new auto-applied code once the previous one has ended" do
+      universal_code(auto_apply: true, valid_at: 2.weeks.ago, expires_at: 1.week.ago).save!
+
+      expect(universal_code(auto_apply: true, valid_at: Time.current, expires_at: 3.days.from_now)).to be_valid
+    end
+
+    it "allows an auto-applied code with no start date once the previous one has ended" do
+      universal_code(auto_apply: true, valid_at: 2.weeks.ago, expires_at: 1.week.ago).save!
+
+      expect(universal_code(auto_apply: true)).to be_valid
+    end
+
+    it "lets the seller edit an ended auto-applied code while another one is running" do
+      ended = universal_code(auto_apply: true, valid_at: 2.weeks.ago, expires_at: 1.week.ago)
+      ended.save!
+      universal_code(auto_apply: true).save!
+
+      expect(ended.update(sale_label: "Last week")).to be(true)
+    end
+
+    it "rejects an edit that moves an auto-applied code onto another one's window" do
+      universal_code(auto_apply: true, valid_at: Time.current, expires_at: 3.days.from_now).save!
+      scheduled = universal_code(auto_apply: true, valid_at: 1.week.from_now, expires_at: 2.weeks.from_now)
+      scheduled.save!
+
+      expect(scheduled.update(valid_at: Time.current, expires_at: 3.weeks.from_now)).to be(false)
+      expect(scheduled.errors.full_messages.first).to include("is already applied automatically")
+    end
+
+    it "rejects a second auto-applied code while an open-ended one is running" do
+      universal_code(auto_apply: true, valid_at: Time.current).save!
+
+      expect(universal_code(auto_apply: true, valid_at: 1.week.from_now, expires_at: 2.weeks.from_now)).not_to be_valid
+    end
+
+    it "allows a second auto-applied code that starts exactly when the first one ends" do
+      boundary = 1.week.from_now.change(usec: 0)
+      universal_code(auto_apply: true, valid_at: 3.days.ago.change(usec: 0), expires_at: boundary).save!
+
+      expect(universal_code(auto_apply: true, valid_at: boundary, expires_at: 2.weeks.from_now)).to be_valid
+    end
+
+    it "hands the shop-wide sale over at a shared boundary, with one code open at a time" do
+      boundary = 1.week.from_now.change(usec: 0)
+      ending = universal_code(auto_apply: true, valid_at: 3.days.ago.change(usec: 0), expires_at: boundary)
+      ending.save!
+      starting = universal_code(auto_apply: true, valid_at: boundary, expires_at: 2.weeks.from_now)
+      starting.save!
+
+      travel_to(boundary - 1.second) do
+        Current.reset
+        expect(seller.reload.auto_apply_offer_code).to eq(ending)
+      end
+
+      travel_to(boundary) do
+        Current.reset
+        expect(seller.reload.auto_apply_offer_code).to eq(starting)
+        expect(OfferCode.active.where(user_id: seller.id, auto_apply: true).pluck(:id)).to eq([starting.id])
+      end
+    end
+
+    it "closes the ending sale for a product default and checkout at a shared boundary" do
+      boundary = 1.week.from_now.change(usec: 0)
+      ending = universal_code(auto_apply: true, amount_percentage: 20, valid_at: Time.current, expires_at: boundary)
+      ending.save!
+      starting = universal_code(auto_apply: true, valid_at: boundary, expires_at: 2.weeks.from_now)
+      starting.save!
+      @product.update!(default_offer_code_id: ending.id)
+
+      { boundary - 1.second => [ending, 1600], boundary => [starting, 1400] }.each do |now, (live, price_cents)|
+        travel_to(now) do
+          Current.reset
+          expect(User.includes(:auto_apply_offer_code).find(seller.id).auto_apply_offer_code).to eq(live)
+          expect(@product.reload.discounted_price_cents(2000)).to eq(price_cents)
+          expect([ending, starting].reject(&:inactive?)).to eq([live])
+        end
+      end
+    end
+
+    it "resolves the auto-applied code that is open now" do
+      scheduled = universal_code(auto_apply: true, valid_at: 1.week.from_now, expires_at: 2.weeks.from_now)
+      scheduled.save!
+      live = universal_code(auto_apply: true, valid_at: Time.current, expires_at: 3.days.from_now)
+      live.save!
+
+      Current.reset
+      expect(seller.reload.auto_apply_offer_code).to eq(live)
+      expect(User.includes(:auto_apply_offer_code).find(seller.id).auto_apply_offer_code).to eq(live)
+    end
+
+    it "resolves no auto-applied code before its window opens" do
+      universal_code(auto_apply: true, valid_at: 1.week.from_now, expires_at: 2.weeks.from_now).save!
+
+      Current.reset
+      expect(seller.reload.auto_apply_offer_code).to be_nil
+    end
+
+    it "lets another seller auto apply their own code" do
+      universal_code(auto_apply: true).save!
+      other = create(:user)
+
+      expect(other.offer_codes.build(code: "other", amount_percentage: 10, universal: true, products: [], auto_apply: true)).to be_valid
+    end
+
+    it "ignores a deleted auto-applied code when checking uniqueness" do
+      first = universal_code(auto_apply: true)
+      first.save!
+      first.update!(deleted_at: Time.current)
+
+      expect(universal_code(auto_apply: true)).to be_valid
+    end
+
+    it "keeps the same code valid on re-save" do
+      code = universal_code(auto_apply: true)
+      code.save!
+
+      expect(code.reload).to be_valid
+    end
+
+    it "refreshes the seller's preloaded auto-applied code after a save" do
+      preloaded = User.includes(:auto_apply_offer_code).find(seller.id)
+      expect(preloaded.auto_apply_offer_code).to be_nil
+
+      code = preloaded.offer_codes.create!(code: "shop", amount_percentage: 30, universal: true, products: [], auto_apply: true)
+      expect(preloaded.auto_apply_offer_code).to eq(code)
+
+      code.update!(auto_apply: false)
+      expect(preloaded.auto_apply_offer_code).to be_nil
+    end
+
+    it "saves a nil auto_apply as false" do
+      code = universal_code(auto_apply: nil)
+      expect(code.save).to be(true)
+      expect(code.reload.auto_apply).to be(false)
+
+      code.update!(auto_apply: true)
+      expect(code.update(auto_apply: nil)).to be(true)
+      expect(code.auto_apply).to be(false)
+      expect(code.reload.auto_apply).to be(false)
+    end
+
+    describe "sale_label" do
+      it "strips whitespace and turns blank into nil" do
+        code = universal_code(auto_apply: true, sale_label: "  Black Friday  ")
+        code.save!
+        expect(code.sale_label).to eq("Black Friday")
+
+        code.update!(sale_label: "   ")
+        expect(code.reload.sale_label).to be_nil
+      end
+
+      it "is cleared on a code that is not auto-applied" do
+        code = universal_code(sale_label: "Black Friday")
+        code.save!
+        expect(code.reload.sale_label).to be_nil
+
+        code.update!(auto_apply: true, sale_label: "Black Friday")
+        expect(code.reload.sale_label).to eq("Black Friday")
+
+        code.update!(auto_apply: false)
+        expect(code.reload.sale_label).to be_nil
+      end
+
+      it "accepts 32 characters and rejects 33" do
+        expect(universal_code(auto_apply: true, sale_label: "a" * 32)).to be_valid
+
+        code = universal_code(auto_apply: true, sale_label: "a" * 33)
+        expect(code).not_to be_valid
+        expect(code.errors.full_messages).to include("The sale label can be at most 32 characters.")
+      end
+
+      it "rejects markup" do
+        code = universal_code(auto_apply: true, sale_label: "<b>Sale</b>")
+
+        expect(code).not_to be_valid
+        expect(code.errors.full_messages).to include("The sale label must be plain text.")
+      end
+    end
+
+    it "includes both fields in as_json" do
+      code = universal_code(auto_apply: true, sale_label: "Easter")
+
+      expect(code.as_json).to include(auto_apply: true, sale_label: "Easter")
+      expect(code.as_json(api_scopes: ["edit_products"])).to include(auto_apply: true, sale_label: "Easter")
+    end
+  end
+
   describe "#as_json" do
     describe "percentage offer codes" do
       before do
@@ -1071,6 +1330,14 @@ describe OfferCode do
   end
 
   describe "#inactive?" do
+    context "when a manually applied offer code reaches its expiry instant" do
+      let(:offer_code) { create(:offer_code, valid_at: 1.day.ago, expires_at: 1.week.from_now.change(usec: 0)) }
+
+      it "returns false" do
+        travel_to(offer_code.expires_at) { expect(offer_code.inactive?).to eq(false) }
+      end
+    end
+
     context "when the offer code has no valid or expiriration date" do
       let(:offer_code) { create(:offer_code) }
 
@@ -1178,6 +1445,20 @@ describe OfferCode do
             minimum_amount_cents: nil,
           }
         )
+      end
+    end
+
+    context "when the discount is limited to new customers" do
+      let(:offer_code) { create(:offer_code, :for_new_customers, products: [product], amount_cents: 100) }
+
+      it "marks the condition so the product page can state it" do
+        expect(offer_code.discount).to include(type: "fixed", cents: 100, new_customers_only: true)
+      end
+
+      it "leaves the marker out of every other discount" do
+        offer_code.update!(new_customers_only: false)
+
+        expect(offer_code.discount).not_to have_key(:new_customers_only)
       end
     end
   end
@@ -1404,32 +1685,32 @@ describe OfferCode do
 
     describe "after_save callback" do
       it "waits for the enclosing transaction before indexing a removed product" do
-        SendToElasticsearchWorker.clear
+        ReindexSellerOfferCodesJob.clear
 
         OfferCode.transaction(requires_new: true) do
           OfferCode.transaction(requires_new: true) do
             offer_code.update!(products: [product2])
           end
-          expect(SendToElasticsearchWorker.jobs.size).to eq(0)
+          expect(ReindexSellerOfferCodesJob.jobs.size).to eq(0)
         end
 
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product1.id, "update", ["offer_codes"])
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
       end
 
       it "does not index a removal rolled back with its transaction" do
-        SendToElasticsearchWorker.clear
+        ReindexSellerOfferCodesJob.clear
 
         OfferCode.transaction(requires_new: true) do
           offer_code.update!(products: [product2])
           raise ActiveRecord::Rollback
         end
 
-        expect(SendToElasticsearchWorker.jobs.size).to eq(0)
+        expect(ReindexSellerOfferCodesJob.jobs.size).to eq(0)
         expect(offer_code.reload.products).to contain_exactly(product1, product2)
       end
 
       it "does not index a removal rolled back to a savepoint" do
-        SendToElasticsearchWorker.clear
+        ReindexSellerOfferCodesJob.clear
 
         OfferCode.transaction(requires_new: true) do
           OfferCode.transaction(requires_new: true) do
@@ -1438,117 +1719,117 @@ describe OfferCode do
           end
         end
 
-        expect(SendToElasticsearchWorker.jobs.size).to eq(0)
+        expect(ReindexSellerOfferCodesJob.jobs.size).to eq(0)
         expect(offer_code.reload.products).to contain_exactly(product1, product2)
       end
 
       it "indexes a successful retry after a failed removal update" do
-        SendToElasticsearchWorker.clear
+        ReindexSellerOfferCodesJob.clear
 
         expect(offer_code.update(products: [product2], amount_cents: -1)).to be(false)
-        expect(SendToElasticsearchWorker.jobs.size).to eq(0)
+        expect(ReindexSellerOfferCodesJob.jobs.size).to eq(0)
         expect(offer_code.reload.products).to contain_exactly(product1, product2)
 
         offer_code.update!(products: [product2])
 
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product1.id, "update", ["offer_codes"])
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
       end
 
       it "does not index an old universal scope when its change rolls back" do
         universal_offer_code = create(:universal_offer_code, user: creator)
-        SendToElasticsearchWorker.clear
+        ReindexSellerOfferCodesJob.clear
 
         OfferCode.transaction(requires_new: true) do
           universal_offer_code.update!(universal: false, products: [product2])
           raise ActiveRecord::Rollback
         end
 
-        expect(SendToElasticsearchWorker.jobs.size).to eq(0)
+        expect(ReindexSellerOfferCodesJob.jobs.size).to eq(0)
         expect(universal_offer_code.reload).to be_universal
       end
 
       it "reindexes formerly eligible products when a universal code becomes product-specific" do
         universal_offer_code = create(:universal_offer_code, user: creator)
-        SendToElasticsearchWorker.clear
+        ReindexSellerOfferCodesJob.clear
 
         universal_offer_code.update!(universal: false, products: [product2])
 
         expect(product1.reload.product_and_universal_offer_codes).not_to include(universal_offer_code)
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product1.id, "update", ["offer_codes"])
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
       end
 
       it "reindexes the old currency's products when a universal discount changes currency" do
         universal_offer_code = create(:universal_offer_code, user: creator, currency_type: "usd")
         create(:product, user: creator, price_currency_type: "eur")
-        SendToElasticsearchWorker.clear
+        ReindexSellerOfferCodesJob.clear
 
         universal_offer_code.update!(currency_type: "eur")
 
         expect(product1.reload.product_and_universal_offer_codes).not_to include(universal_offer_code)
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product1.id, "update", ["offer_codes"])
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
       end
 
-      it "enqueues the previous universal catalog in bounded batches" do
+      it "does not enumerate the catalogue in the indexing callback" do
         universal_offer_code = create(:universal_offer_code, user: creator)
-        SendToElasticsearchWorker.clear
-        stub_const("OfferCode::PRODUCT_REINDEX_BATCH_SIZE", 1)
-
-        batch_sizes = []
-        allow(SendToElasticsearchWorker).to receive(:perform_bulk) do |args, **|
-          batch_sizes << args.size
-        end
-
-        universal_offer_code.update!(universal: false, products: [product2])
-
-        expect(batch_sizes.max).to eq(1)
-        expect(batch_sizes.sum).to be >= 2
+        ReindexSellerOfferCodesJob.clear
+        expect(universal_offer_code).not_to receive(:applicable_products)
+        universal_offer_code.send(:reindex_associated_products)
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
       end
 
       it "reindexes products removed from a product-specific offer code" do
-        SendToElasticsearchWorker.clear
+        ReindexSellerOfferCodesJob.clear
 
         offer_code.update!(products: [product2])
 
         expect(product1.reload.product_and_universal_offer_codes).not_to include(offer_code)
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product1.id, "update", ["offer_codes"])
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product2.id, "update", ["offer_codes"])
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
       end
 
       it "reindexes products when they are excluded from a universal offer code" do
         universal_offer_code = create(:universal_offer_code, user: creator)
-
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product1.id, "update", ["offer_codes"])
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product2.id, "update", ["offer_codes"])
+        ReindexSellerOfferCodesJob.clear
         universal_offer_code.update!(excluded_products: [product1])
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
+        expect($redis.zrange("offer_code_index:#{creator.id}:products", 0, -1)).to include(product1.id.to_s)
+      end
+
+      it "targets unpublished excluded products so republication does not keep a stale discount" do
+        unpublished = create(:product, user: creator, purchase_disabled_at: Time.current)
+        universal_offer_code = create(:universal_offer_code, user: creator, code: "KEEP")
+        ReindexSellerOfferCodesJob.clear
+        universal_offer_code.update!(excluded_products: [unpublished])
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
+        expect($redis.zrange("offer_code_index:#{creator.id}:products", 0, -1)).to include(unpublished.id.to_s)
+      end
+
+      it "targets unpublished products when a universal discount becomes product-specific" do
+        unpublished = create(:product, user: creator, purchase_disabled_at: Time.current)
+        universal_offer_code = create(:universal_offer_code, user: creator, code: "KEEP")
+        ReindexSellerOfferCodesJob.clear
+        universal_offer_code.update!(universal: false, products: [unpublished])
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
+        expect($redis.zrange("offer_code_index:#{creator.id}:products", 0, -1)).to include(unpublished.id.to_s)
       end
 
       it "reindexes associated products when offer code is updated" do
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product1.id, "update", ["offer_codes"])
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product2.id, "update", ["offer_codes"])
-
-        offer_code.update(amount_cents: 500)
+        ReindexSellerOfferCodesJob.clear
+        offer_code.update!(amount_cents: 500)
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
       end
 
       it "reindexes associated products when offer code code is changed" do
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product1.id, "update", ["offer_codes"])
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product2.id, "update", ["offer_codes"])
-
-        offer_code.update(code: "NEWYEAR2025")
+        ReindexSellerOfferCodesJob.clear
+        offer_code.update!(code: "NEWYEAR2025")
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
       end
     end
 
     describe "after_destroy callback" do
-      let(:products_to_reindex) { [product1, product2] }
-
-      before do
-        allow(Link).to receive(:where).with(id: products_to_reindex.map(&:id)).and_return(products_to_reindex)
-      end
-
       it "reindexes associated products when offer code is destroyed" do
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product1.id, "update", ["offer_codes"])
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product2.id, "update", ["offer_codes"])
-
-        offer_code.destroy
+        ReindexSellerOfferCodesJob.clear
+        offer_code.destroy!
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
       end
     end
 
@@ -1560,15 +1841,14 @@ describe OfferCode do
       end
 
       it "only reindexes products that exist" do
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product1.id, "update", ["offer_codes"])
-        expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(product2.id, "update", ["offer_codes"])
+        expect(ReindexSellerOfferCodesJob).to have_enqueued_sidekiq_job(creator.id)
 
         offer_code.send(:reindex_associated_products)
       end
     end
   end
 
-  describe "search_by_name" do
+  describe "search_by_name_or_code" do
     let(:seller) { create(:user) }
     let(:product) { create(:product, user: seller) }
 
@@ -1581,55 +1861,70 @@ describe OfferCode do
     end
 
     it "filters by name and returns matching offer codes" do
-      codes = OfferCode.search_by_name("Black Friday")
+      codes = OfferCode.search_by_name_or_code("Black Friday")
 
       expect(codes).to include(@offer_code1, @universal_code1)
       expect(codes).not_to include(@offer_code2, @offer_code3, @universal_code2)
       expect(codes.size).to eq(2)
     end
 
-    it "does not match by code, only by name" do
-      codes = OfferCode.search_by_name("BF2025")
+    it "matches by code when the name does not contain it" do
+      codes = OfferCode.search_by_name_or_code("BF2025")
 
-      # Should not find any codes even though "BF2025" matches the code
-      # because search is now by name only
-      expect(codes).to be_empty
+      expect(codes).to contain_exactly(@offer_code1)
+    end
+
+    it "matches codes case-insensitively and partially" do
+      codes = OfferCode.search_by_name_or_code("summer2")
+
+      expect(codes).to contain_exactly(@offer_code2)
+    end
+
+    it "finds a discount that has no name by its code" do
+      nameless = create(:offer_code, user: seller, products: [product], name: "", code: "NONAME10")
+
+      expect(OfferCode.search_by_name_or_code("NONAME")).to contain_exactly(nameless)
+    end
+
+    it "treats LIKE wildcards in the query as literal characters" do
+      expect(OfferCode.search_by_name_or_code("UNI_")).to contain_exactly(@universal_code1, @universal_code2)
+      expect(OfferCode.search_by_name_or_code("%")).to be_empty
     end
 
     it "matches case-insensitively" do
-      codes = OfferCode.search_by_name("black friday")
+      codes = OfferCode.search_by_name_or_code("black friday")
 
       expect(codes).to include(@offer_code1, @universal_code1)
       expect(codes.size).to eq(2)
     end
 
     it "matches partial names" do
-      codes = OfferCode.search_by_name("Summer")
+      codes = OfferCode.search_by_name_or_code("Summer")
 
       expect(codes).to include(@offer_code2, @universal_code2)
       expect(codes.size).to eq(2)
     end
 
     it "returns empty relation when no codes match the query" do
-      codes = OfferCode.search_by_name("No Match")
+      codes = OfferCode.search_by_name_or_code("No Match")
 
       expect(codes).to be_empty
     end
 
     it "handles nil query" do
-      codes = OfferCode.search_by_name(nil)
+      codes = OfferCode.search_by_name_or_code(nil)
 
       expect(codes).to be_empty
     end
 
     it "handles empty string query" do
-      codes = OfferCode.search_by_name("")
+      codes = OfferCode.search_by_name_or_code("")
 
       expect(codes).to be_empty
     end
 
     it "strips whitespace from query" do
-      codes = OfferCode.search_by_name("  Black Friday  ")
+      codes = OfferCode.search_by_name_or_code("  Black Friday  ")
 
       expect(codes).to include(@offer_code1, @universal_code1)
       expect(codes.size).to eq(2)
@@ -1672,6 +1967,49 @@ describe OfferCode do
       offer_code.mark_deleted!
 
       expect { offer_code.auto_delete_if_single_use_exhausted! }.not_to change { offer_code.reload.deleted_at }
+    end
+  end
+
+  describe "new customer discount validations" do
+    it "rejects a code limited to both new and existing customers" do
+      offer_code = OfferCode.new(
+        code: "welcome",
+        user: @product.user,
+        products: [@product],
+        ownership_products: [@product],
+        amount_percentage: 50,
+        existing_customers_only: true,
+        new_customers_only: true,
+      )
+
+      expect(offer_code).not_to be_valid
+      expect(offer_code.errors.full_messages).to include("A discount code can't be limited to new customers and existing customers at the same time.")
+    end
+
+    it "rejects a new-customers-only code combined with ownership duration tiers" do
+      offer_code = OfferCode.new(
+        code: "welcome",
+        user: @product.user,
+        products: [@product],
+        amount_percentage: 0,
+        ownership_duration_tiers: [{ "months" => 0, "amount_percentage" => 10 }],
+        new_customers_only: true,
+      )
+
+      expect(offer_code).not_to be_valid
+      expect(offer_code.errors.full_messages).to include("Tiering by ownership duration requires the buyer to already own the product.")
+    end
+
+    it "is valid when new_customers_only is on with no ownership configuration" do
+      offer_code = OfferCode.new(
+        code: "welcome",
+        user: @product.user,
+        products: [@product],
+        amount_percentage: 50,
+        new_customers_only: true,
+      )
+
+      expect(offer_code).to be_valid
     end
   end
 
@@ -1861,6 +2199,80 @@ describe OfferCode do
       expect(offer_code.evaluate_for_buyer(buyer)).to be_nil
     end
 
+    it "does not qualify a buyer whose oldest purchase of the product has no date, matching the product page" do
+      offer_code = create(:offer_code, :for_existing_customers, products: [@product], amount_cents: nil, amount_percentage: 30, currency_type: nil, user: seller)
+      create(:purchase, purchaser: buyer, link: @product, seller:, price_cents: @product.price_cents)
+      create(:purchase, purchaser: buyer, link: @product, seller:, price_cents: @product.price_cents).update_column(:created_at, nil)
+
+      expect(offer_code.evaluate_for_buyer(buyer)).to be_nil
+    end
+
+    context "when the ownership requirement names a single option" do
+      let(:versioned_product) { create(:product_with_digital_versions, user: seller, price_cents: 1000) }
+      let(:individual) { versioned_product.alive_variants.find_by(name: "Untitled 1") }
+      let(:give_one) { versioned_product.alive_variants.find_by(name: "Untitled 2") }
+      let(:offer_code) do
+        create(:offer_code, :for_existing_customers, products: [@product], ownership_products: [], ownership_variants: [individual],
+                                                     amount_cents: nil, amount_percentage: 30, currency_type: nil, user: seller)
+      end
+
+      it "qualifies a buyer who owns that option" do
+        create(:purchase, purchaser: buyer, link: versioned_product, seller:, price_cents: versioned_product.price_cents, variant_attributes: [individual])
+        expect(offer_code.evaluate_for_buyer(buyer)).to include(type: "percent", percents: 30)
+      end
+
+      it "qualifies a guest purchase of that option made under the buyer's email" do
+        create(:purchase, purchaser: nil, email: buyer.email, link: versioned_product, seller:, price_cents: versioned_product.price_cents, variant_attributes: [individual])
+        expect(offer_code.evaluate_for_buyer(buyer)).to include(type: "percent", percents: 30)
+      end
+
+      it "does not qualify a buyer who owns a different option of the same product" do
+        create(:purchase, purchaser: buyer, link: versioned_product, seller:, price_cents: versioned_product.price_cents, variant_attributes: [give_one])
+        expect(offer_code.evaluate_for_buyer(buyer)).to be_nil
+      end
+
+      it "does not qualify a buyer who bought the product without an option" do
+        create(:purchase, purchaser: buyer, link: versioned_product, seller:, price_cents: versioned_product.price_cents)
+        expect(offer_code.evaluate_for_buyer(buyer)).to be_nil
+      end
+
+      it "does not qualify a buyer who owns only the discounted product" do
+        create(:purchase, purchaser: buyer, link: @product, seller:, price_cents: @product.price_cents)
+        expect(offer_code.evaluate_for_buyer(buyer)).to be_nil
+        expect(offer_code.evaluate_for_buyer(buyer, product: @product)).to be_nil
+      end
+
+      it "does not qualify a refunded purchase of that option" do
+        create(:purchase, purchaser: buyer, link: versioned_product, seller:, price_cents: versioned_product.price_cents, variant_attributes: [individual], stripe_refunded: true)
+        expect(offer_code.evaluate_for_buyer(buyer)).to be_nil
+      end
+
+      it "treats a product row and an option row as a union" do
+        offer_code.update!(ownership_products: [@product], ownership_variants: [give_one])
+        create(:purchase, purchaser: buyer, link: @product, seller:, price_cents: @product.price_cents)
+        expect(offer_code.evaluate_for_buyer(buyer)).to include(type: "percent", percents: 30)
+      end
+
+      it "counts ownership months from the option's purchase, not a sibling's" do
+        offer_code.update!(
+          ownership_products: [],
+          ownership_variants: [give_one],
+          amount_percentage: 0,
+          ownership_duration_tiers: [
+            { "months" => 0, "amount_percentage" => 10 },
+            { "months" => 6, "amount_percentage" => 50 },
+          ],
+        )
+        create(:purchase, purchaser: buyer, link: versioned_product, seller:, price_cents: versioned_product.price_cents, variant_attributes: [individual], created_at: 8.months.ago)
+
+        expect(offer_code.evaluate_for_buyer(buyer)).to be_nil
+
+        create(:purchase, purchaser: buyer, link: versioned_product, seller:, price_cents: versioned_product.price_cents, variant_attributes: [give_one])
+
+        expect(offer_code.evaluate_for_buyer(buyer)).to include(type: "percent", percents: 10)
+      end
+    end
+
     context "with tiered discounts" do
       let(:offer_code) do
         create(:offer_code,
@@ -1986,6 +2398,78 @@ describe OfferCode do
 
         expect(multi_code.evaluate_for_buyer(buyer, product: @product)).to include(type: "percent", percents: 0)
         expect(multi_code.evaluate_for_buyer(buyer, product: other_product)).to include(type: "percent", percents: 50)
+      end
+    end
+
+    # Eligibility is decided per buyer by #returning_customer? (computing service and checkout), not
+    # here: this funnel also prices renewals and the subscription manage page for buyers who are,
+    # by then, customers.
+    context "with a new-customers-only code" do
+      let(:new_customers_code) do
+        create(:offer_code, :for_new_customers, user: seller, products: [@product], amount_cents: nil, amount_percentage: 30, currency_type: nil)
+      end
+      let(:other_product) { create(:product, user: seller, price_cents: 5_00) }
+
+      def returning?(buyer, emails: [buyer.email])
+        new_customers_code.returning_customer?(purchaser_ids: [buyer.id], emails:)
+      end
+
+      it "returns the standard discount, so renewals and the manage page keep a subscriber's discount" do
+        original = create(:purchase, purchaser: buyer, link: @product, seller:, price_cents: @product.price_cents)
+
+        expect(new_customers_code.evaluate_for_buyer(buyer)).to include(type: "percent", percents: 30)
+        expect(new_customers_code.discount_for_display(buyer:, product: @product, fallback_purchase: original)).to include(type: "percent", percents: 30)
+      end
+
+      it "shows the configured discount before the buyer is identified" do
+        expect(new_customers_code.discount_for_display).to include(type: "percent", percents: 30)
+      end
+
+      it "treats a buyer with no purchase history as new" do
+        expect(returning?(buyer)).to eq(false)
+      end
+
+      it "treats a buyer who already bought another of the seller's products as returning" do
+        create(:purchase, purchaser: buyer, link: other_product, seller:, price_cents: other_product.price_cents)
+
+        expect(returning?(buyer)).to eq(true)
+      end
+
+      it "treats a guest checkout under the buyer's email as a prior purchase" do
+        create(:purchase, purchaser: nil, email: buyer.email, link: other_product, seller:, price_cents: other_product.price_cents)
+
+        expect(returning?(buyer)).to eq(true)
+      end
+
+      it "ignores another seller's purchases" do
+        other_seller = create(:user)
+        elsewhere = create(:product, user: other_seller, price_cents: 5_00)
+        create(:purchase, purchaser: buyer, link: elsewhere, seller: other_seller, price_cents: elsewhere.price_cents)
+
+        expect(returning?(buyer)).to eq(false)
+      end
+
+      it "treats a refunded prior purchase as no purchase at all" do
+        create(:purchase, purchaser: buyer, link: other_product, seller:, price_cents: other_product.price_cents, stripe_refunded: true)
+
+        expect(returning?(buyer)).to eq(false)
+      end
+
+      it "still matches an account-linked purchase when the buyer's email is unconfirmed" do
+        unconfirmed_buyer = create(:unconfirmed_user)
+        create(:purchase, purchaser: unconfirmed_buyer, link: other_product, seller:, price_cents: other_product.price_cents)
+
+        expect(returning?(unconfirmed_buyer)).to eq(true)
+      end
+
+      # Withholding may use an email the buyer hasn't confirmed: a signed-in buyer checks out under
+      # their account email, so checkout would refuse the code anyway. Granting never does (see the
+      # existing-customer examples above).
+      it "withholds the code when a guest purchase matches an unconfirmed account email" do
+        unconfirmed_buyer = create(:unconfirmed_user)
+        create(:purchase, purchaser: nil, email: unconfirmed_buyer.email, link: other_product, seller:, price_cents: other_product.price_cents)
+
+        expect(returning?(unconfirmed_buyer)).to eq(true)
       end
     end
   end

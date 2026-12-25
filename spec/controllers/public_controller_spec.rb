@@ -40,7 +40,7 @@ describe PublicController, type: :controller, inertia: true do
     it "succeeds and renders with Inertia" do
       get :license_key_lookup
       expect(response).to be_successful
-      expect(controller.send(:page_title)).to eq("What is my license key?")
+      expect(controller.send(:page_title)).to eq("Find your download or license key")
       expect(inertia).to render_component("Public/LicenseKeyLookup")
     end
   end
@@ -136,6 +136,31 @@ describe PublicController, type: :controller, inertia: true do
       get :charge_data, params: { last_4: "4242", email: "edgar@gumroad.com", month: "3" }
       expect(response.parsed_body["success"]).to be(true)
     end
+
+    it "does not 500 on an array-valued email param" do
+      get :charge_data, params: { email: ["a", "b"] }
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body["success"]).to be(false)
+    end
+
+    it "does not 500 on, and matches nothing for, a nested last_4" do
+      create(:purchase, price_cents: 100, fee_cents: 30, card_visual: "**** 4242", email: "edgar@example.com")
+
+      get :charge_data, params: { last_4: { a: "4242" }, email: "edgar@example.com" }
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body["success"]).to be(false)
+    end
+
+    it "matches nothing for an array-valued last_4 instead of widening to the whole email" do
+      create(:purchase, price_cents: 100, fee_cents: 30, card_visual: "**** 4242", email: "edgar@example.com")
+
+      get :charge_data, params: { last_4: ["4", "2", "4", "2"], email: "edgar@example.com" }
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body["success"]).to be(false)
+    end
   end
 
   describe "GET license_key_lookup_data" do
@@ -219,6 +244,13 @@ describe PublicController, type: :controller, inertia: true do
       expect(response).to have_http_status(:ok)
     end
 
+    it "does not 500 on array-valued email and product_query params" do
+      get :license_key_lookup_data, params: { email: ["a", "b"], product_query: ["Photo"] }
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body["success"]).to be(false)
+    end
+
     it "does not treat LIKE wildcards in the query as wildcards, falling back to all purchases" do
       mail_double = double
       allow(mail_double).to receive(:deliver_later)
@@ -251,6 +283,25 @@ describe PublicController, type: :controller, inertia: true do
       end
     end
 
+    context "with a combined-charge invoice_id (CH- prefixed)" do
+      let(:charge) { create(:charge) }
+      let(:purchase) { create(:purchase, price_cents: 100, fee_cents: 30, charge:) }
+
+      before { charge.purchases << purchase }
+
+      it "resends the receipt for each successful purchase of the charge" do
+        get(:paypal_charge_data, params: { invoice_id: "#{Charge::COMBINED_CHARGE_PREFIX}#{charge.external_id}" })
+        expect(response.parsed_body["success"]).to be(true)
+        expect(SendPurchaseReceiptJob).to have_enqueued_sidekiq_job(purchase.id, true)
+      end
+
+      it "returns false for an unknown charge" do
+        get(:paypal_charge_data, params: { invoice_id: "#{Charge::COMBINED_CHARGE_PREFIX}nope" })
+        expect(response.parsed_body["success"]).to be(false)
+        expect(SendPurchaseReceiptJob.jobs.size).to eq(0)
+      end
+    end
+
     context "with a valid invoice_id value" do
       let(:purchase) { create(:purchase, price_cents: 100, fee_cents: 30) }
       let(:params) { { invoice_id: purchase.external_id } }
@@ -266,9 +317,9 @@ describe PublicController, type: :controller, inertia: true do
           allow_any_instance_of(Link).to receive(:has_stampable_pdfs?).and_return(true)
         end
 
-        it "enqueues job for sending the receipt on the default queue" do
+        it "enqueues the receipt on the critical queue" do
           get(:paypal_charge_data, params:)
-          expect(SendPurchaseReceiptJob).to have_enqueued_sidekiq_job(purchase.id).on("default")
+          expect(SendPurchaseReceiptJob).to have_enqueued_sidekiq_job(purchase.id).on("critical")
         end
       end
     end

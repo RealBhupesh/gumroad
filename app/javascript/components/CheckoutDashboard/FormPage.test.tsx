@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import * as React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -36,7 +36,7 @@ vi.mock("$app/components/LoggedInUser", () => ({
 }));
 vi.mock("$app/components/CheckoutDashboard/PayPalConnectSection", () => ({ default: () => null }));
 
-const props = (giftingDisabled: boolean): FormPageProps => ({
+const props = (giftingDisabled: boolean, user: Partial<FormPageProps["user"]> = {}): FormPageProps => ({
   pages: [],
   user: {
     display_offer_code_field: false,
@@ -44,6 +44,9 @@ const props = (giftingDisabled: boolean): FormPageProps => ({
     tipping_enabled: false,
     ach_payments_enabled: false,
     gifting_disabled: giftingDisabled,
+    link_disabled: false,
+    paypal_card_funding_disabled: false,
+    ...user,
   },
   cart_item: PLACEHOLDER_CART_ITEM,
   card_product: null,
@@ -61,8 +64,9 @@ const props = (giftingDisabled: boolean): FormPageProps => ({
     paypal_disconnect_removes_payout_rail: false,
     paypal_disconnect_blocks_publishing: false,
     payout_setup_method: "bank_account",
+    adult_content_paypal_block: null,
   },
-  connect_account_fee_info_text: "",
+  connect_account_fee_info: { summary: "", items: [] },
 });
 
 describe("FormPage gifting preview", () => {
@@ -86,5 +90,65 @@ describe("FormPage gifting preview", () => {
     fireEvent.click(screen.getByRole("switch", { name: /purchase your products as gifts/u }));
 
     expect(screen.queryByText("Give as a gift?")).toBeNull();
+  });
+});
+
+describe("FormPage payment method switches", () => {
+  afterEach(cleanup);
+
+  const switchFor = (name: RegExp) => screen.getByRole("switch", { name });
+
+  it("offers Link and PayPal's card funding button by default", () => {
+    render(<FormPage {...props(false)} />);
+
+    expect(switchFor(/offer stripe link at checkout/iu)).toHaveProperty("checked", true);
+    expect(switchFor(/show paypal's debit or credit card button/iu)).toHaveProperty("checked", true);
+  });
+
+  it("shows a seller who has switched both off as unchecked", () => {
+    render(<FormPage {...props(false, { link_disabled: true, paypal_card_funding_disabled: true })} />);
+
+    expect(switchFor(/offer stripe link at checkout/iu)).toHaveProperty("checked", false);
+    expect(switchFor(/show paypal's debit or credit card button/iu)).toHaveProperty("checked", false);
+  });
+});
+
+describe("FormPage radio groups", () => {
+  afterEach(cleanup);
+
+  // Each option used to carry no `name`, so every option was its own native group: Tab stopped
+  // on each of them and the fieldset's options were not announced as one choice set.
+  it("gives each radio set one shared name, and keeps the two sets separate", () => {
+    render(<FormPage {...props(false)} />);
+
+    const groupNamed = (name: string) => screen.getByRole("group", { name });
+    const radiosIn = (name: string) => within(groupNamed(name)).getAllByRole<HTMLInputElement>("radio");
+    // The shared name of a set, failing the test if the options do not all agree on one.
+    const sharedName = (radios: HTMLInputElement[]) => {
+      const names = new Set(radios.map((radio) => radio.name));
+      expect([...names]).toHaveLength(1);
+      return radios[0]?.name ?? "";
+    };
+
+    const discountField = radiosIn("Add discount code field to purchase form");
+    expect(discountField).toHaveLength(2);
+    expect(sharedName(discountField)).not.toBe("");
+
+    const recommendations = radiosIn("Product recommendations during checkout");
+    expect(recommendations).toHaveLength(4);
+
+    // Two sets, two names — a shared name across both would make them one group.
+    expect(sharedName(recommendations)).not.toBe(sharedName(discountField));
+
+    // One choice set still behaves as one: picking an option clears the other.
+    const discountGroup = groupNamed("Add discount code field to purchase form");
+    const never = within(discountGroup).getByLabelText<HTMLInputElement>("Never");
+    const onlyIfAvailable = within(discountGroup).getByLabelText<HTMLInputElement>("Only if a discount is available");
+    expect(never.checked).toBe(true);
+
+    fireEvent.click(onlyIfAvailable);
+
+    expect(onlyIfAvailable.checked).toBe(true);
+    expect(never.checked).toBe(false);
   });
 });

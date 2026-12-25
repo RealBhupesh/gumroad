@@ -90,6 +90,40 @@ class Bundles::ProductController < Bundles::BaseController
     redirect_to edit_bundle_product_path(@bundle.external_id), alert: error_message
   end
 
+  # Separate from `update`: retained files aren't part of the bundle form.
+  def remove_file
+    authorize @bundle
+
+    file = nil
+    begin
+      @bundle.with_lock do
+        file = @bundle.product_files.alive.find_by_external_id(params[:file_id])&.tap do |product_file|
+          # Unvalidated: a legacy file failing an unrelated validation must still be removable here.
+          product_file.mark_deleted!(validate: false)
+          @bundle.cached_alive_product_files = nil
+          # Both download endpoints serve the newest ready archive without checking its contents, so archives
+          # holding this file must die with the commit. The entity archive's replacement builds after it.
+          @bundle.invalidate_stale_product_files_archives!
+          @bundle.generate_entity_archive!
+          @bundle.enqueue_index_update_for(["filetypes"])
+        end
+      end
+    rescue StandardError => e
+      # Commit callbacks raise after COMMIT, so only a fresh read tells a durable removal from a rolled-back one.
+      raise unless file && ProductFile.where(id: file.id).pick(:deleted_at)
+      ErrorNotifier.notify(e, product_id: @bundle.id, seller_id: @bundle.user_id, commit_callback_failed: true)
+      enqueue_pending_entity_archive_builds
+    end
+    if file.nil?
+      return render json: { success: false, error_message: "That file is no longer attached to this bundle." },
+                    status: :not_found
+    end
+
+    render json: { success: true }
+  rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotSaved => e
+    render json: { success: false, error_message: e.message }, status: :unprocessable_entity
+  end
+
   private
     def product_permitted_params
       params.permit(
@@ -109,7 +143,7 @@ class Bundles::ProductController < Bundles::BaseController
         :product_refund_policy_enabled,
         :seller_refund_policy_enabled,
         :default_offer_code_id,
-        refund_policy: [:max_refund_period_in_days, :title, :fine_print],
+        refund_policy: [:max_refund_period_in_days, :title, :fine_print, :refund_approval_required],
         covers: [],
         custom_attributes: [:name, :value],
         installment_plan: [:number_of_installments]
@@ -132,6 +166,14 @@ class Bundles::ProductController < Bundles::BaseController
       end
     end
 
+    # Rails skips commit callbacks after one raises, so the new entity archive may never queue its build. No reindex
+    # redo: the filetypes update is an after_commit_everywhere block, and those run even after an earlier one raises.
+    def enqueue_pending_entity_archive_builds
+      @bundle.product_files_archives.entity_archives.alive.where(product_files_archive_state: "queueing").each(&:generate_zip_archive!)
+    rescue StandardError => e
+      ErrorNotifier.notify(e, product_id: @bundle.id, seller_id: @bundle.user_id, entity_archive_enqueue_failed: true)
+    end
+
     # Mirrors LinksController#update_default_offer_code so bundles support the
     # "Automatically apply discount code" toggle the same way regular products do.
     def update_default_offer_code
@@ -144,13 +186,12 @@ class Bundles::ProductController < Bundles::BaseController
 
       return @bundle.default_offer_code = nil if default_offer_code_id.blank?
 
-      offer_code = @bundle.user.offer_codes.alive.find_by_external_id!(default_offer_code_id)
+      # The form re-sends the current id on every save, so an unchanged id is left to
+      # Link#clear_detached_default_offer_code rather than re-validated: a currency change
+      # would otherwise be rejected by applicable? below, and a lapsed default would fail the save.
+      return if @bundle.default_offer_code&.external_id == default_offer_code_id
 
-      # The form re-sends the current id on every save, so a currency change
-      # would otherwise be rejected outright by applicable? below. Leave an
-      # unchanged id to Link#clear_detached_default_offer_code, which drops it
-      # when it stops applying.
-      return if offer_code == @bundle.default_offer_code
+      offer_code = @bundle.user.offer_codes.alive.find_by_external_id!(default_offer_code_id)
 
       raise Link::LinkInvalid, "Offer code cannot be expired" if offer_code.inactive?
       raise Link::LinkInvalid, "Offer code must apply to this product" unless offer_code.applicable?(@bundle)

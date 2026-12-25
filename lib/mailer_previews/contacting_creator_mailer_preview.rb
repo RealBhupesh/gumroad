@@ -64,6 +64,10 @@ class ContactingCreatorMailerPreview < ActionMailer::Preview
     ContactingCreatorMailer.chargeback_notice(dispute_evidence&.purchase&.id)
   end
 
+  def chargeback_not_contested
+    ContactingCreatorMailer.chargeback_not_contested(Dispute.last&.id)
+  end
+
   def chargeback_won
     ContactingCreatorMailer.chargeback_won(Purchase.last&.id)
   end
@@ -93,6 +97,14 @@ class ContactingCreatorMailerPreview < ActionMailer::Preview
     ContactingCreatorMailer.gumroad_day_credit_notification(User.last&.id, 1000)
   end
 
+  def high_volume_fee_enabled
+    ContactingCreatorMailer.high_volume_fee_enabled(User.last&.id)
+  end
+
+  def high_volume_fee_reactivation
+    ContactingCreatorMailer.high_volume_fee_reactivation(User.last&.id)
+  end
+
   def notify
     ContactingCreatorMailer.notify(Purchase.last&.id)
   end
@@ -103,6 +115,10 @@ class ContactingCreatorMailerPreview < ActionMailer::Preview
 
   def purchase_refunded
     ContactingCreatorMailer.purchase_refunded(Purchase.last&.id)
+  end
+
+  def refund_requested
+    ContactingCreatorMailer.refund_requested(PurchaseRefundRequest.last&.id)
   end
 
   def payment_returned
@@ -149,6 +165,14 @@ class ContactingCreatorMailerPreview < ActionMailer::Preview
     ContactingCreatorMailer.undelivered_receipts(Purchase.last&.seller_id, Purchase.last(2).map(&:id))
   end
 
+  def api_changes
+    ContactingCreatorMailer.api_changes(User.last&.id, [
+                                          { app: "Sales Sync", kind: "webhook", subject: "hooks.example.com (sale)" }.to_json,
+                                          { app: "Sales Sync", kind: "receipt", subject: "Terraforming Guide" }.to_json,
+                                          { app: "Page Builder", kind: "page_changed", subject: "Your profile page" }.to_json,
+                                        ])
+  end
+
   def video_preview_conversion_error
     ContactingCreatorMailer.video_preview_conversion_error(Link.last&.id)
   end
@@ -175,6 +199,10 @@ class ContactingCreatorMailerPreview < ActionMailer::Preview
 
   def stripe_identity_verification_failed
     ContactingCreatorMailer.stripe_identity_verification_failed(User.last&.id, "The country of the business address provided does not match the country of the account. Businesses must be located in the same country as the account.")
+  end
+
+  def serr_missing_info
+    ContactingCreatorMailer.serr_missing_info(User.last&.id, ["date of birth", "phone", "payout account"])
   end
 
   def singapore_identity_verification_reminder

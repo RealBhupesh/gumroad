@@ -30,41 +30,341 @@ describe SendPostBlastEmailsJob, :freeze_time do
   end
 
   describe "#perform" do
-    it "ignores deleted posts" do
+    # The `started_at` stamp is a write that lands immediately before the audience
+    # filter, and mysql2_proxy routes reads to the primary for proxy_delay after a
+    # write — so without an explicit reading role the most expensive query in the
+    # job runs on the primary on every first attempt.
+    it "loads the audience on the replica despite the started_at write" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      allow(ApplicationRecord).to receive(:replica_roles_configured?).and_return(true)
+      current_role = nil
+      allow(ApplicationRecord).to receive(:connected_to).and_wrap_original do |_method, **options, &block|
+        previous = current_role
+        current_role = options[:role]
+        block.call
+      ensure
+        current_role = previous
+      end
+      roles = []
+      %i[load_audience_members remove_members_without_email].each do |phase|
+        allow_any_instance_of(described_class).to receive(phase).and_wrap_original do |method, *args|
+          roles << [phase, current_role]
+          method.call(*args)
+        end
+      end
+
+      described_class.new.perform(blast.id)
+
+      expect(roles).to eq([[:load_audience_members, :reading], [:remove_members_without_email, :reading]])
+      expect(current_role).to be_nil
+    end
+
+    it "ends a blast whose post was deleted" do
       basic_post_with_audience.mark_deleted!
       blast = create(:blast, :just_requested, post: basic_post_with_audience)
+
       described_class.new.perform(blast.id)
 
       expect_sent_count 0
-      expect(blast.reload.started_at).to be_blank
-      expect(blast.completed_at).to be_blank
+      expect(blast.reload).to have_attributes(started_at: nil, completed_at: nil, delivery_count: 0)
+      expect(blast.expired_at).to be_within(5.seconds).of(Time.current)
+      expect(blast.expiry_reason).to eq(PostEmailBlast::EXPIRY_POST_REMOVED)
+      expect(blast.delivery_status).to eq("expired")
     end
 
-    it "ignores unpublished posts" do
+    it "ends a blast whose post was unpublished" do
       basic_post_with_audience.update!(published_at: nil)
       blast = create(:blast, :just_requested, post: basic_post_with_audience)
+
       described_class.new.perform(blast.id)
 
       expect_sent_count 0
-      expect(blast.reload.started_at).to be_blank
-      expect(blast.completed_at).to be_blank
+      expect(blast.reload.expiry_reason).to eq(PostEmailBlast::EXPIRY_POST_REMOVED)
+      expect(blast.delivery_status).to eq("expired")
     end
 
-    it "ignores posts where send_emails is false" do
-      basic_post_with_audience.update!(published_at: nil)
+    it "ends a blast whose post had its emails turned off" do
+      basic_post_with_audience.update!(send_emails: false, shown_on_profile: true)
       blast = create(:blast, :just_requested, post: basic_post_with_audience)
+
       described_class.new.perform(blast.id)
 
       expect_sent_count 0
-      expect(blast.reload.started_at).to be_blank
-      expect(blast.completed_at).to be_blank
+      expect(blast.reload.expiry_reason).to eq(PostEmailBlast::EXPIRY_POST_REMOVED)
+      expect(blast.delivery_status).to eq("expired")
     end
 
-    it "ignores completed blasts" do
+    # The deferred copy of a blast is the case that guarantees hours between the request and this
+    # run, so a post edited or deleted in that window strands the blast.
+    it "ends the deferred copy of a blast whose post was deleted before the deferred run" do
+      blast = create(:blast, :just_requested, requested_at: 1.day.ago, post: basic_post_with_audience)
+      $redis.set(RedisKey.blast_quota_deferred_until(blast.id), 1.hour.ago.iso8601)
+      basic_post_with_audience.mark_deleted!
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count 0
+      expect(described_class.jobs.count { _1["args"] == [blast.id] }).to eq(0)
+      expect(blast.reload.expiry_reason).to eq(PostEmailBlast::EXPIRY_POST_REMOVED)
+      expect($redis.exists?(RedisKey.blast_quota_deferred_until(blast.id))).to eq(false)
+    ensure
+      $redis.del(RedisKey.blast_quota_deferred_until(blast.id), RedisKey.blast_quota_admitted(blast.id)) if blast
+    end
+
+    it "gives back the daily large-send slot a blast that never delivered still holds" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      slot_key = RedisKey.seller_large_blast_quota(blast.seller_id, Date.current)
+      $redis.set(slot_key, "post_blast:#{blast.id}", ex: 1.hour.to_i)
+      basic_post_with_audience.update!(send_emails: false, shown_on_profile: true)
+
+      described_class.new.perform(blast.id)
+
+      expect($redis.exists?(slot_key)).to eq(false)
+    ensure
+      $redis.del(slot_key) if blast
+    end
+
+    it "ends the blast, keeps its slot and clears its sending state when the pending count cannot be read" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      slot_key = RedisKey.seller_large_blast_quota(blast.seller_id, Date.current)
+      $redis.set(slot_key, "post_blast:#{blast.id}", ex: 1.hour.to_i)
+      $redis.set(RedisKey.blast_audience_snapshot(blast.id), "[]")
+      basic_post_with_audience.mark_deleted!
+      allow($redis).to receive(:exists?).and_call_original
+      allow($redis).to receive(:exists?).with(RedisKey.blast_pending_recipients(blast.id)).and_raise(Redis::CannotConnectError)
+      allow(ErrorNotifier).to receive(:notify)
+
+      described_class.new.perform(blast.id)
+
+      expect(blast.reload.expiry_reason).to eq(PostEmailBlast::EXPIRY_POST_REMOVED)
+      expect($redis.get(slot_key)).to eq("post_blast:#{blast.id}")
+      expect($redis.exists?(RedisKey.blast_audience_snapshot(blast.id))).to eq(false)
+      expect(ErrorNotifier).to have_received(:notify).with(an_instance_of(Redis::CannotConnectError), blast_id: blast.id)
+    ensure
+      $redis.del(slot_key, RedisKey.blast_audience_snapshot(blast.id)) if blast
+    end
+
+    it "leaves the expired quota decision of a writer that ended the blast after this copy loaded it" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      admitted_key = RedisKey.blast_quota_admitted(blast.id)
+      basic_post_with_audience.mark_deleted!
+      allow(PostEmailBlast).to receive(:find).and_wrap_original do |original, *args|
+        original.call(*args).tap do
+          $redis.set(admitted_key, described_class::EXPIRED_QUOTA_DECISION)
+          PostEmailBlast.expire(blast.id, reason: PostEmailBlast::EXPIRY_QUOTA)
+        end
+      end
+
+      described_class.new.perform(blast.id)
+
+      expect(blast.reload.expiry_reason).to eq(PostEmailBlast::EXPIRY_QUOTA)
+      expect($redis.get(admitted_key)).to eq(described_class::EXPIRED_QUOTA_DECISION)
+    ensure
+      $redis.del(admitted_key) if blast
+    end
+
+    it "keeps the slot and the delivered count of a blast that had already sent" do
+      blast = create(:blast, post: basic_post_with_audience, requested_at: 1.day.ago, started_at: 1.day.ago,
+                             first_email_delivered_at: 1.day.ago, last_email_delivered_at: 1.day.ago, delivery_count: 12)
+      slot_key = RedisKey.seller_large_blast_quota(blast.seller_id, Date.current)
+      $redis.set(slot_key, "post_blast:#{blast.id}", ex: 1.hour.to_i)
+      basic_post_with_audience.mark_deleted!
+
+      described_class.new.perform(blast.id)
+
+      expect(blast.reload).to have_attributes(completed_at: nil, delivery_count: 12, expiry_reason: PostEmailBlast::EXPIRY_POST_REMOVED)
+      expect($redis.get(slot_key)).to eq("post_blast:#{blast.id}")
+    ensure
+      $redis.del(slot_key) if blast
+    end
+
+    it "leaves a completed blast alone even when its post is gone" do
       blast = create(:blast, post: basic_post_with_audience, completed_at: Time.current)
+      basic_post_with_audience.mark_deleted!
+
       described_class.new.perform(blast.id)
 
       expect_sent_count 0
+      expect(blast.reload.expired_at).to be_nil
+    end
+
+    it "does not send a has-opened email whose openers fell below the floor by send time" do
+      product = create(:product, user: @seller)
+      openers = create_list(:purchase, Installment::MINIMUM_BEHAVIOR_SEGMENT_SIZE - 1, link: product)
+      create(:purchase, link: product)
+      opened_post = create(:seller_post, :published, seller: @seller)
+      allow(EmailEngagementDynamoStore).to receive(:opened_recipient_purchase_ids).with(opened_post.id).and_return(openers.map(&:id))
+      post = create(:seller_post, :published, seller: @seller, opened_post_id: opened_post.external_id)
+      blast = create(:blast, :just_requested, post:)
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count 0
+      expect(blast.reload.delivery_status).to eq("too_few_recipients")
+    end
+
+    it "finishes a has-opened email below the floor that may already have reached someone" do
+      product = create(:product, user: @seller)
+      openers = create_list(:purchase, Installment::MINIMUM_BEHAVIOR_SEGMENT_SIZE - 1, link: product)
+      opened_post = create(:seller_post, :published, seller: @seller)
+      allow(EmailEngagementDynamoStore).to receive(:opened_recipient_purchase_ids).with(opened_post.id).and_return(openers.map(&:id))
+      post = create(:seller_post, :published, seller: @seller, opened_post_id: opened_post.external_id)
+      blast = create(:blast, :just_requested, post:)
+      # A prior attempt handed this one to the provider and died before stamping the blast.
+      SentPostEmail.create!(post:, email: openers.first.email)
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count openers.size - 1
+      expect(blast.reload.expired_at).to be_nil
+    end
+
+    it "does not send a has-opened email below the floor that another copy of the job already expired" do
+      product = create(:product, user: @seller)
+      openers = create_list(:purchase, Installment::MINIMUM_BEHAVIOR_SEGMENT_SIZE - 1, link: product)
+      opened_post = create(:seller_post, :published, seller: @seller)
+      allow(EmailEngagementDynamoStore).to receive(:opened_recipient_purchase_ids).with(opened_post.id).and_return(openers.map(&:id))
+      post = create(:seller_post, :published, seller: @seller, opened_post_id: opened_post.external_id)
+      blast = create(:blast, :just_requested, post:)
+      # The other copy expires the blast after this one passed the guard at the top of perform.
+      allow(PostEmailBlast).to receive(:expire).and_wrap_original do |original, *args, **kwargs|
+        PostEmailBlast.where(id: blast.id).update_all(expired_at: Time.current, expiry_reason: PostEmailBlast::EXPIRY_TOO_FEW_RECIPIENTS)
+        original.call(*args, **kwargs)
+      end
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count 0
+    end
+
+    it "stores whether a has-opened email's delivery counts are withheld against the audience it goes to, counted in SQL" do
+      product = create(:product, user: @seller)
+      openers = create_list(:purchase, Installment::MINIMUM_BEHAVIOR_SEGMENT_SIZE, link: product)
+      create_list(:purchase, 2, link: product)
+      opened_post = create(:seller_post, :published, seller: @seller)
+      allow(EmailEngagementDynamoStore).to receive(:opened_recipient_purchase_ids).with(opened_post.id).and_return(openers.map(&:id))
+      post = create(:seller_post, :published, seller: @seller, opened_post_id: opened_post.external_id)
+      blast = create(:blast, :just_requested, post:, started_at: Time.current)
+      travel 1.minute
+      # Bought after the send started, so outside the audience it went to.
+      create_list(:purchase, 3, link: product)
+      # Elasticsearch has not indexed the two buyers who did not open yet.
+      allow(AudienceMember).to receive(:filter_count).and_return(openers.size)
+      expect(ErrorNotifier).not_to receive(:notify)
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count openers.size
+      expect(post.reload.json_data).to include("delivery_counts_withheld" => true)
+    end
+
+    it "shows a has-opened email's delivery counts when SQL counts enough buyers left out, whatever Elasticsearch says" do
+      product = create(:product, user: @seller)
+      openers = create_list(:purchase, Installment::MINIMUM_BEHAVIOR_SEGMENT_SIZE, link: product)
+      create_list(:purchase, Installment::MINIMUM_BEHAVIOR_SEGMENT_SIZE, link: product)
+      opened_post = create(:seller_post, :published, seller: @seller)
+      allow(EmailEngagementDynamoStore).to receive(:opened_recipient_purchase_ids).with(opened_post.id).and_return(openers.map(&:id))
+      post = create(:seller_post, :published, seller: @seller, opened_post_id: opened_post.external_id)
+      # Elasticsearch has indexed only one of the buyers who did not open.
+      allow(AudienceMember).to receive(:filter_count) { |params:, **| params.key?(:include_emails) ? openers.size : openers.size + 1 }
+      expect(ErrorNotifier).not_to receive(:notify)
+
+      described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+      expect_sent_count openers.size
+      expect(post.reload.json_data).to include("delivery_counts_withheld" => false)
+    end
+
+    it "withholds a has-opened email's delivery counts without an error report when the decision runs out of time" do
+      product = create(:product, user: @seller)
+      openers = create_list(:purchase, Installment::MINIMUM_BEHAVIOR_SEGMENT_SIZE, link: product)
+      create_list(:purchase, Installment::MINIMUM_BEHAVIOR_SEGMENT_SIZE, link: product)
+      opened_post = create(:seller_post, :published, seller: @seller)
+      allow(EmailEngagementDynamoStore).to receive(:opened_recipient_purchase_ids).with(opened_post.id).and_return(openers.map(&:id))
+      post = create(:seller_post, :published, seller: @seller, opened_post_id: opened_post.external_id)
+      $redis.set(RedisKey.behavior_decision_max_execution_time_seconds, 7)
+      allow(WithMaxExecutionTime).to receive(:timeout_queries).and_call_original
+      allow(AudienceMember).to receive(:filter).and_wrap_original do |original, **kwargs|
+        raise WithMaxExecutionTime::QueryTimeoutError, "Query took more than 7 seconds" unless kwargs[:with_ids]
+
+        original.call(**kwargs)
+      end
+      expect(ErrorNotifier).not_to receive(:notify)
+
+      described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+      expect_sent_count openers.size
+      expect(post.reload.json_data).to include("delivery_counts_withheld" => true)
+      expect(WithMaxExecutionTime).to have_received(:timeout_queries).with(seconds: 7)
+    end
+
+    it "decides a has-not-clicked email nobody clicked from the audience it loaded" do
+      product = create(:product, user: @seller)
+      create_list(:purchase, Installment::MINIMUM_BEHAVIOR_SEGMENT_SIZE, link: product)
+      clicked_post = create(:seller_post, :published, seller: @seller)
+      allow(EmailEngagementDynamoStore).to receive(:clicked_recipient_purchase_ids).with(clicked_post.id).and_return([])
+      post = create(:seller_post, :published, seller: @seller, not_clicked_post_id: clicked_post.external_id)
+      allow(AudienceMember).to receive(:filter).and_call_original
+
+      described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+      # Only the recipient load and the send-time recheck, which both pass `with_ids:`, query the audience.
+      expect(AudienceMember).not_to have_received(:filter).with(hash_excluding(:with_ids))
+      expect(post.reload.json_data).to include("delivery_counts_withheld" => false)
+    end
+
+    describe "after the seller's newsletter moved to Feature announcements" do
+      # The audience subscribed before the newsletter retired.
+      before do
+        basic_post_with_audience
+        create(:active_follower, user: @seller)
+        FeatureAnnouncementNewsletterCutover.create!(seller: @seller, state: "retired", cutoff_at: 1.day.ago, retired_at: Time.current)
+      end
+
+      it "skips audience posts and records why the blast expired" do
+        blast = create(:blast, :just_requested, post: basic_post_with_audience)
+
+        described_class.new.perform(blast.id)
+
+        expect_sent_count 0
+        expect(blast.reload.attributes.slice("expiry_reason", "started_at")).to eq("expiry_reason" => "newsletter_retired", "started_at" => nil)
+        expect(blast.delivery_status).to eq("stopped")
+      end
+
+      it "stops an inline send at the next provider handoff once the newsletter retires mid-send" do
+        FeatureAnnouncementNewsletterCutover.update_all(state: "migrated")
+        blast = create(:blast, :just_requested, post: basic_post_with_audience)
+        job = described_class.new
+        allow(job).to receive(:recipients_slice_size).and_return(1)
+        allow(job).to receive(:send_provider_slice).and_wrap_original do |method, **args|
+          method.call(**args)
+          blast.update_columns(first_email_delivered_at: Time.current, delivery_count: 1) # the provider's delivery event
+          FeatureAnnouncementNewsletterCutover.update_all(state: "retired")
+        end
+        Feature.activate(:auto_resume_stalled_post_blasts)
+
+        job.perform(blast.id)
+
+        expect_sent_count 1
+        expect(blast.reload.attributes.slice("expiry_reason", "completed_at", "delivery_count"))
+          .to eq("expiry_reason" => "newsletter_retired", "completed_at" => nil, "delivery_count" => 1)
+        expect(blast.delivery_status).to eq("stopped")
+        expect(blast.remaining_recipient_count).to be_nil
+        expect(AlertOnStalledPostEmailBlastsJob.auto_resume_eligible?(blast)).to be(false)
+      ensure
+        Feature.deactivate(:auto_resume_stalled_post_blasts)
+      end
+
+      it "still sends product posts to customers" do
+        product = create(:product, user: @seller)
+        create(:purchase, link: product, email: "customer@example.com")
+        post = create(:product_post, :published, link: product, bought_products: [product.unique_permalink])
+
+        described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+        expect_sent_count 1
+        expect_sent_email "customer@example.com"
+      end
     end
 
     it "records how many recipients it still owes, and clears the count when it finishes" do
@@ -266,6 +566,260 @@ describe SendPostBlastEmailsJob, :freeze_time do
       end
     end
 
+    describe "footer reason" do
+      let(:product) { create(:product, user: @seller, name: "Product one") }
+
+      [MailerInfo::EMAIL_PROVIDER_SENDGRID, MailerInfo::EMAIL_PROVIDER_RESEND].each do |provider|
+        context "when sent through #{provider}" do
+          let(:api) { provider == MailerInfo::EMAIL_PROVIDER_RESEND ? PostResendApi : PostSendgridApi }
+
+          before do
+            allow(PostEmailApi).to receive(:provider_for).and_return(provider)
+            PostResendApi.mails.clear
+          end
+
+          def content_for(email) = api.mails.fetch(email)[:content]
+          def send_blast(post) = described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+          it "tells a free buyer they got a product and a paying buyer they purchased one" do
+            paid = create(:purchase, link: product)
+            free = create(:free_purchase, link: product)
+            send_blast(create(:seller_post, :published, seller: @seller))
+
+            expect(content_for(paid.email)).to include("You've received this email because you've purchased a product from #{@seller.name}.")
+            expect(content_for(free.email)).to include("You've received this email because you got a product from #{@seller.name}.")
+            expect(content_for(free.email)).not_to include("purchased")
+          end
+
+          it "tells a free buyer of a product post they got the product" do
+            free = create(:free_purchase, link: product)
+            send_blast(create(:product_post, :published, link: product, bought_products: [product.unique_permalink]))
+
+            expect(content_for(free.email)).to match(/because you got <a href="[^"]+">#{product.name}<\/a>\./)
+          end
+
+          it "names the follow in a follower post" do
+            follower = create(:active_follower, user: @seller)
+            send_blast(create(:follower_post, :published, seller: @seller))
+
+            expect(content_for(follower.email)).to include("You've received this email because you follow #{@seller.name}.")
+          end
+
+          it "names the affiliation in an affiliate post" do
+            affiliate = create(:direct_affiliate, seller: @seller, send_posts: true)
+            affiliate.products << product
+            send_blast(create(:affiliate_post, :published, seller: @seller, affiliate_products: [product.unique_permalink]))
+
+            expect(content_for(affiliate.affiliate_user.email)).to include("You've received this email because you're an affiliate of #{@seller.name}.")
+          end
+
+          it "states each recipient's own reason in an audience post" do
+            follower = create(:active_follower, user: @seller)
+            affiliate = create(:direct_affiliate, seller: @seller, send_posts: true)
+            affiliate.products << product
+            paid = create(:purchase, link: product)
+            free = create(:free_purchase, link: product)
+            send_blast(create(:audience_post, :published, seller: @seller))
+
+            expect(content_for(follower.email)).to include("You've received this email because you follow #{@seller.name}.")
+            expect(content_for(affiliate.affiliate_user.email)).to include("You've received this email because you're an affiliate of #{@seller.name}.")
+            expect(content_for(paid.email)).to include("You've received this email because you've purchased a product from #{@seller.name}.")
+            expect(content_for(free.email)).to include("You've received this email because you got a product from #{@seller.name}.")
+          end
+        end
+      end
+    end
+
+    describe "recipients who left the audience before the provider handoff" do
+      # `update_column` stands in for an eligibility change landing without the audience row
+      # being rebuilt (the projection converges out of band), then the assertion pins that the
+      # row really is stale — otherwise the examples would pass on a rebuilt row.
+      def leave_audience(purchase, **changes)
+        purchase.update_columns(**changes)
+        expect(AudienceMember.find_by!(seller_id: @seller.id, email: purchase.email).details["purchases"].pluck("id")).to include(purchase.id)
+      end
+
+      it "drops a customer whose purchase opted out after the row was built" do
+        opted_out = create(:purchase, :from_seller, seller: @seller)
+        still_contactable = create(:purchase, :from_seller, seller: @seller)
+        leave_audience(opted_out, can_contact: false)
+
+        post = create(:seller_post, :published, seller: @seller)
+        described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+        expect_sent_count 1
+        expect_sent_email still_contactable.email
+      end
+
+      it "drops a customer whose purchase was refunded after the row was built" do
+        refunded = create(:purchase, :from_seller, seller: @seller)
+        leave_audience(refunded, stripe_refunded: true)
+
+        post = create(:seller_post, :published, seller: @seller)
+        described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+        expect_sent_count 0
+      end
+
+      it "keeps a follower who also holds a purchase that left the audience" do
+        follower = create(:active_follower, user: @seller)
+        leave_audience(create(:purchase, :from_seller, seller: @seller, email: follower.email), can_contact: false)
+
+        post = create(:audience_post, :published, seller: @seller)
+        described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+        expect_sent_count 1
+        expect_sent_email follower.email
+      end
+
+      it "drops a targeted purchase even when an unrelated purchase is still eligible" do
+        product_a = create(:product, user: @seller)
+        product_b = create(:product, user: @seller)
+        targeted = create(:purchase, :from_seller, seller: @seller, link: product_a)
+        create(:purchase, :from_seller, seller: @seller, link: product_b, email: targeted.email)
+        leave_audience(targeted, can_contact: false)
+
+        post = create(:product_post, :published, seller: @seller, link: product_a, bought_products: [product_a.unique_permalink])
+        described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+        expect_sent_count 0
+      end
+
+      it "still sends a product post whose audience is not_bought_products of that product" do
+        excluded = create(:product, user: @seller)
+        other = create(:product, user: @seller)
+        buyer = create(:purchase, :from_seller, seller: @seller, link: other)
+        create(:purchase, :from_seller, seller: @seller, link: excluded)
+
+        post = create(:product_post, :published, seller: @seller, link: excluded, not_bought_products: [excluded.unique_permalink])
+        described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+        expect_sent_count 1
+        expect_sent_email buyer.email
+      end
+
+      it "prepares the surviving matching purchase when the original one left the audience" do
+        surviving = create(:purchase, :from_seller, seller: @seller)
+        later = create(:purchase, :from_seller, seller: @seller, email: surviving.email)
+        leave_audience(later, can_contact: false)
+
+        post = create(:seller_post, :published, seller: @seller)
+        described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+        expect_sent_count 1
+        expect_sent_email surviving.email, content_match: [
+          /#{unsubscribe_purchase_url(surviving.secure_external_id(scope: "unsubscribe"))}.*Unsubscribe/
+        ]
+      end
+
+      describe "replacement purchase selection" do
+        def opt_out_after_selection(job, purchase)
+          allow(job).to receive(:send_members).and_wrap_original do |method, members|
+            expect(members.sole.purchase_id).to eq(purchase.id)
+            leave_audience(purchase, can_contact: false)
+            method.call(members)
+          end
+        end
+
+        it "uses the qualifying purchase for links and personalization when the newest purchase opts out" do
+          product = create(:product, user: @seller)
+          email = "buyer@example.com"
+          create(:purchase, link: product, email:, price_cents: 500, full_name: "Excluded Buyer")
+          qualifying = create(:purchase, link: product, email:, price_cents: 10_000, full_name: "Qualifying Buyer")
+          newest = create(:purchase, link: product, email:, price_cents: 10_000, full_name: "Optedout Buyer")
+          post = create(:product_post, :published, seller: @seller, link: product,
+                                                   bought_products: [product.unique_permalink], paid_more_than_cents: 5_000, message: "Hello {{first_name}}")
+          job = described_class.new
+          opt_out_after_selection(job, newest)
+
+          job.perform(create(:blast, :just_requested, post:).id)
+
+          expect_sent_count 1
+          expect_sent_email email, content_match: [
+            /#{unsubscribe_purchase_url(qualifying.secure_external_id(scope: "unsubscribe"))}.*Unsubscribe/,
+            /Hello Qualifying/,
+          ]
+          expect(UrlRedirect.find_by!(installment: post).purchase_id).to eq(qualifying.id)
+        end
+
+        it "chooses the highest qualifying purchase id when multiple purchases survive" do
+          email = "buyer@example.com"
+          create(:purchase, :from_seller, seller: @seller, email:)
+          qualifying = create(:purchase, :from_seller, seller: @seller, email:)
+          newest = create(:purchase, :from_seller, seller: @seller, email:)
+          post = create(:seller_post, :published, seller: @seller)
+          job = described_class.new
+          opt_out_after_selection(job, newest)
+
+          job.perform(create(:blast, :just_requested, post:).id)
+
+          expect_sent_count 1
+          expect(PostSendgridApi.mails.fetch(email)[:custom_args]["purchase_id"]).to eq(qualifying.id.to_s)
+        end
+
+        it "does not replace a purchase with one acquired after the audience cutoff" do
+          email = "buyer@example.com"
+          original = create(:purchase, :from_seller, seller: @seller, email:, created_at: 2.hours.ago)
+          @seller.audience_members.find_by!(email:).update_column(:created_at, 2.hours.ago)
+          create(:purchase, :from_seller, seller: @seller, email:)
+          post = create(:seller_post, :published, seller: @seller)
+          blast = create(:blast, :just_requested, post:, started_at: 1.hour.ago)
+          job = described_class.new
+          opt_out_after_selection(job, original)
+
+          job.perform(blast.id)
+
+          expect_sent_count 0
+          expect(blast.reload.completed_at).to be_present
+        end
+      end
+
+      it "drops a follower whose remaining purchases no longer match an audience post filter" do
+        product_a = create(:product, user: @seller)
+        product_b = create(:product, user: @seller)
+        follower = create(:active_follower, user: @seller)
+        targeted = create(:purchase, :from_seller, seller: @seller, link: product_a, email: follower.email)
+        create(:purchase, :from_seller, seller: @seller, link: product_b, email: follower.email)
+        leave_audience(targeted, can_contact: false)
+
+        post = create(:audience_post, :published, seller: @seller, bought_products: [product_a.unique_permalink])
+        described_class.new.perform(create(:blast, :just_requested, post:).id)
+
+        expect_sent_count 0
+      end
+
+      it "excludes already-skipped recipients from a parent retry's published pending count" do
+        opted_out = create(:purchase, :from_seller, seller: @seller)
+        still_contactable = create(:purchase, :from_seller, seller: @seller)
+        leave_audience(opted_out, can_contact: false)
+
+        post = create(:seller_post, :published, seller: @seller)
+        blast = create(:blast, :just_requested, post:)
+        pending_key = RedisKey.blast_pending_recipients(blast.id)
+        skipped_key = RedisKey.blast_skipped_emails(blast.id)
+        allow_any_instance_of(described_class).to receive(:recipients_slice_size).and_return(1)
+        allow_any_instance_of(described_class).to receive(:load_audience_members).and_wrap_original do |method|
+          method.call.sort_by { _1.email == opted_out.email ? 0 : 1 }
+        end
+        allow(PostSendgridApi).to receive(:process).and_raise(StandardError, "provider down")
+
+        expect { described_class.new.perform(blast.id) }.to raise_error(StandardError, "provider down")
+        expect($redis.smembers(skipped_key)).to eq([opted_out.email])
+        expect($redis.get(pending_key).to_i).to eq(1)
+
+        allow(PostSendgridApi).to receive(:process).and_call_original
+        allow_any_instance_of(described_class).to receive(:mark_blast_as_completed)
+
+        described_class.new.perform(blast.id)
+
+        expect(PostSendgridApi.mails.keys).to eq([still_contactable.email])
+        expect($redis.get(pending_key).to_i).to eq(0)
+        expect(described_class.fully_delivered?(blast.reload)).to eq(true)
+      ensure
+        $redis.del(pending_key, skipped_key) if pending_key
+      end
+    end
+
     describe "Attachments and UrlRedirect" do
       before do
         @followers = create_list(:active_follower, 2, user: @seller)
@@ -318,7 +872,7 @@ describe SendPostBlastEmailsJob, :freeze_time do
         stub_const("PostSendgridApi::MAX_RECIPIENTS", 10)
         @blast = create(:blast, :just_requested, post: basic_post_with_audience)
         create_list(:active_follower, 10, user: @seller) # there are now 11 followers
-        @expected_base_args = { post: @blast.post, blast: @blast, cache: anything }
+        @expected_base_args = { post: @blast.post, blast: @blast, cache: anything, on_withheld: anything }
       end
 
       it "is equal to PostSendgridApi::MAX_RECIPIENTS by default" do
@@ -407,6 +961,45 @@ describe SendPostBlastEmailsJob, :freeze_time do
       expect(SentPostEmail.where(post:).count).to eq(3)
     end
 
+    it "refuses to rebuild a partially delivered resend once its sent set is gone" do
+      blast = create(:blast, :just_requested, post:, recipient_filter: "unopened")
+      # An earlier attempt delivered some of the resend; with both the snapshot and the
+      # per-blast sent set gone, nothing says who those were.
+      blast.update!(started_at: Time.current, first_email_delivered_at: Time.current)
+
+      expect do
+        described_class.new.perform(blast.id)
+      end.to raise_error(RuntimeError, /sent set for non-opener resend #{blast.id}/)
+
+      expect_sent_count 0
+      expect(blast.reload.completed_at).to be_nil
+    end
+
+    it "rebuilds a partially delivered resend while its sent set survives, skipping who already got it" do
+      blast = create(:blast, :just_requested, post:, recipient_filter: "unopened")
+      blast.update!(started_at: Time.current, first_email_delivered_at: Time.current)
+      $redis.sadd(RedisKey.blast_sent_emails(blast.id), delivered_sale.email)
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count 1
+      expect(PostSendgridApi.mails[sent_sale.email]).to be_present
+      expect(blast.reload.completed_at).to be_present
+    ensure
+      $redis.del(RedisKey.blast_sent_emails(blast.id)) if blast
+    end
+
+    it "keeps the per-blast sent set for the stalled-blast scan window" do
+      blast = create(:blast, :just_requested, post:, recipient_filter: "unopened")
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count 2
+      expect($redis.ttl(RedisKey.blast_sent_emails(blast.id))).to be_between(13.days.to_i, AlertOnStalledPostEmailBlastsJob::LOOKBACK.to_i).inclusive
+    ensure
+      $redis.del(RedisKey.blast_sent_emails(blast.id)) if blast
+    end
+
     it "resolves the unopened-recipient emails under the raised statement execution cap" do
       blast = create(:blast, :just_requested, post:, recipient_filter: "unopened")
 
@@ -418,9 +1011,9 @@ describe SendPostBlastEmailsJob, :freeze_time do
       expect(blast.reload.completed_at).to be_present
     end
 
-    describe "non-opener checkpoint" do
+    describe "resend checkpoint" do
       let(:blast) { create(:blast, :just_requested, post:, recipient_filter: "unopened") }
-      let(:checkpoint_key) { RedisKey.blast_non_opener_emails(blast.id) }
+      let(:checkpoint_key) { RedisKey.blast_resend_emails(blast.id) }
 
       after { $redis.del(checkpoint_key, "#{checkpoint_key}:tmp") }
 
@@ -487,6 +1080,80 @@ describe SendPostBlastEmailsJob, :freeze_time do
     end
   end
 
+  describe "resending an Everyone post to non-openers" do
+    let(:product) { create(:product, user: @seller) }
+    let(:post) { create(:audience_post, :published, seller: @seller) }
+    let!(:opened_sale) { create(:purchase, link: product, seller: @seller) }
+    let!(:unopened_sale) { create(:purchase, link: product, seller: @seller) }
+    let!(:opened_follower) { create(:active_follower, user: @seller) }
+    let!(:unopened_follower) { create(:active_follower, user: @seller) }
+    let!(:unsubscribed_follower) { create(:active_follower, user: @seller) }
+    let!(:joined_later_follower) { create(:active_follower, user: @seller) }
+
+    before do
+      # The original send reached everyone but the follower who joined afterwards.
+      [opened_sale, unopened_sale, opened_follower, unopened_follower, unsubscribed_follower].each do |recipient|
+        create(:sent_post_email, post:, email: recipient.email)
+      end
+      unsubscribed_follower.mark_deleted!
+      allow(EmailEngagementDynamoStore).to receive(:opened_recipient_ids).with(post.id, deadline: nil)
+        .and_return({ purchase_ids: [opened_sale.id], follower_ids: [opened_follower.id], affiliate_ids: [] })
+    end
+
+    it "reaches the buyers and followers the original send reached who have not opened, and nobody else" do
+      blast = create(:blast, :just_requested, post:, recipient_filter: "unopened")
+
+      described_class.new.perform(blast.id)
+
+      expect(PostSendgridApi.mails.keys).to contain_exactly(unopened_sale.email, unopened_follower.email)
+      expect(blast.reload.completed_at).to be_present
+      expect(SentPostEmail.where(post:).count).to eq(5)
+    end
+  end
+
+  describe "the last-day note to openers who did not click" do
+    let(:product) { create(:product, user: @seller) }
+    let(:post) { create(:audience_post, :published, seller: @seller) }
+    let!(:clicker_sale) { create(:purchase, link: product, seller: @seller) }
+    let!(:opener_sale) { create(:purchase, link: product, seller: @seller) }
+    let!(:unopened_sale) { create(:purchase, link: product, seller: @seller) }
+
+    before do
+      [clicker_sale, opener_sale, unopened_sale].each { create(:sent_post_email, post:, email: _1.email) }
+      # Only the opener who never clicked is the last-day note's audience: the clicker acted, and
+      # the person who never opened the email has already had the non-opener resend.
+      allow(EmailEngagementDynamoStore).to receive(:opened_recipient_ids_without_click).with(post.id, deadline: nil)
+        .and_return({ purchase_ids: [opener_sale.id], follower_ids: [], affiliate_ids: [] })
+    end
+
+    it "re-sends the seller's own email to the openers who did not click, and nobody else" do
+      blast = create(:blast, :just_requested, post:, recipient_filter: PostEmailBlast::RECIPIENT_FILTER_OPENED_NO_CLICK)
+
+      described_class.new.perform(blast.id)
+
+      expect(PostSendgridApi.mails.keys).to contain_exactly(opener_sale.email)
+      expect(blast.reload.completed_at).to be_present
+    end
+
+    it "leaves the buyer who clicked out of it" do
+      expect(EmailEngagementDynamoStore).not_to receive(:opened_recipient_ids)
+
+      blast = create(:blast, :just_requested, post:, recipient_filter: PostEmailBlast::RECIPIENT_FILTER_OPENED_NO_CLICK)
+      described_class.new.perform(blast.id)
+
+      expect(PostSendgridApi.mails[clicker_sale.email]).to be_blank
+      expect(PostSendgridApi.mails[unopened_sale.email]).to be_blank
+    end
+
+    it "does not withhold the delivery count, which is the original send's own audience" do
+      post.update!(not_purchased_since: 1.year.ago)
+      blast = create(:blast, :just_requested, post:, recipient_filter: PostEmailBlast::RECIPIENT_FILTER_OPENED_NO_CLICK)
+
+      expect { described_class.new.perform(blast.id) }.not_to change { post.reload.delivery_counts_withheld? }.from(false)
+      expect(blast.reload.completed_at).to be_present
+    end
+  end
+
   describe "audience load statement timeout" do
     it "loads the audience with a raised statement execution cap of one hour by default" do
       blast = create(:blast, :just_requested, post: basic_post_with_audience)
@@ -531,71 +1198,81 @@ describe SendPostBlastEmailsJob, :freeze_time do
       expect(blast.reload.completed_at).to be_present
     end
 
-    it "does not rebuild the live audience when a late resume finds no snapshot" do
-      post = basic_post_with_audience
+    it "rebuilds the audience as it stood at started_at when a late resume finds no snapshot" do
+      post = create(:audience_post, :published, seller: @seller)
+      original_follower = create(:active_follower, user: @seller, created_at: 13.days.ago)
+      AudienceMember.find_by!(seller_id: post.seller_id, email: original_follower.email).update_column(:created_at, 13.days.ago)
       blast = create(:blast, :just_requested, post:)
-      blast.update!(started_at: 2.days.ago)
-      create(:active_follower, user: @seller)
+      # Twelve days in, well past any snapshot TTL, with recipients still owed from the
+      # first attempt — the shape of gumroad-private#2520.
+      blast.update!(started_at: 12.days.ago)
+      $redis.set(RedisKey.blast_pending_recipients(blast.id), 1)
+      later_joiner = create(:active_follower, user: @seller)
 
-      unrestricted = false
-      allow(AudienceMember).to receive(:filter).and_wrap_original do |original, **kwargs|
-        unrestricted = true unless kwargs.key?(:ids)
-        original.call(**kwargs)
-      end
-
-      expect do
-        described_class.new.perform(blast.id)
-      end.to raise_error(RuntimeError, /missing audience snapshot for blast #{blast.id}/)
-
-      expect(unrestricted).to eq(false)
-      expect_sent_count 0
-      expect(blast.reload.completed_at).to be_nil
-    end
-
-    it "rebuilds the audience when a resume finds no snapshot inside the grace window" do
-      post = basic_post_with_audience
-      blast = create(:blast, :just_requested, post:)
-      blast.update!(started_at: 1.hour.ago)
-      create(:active_follower, user: @seller)
-
-      unrestricted = false
-      allow(AudienceMember).to receive(:filter).and_wrap_original do |original, **kwargs|
-        unrestricted = true unless kwargs.key?(:ids)
-        original.call(**kwargs)
-      end
+      expect(AudienceMember).to receive(:filter).with(hash_including(as_of: blast.started_at)).and_call_original
 
       described_class.new.perform(blast.id)
 
-      expect(unrestricted).to eq(true)
-      expect_sent_count 2
+      expect_sent_count 1
+      expect_sent_email(original_follower.email)
+      expect(PostSendgridApi.mails).not_to have_key(later_joiner.email)
       expect(blast.reload.completed_at).to be_present
+    ensure
+      $redis.del(RedisKey.blast_pending_recipients(blast.id)) if blast
     end
 
-    it "refuses a resume with no snapshot inside the grace window when recipients are still pending" do
+    it "refuses a late rebuild when the filter reads state no timestamp can rewind" do
       post = basic_post_with_audience
-      blast = create(:blast, :just_requested, post:)
-      blast.update!(started_at: 1.hour.ago)
-      pending_key = RedisKey.blast_pending_recipients(blast.id)
-      # An earlier attempt already published its recipient count, so it had a snapshot:
-      # the missing one is lost Redis state, not a first-run crash.
-      $redis.set(pending_key, 1)
-      create(:active_follower, user: @seller)
+      described_class::UNREBUILDABLE_FILTER_KEYS.each do |key|
+        allow_any_instance_of(Installment).to receive(:audience_members_filter_params).and_return({ key => [1] })
+        blast = create(:blast, :just_requested, post:)
+        blast.update!(started_at: Time.current, first_email_delivered_at: Time.current)
 
-      unrestricted = false
-      allow(AudienceMember).to receive(:filter).and_wrap_original do |original, **kwargs|
-        unrestricted = true unless kwargs.key?(:ids)
-        original.call(**kwargs)
+        expect do
+          described_class.new.perform(blast.id)
+        end.to raise_error(RuntimeError, /filter's eligibility cannot be rebuilt/)
+
+        expect(blast.reload.completed_at).to be_nil
       end
+
+      expect_sent_count 0
+    end
+
+    it "refuses a late rebuild of a has-opened email, whose openers are read as they are today" do
+      opened_post = create(:seller_post, :published, seller: @seller)
+      allow(EmailEngagementDynamoStore).to receive(:opened_recipient_purchase_ids).with(opened_post.id).and_return([create(:purchase, link: create(:product, user: @seller)).id])
+      post = create(:seller_post, :published, seller: @seller, opened_post_id: opened_post.external_id)
+      blast = create(:blast, :just_requested, post:)
+      blast.update!(started_at: Time.current, first_email_delivered_at: Time.current)
 
       expect do
         described_class.new.perform(blast.id)
-      end.to raise_error(RuntimeError, /missing audience snapshot for blast #{blast.id}/)
-
-      expect(unrestricted).to eq(false)
+      end.to raise_error(RuntimeError, /filter's eligibility cannot be rebuilt/)
       expect_sent_count 0
-      expect(blast.reload.completed_at).to be_nil
-    ensure
-      $redis.del(pending_key) if pending_key
+    end
+
+    it "treats a resume past the grace window as stale even before the first delivery" do
+      post = basic_post_with_audience
+      allow_any_instance_of(Installment).to receive(:audience_members_filter_params).and_return({ minimum_license_uses: 1 })
+      blast = create(:blast, :just_requested, post:)
+      blast.update!(started_at: 2.days.ago)
+
+      expect do
+        described_class.new.perform(blast.id)
+      end.to raise_error(RuntimeError, /filter's eligibility cannot be rebuilt/)
+
+      expect_sent_count 0
+    end
+
+    it "lets a first-run crash inside the grace window rebuild even for an unrebuildable filter" do
+      post = basic_post_with_audience
+      allow_any_instance_of(Installment).to receive(:audience_members_filter_params).and_return({ minimum_license_uses: 1 })
+      blast = create(:blast, :just_requested, post:)
+      blast.update!(started_at: 1.hour.ago)
+
+      described_class.new.perform(blast.id)
+
+      expect(blast.reload.completed_at).to be_present
     end
 
     it "completes without a live rebuild when a resume with no snapshot owes no more recipients" do
@@ -693,7 +1370,7 @@ describe SendPostBlastEmailsJob, :freeze_time do
       # A big `IN (...)` list makes MySQL abandon the primary key and scan the whole
       # table, so the revalidation must never hand the filter more ids than the slice
       # size — regardless of how large the audience is.
-      stub_const("#{described_class}::REVALIDATION_SLICE_SIZE", 2)
+      stub_const("PostBlastPreparation::REVALIDATION_SLICE_SIZE", 2)
       slice_sizes = []
       allow(AudienceMember).to receive(:filter).and_wrap_original do |original, **kwargs|
         slice_sizes << kwargs[:ids].size
@@ -963,15 +1640,465 @@ describe SendPostBlastEmailsJob, :freeze_time do
   end
 
   describe "one large blast per seller per day" do
-    it "holds a second large blast until tomorrow" do
+    it "holds a second large blast until the quota's overnight window" do
       blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(false)
+      run_at = Time.zone.tomorrow.beginning_of_day + 5.hours
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(run_at)
+
+      described_class.new.perform(blast.id)
+
+      expect(PostSendgridApi.mails).to be_empty
+      expect(described_class).to have_enqueued_sidekiq_job(blast.id).at(run_at)
+      expect(blast.reload.completed_at).to be_nil
+      expect($redis.get(RedisKey.blast_quota_deferred_until(blast.id))).to eq(run_at.iso8601)
+      expect($redis.ttl(RedisKey.blast_quota_deferred_until(blast.id))).to be_between(13.days.to_i, AlertOnStalledPostEmailBlastsJob::LOOKBACK.to_i).inclusive
+    ensure
+      $redis.del(RedisKey.blast_quota_deferred_until(blast.id)) if blast
+    end
+
+    it "schedules one deferred copy per blast while the recorded deferral is still ahead" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(false)
+      run_at = Time.zone.tomorrow.beginning_of_day + 5.hours
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(run_at)
+
+      described_class.new.perform(blast.id)
+      described_class.new.perform(blast.id)
+
+      expect(described_class.jobs.count { _1["args"] == [blast.id] }).to eq(1)
+    ensure
+      $redis.del(RedisKey.blast_quota_deferred_until(blast.id)) if blast
+    end
+
+    it "schedules again once the recorded deferral has passed" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      $redis.set(RedisKey.blast_quota_deferred_until(blast.id), 1.minute.ago.iso8601)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(false)
+      run_at = Time.zone.tomorrow.beginning_of_day + 5.hours
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(run_at)
+
+      described_class.new.perform(blast.id)
+
+      expect(described_class).to have_enqueued_sidekiq_job(blast.id).at(run_at)
+      expect($redis.get(RedisKey.blast_quota_deferred_until(blast.id))).to eq(run_at.iso8601)
+    ensure
+      $redis.del(RedisKey.blast_quota_deferred_until(blast.id)) if blast
+    end
+
+    it "ends a blast with a visible reason when the next slot is past its content window" do
+      blast = create(:blast, :just_requested, requested_at: 3.days.ago, post: basic_post_with_audience)
+      $redis.set(RedisKey.blast_quota_deferred_until(blast.id), 1.hour.ago.iso8601)
       allow(SellerLargeBlastQuota).to receive(:allow?).and_return(false)
 
       described_class.new.perform(blast.id)
 
       expect(PostSendgridApi.mails).to be_empty
-      expect(described_class).to have_enqueued_sidekiq_job(blast.id).at(Time.zone.tomorrow.beginning_of_day)
+      expect(described_class.jobs.count { _1["args"] == [blast.id] }).to eq(0)
+      expect(blast.reload).to have_attributes(completed_at: nil, delivery_count: 0)
+      expect(blast.expired_at).to be_within(5.seconds).of(Time.current)
+      expect(blast.expiry_reason).to eq(PostEmailBlast::EXPIRY_QUOTA)
+      expect(blast.delivery_status).to eq("expired")
+      expect($redis.exists?(RedisKey.blast_quota_deferred_until(blast.id))).to eq(false)
+    ensure
+      $redis.del(RedisKey.blast_quota_deferred_until(blast.id)) if blast
+    end
+
+    it "gives back a slot the blast claimed but never recorded as admitted when it expires" do
+      blast = create(:blast, :just_requested, requested_at: 4.days.ago, post: basic_post_with_audience)
+      slot_key = RedisKey.seller_large_blast_quota(blast.seller_id, Date.current)
+      $redis.set(slot_key, "post_blast:#{blast.id}", ex: 1.hour.to_i)
+      $redis.set(RedisKey.blast_quota_deferred_until(blast.id), 1.minute.ago.iso8601)
+
+      described_class.new.perform(blast.id)
+
+      expect(blast.reload.delivery_status).to eq("expired")
+      expect($redis.exists?(slot_key)).to eq(false)
+    ensure
+      $redis.del(slot_key, RedisKey.blast_quota_deferred_until(blast.id), RedisKey.blast_quota_admitted(blast.id)) if blast
+    end
+
+    it "does not send an expired blast when a stray job runs for it" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      blast.update!(expired_at: 1.hour.ago)
+      expect(SellerLargeBlastQuota).not_to receive(:allow?)
+
+      described_class.new.perform(blast.id)
+
+      expect(PostSendgridApi.mails).to be_empty
       expect(blast.reload.completed_at).to be_nil
+    end
+
+    it "still defers a blast whose next slot is inside its content window" do
+      # The overnight slot is up to 29h away, so the blast has to be requested recently
+      # enough that the slot always lands inside its 2-day content window, whatever time
+      # of day the suite runs. A day-old request falls outside it before 05:00 UTC.
+      blast = create(:blast, :just_requested, requested_at: 6.hours.ago, post: basic_post_with_audience)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(false)
+      run_at = Time.zone.tomorrow.beginning_of_day + 5.hours
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(run_at)
+
+      described_class.new.perform(blast.id)
+
+      expect(described_class).to have_enqueued_sidekiq_job(blast.id).at(run_at)
+      expect(blast.reload.expired_at).to be_nil
+    ensure
+      $redis.del(RedisKey.blast_quota_deferred_until(blast.id)) if blast
+    end
+
+    it "expires a blast that was never deferred when its first deferral would land past the content window" do
+      blast = create(:blast, :just_requested, requested_at: 1.5.days.ago, post: basic_post_with_audience)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(false)
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(Time.current + 1.day)
+
+      described_class.new.perform(blast.id)
+
+      expect(described_class.jobs.count { _1["args"] == [blast.id] }).to eq(0)
+      expect(blast.reload.delivery_status).to eq("expired")
+      expect($redis.exists?(RedisKey.blast_quota_deferred_until(blast.id))).to eq(false)
+    ensure
+      $redis.del(RedisKey.blast_quota_deferred_until(blast.id)) if blast
+    end
+
+    it "does not expire a blast that another copy already admitted" do
+      blast = create(:blast, :just_requested, requested_at: 4.days.ago, post: basic_post_with_audience)
+      $redis.set(RedisKey.blast_quota_admitted(blast.id), Time.current.utc.iso8601)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(false)
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(Time.current + 1.day)
+      allow_any_instance_of(described_class).to receive(:admitted?).and_return(false)
+
+      described_class.new.perform(blast.id)
+
+      expect(blast.reload.expired_at).to be_nil
+      expect($redis.exists?(RedisKey.blast_quota_admitted(blast.id))).to eq(true)
+    ensure
+      $redis.del(RedisKey.blast_quota_admitted(blast.id)) if blast
+    end
+
+    it "does not expire a blast whose first delivery landed during the expiry" do
+      blast = create(:blast, :just_requested, requested_at: 4.days.ago, post: basic_post_with_audience)
+      $redis.set(RedisKey.blast_quota_deferred_until(blast.id), 1.minute.ago.iso8601)
+      job = described_class.new
+      job.instance_variable_set(:@blast, blast)
+      PostEmailBlast.where(id: blast.id).update_all(first_email_delivered_at: Time.current)
+
+      expect(job.send(:expire_past_content_window)).to eq(false)
+
+      expect(blast.reload.expired_at).to be_nil
+      expect($redis.exists?(RedisKey.blast_quota_admitted(blast.id))).to eq(false)
+    ensure
+      $redis.del(RedisKey.blast_quota_admitted(blast.id), RedisKey.blast_quota_deferred_until(blast.id)) if blast
+    end
+
+    it "does not send a blast whose expiry another copy already decided" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      $redis.set(RedisKey.blast_quota_admitted(blast.id), "expired")
+      expect(SellerLargeBlastQuota).not_to receive(:allow?)
+
+      described_class.new.perform(blast.id)
+
+      expect(PostSendgridApi.mails).to be_empty
+      expect(blast.reload.delivery_status).to eq("expired")
+      expect(described_class.jobs.count { _1["args"] == [blast.id] }).to eq(0)
+    ensure
+      $redis.del(RedisKey.blast_quota_admitted(blast.id)) if blast
+    end
+
+    it "gives the daily slot back when a copy claims it but an expiry wins the race" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      allow(SellerLargeBlastQuota).to receive(:allow?) do
+        $redis.set(RedisKey.blast_quota_admitted(blast.id), "expired")
+        true
+      end
+      expect(SellerLargeBlastQuota).to receive(:release).with(seller_id: blast.post.seller_id, blast_id: blast.id, kind: "post_blast")
+
+      described_class.new.perform(blast.id)
+
+      expect(PostSendgridApi.mails).to be_empty
+    ensure
+      $redis.del(RedisKey.blast_quota_admitted(blast.id)) if blast
+    end
+
+    it "does not re-defer a copy that lost the race to an expiry" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      $redis.set(RedisKey.blast_quota_admitted(blast.id), "expired")
+      allow_any_instance_of(described_class).to receive(:admitted?).and_return(false)
+
+      described_class.new.perform(blast.id)
+
+      expect($redis.exists?(RedisKey.blast_quota_deferred_until(blast.id))).to eq(false)
+      expect(described_class.jobs.count { _1["args"] == [blast.id] }).to eq(0)
+    ensure
+      $redis.del(RedisKey.blast_quota_admitted(blast.id)) if blast
+    end
+
+    it "sends a blast that was admitted even when its stale deferral marker is still set" do
+      blast = create(:blast, :just_requested, requested_at: 4.days.ago, post: basic_post_with_audience)
+      $redis.set(RedisKey.blast_quota_admitted(blast.id), Time.current.utc.iso8601)
+      $redis.set(RedisKey.blast_quota_deferred_until(blast.id), 1.minute.ago.iso8601)
+      expect(SellerLargeBlastQuota).not_to receive(:allow?)
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count 1
+      expect(blast.reload).to have_attributes(expired_at: nil)
+      expect(blast.completed_at).to be_present
+    ensure
+      $redis.del(RedisKey.blast_quota_admitted(blast.id), RedisKey.blast_quota_deferred_until(blast.id)) if blast
+    end
+
+    it "does not expire a blast that already delivered" do
+      blast = create(:blast, :just_requested, requested_at: 4.days.ago, post: basic_post_with_audience)
+      blast.update!(first_email_delivered_at: 1.hour.ago)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(false)
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(Time.current + 1.day)
+      allow_any_instance_of(described_class).to receive(:admitted?).and_return(false)
+
+      described_class.new.perform(blast.id)
+
+      expect(blast.reload.expired_at).to be_nil
+    end
+
+    it "expires a deferred copy that runs after the content window even when its slot is free" do
+      blast = create(:blast, :just_requested, requested_at: 4.days.ago, post: basic_post_with_audience)
+      $redis.set(RedisKey.blast_quota_deferred_until(blast.id), 1.minute.ago.iso8601)
+      expect(SellerLargeBlastQuota).not_to receive(:allow?)
+
+      described_class.new.perform(blast.id)
+
+      expect(PostSendgridApi.mails).to be_empty
+      expect(blast.reload.delivery_status).to eq("expired")
+      expect($redis.exists?(RedisKey.blast_quota_deferred_until(blast.id))).to eq(false)
+    ensure
+      $redis.del(RedisKey.blast_quota_deferred_until(blast.id)) if blast
+    end
+
+    it "sends an old blast that was never quota-deferred" do
+      blast = create(:blast, :just_requested, requested_at: 4.days.ago, post: basic_post_with_audience)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(true)
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count 1
+      expect(blast.reload).to have_attributes(expired_at: nil)
+      expect(blast.completed_at).to be_present
+    end
+
+    it "clears the deferral marker when the blast is admitted" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      $redis.set(RedisKey.blast_quota_deferred_until(blast.id), 1.hour.from_now.iso8601)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(true)
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count 1
+      expect($redis.exists?(RedisKey.blast_quota_deferred_until(blast.id))).to eq(false)
+    end
+
+    it "does not consult the quota again for a blast that already delivered" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      blast.update!(first_email_delivered_at: 1.day.ago)
+      expect(SellerLargeBlastQuota).not_to receive(:allow?)
+
+      described_class.new.perform(blast.id)
+
+      expect_sent_count 1
+      expect(blast.reload.completed_at).to be_present
+    end
+
+    it "records admission when the quota grants it, so a resume before the first delivery stamp skips the quota" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      admitted_key = RedisKey.blast_quota_admitted(blast.id)
+      expect(SellerLargeBlastQuota).to receive(:allow?).once.and_return(true)
+      admitted_during_run = nil
+      allow(PostEmailApi).to receive(:provider_for).and_return(MailerInfo::EMAIL_PROVIDER_SENDGRID)
+      allow(PostSendgridApi).to receive(:process) { admitted_during_run = $redis.ttl(admitted_key) }
+
+      described_class.new.perform(blast.id)
+
+      expect(admitted_during_run).to be_between(13.days.to_i, AlertOnStalledPostEmailBlastsJob::LOOKBACK.to_i).inclusive
+      expect($redis.exists?(admitted_key)).to eq(false)
+
+      # Same blast, admission recorded, no delivery stamp yet: the quota is not consulted again.
+      $redis.set(admitted_key, Time.current.utc.iso8601)
+      blast.update!(completed_at: nil)
+      described_class.new.perform(blast.id)
+    ensure
+      $redis.del(admitted_key) if admitted_key
+    end
+
+    it "releases the deferral marker when the requeue fails" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(false)
+      allow(described_class).to receive(:perform_at).and_return(nil)
+
+      expect do
+        described_class.new.perform(blast.id)
+      end.to raise_error(RuntimeError, /did not requeue/)
+
+      expect($redis.exists?(RedisKey.blast_quota_deferred_until(blast.id))).to eq(false)
+    end
+
+    it "releases the deferral marker when the requeue raises" do
+      blast = create(:blast, :just_requested, post: basic_post_with_audience)
+      allow(SellerLargeBlastQuota).to receive(:allow?).and_return(false)
+      allow(described_class).to receive(:perform_at).and_raise(Redis::CannotConnectError)
+
+      expect do
+        described_class.new.perform(blast.id)
+      end.to raise_error(Redis::CannotConnectError)
+
+      expect($redis.exists?(RedisKey.blast_quota_deferred_until(blast.id))).to eq(false)
+    end
+  end
+
+  describe "the daily large-blast slot goes to the earliest request" do
+    let(:slot_key) { RedisKey.seller_large_blast_quota(@seller.id, Date.current) }
+
+    before do
+      # Two followers, so a threshold of 2 makes every blast of this seller "large".
+      $redis.set(RedisKey.seller_large_blast_threshold, 2)
+      create_list(:active_follower, 2, user: @seller)
+    end
+
+    after do
+      $redis.del(RedisKey.seller_large_blast_threshold, slot_key)
+    end
+
+    def blast_for(requested_at:)
+      create(:blast, :just_requested, post: create(:audience_post, :published, seller: @seller), requested_at:)
+    end
+
+    def clear_state(*blasts)
+      blasts.each do |b|
+        $redis.del(RedisKey.blast_quota_admitted(b.id), RedisKey.blast_quota_deferred_until(b.id), RedisKey.blast_audience_snapshot(b.id))
+      end
+    end
+
+    it "does not let a later blast take the slot while the earlier one is still loading its audience" do
+      earlier = blast_for(requested_at: 2.minutes.ago)
+      later = blast_for(requested_at: Time.current)
+
+      described_class.new.perform(later.id)
+
+      expect($redis.get(slot_key)).to be_nil
+      expect($redis.exists?(RedisKey.blast_quota_admitted(later.id))).to eq(false)
+      expect(later.reload.completed_at).to be_nil
+      expect(described_class).to have_enqueued_sidekiq_job(later.id).at(SellerLargeBlastQuota::EARLIER_BLAST_RECHECK_DELAY.from_now)
+
+      # The earlier one finishes loading and takes the slot.
+      described_class.new.perform(earlier.id)
+
+      expect($redis.get(slot_key)).to eq("post_blast:#{earlier.id}")
+      expect(earlier.reload.completed_at).to be_present
+
+      # The later one comes back, finds the slot spent and waits for the next day.
+      $redis.del(RedisKey.blast_quota_deferred_until(later.id))
+      run_at = Time.zone.tomorrow.beginning_of_day + 5.hours
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(run_at)
+      described_class.new.perform(later.id)
+
+      expect(later.reload.completed_at).to be_nil
+      expect(described_class).to have_enqueued_sidekiq_job(later.id).at(run_at)
+    ensure
+      clear_state(earlier, later) if earlier && later
+    end
+
+    it "defers until the next day, not minutes, when the earlier blast is known to be large" do
+      earlier = blast_for(requested_at: 2.minutes.ago)
+      later = blast_for(requested_at: Time.current)
+      $redis.rpush(RedisKey.blast_audience_snapshot(earlier.id), [1, 2])
+      run_at = Time.zone.tomorrow.beginning_of_day + 5.hours
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(run_at)
+
+      described_class.new.perform(later.id)
+
+      expect($redis.get(slot_key)).to be_nil
+      expect(described_class).to have_enqueued_sidekiq_job(later.id).at(run_at)
+    ensure
+      clear_state(earlier, later) if earlier && later
+    end
+
+    it "lets the later blast send when the earlier one turned out small" do
+      earlier = blast_for(requested_at: 2.minutes.ago)
+      later = blast_for(requested_at: Time.current)
+      $redis.rpush(RedisKey.blast_audience_snapshot(earlier.id), [1])
+
+      described_class.new.perform(later.id)
+
+      expect($redis.get(slot_key)).to eq("post_blast:#{later.id}")
+      expect(later.reload.completed_at).to be_present
+    ensure
+      clear_state(earlier, later) if earlier && later
+    end
+
+    it "ignores an earlier blast that already has a quota decision, is finished or expired, or was requested yesterday" do
+      admitted = blast_for(requested_at: 4.minutes.ago)
+      $redis.set(RedisKey.blast_quota_admitted(admitted.id), Time.current.utc.iso8601)
+      completed = blast_for(requested_at: 3.minutes.ago)
+      completed.update!(completed_at: Time.current)
+      expired = blast_for(requested_at: 2.minutes.ago)
+      expired.update!(expired_at: Time.current)
+      yesterday = blast_for(requested_at: Time.current.beginning_of_day - 1.minute)
+      later = blast_for(requested_at: Time.current)
+
+      described_class.new.perform(later.id)
+
+      expect($redis.get(slot_key)).to eq("post_blast:#{later.id}")
+      expect(later.reload.completed_at).to be_present
+    ensure
+      clear_state(*[admitted, completed, expired, yesterday, later].compact)
+    end
+
+    it "does not hold a later blast behind an earlier one that never finished loading, past the grace period" do
+      stuck = blast_for(requested_at: SellerLargeBlastQuota::UNKNOWN_SIZE_GRACE.ago - 1.minute)
+      later = blast_for(requested_at: Time.current)
+
+      described_class.new.perform(later.id)
+
+      expect($redis.get(slot_key)).to eq("post_blast:#{later.id}")
+    ensure
+      clear_state(stuck, later) if stuck && later
+    end
+
+    it "does not hold back an earlier blast for a later one" do
+      earlier = blast_for(requested_at: 2.minutes.ago)
+      later = blast_for(requested_at: Time.current)
+      $redis.rpush(RedisKey.blast_audience_snapshot(later.id), [1, 2])
+
+      described_class.new.perform(earlier.id)
+
+      expect($redis.get(slot_key)).to eq("post_blast:#{earlier.id}")
+    ensure
+      clear_state(earlier, later) if earlier && later
+    end
+
+    it "does not look at other sellers' blasts" do
+      other_seller = create(:named_user)
+      create(:blast, :just_requested, post: create(:audience_post, :published, seller: other_seller), requested_at: 2.minutes.ago)
+      later = blast_for(requested_at: Time.current)
+
+      described_class.new.perform(later.id)
+
+      expect($redis.get(slot_key)).to eq("post_blast:#{later.id}")
+    ensure
+      clear_state(later) if later
+    end
+
+    it "fails closed when Redis cannot be read while looking for earlier blasts" do
+      blast_for(requested_at: 2.minutes.ago)
+      later = blast_for(requested_at: Time.current)
+      allow($redis).to receive(:exists?).and_call_original
+      allow($redis).to receive(:exists?).with(RedisKey.blast_quota_admitted(PostEmailBlast.where.not(id: later.id).last.id)).and_raise(Redis::CannotConnectError)
+      allow(ErrorNotifier).to receive(:notify)
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(Time.zone.tomorrow.beginning_of_day + 5.hours)
+
+      described_class.new.perform(later.id)
+
+      expect($redis.get(slot_key)).to be_nil
+      expect(later.reload.completed_at).to be_nil
+    ensure
+      clear_state(later) if later
     end
   end
 
@@ -1136,6 +2263,56 @@ describe SendPostBlastEmailsJob, :freeze_time do
       expect(batch_sizes.sum).to eq(5)
     end
 
+    it "does not pipeline skip membership when no skip set exists" do
+      post, = audience_post_with_followers(5)
+      blast = create(:blast, :just_requested, post:)
+      sismember_calls = 0
+      allow($redis).to receive(:pipelined).and_wrap_original do |original, &block|
+        original.call do |pipe|
+          allow(pipe).to receive(:sismember).and_wrap_original do |sismember, *args|
+            sismember_calls += 1
+            sismember.call(*args)
+          end
+          block.call(pipe)
+        end
+      end
+      allow_any_instance_of(described_class).to receive(:send_members)
+
+      described_class.new.perform(blast.id)
+
+      expect(sismember_calls).to eq(0)
+    end
+
+    it "checks skipped recipients in bounded Redis pipelines" do
+      stub_const("PostBlastSending::SKIP_MEMBERSHIP_SLICE_SIZE", 2)
+      post, = audience_post_with_followers(5)
+      blast = create(:blast, :just_requested, post:)
+      skipped_key = RedisKey.blast_skipped_emails(blast.id)
+      skipped_email = AudienceMember.find_by!(seller_id: post.seller_id).email
+      $redis.sadd(skipped_key, skipped_email)
+      pipeline_sizes = []
+      allow($redis).to receive(:pipelined).and_wrap_original do |original, &block|
+        sismember_count = 0
+        result = original.call do |pipe|
+          allow(pipe).to receive(:sismember).and_wrap_original do |sismember, *args|
+            sismember_count += 1
+            sismember.call(*args)
+          end
+          block.call(pipe)
+        end
+        pipeline_sizes << sismember_count if sismember_count.positive?
+        result
+      end
+      allow_any_instance_of(described_class).to receive(:send_members)
+
+      described_class.new.perform(blast.id)
+
+      expect(pipeline_sizes).to all(be <= 2)
+      expect(pipeline_sizes.sum).to eq(5)
+    ensure
+      $redis.del(skipped_key) if skipped_key
+    end
+
     it "completes inline blasts without a slice partition" do
       post, = audience_post_with_followers(1)
       blast = create(:blast, :just_requested, post:)
@@ -1187,6 +2364,42 @@ describe SendPostBlastEmailsJob, :freeze_time do
       expect(jobs.map { _1.last.size }).to eq([1_000, 1_000, 2])
     ensure
       $redis.del(RedisKey.blast_child_slice_size)
+    end
+  end
+
+  # The provider call holds no locks, so an erasure can commit and run its post-commit recheck while it
+  # is in flight. The sent rows written after acceptance must not bring the erased address back.
+  describe "recipients rewritten or removed during the provider call" do
+    let(:post) { create(:follower_post, :published, seller: @seller) }
+    let(:blast) { create(:blast, :just_requested, post:) }
+    let!(:erased_follower) { create(:active_follower, user: @seller, email: "erase.me@example.com") }
+    let!(:other_follower) { create(:active_follower, user: @seller, email: "other@example.com") }
+
+    def during_provider_call(&hook)
+      ran = false
+      stub = ->(*, **) { ran ||= (hook.call || true) }
+      allow(PostSendgridApi).to receive(:process, &stub)
+      allow(PostResendApi).to receive(:process, &stub)
+    end
+
+    it "writes no sent row for an address erased during the call, and still writes the other recipients'" do
+      account = create(:user, email: "erase.me@example.com")
+      erasure = nil
+      during_provider_call { erasure = GdprDataErasureService.new(account, performed_by: create(:user)).perform! }
+
+      described_class.new.perform(blast.id)
+
+      expect(erasure[:success]).to be(true)
+      expect(SentPostEmail.where(email: "erase.me@example.com")).to be_empty
+      expect(SentPostEmail.where(post:).pluck(:email)).to eq(["other@example.com"])
+    end
+
+    it "writes no sent row for a member removed during the call, and still writes the other recipients'" do
+      during_provider_call { AudienceMember.where(seller: @seller, email: "erase.me@example.com").delete_all }
+
+      described_class.new.perform(blast.id)
+
+      expect(SentPostEmail.where(post:).pluck(:email)).to eq(["other@example.com"])
     end
   end
 

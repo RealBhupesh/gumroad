@@ -12,7 +12,8 @@ describe "Profile settings on product pages", type: :system, js: true do
     Link.import(refresh: true, force: true)
 
     create(:seller_profile_products_section, seller:)
-    section1 = create(:seller_profile_products_section, seller:, product:, header: "Section 1", shown_products: products.map(&:id))
+    # Off, or the featured product created below would also join this section (Link#add_to_profile_sections).
+    section1 = create(:seller_profile_products_section, seller:, product:, header: "Section 1", shown_products: products.map(&:id), add_new_products: false)
 
     create(:published_installment, seller:, shown_on_profile: true)
     posts = create_list(:audience_installment, 2, published_at: Date.yesterday, seller:, shown_on_profile: true)
@@ -95,7 +96,7 @@ describe "Profile settings on product pages", type: :system, js: true do
       expect(page).to_not have_product_card(products[9])
     end
 
-    page.scroll_to :bottom
+    click_on "Load more"
     wait_for_ajax
 
     within_section "More Products", section_element: :section do

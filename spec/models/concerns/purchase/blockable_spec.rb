@@ -857,6 +857,14 @@ describe Purchase::Blockable do
           expect(PlatformBlock.active.find_by(object_value: blocked_value)).to be_nil
         end
       end
+
+      it "leaves every block in place when the grace cannot be recorded" do
+        purchase.block_buyer!
+        allow($redis).to receive(:setex).and_raise(Redis::CannotConnectError)
+
+        expect { purchase.unblock_buyer! }.to raise_error(Redis::CannotConnectError)
+        expect(PlatformBlock.active.pluck(:object_value)).to include(purchase.email, purchase.browser_guid, purchase.ip_address, purchase.stripe_fingerprint)
+      end
     end
 
     context "when the stripe_fingerprint is nil" do
@@ -1135,6 +1143,68 @@ describe Purchase::Blockable do
           end
         end
 
+        context "when support unblocked the buyer within the last 24 hours" do
+          before do
+            @guid = SecureRandom.hex
+            3.times do |n|
+              create(:failed_purchase, purchaser: @purchaser, email: @purchaser.email, browser_guid: @guid, stripe_fingerprint: SecureRandom.hex, created_at: n.days.ago)
+            end
+            @purchase = create(:purchase, purchaser: @purchaser, email: @purchaser.email, browser_guid: @guid, purchase_state: "in_progress", stripe_fingerprint: "hij", charge_processor_id: StripeChargeProcessor.charge_processor_id)
+            @purchase.block_buyer!
+            @purchase.unblock_buyer!
+          end
+
+          it "re-blocks only the IP address and card" do
+            @purchase.mark_failed!
+
+            expect(PlatformBlock.active.pluck(:object_type, :object_value)).to match_array(
+              [["ip_address", @purchase.ip_address], ["charge_processor_fingerprint", "hij"]]
+            )
+            expect(@purchase.comments.pluck(:content)).to include("Buyer blocked; the 24 hours grace after a support unblock kept #{@guid}, #{@purchaser.email} unblocked")
+          end
+
+          it "also blocks the card on the buyer's newest purchase" do
+            create(:purchase, purchaser: @purchaser, stripe_fingerprint: "newest")
+
+            @purchase.mark_failed!
+
+            expect(PlatformBlock.active.charge_processor_fingerprint.pluck(:object_value)).to match_array(["hij", "newest"])
+          end
+
+          it "does not extend the grace on later declines" do
+            keys = $redis.keys("purchase_unblock_grace:*")
+            keys.each { |key| $redis.expire(key, 100) }
+
+            @purchase.mark_failed!
+
+            expect(keys.map { |key| $redis.ttl(key) }).to all(be <= 100)
+          end
+
+          it "still blocks a browser support did not clear" do
+            uncleared_purchase = create(:purchase, purchaser: @purchaser, email: @purchaser.email, browser_guid: SecureRandom.hex, purchase_state: "in_progress", stripe_fingerprint: "klm", charge_processor_id: StripeChargeProcessor.charge_processor_id)
+
+            uncleared_purchase.mark_failed!
+
+            expect(PlatformBlock.active.pluck(:object_type, :object_value)).to include(["browser_guid", uncleared_purchase.browser_guid])
+            expect(uncleared_purchase.comments.order(:id).last.content).not_to include(uncleared_purchase.browser_guid)
+          end
+
+          it "gives the grace keys a 24 hour expiry" do
+            keys = $redis.keys("purchase_unblock_grace:*")
+
+            expect(keys).not_to be_empty
+            expect(keys.map { |key| $redis.ttl(key) }).to all(be_within(5).of(Purchase::Blockable::UNBLOCK_GRACE_PERIOD.to_i))
+          end
+
+          it "blocks the email and browser again once the grace period lapses" do
+            $redis.del(*$redis.keys("purchase_unblock_grace:*"))
+
+            @purchase.mark_failed!
+
+            expect(PlatformBlock.active.pluck(:object_type)).to include("email", "browser_guid")
+          end
+        end
+
         context "when previous failed purchases weren't made within the week" do
           before do
             3.times do |n|
@@ -1378,6 +1448,17 @@ describe Purchase::Blockable do
         end
       end
 
+      context "when a burst over the threshold comes from one buyer and one card" do
+        before do
+          9.times { create(:failed_purchase, link: @product, email: "buyer@example.com") }
+          @purchase = create(:purchase, link: @product, email: "buyer@example.com", purchase_state: "in_progress")
+        end
+
+        it "doesn't block purchases on product" do
+          expect { @purchase.mark_failed! }.not_to change { PlatformBlock.count }
+        end
+      end
+
       context "when number of failed purchases doesn't exceed the threshold" do
         before do
           create(:failed_purchase, link: @product)
@@ -1451,6 +1532,205 @@ describe Purchase::Blockable do
                 @purchase.mark_failed!
               end.not_to change { PlatformBlock.count }
             end
+          end
+        end
+
+        context "when every failure is one buyer retrying one card" do
+          before do
+            2.times { create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed! }
+            @purchase = create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+          end
+
+          it "doesn't block purchases on product" do
+            expect { @purchase.mark_failed! }.not_to change { PlatformBlock.count }
+          end
+
+          it "blocks once a second card appears under that email" do
+            @purchase.update!(stripe_fingerprint: "second-card")
+            create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: "first-card", purchase_state: "in_progress").mark_failed!
+
+            expect { @purchase.mark_failed! }.to change { PlatformBlock.product.count }.by(1)
+          end
+
+          it "blocks once a second buyer email appears" do
+            @purchase.update!(email: "other@example.com")
+
+            expect { @purchase.mark_failed! }.to change { PlatformBlock.product.count }.by(1)
+          end
+        end
+
+        context "when a host without identity recording counts a failure mid-streak" do
+          before do
+            create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            Redis::Namespace.new(:failed_purchases_count, redis: $redis).incr("product_#{@product.id}")
+            @purchase = create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+          end
+
+          it "blocks purchases on product" do
+            expect { @purchase.mark_failed! }.to change { PlatformBlock.product.count }.by(1)
+          end
+        end
+
+        context "when an old host deletes only the count and then counts a bare increment" do
+          before do
+            create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            redis = Redis::Namespace.new(:failed_purchases_count, redis: $redis)
+            redis.del("product_#{@product.id}")
+            redis.incr("product_#{@product.id}")
+            create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            @purchase = create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+          end
+
+          it "blocks purchases on product" do
+            expect { @purchase.mark_failed! }.to change { PlatformBlock.product.count }.by(1)
+          end
+        end
+
+        context "when an old host deletes only the count and then expires that bare increment" do
+          before do
+            create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            redis = Redis::Namespace.new(:failed_purchases_count, redis: $redis)
+            redis.del("product_#{@product.id}")
+            redis.incr("product_#{@product.id}")
+            redis.expire("product_#{@product.id}", 2.days.to_i)
+            create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            @purchase = create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+          end
+
+          it "blocks purchases on product" do
+            expect { @purchase.mark_failed! }.to change { PlatformBlock.product.count }.by(1)
+          end
+        end
+
+        context "when a concurrent success clears the streak after this failure is counted" do
+          before do
+            2.times { create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed! }
+            @purchase = create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+            allow(@purchase).to receive(:record_product_failure_streak!).and_wrap_original do |original, *args|
+              original.call(*args).tap { create(:purchase, link: @product, purchase_state: "in_progress").mark_successful! }
+            end
+          end
+
+          it "doesn't block purchases on product" do
+            expect { @purchase.mark_failed! }.not_to change { PlatformBlock.product.count }
+          end
+        end
+
+        context "when one buyer retries one PayPal wallet" do
+          before do
+            2.times do |n|
+              create(:purchase, link: @product, email: "buyer@example.com", charge_processor_id: PaypalChargeProcessor.charge_processor_id, card_visual: "buyer@paypal.example", stripe_fingerprint: "ba-token-#{n}", purchase_state: "in_progress").mark_failed!
+            end
+            @purchase = create(:purchase, link: @product, email: "buyer@example.com", charge_processor_id: PaypalChargeProcessor.charge_processor_id, card_visual: "buyer@paypal.example", stripe_fingerprint: "ba-token-2", purchase_state: "in_progress")
+          end
+
+          it "doesn't block purchases on product" do
+            expect { @purchase.mark_failed! }.not_to change { PlatformBlock.product.count }
+          end
+        end
+
+        context "when PayPal returns the same wallet email in different casing" do
+          before do
+            create(:purchase, link: @product, email: "buyer@example.com", charge_processor_id: PaypalChargeProcessor.charge_processor_id, card_visual: "Buyer@PayPal.example", stripe_fingerprint: "ba-token-0", purchase_state: "in_progress").mark_failed!
+            create(:purchase, link: @product, email: "buyer@example.com", charge_processor_id: PaypalChargeProcessor.charge_processor_id, card_visual: "buyer@paypal.example", stripe_fingerprint: "ba-token-1", purchase_state: "in_progress").mark_failed!
+            @purchase = create(:purchase, link: @product, email: "buyer@example.com", charge_processor_id: PaypalChargeProcessor.charge_processor_id, card_visual: "BUYER@paypal.example", stripe_fingerprint: "ba-token-2", purchase_state: "in_progress")
+          end
+
+          it "doesn't block purchases on product" do
+            expect { @purchase.mark_failed! }.not_to change { PlatformBlock.product.count }
+          end
+        end
+
+        context "when one buyer uses a second PayPal wallet" do
+          before do
+            create(:purchase, link: @product, email: "buyer@example.com", charge_processor_id: PaypalChargeProcessor.charge_processor_id, card_visual: "first@paypal.example", stripe_fingerprint: "ba-token-1", purchase_state: "in_progress").mark_failed!
+            create(:purchase, link: @product, email: "buyer@example.com", charge_processor_id: PaypalChargeProcessor.charge_processor_id, card_visual: "second@paypal.example", stripe_fingerprint: "ba-token-2", purchase_state: "in_progress").mark_failed!
+            @purchase = create(:purchase, link: @product, email: "buyer@example.com", charge_processor_id: PaypalChargeProcessor.charge_processor_id, card_visual: "second@paypal.example", stripe_fingerprint: "ba-token-3", purchase_state: "in_progress")
+          end
+
+          it "blocks purchases on product" do
+            expect { @purchase.mark_failed! }.to change { PlatformBlock.product.count }.by(1)
+          end
+        end
+
+        context "when the streak counter started before purchase ids were recorded" do
+          before do
+            Redis::Namespace.new(:failed_purchases_count, redis: $redis).set("product_#{@product.id}", 2)
+            @purchase = create(:purchase, link: @product, email: "buyer@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+          end
+
+          it "blocks purchases on product" do
+            expect { @purchase.mark_failed! }.to change { PlatformBlock.product.count }.by(1)
+          end
+        end
+
+        context "when an earlier buyer failed before a successful purchase cleared the streak" do
+          before do
+            create(:purchase, link: @product, email: "first@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            create(:purchase, link: @product, purchase_state: "in_progress").mark_successful!
+            2.times { create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed! }
+            @purchase = create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+          end
+
+          it "doesn't block purchases on product" do
+            expect { @purchase.mark_failed! }.not_to change { PlatformBlock.product.count }
+          end
+        end
+
+        context "when an earlier buyer is outside the fixed watch window but still in the streak" do
+          before do
+            $redis.set(RedisKey.card_testing_failed_purchases_in_a_row_watch_days, 2)
+            travel_to(3.days.ago) do
+              create(:purchase, link: @product, email: "first@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            end
+            create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            @purchase = create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+          end
+
+          it "blocks purchases on product" do
+            expect { @purchase.mark_failed! }.to change { PlatformBlock.product.count }.by(1)
+          end
+        end
+
+        context "when the burst window still contains another buyer after the streak was cleared" do
+          before do
+            $redis.set(RedisKey.card_testing_product_max_failed_purchases_count, 3)
+            create(:purchase, link: @product, email: "first@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            create(:purchase, link: @product, purchase_state: "in_progress").mark_successful!
+            create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            @purchase = create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+          end
+
+          it "blocks purchases on product" do
+            expect { @purchase.mark_failed! }.to change { PlatformBlock.product.count }.by(1)
+          end
+        end
+
+        context "when an older purchase fails after a newer purchase began the streak" do
+          before do
+            @older = create(:purchase, link: @product, email: "first@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+            create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            @older.mark_failed!
+            @purchase = create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+          end
+
+          it "blocks purchases on product" do
+            expect { @purchase.mark_failed! }.to change { PlatformBlock.product.count }.by(1)
+          end
+        end
+
+        context "when a stuck purchase fails after a success cleared an earlier buyer" do
+          before do
+            @stuck = create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+            create(:purchase, link: @product, email: "first@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            create(:purchase, link: @product, purchase_state: "in_progress").mark_successful!
+            @stuck.mark_failed!
+            create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress").mark_failed!
+            @purchase = create(:purchase, link: @product, email: "second@example.com", stripe_fingerprint: nil, purchase_state: "in_progress")
+          end
+
+          it "doesn't block purchases on product" do
+            expect { @purchase.mark_failed! }.not_to change { PlatformBlock.product.count }
           end
         end
 
@@ -1704,15 +1984,17 @@ describe Purchase::Blockable do
 
     context "when number of free purchases of the same product from same IP address exceeds the threshold" do
       context "when the purchase happens within the configured time limit" do
-        it "blocks the ip_address" do
+        it "blocks only the product and ip_address pair" do
           freeze_time do
             expect do
-              purchase = create(:purchase, link: @product, ip_address: "127.0.0.1", purchase_state: "in_progress")
+              purchase = create(:purchase, link: @product, ip_address: "127.0.0.1", purchaser: nil, purchase_state: "in_progress")
               purchase.mark_successful!
             end.to change { PlatformBlock.count }.from(0).to(1)
 
-            expect(PlatformBlock.pluck(:object_type, :object_value)).to eq [["ip_address", "127.0.0.1"]]
-            expect(PlatformBlock.ip_address.active.find_by(object_value: "127.0.0.1").expires_at.to_i).to eq 24.hours.from_now.to_i
+            expect(PlatformBlock.pluck(:object_type, :object_value)).to eq [["product_ip_address", "#{@product.id}:127.0.0.1"]]
+            expect(PlatformBlock.product_ip_address.active.find_by(object_value: "#{@product.id}:127.0.0.1").expires_at.to_i).to eq 24.hours.from_now.to_i
+            expect(PlatformBlock.ip_address.active).to be_empty
+            expect(PlatformBlock.product.active).to be_empty
           end
         end
       end
@@ -1732,7 +2014,7 @@ describe Purchase::Blockable do
     context "when the purchase is created for another product" do
       it "doesn't block the ip_address" do
         expect do
-          purchase = create(:purchase, ip_address: "127.0.0.1", purchase_state: "in_progress")
+          purchase = create(:purchase, link: create(:product, price_cents: 0), ip_address: "127.0.0.1", purchase_state: "in_progress")
           purchase.mark_successful!
         end.not_to change { PlatformBlock.count }
       end
@@ -1750,10 +2032,310 @@ describe Purchase::Blockable do
     context "when purchase is not free" do
       it "doesn't block the ip_address" do
         expect do
-          purchase = create(:purchase, price_cents: 100, link: @product, ip_address: "127.0.0.1", purchase_state: "in_progress")
+          purchase = build(:purchase, price_cents: 100, total_transaction_cents: 100, link: @product, ip_address: "127.0.0.1")
+          purchase.send(:block_fraudulent_free_purchases!)
+        end.not_to change { PlatformBlock.count }
+      end
+    end
+
+    context "after guest downloads using the product owner's email exceed the threshold" do
+      before do
+        @product.update!(allow_double_charges: true)
+        @product.sales.update_all(email: @product.user.email, purchaser_id: nil)
+        purchase = create(:purchase, link: @product, ip_address: "127.0.0.1", purchaser: nil,
+                                     email: @product.user.email, purchase_state: "in_progress")
+        purchase.mark_successful!
+
+        expect(@product.sales.pluck(:purchaser_id)).to eq [nil, nil, nil]
+        expect(PlatformBlock.pluck(:object_type, :object_value)).to eq [["product_ip_address", "#{@product.id}:127.0.0.1"]]
+        expect(PlatformBlock.ip_address.active).to be_empty
+        expect(PlatformBlock.product.active).to be_empty
+      end
+
+      it "rejects later free downloads of that product from the same ip_address" do
+        purchase = build(:purchase, link: @product, ip_address: "127.0.0.1", purchaser: nil)
+        purchase.save
+
+        expect(purchase.price_cents).to eq 0
+        expect(purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+        expect(purchase.errors.full_messages).to include "The transaction could not complete."
+      end
+
+      it "does not refresh the block when rejecting a later free download" do
+        blocked_at = PlatformBlock.product_ip_address.sole.blocked_at
+        purchase = build(:purchase, link: @product, ip_address: "127.0.0.1", purchaser: nil)
+
+        expect { purchase.save }.not_to change { PlatformBlock.product_ip_address.sole.reload.blocked_at }
+        expect(PlatformBlock.product_ip_address.sole.blocked_at).to eq blocked_at
+      end
+
+      it "allows the product owner's signed-in free download of that product from the same ip_address" do
+        purchase = create(:purchase, link: @product, ip_address: "127.0.0.1", purchaser: @product.user, email: @product.user.email)
+
+        expect(purchase.price_cents).to eq 0
+        expect(purchase.is_test_purchase?).to be true
+        expect(purchase.error_code).to be_nil
+        expect(purchase.errors).to be_empty
+      end
+
+      it "does not refresh the block when allowing the product owner's signed-in free download" do
+        blocked_at = PlatformBlock.product_ip_address.sole.blocked_at
+
+        expect do
+          create(:purchase, link: @product, ip_address: "127.0.0.1", purchaser: @product.user, email: @product.user.email)
+        end.not_to change { PlatformBlock.product_ip_address.sole.reload.blocked_at }
+        expect(PlatformBlock.product_ip_address.sole.blocked_at).to eq blocked_at
+        expect(PlatformBlock.product_ip_address.active.count).to eq 1
+      end
+
+      it "allows free downloads of that product from another ip_address" do
+        purchase = create(:purchase, link: @product, ip_address: "127.0.0.2", purchaser: nil)
+
+        expect(purchase.price_cents).to eq 0
+        expect(purchase.error_code).to be_nil
+        expect(purchase.errors).to be_empty
+      end
+
+      it "allows paid purchases of that product from any ip_address" do
+        ["127.0.0.1", "127.0.0.2"].each do |ip_address|
+          purchase = build(:purchase, link: @product, price_cents: 100, total_transaction_cents: 100, ip_address:)
+          purchase.send(:free_product_ip_address_is_not_blocked)
+
+          expect(purchase.error_code).to be_nil
+          expect(purchase.errors).to be_empty
+          expect(purchase.blocked_by_ip_address?).to be false
+        end
+      end
+
+      it "allows paid purchases of another product by the same seller on the same ip_address" do
+        other_product = create(:product, user: @product.user)
+        purchase = build(:purchase, link: other_product, price_cents: 100, total_transaction_cents: 100, ip_address: "127.0.0.1")
+        purchase.send(:free_product_ip_address_is_not_blocked)
+
+        expect(purchase.error_code).to be_nil
+        expect(purchase.errors).to be_empty
+        expect(purchase.blocked_by_ip_address?).to be false
+      end
+
+      it "allows free downloads once the product ip_address block expires" do
+        travel_to(25.hours.from_now) do
+          purchase = create(:purchase, link: @product, ip_address: "127.0.0.1", purchaser: nil)
+
+          expect(PlatformBlock.product_ip_address.active).to be_empty
+          expect(purchase.error_code).to be_nil
+          expect(purchase.errors).to be_empty
+        end
+      end
+    end
+
+    context "when the free purchases are the product owner's signed-in downloads" do
+      before do
+        @own_product = create(:product, price_cents: 0)
+        create_list(:purchase, 2, link: @own_product, ip_address: "127.0.0.1", purchaser: @own_product.user)
+      end
+
+      it "doesn't block the ip_address on the owner's own downloads alone" do
+        expect do
+          purchase = create(:purchase, link: @own_product, ip_address: "127.0.0.1", purchaser: @own_product.user,
+                                       purchase_state: "in_progress")
           purchase.mark_successful!
         end.not_to change { PlatformBlock.count }
       end
+
+      it "still blocks when a stranger's free purchases on the same ip_address exceed the threshold" do
+        create_list(:purchase, 2, link: @own_product, ip_address: "127.0.0.1", purchaser: create(:user))
+
+        expect do
+          purchase = create(:purchase, link: @own_product, ip_address: "127.0.0.1", purchaser: create(:user),
+                                       purchase_state: "in_progress")
+          purchase.mark_successful!
+        end.to change { PlatformBlock.count }.from(0).to(1)
+        expect(PlatformBlock.product_ip_address.sole.object_value).to eq "#{@own_product.id}:127.0.0.1"
+      end
+
+      it "still counts guest free purchases, whose typed-in email proves nothing" do
+        create_list(:purchase, 2, link: @own_product, ip_address: "127.0.0.1", purchaser: nil)
+
+        expect do
+          purchase = create(:purchase, link: @own_product, ip_address: "127.0.0.1", purchaser: nil,
+                                       purchase_state: "in_progress")
+          purchase.mark_successful!
+        end.to change { PlatformBlock.count }.from(0).to(1)
+        expect(PlatformBlock.product_ip_address.sole.object_value).to eq "#{@own_product.id}:127.0.0.1"
+      end
+    end
+
+    context "for the $0 receiver's row of a gift, once free downloads of the product are blocked on that ip_address" do
+      let(:gifted_product) { create(:product, user: @product.user, price_cents: 100) }
+      let(:gift) { create(:gift, link: gifted_product) }
+
+      before do
+        # The row #block_fraudulent_free_purchases! writes once guests have taken a paid product for
+        # free (a 100%-off code) more than the allowed number of times from one ip_address.
+        PlatformBlock.add!(object_type: PlatformBlock::TYPES[:product_ip_address],
+                           object_value: "#{gifted_product.id}:127.0.0.1",
+                           expires_in: 24.hours)
+      end
+
+      # A successful paid row must carry a merchant account (Purchase#financial_transaction_validation).
+      # The factory looks up the seeded Gumroad Stripe account, which an unseeded test database lacks.
+      let(:gumroad_merchant_account) do
+        MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id) ||
+          create(:merchant_account, user: nil, charge_processor_id: StripeChargeProcessor.charge_processor_id)
+      end
+
+      def build_giftee_purchase
+        build(:free_purchase, link: gifted_product, ip_address: "127.0.0.1", purchaser: nil,
+                              gift_received: gift, is_gift_receiver_purchase: true, purchase_state: "in_progress")
+      end
+
+      def create_paid_gifter_purchase
+        create(:purchase, link: gifted_product, ip_address: "127.0.0.1", merchant_account: gumroad_merchant_account,
+                          gift_given: gift, is_gift_sender_purchase: true)
+      end
+
+      it "allows the receiver's row when the gifter paid" do
+        gifter_purchase = create_paid_gifter_purchase
+        expect(gifter_purchase.free_purchase?).to be false
+        expect(gifter_purchase.error_code).to be_nil
+
+        giftee_purchase = build_giftee_purchase
+        giftee_purchase.save
+
+        expect(giftee_purchase.price_cents).to eq 0
+        expect(giftee_purchase.error_code).to be_nil
+        expect(giftee_purchase.errors).to be_empty
+      end
+
+      it "does not refresh the block when allowing a paid gift's receiver row" do
+        create_paid_gifter_purchase
+        blocked_at = PlatformBlock.product_ip_address.sole.blocked_at
+
+        expect { build_giftee_purchase.save }.not_to change { PlatformBlock.product_ip_address.sole.reload.blocked_at }
+        expect(PlatformBlock.product_ip_address.sole.blocked_at).to eq blocked_at
+      end
+
+      # Pins the association-caching trap guarded in `#receiver_row_of_a_paid_gift?`.
+      it "allows the receiver's row without loading the gift's gifter_purchase association" do
+        create_paid_gifter_purchase
+        expect(gift.association(:gifter_purchase)).not_to be_loaded
+
+        giftee_purchase = build_giftee_purchase
+        giftee_purchase.save
+
+        expect(giftee_purchase.error_code).to be_nil
+        expect(gift.association(:gifter_purchase)).not_to be_loaded
+      end
+
+      it "still rejects both rows when the gifter's row is itself a free download" do
+        offer_code = create(:offer_code, products: [gifted_product], amount_cents: nil, amount_percentage: 100)
+        gifter_purchase = create(:free_purchase, link: gifted_product, ip_address: "127.0.0.1", offer_code:,
+                                                 gift_given: gift, is_gift_sender_purchase: true, purchase_state: "in_progress")
+        expect(gifter_purchase.free_purchase?).to be true
+        expect(gifter_purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+
+        giftee_purchase = build_giftee_purchase
+        giftee_purchase.save
+
+        expect(giftee_purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+        expect(giftee_purchase.errors.full_messages).to include "The transaction could not complete."
+      end
+
+      it "still rejects the receiver's row when no gifter row is attached to the gift" do
+        giftee_purchase = build_giftee_purchase
+        giftee_purchase.save
+
+        expect(gift.gifter_purchase).to be_nil
+        expect(giftee_purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+      end
+    end
+  end
+
+  describe "#owner_sign_in_lifts_product_block?" do
+    let(:product) { create(:product, price_cents: 0) }
+
+    before do
+      PlatformBlock.add!(
+        object_type: PlatformBlock::TYPES[:product_ip_address],
+        object_value: "#{product.id}:127.0.0.1",
+        expires_in: 24.hours,
+      )
+    end
+
+    def refused_free_download(**attributes)
+      build(:purchase, link: product, ip_address: "127.0.0.1", purchaser: nil, **attributes).tap(&:save)
+    end
+
+    it "is true for a guest refused by the free-download block" do
+      purchase = refused_free_download
+
+      expect(purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+      expect(purchase.errors.full_messages).to include "The transaction could not complete."
+      expect(purchase.owner_sign_in_lifts_product_block?).to be true
+    end
+
+    it "gives a guest who types the seller's email the same answer as any other guest" do
+      expect(refused_free_download(email: product.user.email).owner_sign_in_lifts_product_block?).to be true
+      expect(refused_free_download(email: "stranger@example.com").owner_sign_in_lifts_product_block?).to be true
+    end
+
+    it "is true for a guest whose typed email resolved to an existing non-seller account, which only the request can tell apart from a signed-in buyer" do
+      purchase = refused_free_download(purchaser: create(:user))
+
+      expect(purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+      expect(purchase.owner_sign_in_lifts_product_block?).to be true
+    end
+
+    it "is false for the signed-in seller, who is not refused" do
+      purchase = refused_free_download(purchaser: product.user)
+
+      expect(purchase.error_code).to be_nil
+      expect(purchase.owner_sign_in_lifts_product_block?).to be false
+    end
+
+    it "is true for a guest who types the seller's email and resolves to no account on the purchase" do
+      purchase = refused_free_download(email: product.user.email)
+
+      expect(purchase.purchaser).to be_nil
+      expect(purchase.owner_sign_in_lifts_product_block?).to be true
+    end
+
+    it "is false when nothing blocked the purchase" do
+      expect(build(:purchase, link: create(:product, price_cents: 0), ip_address: "127.0.0.1", purchaser: nil).owner_sign_in_lifts_product_block?).to be false
+    end
+
+    it "is false for a failure unrelated to the product block" do
+      PlatformBlock.add!(object_type: PlatformBlock::TYPES[:email_domain], object_value: "example.com")
+      purchase = refused_free_download(email: "guest@example.com")
+
+      expect(purchase.error_code).to eq PurchaseErrorCode::BLOCKED_EMAIL_DOMAIN
+      expect(purchase.owner_sign_in_lifts_product_block?).to be false
+    end
+
+    it "is false for the paid-checkout product block, which signing in does not lift" do
+      Feature.activate(:block_purchases_on_product)
+      paid_product = create(:product, price_cents: 500)
+      PlatformBlock.add!(object_type: PlatformBlock::TYPES[:product], object_value: paid_product.id, expires_in: 1.hour)
+
+      purchase = build(:purchase, link: paid_product, price_cents: 500, purchaser: nil)
+      purchase.send(:product_is_not_blocked)
+
+      expect(purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+      expect(purchase.errors.full_messages).to include "Your card was not charged."
+      expect(purchase.owner_sign_in_lifts_product_block?).to be false
+    end
+
+    it "is false for both rows of a free gift, whose receiver row the seller's sign-in does not clear" do
+      gift = create(:gift, link: product)
+      gifter_purchase = build(:free_purchase, link: product, ip_address: "127.0.0.1", purchaser: nil, gift_given: gift,
+                                              is_gift_sender_purchase: true, purchase_state: "in_progress").tap(&:save)
+      giftee_purchase = build(:free_purchase, link: product, ip_address: "127.0.0.1", purchaser: nil, gift_received: gift,
+                                              is_gift_receiver_purchase: true, purchase_state: "in_progress").tap(&:save)
+
+      expect(gifter_purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+      expect(giftee_purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+      expect(gifter_purchase.owner_sign_in_lifts_product_block?).to be false
+      expect(giftee_purchase.owner_sign_in_lifts_product_block?).to be false
     end
   end
 
@@ -1889,6 +2471,23 @@ describe Purchase::Blockable do
       end
     end
 
+    context "when buyer has 5 PayPal-processor chargebacks by email" do
+      before do
+        5.times do
+          p = create(:purchase)
+          p.update_columns(
+            chargeback_date: Time.current,
+            email: "repeat-offender@example.com",
+            charge_processor_id: PaypalChargeProcessor.charge_processor_id
+          )
+        end
+      end
+
+      it "does not block the buyer" do
+        expect { purchase.block_buyer_based_on_chargeback_count! }.not_to change { PlatformBlock.count }
+      end
+    end
+
     context "when buyer has 5 chargebacks by purchaser_id with different email" do
       before do
         create_chargebacked_purchases_by_purchaser(5, buyer)
@@ -1898,6 +2497,83 @@ describe Purchase::Blockable do
         expect { purchase.block_buyer_based_on_chargeback_count! }.to change { PlatformBlock.count }
         expect(purchase.buyer_blocked?).to be true
       end
+    end
+  end
+
+  describe "#block_buyer_based_on_chargeback_count! across identifiers" do
+    let(:purchase) { create(:purchase, email: "fresh-alias@example.com", stripe_fingerprint: "fp_repeat", browser_guid: "guid-repeat") }
+
+    def chargeback_rows(count, **attrs)
+      count.times do |i|
+        create(:purchase).update_columns(chargeback_date: Time.current, email: "alias-#{i}-#{SecureRandom.hex(3)}@example.com", **attrs)
+      end
+    end
+
+    it "blocks the card and browser when the same card has 5 chargebacks under different emails and accounts" do
+      chargeback_rows(5, stripe_fingerprint: "fp_repeat", browser_guid: "guid-repeat")
+
+      expect { purchase.block_buyer_based_on_chargeback_count! }.to change { PlatformBlock.count }.by(2)
+      expect(purchase.blocked_by_charge_processor_fingerprint?).to be true
+      expect(purchase.blocked_by_browser_guid?).to be true
+      expect(purchase.blocked_by_email?).to be false
+      expect(purchase.blocked_by_ip_address?).to be false
+      expect(purchase.comments.last.content).to start_with("Auto-blocked card and browser: 5 chargebacks on this card")
+    end
+
+    it "blocks only the browser when only the guid reaches 5" do
+      chargeback_rows(5, browser_guid: "guid-repeat")
+
+      purchase.block_buyer_based_on_chargeback_count!
+
+      expect(purchase.blocked_by_browser_guid?).to be true
+      expect(purchase.blocked_by_charge_processor_fingerprint?).to be false
+      expect(purchase.comments.last.content).to start_with("Auto-blocked browser:")
+    end
+
+    [:is_gift_receiver_purchase, :is_bundle_product_purchase].each do |flag|
+      it "does not count the charged-back #{flag} rows that share the disputed purchase's browser" do
+        chargeback_rows(3, browser_guid: "guid-repeat")
+        3.times { create(:purchase, flag => true).update_columns(chargeback_date: Time.current, browser_guid: "guid-repeat") }
+
+        expect { purchase.block_buyer_based_on_chargeback_count! }.not_to change { PlatformBlock.count }
+      end
+    end
+
+    it "does not count the card off Stripe, where the blocked value is the masked card" do
+      purchase.update_columns(charge_processor_id: BraintreeChargeProcessor.charge_processor_id, browser_guid: "guid-other")
+      chargeback_rows(5, stripe_fingerprint: "fp_repeat")
+
+      expect { purchase.block_buyer_based_on_chargeback_count! }.not_to change { PlatformBlock.count }
+    end
+
+    it "does not block at 4 chargebacks per card" do
+      chargeback_rows(4, stripe_fingerprint: "fp_repeat")
+
+      expect { purchase.block_buyer_based_on_chargeback_count! }.not_to change { PlatformBlock.count }
+    end
+
+    it "ignores PayPal-processor chargebacks and the shared IP" do
+      chargeback_rows(5, stripe_fingerprint: "fp_repeat", charge_processor_id: PaypalChargeProcessor.charge_processor_id)
+      chargeback_rows(5, ip_address: purchase.ip_address)
+
+      expect { purchase.block_buyer_based_on_chargeback_count! }.not_to change { PlatformBlock.count }
+    end
+
+    it "still blocks the card and browser when the email is already blocked and has 5 chargebacks" do
+      chargeback_rows(5, stripe_fingerprint: "fp_repeat", browser_guid: "guid-repeat")
+      5.times { create(:purchase).update_columns(chargeback_date: Time.current, email: purchase.email) }
+      purchase.block_by_email!(by_user_id: nil)
+
+      expect { purchase.block_buyer_based_on_chargeback_count! }.to change { PlatformBlock.count }.by(2)
+      expect(purchase.blocked_by_charge_processor_fingerprint?).to be true
+      expect(purchase.blocked_by_browser_guid?).to be true
+    end
+
+    it "does not block again or comment twice once the card and browser are blocked" do
+      chargeback_rows(5, stripe_fingerprint: "fp_repeat", browser_guid: "guid-repeat")
+      purchase.block_buyer_based_on_chargeback_count!
+
+      expect { purchase.block_buyer_based_on_chargeback_count! }.not_to change { [PlatformBlock.count, Comment.count] }
     end
   end
 
@@ -2043,6 +2719,34 @@ describe Purchase::Blockable do
         end.to raise_error(ActiveRecord::RecordInvalid)
 
         expect(seller.reload.payouts_paused_internally?).to be(false)
+      end
+
+      # The rate aggregate is slow enough for an admin to pause the account while it runs.
+      # Relabelling that pause "system" would hand it to the chargeback release job.
+      it "leaves an admin pause written while the rate was being computed" do
+        admin = create(:admin_user)
+        allow(seller).to receive(:lost_chargebacks_for_payout_gate) do
+          User.find(seller.id).update!(payouts_paused_internally: true, payouts_paused_by: admin.id)
+          { volume: "4.2%", count: "15.0%" }
+        end
+
+        expect do
+          purchase.pause_payouts_for_seller_based_on_chargeback_rate!
+        end.not_to change { seller.comments.count }
+
+        seller.reload
+        expect(seller.payouts_paused_internally?).to be(true)
+        expect(seller.payouts_paused_by).to eq(admin.id)
+        expect(seller.payouts_paused_by_source).to eq(User::PAYOUT_PAUSE_SOURCE_ADMIN)
+      end
+
+      it "takes over a Stripe pause as before" do
+        seller.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_STRIPE)
+
+        purchase.pause_payouts_for_seller_based_on_chargeback_rate!
+
+        expect(seller.reload.payouts_paused_by_source).to eq(User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+        expect(seller.comments.last.author_name).to eq("pause_payouts_for_seller_based_on_chargeback_rate")
       end
     end
 
@@ -2215,6 +2919,29 @@ describe Purchase::Blockable do
         expect(seller.reload.refund_policy_enforced?).to be(true)
       end
 
+      it "preserves the payout pause written while the dispute rate was being computed" do
+        allow(seller).to receive(:dispute_rate_stats) do
+          User.find(seller.id).update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+          { settled_count: 100, settled_buyers_count: 100, disputing_buyers_count: 3, rate: 3.0 }
+        end
+
+        purchase.enforce_refund_policy_for_seller_based_on_dispute_rate!
+
+        seller.reload
+        expect(seller.refund_policy_enforced?).to be(true)
+        expect(seller.payouts_paused_internally?).to be(true)
+        expect(seller.payouts_paused_by_source).to eq(User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+      end
+
+      it "does not record or announce enforcement twice when another job got there first" do
+        User.find(seller.id).update!(refund_policy_enforced: true)
+        expect(ContactingCreatorMailer).not_to receive(:refund_policy_enforced_notification)
+
+        expect do
+          purchase.enforce_refund_policy_for_seller_based_on_dispute_rate!
+        end.not_to change { seller.comments.count }
+      end
+
       it "creates a comment with the dispute rate" do
         purchase.enforce_refund_policy_for_seller_based_on_dispute_rate!
 
@@ -2281,7 +3008,9 @@ describe Purchase::Blockable do
       context "when the audit comment fails to save" do
         before do
           seller.refund_policy.update!(max_refund_period_in_days: 0)
-          allow(seller.comments).to receive(:create!).and_raise(ActiveRecord::RecordInvalid)
+          relation = seller.comments
+          allow(seller).to receive(:comments).and_return(relation)
+          allow(relation).to receive(:create!).and_raise(ActiveRecord::RecordInvalid)
         end
 
         it "rolls back the enforcement flag and the policy bump so a retry can run the handler again" do

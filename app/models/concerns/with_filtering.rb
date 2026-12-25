@@ -20,12 +20,17 @@ module WithFiltering
     attr_json_data_accessor :paid_less_than_cents
     attr_json_data_accessor :created_after
     attr_json_data_accessor :created_before
+    attr_json_data_accessor :not_purchased_since
     attr_json_data_accessor :bought_from
     attr_json_data_accessor :active_customers_only
     attr_json_data_accessor :minimum_license_uses
     attr_json_data_accessor :bought_variants
     attr_json_data_accessor :not_bought_variants
     attr_json_data_accessor :affiliate_products
+    attr_json_data_accessor :waitlisted_products
+    attr_json_data_accessor :not_clicked_post_id
+    attr_json_data_accessor :opened_post_id
+    attr_json_data_accessor :workflow_trigger_post_id
 
     # Name of the column containing the recipient type.
     # i.e. "installment_type" (Installment) and "workflow_type" (Workflow)
@@ -60,14 +65,14 @@ module WithFiltering
 
     self.paid_more_than_cents = if seller_or_product_or_variant_type?
       if params[:paid_more_than_cents].present?
-        params[:paid_more_than_cents]
+        integer_filter_cents(params[:paid_more_than_cents])
       elsif params[:paid_more_than].present?
         price_filter_cents(params[:paid_more_than], currency)
       end
     end
     self.paid_less_than_cents = if seller_or_product_or_variant_type?
       if params[:paid_less_than_cents].present?
-        params[:paid_less_than_cents]
+        integer_filter_cents(params[:paid_less_than_cents])
       elsif params[:paid_less_than].present?
         price_filter_cents(params[:paid_less_than], currency)
       end
@@ -80,6 +85,9 @@ module WithFiltering
     # created "on and before" this timestamp:
     created_before_date = safe_parse_filter_date(params[:created_before])
     self.created_before = created_before_date ? created_before_date.in_time_zone(user.timezone).end_of_day : nil
+    # Members with a purchase at or after this timestamp are excluded.
+    not_purchased_since_date = (audience_type? || follower_type?) ? safe_parse_filter_date(params[:not_purchased_since]) : nil
+    self.not_purchased_since = not_purchased_since_date ? not_purchased_since_date.in_time_zone(user.timezone) : nil
     self.bought_from = seller_or_product_or_variant_type? ? params[:bought_from].presence : nil
     self.active_customers_only = if seller_or_product_or_variant_type?
       ActiveModel::Type::Boolean.new.cast(params[:active_customers_only])
@@ -91,7 +99,13 @@ module WithFiltering
     self.bought_variants = (!audience_type? && params[:bought_variants].present?) ? Array.wrap(params[:bought_variants]) : []
     self.not_bought_variants = params[:not_bought_variants].present? ? Array.wrap(params[:not_bought_variants]) : []
     self.affiliate_products = (!audience_type? && params[:affiliate_products].present?) ? Array.wrap(params[:affiliate_products]) : []
+    self.waitlisted_products = (follower_type? && params[:waitlisted_products].present?) ? Array.wrap(params[:waitlisted_products]) : []
+    # A post the seller picked by its external id, like the product permalinks above.
+    self.not_clicked_post_id = params[:not_clicked_post_id].presence
+    self.opened_post_id = params[:opened_post_id].presence
     self.workflow_trigger = seller_or_product_or_variant_type? ? params[:workflow_trigger].presence : nil
+    # The post an opened-no-click workflow watches, picked by external id like the filters above.
+    self.workflow_trigger_post_id = seller_or_product_or_variant_type? ? params[:workflow_trigger_post_id].presence : nil
 
     if paid_more_than_cents.present? && paid_less_than_cents.present? && paid_more_than_cents > paid_less_than_cents
       errors.add(:base, "Please enter valid paid more than and paid less than values.")
@@ -117,6 +131,12 @@ module WithFiltering
   # BigDecimal#to_i to allocate a many-thousand-digit Integer.
   MAX_PRICE_FILTER_MAGNITUDE = BigDecimal("1e15")
 
+  # A non-numeric cents filter would crash the comparison below with ArgumentError and make
+  # the audience count query fail, so anything that is not an integer is dropped.
+  def integer_filter_cents(value)
+    Integer(value.to_s, 10, exception: false)
+  end
+
   def price_filter_cents(value, currency)
     amount = BigDecimal(value.to_s)
     return nil unless amount.finite? && amount.abs <= MAX_PRICE_FILTER_MAGNITUDE
@@ -130,6 +150,7 @@ module WithFiltering
   def follower_passes_filters(follower)
     return false if created_after.present? && follower.created_at < created_after
     return false if created_before.present? && follower.created_at > created_before
+    return false if waitlisted_products.present? && (waitlisted_products & follower.waitlisted_product_permalinks).empty?
     true
   end
 
@@ -209,11 +230,15 @@ module WithFiltering
             exclude_product_ids:
           )
         else
+          # The email goes before by_external_variant_ids_or_products, which copies the relation
+          # into a UNION subquery. Applied after it, MySQL materializes every buyer of the variant
+          # before it checks the email.
           (seller_sales || seller.sales)
+            .where(email:)
             .not_is_archived_original_subscription_purchase
             .not_subscription_or_original_purchase
             .by_external_variant_ids_or_products(not_bought_variants, exclude_product_ids)
-            .exists?(email:)
+            .exists?
         end
         cache[cache_key] = matched if cache
         return false if matched
@@ -239,6 +264,7 @@ module WithFiltering
     end
     json[:created_after] = convert_to_date(created_after) if created_after.present?
     json[:created_before] = convert_to_date(created_before) if created_before.present?
+    json[:not_purchased_since] = convert_to_date(not_purchased_since) if not_purchased_since.present?
     json[:bought_from] = bought_from if bought_from.present?
     json[:active_customers_only] = true if ActiveModel::Type::Boolean.new.cast(active_customers_only)
     if minimum_license_uses.present?
@@ -246,7 +272,11 @@ module WithFiltering
       json[:minimum_license_uses] = license_uses if license_uses.positive?
     end
     json[:affiliate_products] = affiliate_products if affiliate_products.present?
+    json[:waitlisted_products] = waitlisted_products if waitlisted_products.present?
+    json[:not_clicked_post_id] = not_clicked_post_id if not_clicked_post_id.present?
+    json[:opened_post_id] = opened_post_id if opened_post_id.present?
     json[:workflow_trigger] = workflow_trigger if workflow_trigger.present?
+    json[:workflow_trigger_post_id] = workflow_trigger_post_id if workflow_trigger_post_id.present?
     json
   end
 

@@ -4,10 +4,28 @@ class Settings::PaymentsController < Settings::BaseController
   include ActionView::Helpers::SanitizeHelper
   include AuditsPayoutSettingsChanges
 
+  FRENCH_OVERSEAS_DEPARTMENT_MESSAGE = "French overseas departments are not valid compliance countries. Select France instead."
+  FRENCH_OVERSEAS_DEPARTMENT_SWITCH_MESSAGE = "Your personal address is in a French overseas department, which can't be the country of an individual account. Switch back to Business, set the Country of your personal address to France and save, then switch to Individual."
+
+  MILITARY_ZIP_MESSAGE = "We can't accept military (APO/FPO/DPO) ZIP codes for payouts. Please enter a physical US street address and its ZIP code."
+
+  PAYOUT_SETUP_ALREADY_UNDERWAY_MESSAGE = "We're already setting up payouts for your account. Refresh this page in a moment to see its status."
+
+  LIVE_BUSINESS_TYPE_RECONCILE_THROTTLE = 1.hour
+
   before_action :authorize
 
   def show
-    render inertia: "Settings/Payments/Show", props: settings_presenter.payments_props(remote_ip: request.remote_ip)
+    enqueue_live_business_type_reconcile
+    props = settings_presenter.payments_props(remote_ip: request.remote_ip)
+    props[:country_change_warning] = flash[:country_change_warning]
+    SocialConnectFunnel.record_offers!(
+      user: current_seller,
+      connections: props.dig(:account_status, :social_connections_for_review),
+      surface: "account_review",
+      skip: impersonating?,
+    )
+    render inertia: "Settings/Payments/Show", props:
   end
 
   def update
@@ -35,29 +53,45 @@ class Settings::PaymentsController < Settings::BaseController
       return redirect_with_error("Puerto Rico is not a valid compliance country. Select United States and Puerto Rico as your state.")
     end
 
+    # Same carve-out as above. The form echoes business_country with the same fallback the presenter uses.
+    attempted_french_territory = [
+      [params.dig(:user, :updated_country_code), current_uci&.legal_entity_country_code],
+      [params.dig(:user, :business_country),     current_uci&.business_country_code || current_uci&.country_code],
+    ].any? do |submitted, current|
+      submitted.present? &&
+        submitted != current &&
+        Compliance::Countries::FRENCH_OVERSEAS_DEPARTMENTS_AS_FRANCE.include?(submitted)
+    end
+    if attempted_french_territory
+      return redirect_with_error(FRENCH_OVERSEAS_DEPARTMENT_MESSAGE)
+    end
+
+    # `country` is a business representative's own residence, so it is judged by the legal country the
+    # save leaves behind. A real country change returns before the save, so it is left to the guard above.
+    updated_country_code = params.dig(:user, :updated_country_code)
+    changing_country = updated_country_code.present? && updated_country_code != current_uci&.legal_entity_country_code
+    if current_uci && !changing_country
+      business_after_save, legal_country_after_save = account_type_and_legal_country_code_after_save(current_uci)
+      if legal_country_after_save != current_uci.legal_entity_country_code &&
+         Compliance::Countries::FRENCH_OVERSEAS_DEPARTMENTS_AS_FRANCE.include?(legal_country_after_save)
+        return redirect_with_error(current_uci.is_business? && !business_after_save ? FRENCH_OVERSEAS_DEPARTMENT_SWITCH_MESSAGE : FRENCH_OVERSEAS_DEPARTMENT_MESSAGE)
+      end
+    end
+
     compliance_info = current_seller.fetch_or_build_user_compliance_info
 
-    updated_country_code = params.dig(:user, :updated_country_code)
     if updated_country_code.present? && updated_country_code != compliance_info.legal_entity_country_code
       begin
-        # A country change cannot be combined with the rest of the form. Changing the country
-        # deletes the seller's Stripe account, bank account and compliance record and starts a
-        # fresh one (see UpdateUserCountry), so any bank or identity details submitted in the
-        # same request belong to the old country and would be written to a record that is about
-        # to be thrown away — or validated against the wrong country's rules. We therefore
-        # process the country change on its own and return here. What we must not do is stay
-        # silent about it: the page is a single form with one save button, so a seller who
-        # corrects their country and fills in their bank details at the same time (the natural
-        # flow) used to get a plain "Your country has been updated!" and no hint that everything
-        # else they typed was dropped. See issue gumroad-private#1411.
+        # Changing countries replaces the payout and identity records. Warn about edits
+        # that this early return discards, even when they belong to other settings.
         details_discarded = newly_submitted_details_discarded_by_country_change?(compliance_info)
         UpdateUserCountry.new(new_country_code: updated_country_code, user: current_seller).process
         log_payout_settings_update_by_non_owner
-        flash[:notice] = if details_discarded
-          new_country = Compliance::Countries.mapping[updated_country_code] || updated_country_code
-          "Your country has been updated to #{new_country}. Payout and identity details have to be entered again for the new country, so nothing else on this page was saved — please re-enter your bank account and personal details, then save again."
+        new_country = Compliance::Countries.mapping[updated_country_code] || updated_country_code
+        if details_discarded
+          flash[:country_change_warning] = "Your country is now #{new_country}. We didn’t save your other changes."
         else
-          "Your country has been updated!"
+          flash[:notice] = "Country changed to #{new_country}."
         end
         return redirect_to settings_payments_path, status: :see_other
       rescue UpdateUserCountry::PayoutInProcessingError
@@ -68,13 +102,20 @@ class Settings::PaymentsController < Settings::BaseController
       end
     end
 
-    if Compliance::Countries::USA.common_name == compliance_info.legal_entity_country
-      zip_code = params.dig(:user, :is_business) ? params.dig(:user, :business_zip_code).presence : params.dig(:user, :zip_code).presence
+    business_after_save, legal_country_after_save = account_type_and_legal_country_code_after_save(compliance_info)
+    if Compliance::Countries::USA.alpha2 == legal_country_after_save
+      zip_code = params.dig(:user, business_after_save ? :business_zip_code : :zip_code).presence
       if zip_code
         unless UsZipCodes.identify_state_code(zip_code).present?
           return redirect_with_error("You entered a ZIP Code that doesn't exist within your country.")
         end
       end
+    end
+
+    military_zip_field = military_zip_fields(compliance_info).first
+    if military_zip_field
+      # Stripe rejects military ZIP codes in the background, after the save has already looked successful.
+      return redirect_with_error(MILITARY_ZIP_MESSAGE, field: military_zip_field)
     end
 
     is_changing_payout_method = params[:payment_address].present? ||
@@ -97,43 +138,87 @@ class Settings::PaymentsController < Settings::BaseController
       if current_seller.has_stripe_account_connected?
         return redirect_with_error("You cannot change your payout method to #{payout_type} because you have a stripe account connected.")
       end
+      # Checked by instrument, not payout_type: UpdatePayoutMethod saves a card or account number even when
+      # payment_address is also sent, and a holder-name-only bank_account just renames the existing bank.
+      new_stripe_payout_type = if params[:card].present?
+        "debit card"
+      elsif params.dig(:bank_account, :account_number).present?
+        "bank account"
+      end
+      if new_stripe_payout_type && current_seller.stripe_account.blank? && current_seller.stripe_connect_blocks_managed_account?
+        # No managed Stripe account is created next to this Connect row, and saving this would stop the PayPal rail.
+        return redirect_with_error("We can't set up #{new_stripe_payout_type} payouts for your account yet. Your current payout method has not been changed. Please contact support.")
+      end
     end
 
-    current_seller.tos_agreements.create!(ip: request.remote_ip)
+    # Only a seller without a Stripe account and with a saved military ZIP gets the transaction: if the save
+    # would create the account from that ZIP, it rolls back. Later saves send updates to Stripe and must not roll back.
+    create_stripe_account = false
+    military_zip_field = nil
+    with_transaction_if(current_seller.stripe_account.blank? && !current_seller.stripe_connect_blocks_managed_account? && stored_military_zip_field(compliance_info).present?) do
+      current_seller.tos_agreements.create!(ip: request.remote_ip)
 
-    return unless update_payout_method
+      return unless update_payout_method
 
-    # Log the audit note as soon as the payout method has actually changed —
-    # not only at the end of the action — so a later validation failure
-    # (compliance info, payout threshold) can't leave a completed payout
-    # method change without an attribution record.
-    log_payout_settings_update_by_non_owner if is_changing_payout_method
+      # Log the audit note as soon as the payout method has actually changed —
+      # not only at the end of the action — so a later validation failure
+      # (compliance info, payout threshold) can't leave a completed payout
+      # method change without an attribution record.
+      log_payout_settings_update_by_non_owner if is_changing_payout_method
 
-    return unless update_user_compliance_info
+      return unless update_user_compliance_info
 
-    log_payout_settings_update_by_non_owner if params[:user].present?
+      log_payout_settings_update_by_non_owner if params[:user].present?
 
-    if params[:payout_threshold_cents].present? && params[:payout_threshold_cents].to_i < current_seller.minimum_payout_threshold_cents
-      return redirect_with_error("Your payout threshold must be greater than the minimum payout amount")
+      payout_preference_params = params.permit(:payouts_paused_by_user, :payout_threshold_cents, :payout_frequency, :disable_buyer_local_currency, :disable_buyer_currency_rounding)
+      payout_threshold_cents = payout_preference_params[:payout_threshold_cents]
+      if payout_threshold_cents.present? && payout_threshold_cents.to_i < current_seller.minimum_payout_threshold_cents
+        return redirect_with_error("Your payout threshold must be at least #{current_seller.formatted_payout_minimum(current_seller.minimum_payout_threshold_cents)}.") if current_seller.local_payout_minimum
+        return redirect_with_error("Your payout threshold must be greater than the minimum payout amount")
+      end
+      if payout_threshold_cents.present? && current_seller.local_payout_minimum
+        # Storing today's USD value of a local minimum would hold the seller to it after the rate moves.
+        chosen = payout_threshold_cents.to_i > current_seller.minimum_payout_threshold_cents
+        payout_preference_params = payout_preference_params.merge(
+          payout_threshold_cents: (payout_threshold_cents if chosen),
+          payout_threshold_chosen_by_seller: chosen
+        )
+      elsif payout_threshold_cents.present? && current_seller.payout_threshold_cents.to_i > Payouts::MIN_AMOUNT_CENTS && payout_threshold_cents.to_i == Payouts::MIN_AMOUNT_CENTS
+        # A page opened before a deploy can still submit the $100 default on unrelated saves.
+        payout_preference_params = payout_preference_params.merge(payout_threshold_chosen_by_seller: true)
+      end
+
+      # `update` saves the whole `flags` integer, and `current_seller` was loaded when this request
+      # began. A Stripe `account.updated` webhook that pauses or resumes payouts while the payout
+      # method is being saved would have its bit put back by that stale copy: a resume undone this
+      # way leaves `payouts_paused_internally` set with `payouts_paused_by` nil, which reads as an
+      # admin pause and is skipped by ReconcileStripePayoutsPauseForSellerJob. Lock and reload the
+      # row first so only the preferences submitted here change.
+      preferences_saved = current_seller.with_lock { current_seller.update(payout_preference_params) }
+      unless preferences_saved
+        return redirect_with_error(current_seller.errors.full_messages.first)
+      end
+
+      # Log right after the settings write succeeds — not at the end of the
+      # action — so a later Stripe merchant-account failure can't leave a
+      # completed change unattributed, and only when a payout preference was
+      # actually submitted, so a request that changed nothing here doesn't
+      # record a false audit entry.
+      log_payout_settings_update_by_non_owner if payout_preference_params.to_h.any?
+
+      create_stripe_account = current_seller.active_bank_account && current_seller.native_payouts_supported? && !current_seller.stripe_connect_blocks_managed_account? && !StripeMerchantAccountManager.blocks_new_managed_account?(current_seller)
+      if create_stripe_account
+        military_zip_field = stored_military_zip_field(current_seller.fetch_or_build_user_compliance_info)
+        raise ActiveRecord::Rollback if military_zip_field
+      end
     end
-
-    payout_preference_params = params.permit(:payouts_paused_by_user, :payout_threshold_cents, :payout_frequency, :disable_buyer_local_currency, :disable_buyer_currency_rounding)
-    unless current_seller.update(payout_preference_params)
-      return redirect_with_error(current_seller.errors.full_messages.first)
-    end
-
-    # Log right after the settings write succeeds — not at the end of the
-    # action — so a later Stripe merchant-account failure can't leave a
-    # completed change unattributed, and only when a payout preference was
-    # actually submitted, so a request that changed nothing here doesn't
-    # record a false audit entry.
-    log_payout_settings_update_by_non_owner if payout_preference_params.to_h.any?
+    return redirect_with_error(MILITARY_ZIP_MESSAGE, field: military_zip_field) if military_zip_field
 
     # Once the user has submitted all their information, and a bank account record was created for them,
     # we can create a stripe merchant account for them if they don't already have one.
-    if current_seller.active_bank_account && current_seller.native_payouts_supported? && current_seller.stripe_connect_account.blank? && !StripeMerchantAccountManager.blocks_new_managed_account?(current_seller)
+    if create_stripe_account
       begin
-        StripeMerchantAccountManager.create_account(current_seller, passphrase: GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD"))
+        StripeMerchantAccountManager.create_account(current_seller)
       rescue Stripe::StripeError, MerchantRegistrationUserNotReadyError => e
         if e.is_a?(Stripe::InvalidRequestError) && e.code == "postal_code_invalid"
           country = current_seller.fetch_or_build_user_compliance_info.legal_entity_country
@@ -152,7 +237,14 @@ class Settings::PaymentsController < Settings::BaseController
         # "Thanks! You're all set." page with no payout rail behind it (gumroad-private#1777).
         rejection_message = StripeMerchantAccountManager.payout_setup_rejection_seller_message(e, current_seller)
         return redirect_with_error(rejection_message) if rejection_message
+        no_verdict_message = StripeMerchantAccountManager.no_verdict_seller_message(e)
+        return redirect_with_error(no_verdict_message) if no_verdict_message
         return redirect_with_error(e.try(:message) || "Something went wrong.")
+      rescue MerchantRegistrationUserAlreadyHasAccountError
+        # A concurrent submit (double-tap, retry, another tab) won the race between the guard above and
+        # create_account's re-check under the user lock. That request owns the outcome, so report
+        # status instead of 500ing.
+        return redirect_with_error(PAYOUT_SETUP_ALREADY_UNDERWAY_MESSAGE, status: "info")
       end
     end
 
@@ -167,6 +259,9 @@ class Settings::PaymentsController < Settings::BaseController
     compliance_info = current_seller.fetch_or_build_user_compliance_info
     return head :forbidden if compliance_info.country.present?
     return head :forbidden if Compliance::Countries::US_OUTLYING_AREAS_AS_STATES.include?(params[:country])
+    if Compliance::Countries::FRENCH_OVERSEAS_DEPARTMENTS_AS_FRANCE.include?(params[:country])
+      return render json: { error: FRENCH_OVERSEAS_DEPARTMENT_MESSAGE }, status: :forbidden
+    end
 
     compliance_info.dup_and_save! do |new_compliance_info|
       new_compliance_info.country = ISO3166::Country[params[:country]]&.common_name
@@ -197,7 +292,13 @@ class Settings::PaymentsController < Settings::BaseController
   end
 
   def paypal_connect
-    if params[:merchantIdInPayPal].blank? || params[:merchantId].blank? || current_seller.external_id != params[:merchantId].split("-")[0]
+    # Single use: the id was minted for this browser when the seller pressed Connect, so a link someone
+    # else made cannot reach this action with a matching value. gumroad-private#5412.
+    expected_tracking_id = session.delete(:paypal_connect_tracking_id)
+
+    if params[:merchantIdInPayPal].blank? || params[:merchantId].blank? || expected_tracking_id.blank? ||
+        !ActiveSupport::SecurityUtils.secure_compare(expected_tracking_id.to_s, params[:merchantId].to_s) ||
+        current_seller.external_id != params[:merchantId].split("-")[0]
       redirect_to checkout_form_path, notice: "There was an error connecting your PayPal account with Gumroad."
       return
     end
@@ -253,7 +354,7 @@ class Settings::PaymentsController < Settings::BaseController
                                              account: current_seller.stripe_account.charge_processor_merchant_id,
                                              refresh_url: remediation_settings_payments_url,
                                              return_url: verify_stripe_remediation_settings_payments_url,
-                                             type: "account_update",
+                                             type: remediation_link_type(current_seller.stripe_account),
                                            }).url, allow_other_host: true
   rescue Stripe::StripeError => e
     sync_stripe_disabled_reason(current_seller.stripe_account) if e.is_a?(Stripe::InvalidRequestError) && current_seller.stripe_account.stripe_disabled_reason.blank?
@@ -276,10 +377,23 @@ class Settings::PaymentsController < Settings::BaseController
     safe_redirect_to settings_payments_path and return if current_seller.stripe_account.blank?
 
     stripe_account = Stripe::Account.retrieve(current_seller.stripe_account.charge_processor_merchant_id)
+    if StripeMerchantAccountManager::LIVE_NON_INDIVIDUAL_BUSINESS_TYPES.include?(stripe_account["business_type"]) &&
+       StripeMerchantAccountManager.live_business_type_reconcilable?(current_seller)
+      current_seller.with_lock { StripeMerchantAccountManager.reconcile_live_business_type(current_seller, stripe_account:) }
+      # Flipping the type back changes what Stripe has due, and a repair that reports an error may still have
+      # been applied, so re-read whenever one was attempted instead of trusting the first read.
+      begin
+        stripe_account = Stripe::Account.retrieve(current_seller.stripe_account.charge_processor_merchant_id)
+      rescue Stripe::StripeError => e
+        ErrorNotifier.notify(e, context: { user_id: current_seller.id })
+        safe_redirect_to settings_payments_path and return
+      end
+    end
     requirements = stripe_account["requirements"] || {}
     future_requirements = stripe_account["future_requirements"] || {}
 
-    hard_requirements_clear = requirements["currently_due"].blank? && requirements["past_due"].blank?
+    hard_requirements_clear = requirements["currently_due"].blank? && requirements["past_due"].blank? &&
+                              future_requirements["currently_due"].blank? && future_requirements["past_due"].blank?
     if hard_requirements_clear
       # We're marking the pending compliance request as provided on our end here if it is no longer due on Stripe.
       # We'll get a account.updated webhook event and mark these requests as provided there as well,
@@ -294,11 +408,9 @@ class Settings::PaymentsController < Settings::BaseController
 
     nothing_open_on_stripe = hard_requirements_clear &&
                              requirements["eventually_due"].blank? &&
-                             future_requirements["currently_due"].blank? &&
-                             future_requirements["past_due"].blank? &&
                              future_requirements["eventually_due"].blank?
     if nothing_open_on_stripe
-      flash.merge!(nothing_open_flash)
+      flash.merge!(nothing_open_flash(review_still_open: stripe_review_has_no_exit?(stripe_account, requirements)))
     end
 
     safe_redirect_to settings_payments_path
@@ -327,9 +439,7 @@ class Settings::PaymentsController < Settings::BaseController
       payouts_paused_by_user disable_buyer_local_currency disable_buyer_currency_rounding
     ].freeze
 
-    # True when this request carries payout or identity details the seller entered by hand, all of
-    # which a country change discards (it deletes the bank account and starts an empty compliance
-    # record). Used only to decide how much to say in the success message.
+    # The form also sends stored values. Only warn about edits the seller just made (gumroad-private#1411).
     def newly_submitted_details_discarded_by_country_change?(compliance_info)
       # A card and a bank account number are never echoed back into the form — the page only ever
       # shows a masked visual — so their presence always means the seller typed them now.
@@ -385,8 +495,9 @@ class Settings::PaymentsController < Settings::BaseController
         return true
       end
 
-      params[:payout_threshold_cents].present? &&
-        params[:payout_threshold_cents].to_i != current_seller.payout_threshold_cents.to_i
+      payout_threshold_cents = params.permit(:payout_threshold_cents)[:payout_threshold_cents]
+      payout_threshold_cents.present? &&
+        payout_threshold_cents.to_i != current_seller.effective_payout_threshold_cents.to_i
     end
 
     # The individual/business toggle is saved by an ordinary settings update, so flipping it in the
@@ -398,6 +509,20 @@ class Settings::PaymentsController < Settings::BaseController
       return false if submitted.nil?
 
       ActiveModel::Type::Boolean.new.cast(submitted) != compliance_info.is_business?
+    end
+
+    # Mirrors UpdateUserComplianceInfo#assign_compliance_params: country fields are written only when the
+    # raw is_business param is truthy ("off" is, JSON false is not), and an unknown code clears the field.
+    def account_type_and_legal_country_code_after_save(compliance_info)
+      user_params = params[:user] || {}
+      country_code_after_save = lambda do |field, stored|
+        submitted = user_params[field]
+        next stored unless user_params[:is_business] && submitted.present?
+        submitted if Compliance::Countries.mapping.key?(submitted)
+      end
+      is_business = user_params[:is_business].nil? ? compliance_info.is_business? : ActiveModel::Type::Boolean.new.cast(user_params[:is_business])
+      business_country_code = country_code_after_save.call(:business_country, compliance_info.business_country_code)
+      [is_business, (business_country_code if is_business) || country_code_after_save.call(:country, compliance_info.country_code)]
     end
 
     # When the account is a business, the Country dropdown writes the `country` param (and the
@@ -432,6 +557,54 @@ class Settings::PaymentsController < Settings::BaseController
       true
     end
 
+    # The form echoes stored fields back, so an unchanged ZIP is skipped and a stored military ZIP can't lock
+    # the seller out of unrelated settings, unless this save switches the account type or the stored country.
+    # Country and business status resolve as UpdateUserComplianceInfo does.
+    def military_zip_fields(compliance_info)
+      us_code = Compliance::Countries::USA.alpha2
+      submitted = params[:user]
+      return [] if submitted.blank?
+
+      business = submitted[:is_business].nil? ? compliance_info.is_business? : ActiveModel::Type::Boolean.new.cast(submitted[:is_business])
+      account_type_changed = business != compliance_info.is_business?
+      # A business record without its own country is validated under the personal country (legal_entity_country).
+      stored_business_country_code = compliance_info.business_country_code.presence || compliance_info.country_code
+      fields = if business
+        [
+          [:business_zip_code, submitted[:business_country].presence || stored_business_country_code, stored_business_country_code],
+          [:zip_code, submitted[:country].presence || compliance_info.country_code, compliance_info.country_code],
+        ]
+      else
+        [[:zip_code, compliance_info.country_code, compliance_info.country_code]]
+      end
+
+      fields.filter_map do |field, country_code, stored_country_code|
+        next unless country_code == us_code && submitted[field].present?
+
+        newly_sent = account_type_changed || stored_country_code != us_code
+        changed = submitted[field].to_s.strip != compliance_info.public_send(field).to_s.strip
+        field if (newly_sent || changed) && MILITARY_STATES.include?(UsZipCodes.identify_state_code(submitted[field]))
+      end
+    end
+
+    def stored_military_zip_field(compliance_info)
+      us_code = Compliance::Countries::USA.alpha2
+      fields = if compliance_info.is_business?
+        [
+          [:business_zip_code, compliance_info.business_country_code.presence || compliance_info.country_code],
+          [:zip_code, compliance_info.country_code],
+        ]
+      else
+        [[:zip_code, compliance_info.country_code]]
+      end
+
+      fields.find { |field, country_code| country_code == us_code && MILITARY_STATES.include?(UsZipCodes.identify_state_code(compliance_info.public_send(field))) }&.first
+    end
+
+    def with_transaction_if(condition, &block)
+      condition ? ActiveRecord::Base.transaction(&block) : yield
+    end
+
     def update_payout_method
       result = UpdatePayoutMethod.new(user_params: params, seller: current_seller).process
 
@@ -441,9 +614,9 @@ class Settings::PaymentsController < Settings::BaseController
                       when :check_card_information_prompt
                         "Please check your card information, we couldn't verify it."
                       when :credit_card_error
-                        strip_tags(result[:data])
+                        TextScrubber.plain_text(result[:data])
                       when :bank_account_error
-                        strip_tags(result[:data])
+                        TextScrubber.plain_text(result[:data])
                       when :account_number_does_not_match
                         "The account numbers do not match."
                       when :provide_valid_email_prompt
@@ -454,11 +627,13 @@ class Settings::PaymentsController < Settings::BaseController
                         "PayPal payouts are not supported in your country."
                       when :paypal_address_permanently_refused
                         "PayPal won't accept payouts to that account. Please use a different PayPal account."
+                      when :paypal_switch_loses_bank_rail
+                        "Switching to PayPal permanently removes bank payouts for your account. Please confirm the change to continue."
                       when :concurrent_payout_method_change
                         "Another change was submitted at the same time. Please try again."
       end
 
-      redirect_with_error(error_message)
+      redirect_with_error(error_message, field: result[:field])
       false
     end
 
@@ -478,8 +653,14 @@ class Settings::PaymentsController < Settings::BaseController
       end
     end
 
-    def redirect_with_error(error_message)
-      redirect_to settings_payments_path, inertia: { errors: { base: [error_message] } }
+    # `field` names the form input the error is about, so the page can flag it and not only the banner.
+    # `status: "info"` keeps the banner in place but drops the danger styling, for outcomes the seller
+    # has nothing to fix.
+    def redirect_with_error(error_message, field: nil, status: nil)
+      errors = { base: [error_message] }
+      errors[:field] = field.to_s if field.present?
+      errors[:status] = status if status.present?
+      redirect_to settings_payments_path, inertia: { errors: }
     end
 
     def authorize
@@ -488,6 +669,17 @@ class Settings::PaymentsController < Settings::BaseController
 
     def current_seller_policy
       [:settings, :payments, current_seller]
+    end
+
+    # Any failure here must not cost the seller the page.
+    def enqueue_live_business_type_reconcile
+      return unless StripeMerchantAccountManager.live_business_type_reconcilable?(current_seller)
+      return unless $redis.set(RedisKey.stripe_live_business_type_reconcile_throttle(current_seller.id), 1,
+                               nx: true, ex: LIVE_BUSINESS_TYPE_RECONCILE_THROTTLE.to_i)
+
+      ReconcileStripeLiveBusinessTypeJob.perform_async(current_seller.id)
+    rescue => e
+      ErrorNotifier.notify(e, context: { user_id: current_seller.id })
     end
 
     def sync_stripe_disabled_reason(merchant_account)
@@ -512,21 +704,28 @@ class Settings::PaymentsController < Settings::BaseController
     # intervention Stripe raises and resolves out of band), and that state satisfies
     # every check above while the seller still cannot be paid. Telling them they are
     # fine is the dead end this branch exists to avoid, so the Stripe-side pause wins.
-    def nothing_open_flash
+    # Likewise on the return leg of a `stripe_review_has_no_exit?` link: the seller
+    # just came back from Stripe with that review still open.
+    def nothing_open_flash(review_still_open: false)
       if current_seller.payouts_paused_internally? &&
          current_seller.payouts_paused_by_source == User::PAYOUT_PAUSE_SOURCE_STRIPE
         { alert: "Stripe has paused payouts on your account and hasn't told us what it needs. " \
-                 "There's nothing for you to submit — please contact support and we'll chase it with Stripe." }
+                 "There's nothing for you to submit right now." }
+      elsif review_still_open
+        # `info`, not `alert`: the seller has nothing to submit, and the red error chrome on a
+        # "nothing to do" message reads as a fault they have to fix.
+        { info: "Stripe is still reviewing your account. There's nothing more for you to submit right now." }
       else
         { notice: "Thanks! You're all set." }
       end
     end
 
     def stripe_account_has_open_requirements?(merchant_account)
-      stripe_account = Stripe::Account.retrieve(merchant_account.charge_processor_merchant_id)
+      stripe_account = stripe_account_for_remediation(merchant_account)
       requirements = stripe_account["requirements"] || {}
       future_requirements = stripe_account["future_requirements"] || {}
-      [
+
+      return true if [
         requirements["currently_due"],
         requirements["past_due"],
         requirements["eventually_due"],
@@ -534,8 +733,45 @@ class Settings::PaymentsController < Settings::BaseController
         future_requirements["past_due"],
         future_requirements["eventually_due"],
       ].any?(&:present?)
+
+      stripe_review_has_no_exit?(stripe_account, requirements)
     rescue Stripe::StripeError => e
       ErrorNotifier.notify(e, context: { user_id: current_seller.id })
       false
+    end
+
+    # Memoized so the open-requirements check and the link-type decision share one read.
+    def stripe_account_for_remediation(merchant_account)
+      @stripe_account_for_remediation ||= Stripe::Account.retrieve(merchant_account.charge_processor_merchant_id)
+    end
+
+    # account_update only edits information already on the account, so a due verification document
+    # needs account_onboarding. A liveness capture is the same class of requirement: it is an
+    # action to perform, not a field the seller can retype, and the account_update form renders no
+    # camera step at all, so a seller whose only due requirement is the liveness check dead-ends
+    # there. Everything else stays on account_update, which avoids onboarding's "Link your Stripe
+    # account" prompt for sellers who never knowingly opened a Stripe account.
+    VERIFICATION_ACTION_REQUIREMENT = /\.verification\.(?:(?:additional_)?document|proof_of_liveness)\z/
+
+    def remediation_link_type(merchant_account)
+      requirements = stripe_account_for_remediation(merchant_account)["requirements"] || {}
+      due = Array(requirements["currently_due"]) + Array(requirements["past_due"])
+
+      due.any? { |requirement| requirement.to_s.match?(VERIFICATION_ACTION_REQUIREMENT) } ? "account_onboarding" : "account_update"
+    rescue Stripe::StripeError
+      # Picking the type is a refinement; a failed read must not cost the seller their link.
+      "account_update"
+    end
+
+    # A `pending_verification` entry on its own is Stripe reviewing what the seller submitted
+    # and keeps the reassuring redirect. Paired with charges or payouts disabled, empty due
+    # lists, no errors and no live deadline, Stripe surfaces nothing the seller can act on from
+    # our page, so offer the `account_update` link instead. A deadline already in the past is
+    # not a live one: Stripe leaves it behind on reviews that stall with nothing due.
+    def stripe_review_has_no_exit?(stripe_account, requirements)
+      requirements["pending_verification"].present? &&
+        (!stripe_account["charges_enabled"] || stripe_account["payouts_enabled"] == false) &&
+        Array(requirements["errors"]).empty? &&
+        (requirements["current_deadline"].blank? || Time.zone.at(requirements["current_deadline"].to_i).past?)
     end
 end

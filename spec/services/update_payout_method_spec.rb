@@ -4,8 +4,135 @@ require "spec_helper"
 
 describe UpdatePayoutMethod do
   describe "#process" do
+    describe "bank updates during a repeated-failure hold" do
+      let(:user) { create(:named_user) }
+      let!(:bank) { create(:ach_account, user:) }
+      let!(:hold) do
+        Payment::MAX_CONSECUTIVE_FAILED_PAYOUTS.times do
+          create(:payment, user:, bank_account: bank, processor: PayoutProcessorType::STRIPE, state: "processing").mark_failed!
+        end
+        user.reload.comments.with_type_on_probation.last
+      end
+
+      def save_bank(name: "Updated Name", **params)
+        input = ActionController::Parameters.new(bank_account: { type: AchAccount.name, account_holder_full_name: name, **params })
+        described_class.new(user_params: input, seller: user).process
+      end
+
+      it "requests one review for repeated edits and leaves both pauses and the original reason alone" do
+        user.update!(payouts_paused_by_user: true)
+        expect do
+          expect(save_bank).to eq(success: true)
+          expect(save_bank(name: "Second Edit")).to eq(success: true)
+        end.to have_enqueued_mail(AdminMailer, :failed_payout_bank_update).with(user.id, hold.id).once
+
+        expect(user.reload.payouts_paused_internally?).to be(true)
+        expect(user.payouts_paused_by_user?).to be(true)
+        expect(user.repeated_failed_payouts_hold_started_at).to eq(hold.reload.created_at)
+        expect(user.comments.with_type_payouts_resumed).to be_empty
+        expect(PayoutsPresenter.new(seller: user).automatic_payout_hold).to eq(reason: "failed_payout", bank_update_received: true)
+      end
+
+      it "also requests review when a different bank replaces the failed one" do
+        expect do
+          expect(save_bank(account_number: "123456789", account_number_confirmation: "123456789", routing_number: "110000000")).to eq(success: true)
+        end.to have_enqueued_mail(AdminMailer, :failed_payout_bank_update).with(user.id, hold.id)
+        expect(bank.reload).to be_deleted
+        expect(user.reload.payouts_paused_internally?).to be(true)
+      end
+
+      it "leaves no receipt or notification for an unchanged name, rejected save or rolled back update" do
+        expect do
+          expect(save_bank(name: bank.account_holder_full_name)).to eq(success: true)
+          expect(save_bank(account_number: "123", account_number_confirmation: "456")).to include(error: :account_number_does_not_match)
+          User.transaction(requires_new: true) do
+            expect(save_bank).to eq(success: true)
+            raise ActiveRecord::Rollback
+          end
+        end.not_to have_enqueued_mail(AdminMailer, :failed_payout_bank_update)
+        expect(PayoutsPresenter.new(seller: user.reload).automatic_payout_hold).to eq(reason: "failed_payout")
+      end
+
+      it "does not confuse PayPal, unaccounted funds, an admin hold or a retracted pause with a failed bank" do
+        expect do
+          hold.update!(content: hold.content.sub("same bank", "same PayPal"))
+          save_bank
+          hold.update!(content: StripePayoutProcessor::UNACCOUNTED_MONEY_HOLD_MARKER)
+          save_bank(name: "Another Name")
+          hold.update!(content: "Payouts paused automatically after 4 consecutive failed payouts to the same bank account.")
+          user.update!(payouts_paused_by: GUMROAD_ADMIN_ID)
+          save_bank(name: "New Name")
+          user.update!(payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+          hold.mark_deleted!
+          save_bank(name: "Last Edit")
+        end.not_to have_enqueued_mail(AdminMailer, :failed_payout_bank_update)
+      end
+
+      it "limits the notification to Risk and drops a stale notification and receipt on a new hold" do
+        save_bank
+        mail = AdminMailer.failed_payout_bank_update(user.id, hold.id)
+        expect(mail.to).to eq([ApplicationMailer::RISK_EMAIL])
+        expect(mail.body.decoded).to include(user.external_id, "does not authorize")
+        expect(mail.body.decoded).not_to include("Updated Name")
+        expect(mail.body.decoded).not_to include(bank.account_number)
+        next_hold = user.comments.create!(hold.attributes.slice("author_name", "comment_type", "content"))
+        expect(AdminMailer.failed_payout_bank_update(user.id, hold.id).message).to be_a(ActionMailer::Base::NullMail)
+        expect(PayoutsPresenter.new(seller: user).automatic_payout_hold).to eq(reason: "failed_payout")
+        expect { save_bank(name: "More Recent") }.to have_enqueued_mail(AdminMailer, :failed_payout_bank_update).with(user.id, next_hold.id)
+      end
+    end
+
     describe "updating only the account holder name" do
       let(:user) { create(:named_user) }
+
+      # gumroad-private#6228: a name alone saves nothing when there is no bank account to rename.
+      it "asks for the account number when the seller has no bank account on file" do
+        params = ActionController::Parameters.new(bank_account: { type: VietnamBankAccount.name, account_holder_full_name: "Test Seller" })
+
+        expect(described_class.new(user_params: params, seller: user).process).to eq(
+          error: :bank_account_error, data: "Please enter your account number.", field: :account_number
+        )
+        expect(user.bank_accounts.alive).to be_empty
+      end
+
+      it "asks for the account number when the seller has only a debit card on file", :vcr do
+        create(:card_bank_account, user:)
+        params = ActionController::Parameters.new(bank_account: { type: AchAccount.name, account_holder_full_name: "Test Seller" })
+
+        expect(described_class.new(user_params: params, seller: user).process).to include(error: :bank_account_error, field: :account_number)
+      end
+
+      it "refuses a name with no account type when the seller has no bank account on file" do
+        params = ActionController::Parameters.new(bank_account: { account_holder_full_name: "Test Seller" })
+
+        expect(described_class.new(user_params: params, seller: user).process).to include(error: :bank_account_error)
+      end
+
+      it "refuses a name with no account type for a seller whose bank account is on file, leaving the name unchanged" do
+        bank_account = create(:ach_account, user:)
+        params = ActionController::Parameters.new(bank_account: { account_holder_full_name: "Test Seller" })
+
+        expect(described_class.new(user_params: params, seller: user).process).to include(error: :bank_account_error)
+        expect(bank_account.reload.account_holder_full_name).not_to eq("Test Seller")
+      end
+
+      it "accepts the stored holder name sent with no account type, so the rest of the save goes on" do
+        bank_account = create(:ach_account, user:)
+        params = ActionController::Parameters.new(
+          bank_account: { account_holder_full_name: bank_account.account_holder_full_name },
+          payout_frequency: "monthly"
+        )
+
+        expect(described_class.new(user_params: params, seller: user).process).to eq(success: true)
+        expect(bank_account.reload.account_holder_full_name).to eq("Gumbot Gumstein I")
+      end
+
+      it "refuses an account number with no account type" do
+        params = ActionController::Parameters.new(bank_account: { account_number: "000123456789", account_number_confirmation: "000123456789" })
+
+        expect(described_class.new(user_params: params, seller: user).process).to include(error: :bank_account_error)
+        expect(user.bank_accounts.alive).to be_empty
+      end
 
       context "when the seller is in a country that syncs holder name to Stripe" do
         let!(:bank_account) { create(:japan_bank_account, user:) }
@@ -101,6 +228,90 @@ describe UpdatePayoutMethod do
         end
       end
 
+      context "when the seller is in Taiwan" do
+        let!(:bank_account) { create(:taiwan_bank_account, user:, account_holder_full_name: "Old Name") }
+        let!(:compliance_info) { create(:user_compliance_info, user:, country: "Taiwan") }
+
+        it "enqueues HandleNewBankAccountWorker when the saved name is ASCII" do
+          params = ActionController::Parameters.new(
+            bank_account: { type: TaiwanBankAccount.name, account_holder_full_name: "SHIE BING YUAN" }
+          )
+
+          expect do
+            result = described_class.new(user_params: params, seller: user).process
+            expect(result).to eq(success: true)
+          end.to change { HandleNewBankAccountWorker.jobs.size }.by(1)
+
+          expect(bank_account.reload.account_holder_full_name).to eq("SHIE BING YUAN")
+        end
+
+        it "does not enqueue HandleNewBankAccountWorker when the submitted name equals the stored one" do
+          bank_account.update!(account_holder_full_name: "SHIE BING YUAN")
+          params = ActionController::Parameters.new(
+            bank_account: { type: TaiwanBankAccount.name, account_holder_full_name: "SHIE BING YUAN" }
+          )
+
+          expect do
+            result = described_class.new(user_params: params, seller: user).process
+            expect(result).to eq(success: true)
+          end.not_to change { HandleNewBankAccountWorker.jobs.size }
+        end
+
+        it "stores the name without surrounding whitespace" do
+          params = ActionController::Parameters.new(
+            bank_account: { type: TaiwanBankAccount.name, account_holder_full_name: " SHIE BING YUAN " }
+          )
+
+          expect(described_class.new(user_params: params, seller: user).process).to eq(success: true)
+          expect(bank_account.reload.account_holder_full_name).to eq("SHIE BING YUAN")
+        end
+
+        it "enqueues HandleNewBankAccountWorker when the name changes to non-ASCII, so Stripe drops the old name" do
+          params = ActionController::Parameters.new(
+            bank_account: { type: TaiwanBankAccount.name, account_holder_full_name: "謝秉原" }
+          )
+
+          expect do
+            result = described_class.new(user_params: params, seller: user).process
+            expect(result).to eq(success: true)
+          end.to change { HandleNewBankAccountWorker.jobs.size }.by(1)
+        end
+      end
+
+      context "when the seller is an Ecuador company" do
+        let!(:bank_account) { create(:ecuador_bank_account, user:, account_holder_full_name: "Old Name") }
+        let!(:compliance_info) do
+          create(:user_compliance_info_business, user:, country: "Ecuador", business_country: "Ecuador",
+                                                 business_state: nil, business_zip_code: "170102", business_city: "Quito")
+        end
+
+        it "saves the name and enqueues HandleNewBankAccountWorker" do
+          params = ActionController::Parameters.new(
+            bank_account: { type: EcuadorBankAccount.name, account_holder_full_name: "Personal Name" }
+          )
+
+          expect do
+            result = described_class.new(user_params: params, seller: user).process
+            expect(result).to eq(success: true)
+          end.to change { HandleNewBankAccountWorker.jobs.size }.by(1)
+
+          expect(bank_account.reload.account_holder_full_name).to eq("Personal Name")
+          expect(HandleNewBankAccountWorker.jobs.last["args"]).to eq([bank_account.id, true])
+        end
+
+        it "does not enqueue HandleNewBankAccountWorker when the seller is an individual" do
+          compliance_info.update_columns(is_business: false)
+          params = ActionController::Parameters.new(
+            bank_account: { type: EcuadorBankAccount.name, account_holder_full_name: "Personal Name" }
+          )
+
+          expect do
+            result = described_class.new(user_params: params, seller: user).process
+            expect(result).to eq(success: true)
+          end.not_to change { HandleNewBankAccountWorker.jobs.size }
+        end
+      end
+
       context "when the seller is in a country that does NOT sync holder name to Stripe" do
         let!(:bank_account) { create(:ach_account, user:, account_holder_full_name: "Old Name") }
 
@@ -143,6 +354,48 @@ describe UpdatePayoutMethod do
         end
       end
 
+      context "when the new bank account has a copied example branch code" do
+        it "returns the reason and keeps the existing bank account alive" do
+          params = ActionController::Parameters.new(
+            bank_account: {
+              type: JamaicaBankAccount.name,
+              account_holder_full_name: "Named User",
+              account_number: "000123456789",
+              account_number_confirmation: "000123456789",
+              bank_code: "111",
+              branch_code: "12345",
+            }
+          )
+
+          result = described_class.new(user_params: params, seller: user).process
+
+          expect(result).to include(error: :bank_account_error, data: "Enter the 5-digit branch code of your own bank branch.")
+          expect(user.active_bank_account).to eq(existing_bank_account)
+        end
+      end
+
+      context "when the new bank account has the form's example BIC" do
+        before { allow(Stripe).to receive(:api_key).and_return("sk_live_dummy") }
+
+        it "returns the reason and keeps the existing bank account alive" do
+          params = ActionController::Parameters.new(
+            bank_account: {
+              type: AlgeriaBankAccount.name,
+              account_holder_full_name: "Named User",
+              account_number: "00001234567890123457",
+              account_number_confirmation: "00001234567890123457",
+              bank_code: "AAAADZDZXXX",
+            }
+          )
+
+          result = described_class.new(user_params: params, seller: user).process
+
+          expect(result).to eq(error: :bank_account_error, data: "That is the form's example, not a real code. Enter your own bank's SWIFT / BIC code.")
+          expect(user.active_bank_account).to eq(existing_bank_account)
+          expect(user.bank_accounts.where(type: AlgeriaBankAccount.name)).to be_empty
+        end
+      end
+
       context "when the user already has multiple alive bank accounts" do
         let!(:orphaned_bank_account) { create(:ach_account, user:) }
 
@@ -167,6 +420,145 @@ describe UpdatePayoutMethod do
           expect(orphaned_bank_account.reload.deleted_at).to be_present
           expect(ErrorNotifier).not_to have_received(:notify)
         end
+      end
+    end
+
+    describe "when the country's bank code is validated by Stripe's directory" do
+      let(:user) { create(:named_user) }
+      let!(:existing_bank_account) { create(:egypt_bank_account, user:, bank_code: "QNBAEGCX", stripe_bank_account_id: "ba_123") }
+
+      def egypt_params(bank_code:, account_number: "EG800002000156789012345180002")
+        ActionController::Parameters.new(
+          bank_account: {
+            type: EgyptBankAccount.name,
+            account_holder_full_name: "Named User",
+            bank_code:,
+            account_number:,
+            account_number_confirmation: account_number,
+          }
+        )
+      end
+
+      it "saves a code Stripe resolves" do
+        expect(Stripe::Token).to receive(:create).and_return(double)
+
+        result = described_class.new(user_params: egypt_params(bank_code: "NBEGEGCX331"), seller: user).process
+
+        expect(result).to eq(success: true)
+        expect(user.reload.active_bank_account.bank_code).to eq("NBEGEGCX331")
+        expect(existing_bank_account.reload).to be_deleted
+      end
+
+      it "rejects a code Stripe cannot resolve, keeps the current account, and names the 8-character code" do
+        allow(Stripe::Token).to receive(:create).and_raise(
+          Stripe::InvalidRequestError.new("We couldn't find the bank for that BIC", "bank_account[routing_number]", code: "routing_number_invalid")
+        )
+
+        result = described_class.new(user_params: egypt_params(bank_code: "QNBAEGCX027"), seller: user).process
+
+        expect(result[:error]).to eq(:bank_account_error)
+        expect(result[:data]).to include("couldn't find a bank for the bank code QNBAEGCX027")
+        expect(result[:data]).to include("QNBAEGCX rather than QNBAEGCX027")
+        expect(user.reload.active_bank_account).to eq(existing_bank_account)
+        expect(user.bank_accounts.count).to eq(1)
+      end
+
+      it "rejects an account number whose branch Stripe cannot resolve and flags the account number" do
+        allow(Stripe::Token).to receive(:create).and_raise(
+          Stripe::InvalidRequestError.new("We couldn't find the bank for this account number", "bank_account[account_number]", code: "bank_account_unusable")
+        )
+
+        result = described_class.new(user_params: egypt_params(bank_code: "NBEGEGCX"), seller: user).process
+
+        expect(result[:error]).to eq(:bank_account_error)
+        expect(result[:data]).to include("couldn't find the branch this account number belongs to")
+        expect(result[:field]).to eq(:account_number)
+        expect(user.reload.active_bank_account).to eq(existing_bank_account)
+        expect(user.bank_accounts.count).to eq(1)
+      end
+
+      it "probes a new account number even under the code the current account already attached" do
+        expect(Stripe::Token).to receive(:create).and_raise(
+          Stripe::InvalidRequestError.new("We couldn't find the bank for this account number", "bank_account[account_number]", code: "bank_account_unusable")
+        )
+
+        result = described_class.new(
+          user_params: egypt_params(bank_code: "QNBAEGCX", account_number: "EG380019000500000000263180002"),
+          seller: user
+        ).process
+
+        expect(result[:error]).to eq(:bank_account_error)
+        expect(user.reload.active_bank_account).to eq(existing_bank_account)
+      end
+
+      it "saves when Stripe cannot be reached" do
+        allow(Stripe::Token).to receive(:create).and_raise(Stripe::APIConnectionError.new("timed out"))
+
+        result = described_class.new(user_params: egypt_params(bank_code: "QNBAEGCX027"), seller: user).process
+
+        expect(result).to eq(success: true)
+        expect(user.reload.active_bank_account.bank_code).to eq("QNBAEGCX027")
+      end
+
+      it "skips the probe when the code matches the attached account" do
+        expect(Stripe::Token).not_to receive(:create)
+
+        result = described_class.new(user_params: egypt_params(bank_code: "QNBAEGCX"), seller: user).process
+
+        expect(result).to eq(success: true)
+      end
+
+      it "does not probe a record our own validation already rejected" do
+        expect(Stripe::Token).not_to receive(:create)
+
+        result = described_class.new(user_params: egypt_params(bank_code: "qnbaegcx027"), seller: user).process
+
+        expect(result[:error]).to eq(:bank_account_error)
+      end
+
+      it "does not overwrite a payout method saved while Stripe was being asked" do
+        concurrent_account = nil
+        allow(Stripe::Token).to receive(:create) do
+          existing_bank_account.mark_deleted!
+          concurrent_account = create(:egypt_bank_account, user:, bank_code: "CIBEEGCX")
+          double
+        end
+
+        result = described_class.new(user_params: egypt_params(bank_code: "NBEGEGCX331"), seller: user).process
+
+        expect(result).to eq(error: :concurrent_payout_method_change)
+        expect(user.reload.active_bank_account).to eq(concurrent_account)
+        expect(user.bank_accounts.alive.count).to eq(1)
+      end
+    end
+
+    describe "when an Argentine CBU belongs to a bank Stripe cannot pay" do
+      let(:user) { create(:named_user) }
+      let!(:existing_bank_account) { create(:argentina_bank_account, user:, stripe_bank_account_id: "ba_123") }
+      let(:cbu) { "4530001512345678901233" }
+      let(:params) do
+        ActionController::Parameters.new(
+          bank_account: {
+            type: ArgentinaBankAccount.name,
+            account_holder_full_name: "Named User",
+            account_number: cbu,
+            account_number_confirmation: cbu,
+          }
+        )
+      end
+
+      it "names the bank, flags the account number, and keeps the current account" do
+        allow(Stripe::Token).to receive(:create).and_raise(
+          Stripe::InvalidRequestError.new("Invalid account number", "bank_account[account_number]", code: "account_number_invalid")
+        )
+
+        result = described_class.new(user_params: params, seller: user).process
+
+        expect(result[:error]).to eq(:bank_account_error)
+        expect(result[:data]).to include("doesn't support the bank this account number belongs to (bank code 453)")
+        expect(result[:field]).to eq(:account_number)
+        expect(user.reload.active_bank_account).to eq(existing_bank_account)
+        expect(user.bank_accounts.count).to eq(1)
       end
     end
 
@@ -270,6 +662,119 @@ describe UpdatePayoutMethod do
         expect(prepared_credit_card).to receive(:destroy!)
 
         expect { service.process }.to raise_error(RuntimeError, "boom")
+      end
+    end
+
+    describe "switching to card payouts when the existing bank account's provider is no longer supported", :vcr do
+      let(:user) { create(:named_user) }
+      let!(:existing_bank_account) { create(:ach_account, user:) }
+      let(:credit_card) { create(:credit_card, chargeable: create(:cc_token_chargeable, card: CardParamsSpecHelper.success_debit_visa)) }
+      let(:params) { ActionController::Parameters.new(card: { token: "tok_123" }) }
+      subject(:service) { described_class.new(user_params: params, seller: user) }
+
+      before do
+        create(:bank, routing_number: existing_bank_account.routing_number, name: "GREEN DOT BANK")
+        allow(service).to receive(:prepare_credit_card).and_return([credit_card, nil])
+      end
+
+      it "replaces the payout method instead of raising" do
+        expect(service.process).to eq(success: true)
+        expect(existing_bank_account.reload.deleted_at).to be_present
+        expect(user.active_bank_account).to be_a(CardBankAccount)
+      end
+    end
+
+    describe "saving a PayPal address when the bank rail cannot be re-created" do
+      let(:user) { create(:named_user) }
+      let(:params) { ActionController::Parameters.new(payment_address: "paypal@example.com") }
+
+      before do
+        user.update!(payment_address: "")
+        create(:user_compliance_info, user:, country: "India")
+        create(:indian_bank_account, user:)
+        create(:merchant_account, user:)
+      end
+
+      # Stripe refuses new IND accounts, so without confirmation this save would strip a rail the
+      # seller can never rebuild (gumroad-private#2774).
+      it "is refused, and the bank rail is left alone" do
+        result = described_class.new(user_params: params, seller: user).process
+
+        expect(result).to eq(error: :paypal_switch_loses_bank_rail)
+        expect(user.reload.payment_address).to be_blank
+        expect(user.active_bank_account).to be_present
+        expect(user.stripe_account).to be_present
+      end
+
+      it "goes through once the seller confirms" do
+        params = ActionController::Parameters.new(payment_address: "paypal@example.com", confirm_bank_rail_loss: "true")
+
+        result = described_class.new(user_params: params, seller: user).process
+
+        expect(result).to eq(success: true)
+        expect(user.reload.payment_address).to eq("paypal@example.com")
+        expect(user.active_bank_account).to be_nil
+        expect(user.stripe_account).to be_nil
+      end
+
+      # The switch deletes the Stripe account the note names, so no later submission can carry the
+      # field it asks for — UpdateUserCountry retires the same notes when it tears the rail down.
+      it "retires the payout-setup-rejection notes the torn-down rail produced" do
+        note = create(:comment,
+                      commentable: user,
+                      author_id: GUMROAD_ADMIN_ID,
+                      comment_type: Comment::COMMENT_TYPE_PAYOUT_NOTE,
+                      content: "Our payment partner couldn't accept the business tax ID you entered.",
+                      json_data: { StripeMerchantAccountManager::PAYOUT_SETUP_REJECTION_NOTE_FLAG => true, seller_visible: true })
+        other_note = create(:comment,
+                            commentable: user,
+                            author_id: GUMROAD_ADMIN_ID,
+                            comment_type: Comment::COMMENT_TYPE_PAYOUT_NOTE,
+                            content: "Internal payout note")
+        confirmed = ActionController::Parameters.new(payment_address: "paypal@example.com", confirm_bank_rail_loss: "true")
+
+        result = described_class.new(user_params: confirmed, seller: user).process
+
+        expect(result).to eq(success: true)
+        expect(note.reload.deleted_at).to be_present
+        expect(other_note.reload.deleted_at).to be_nil
+        expect(user.reload.latest_payout_setup_rejection_note).to be_nil
+      end
+
+      # Egypt offers both rails (`can_setup_paypal_payouts?` lists it) and Stripe can rebuild the
+      # bank rail there, so the switch is an ordinary save.
+      it "needs no confirmation where the country can re-create the rail" do
+        user.alive_user_compliance_info.mark_deleted!
+        user.bank_accounts.alive.each(&:mark_deleted!)
+        create(:user_compliance_info, user:, country: "Egypt")
+        create(:egypt_bank_account, user:)
+        user.reload
+        expect(user.paypal_switch_loses_bank_rail?).to be(false)
+
+        result = described_class.new(user_params: params, seller: user).process
+
+        expect(result).to eq(success: true)
+        expect(user.reload.payment_address).to eq("paypal@example.com")
+      end
+    end
+
+    describe "saving a PayPal address in a native-bank country" do
+      let(:user) { create(:named_user, payment_address: "") }
+      let(:params) { ActionController::Parameters.new(payment_address: "paypal@example.com") }
+
+      before { create(:user_compliance_info, user:, country: "Norway") }
+
+      it "is refused when nothing grandfathers the seller into PayPal" do
+        expect(described_class.new(user_params: params, seller: user).process).to eq(error: :paypal_payouts_not_supported)
+        expect(user.reload.payment_address).to eq("")
+      end
+
+      it "is saved when the seller is paid through a connected PayPal account" do
+        create(:merchant_account_paypal, user:, charge_processor_merchant_id: "B66YJBBNCRW6L")
+
+        expect(described_class.new(user_params: params, seller: user).process).to eq(success: true)
+        expect(user.reload.payment_address).to eq("paypal@example.com")
+        expect(user.paypal_payout_email).to eq("paypal@example.com")
       end
     end
 

@@ -18,6 +18,22 @@ class LinksController < ApplicationController
   DEFAULT_PRICE = 500
   PRICE_INPUT_MAX_LENGTH = 64
   PRICE_INPUT_PATTERN = /\A[+-]?(?:\d+(?:\.\d*)?|\.\d+)\z/
+  # How long the save waits for a concurrent save of the same product to release
+  # the `links` row before it answers the retryable 409 below. A longer wait only
+  # holds a Puma thread and a DB connection on a save that fails anyway.
+  EDITOR_SAVE_LOCK_WAIT_TIMEOUT_SECONDS = 1
+  # A lock-wait timeout means a concurrent save of the same product holds the
+  # row lock, so the client should wait for it to commit — not reload, which
+  # re-enters the same queue.
+  EDITOR_SAVE_LOCK_RETRY_AFTER_SECONDS = 5
+  # One report per product per window: repeats from the same client carry no
+  # information past the first, and reporting every one drowns the tracker.
+  EDITOR_SAVE_LOCK_REPORT_WINDOW = 10.minutes
+  # Blocker-probe bounds. The probe runs inside the rescue that owes the client a 409,
+  # so each read is capped three ways: statement time, rows, and SQL text length.
+  EDITOR_SAVE_LOCK_PROBE_TIMEOUT_MS = 250
+  EDITOR_SAVE_LOCK_PROBE_ROW_LIMIT = 5
+  EDITOR_SAVE_LOCK_PROBE_SQL_LENGTH = 300
   TRANSPARENT_1X1_GIF = "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xFF\xFF\xFF!\xF9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".b.freeze
 
   prepend_before_action :disable_third_party_analytics!, only: :cart_items_count
@@ -29,11 +45,13 @@ class LinksController < ApplicationController
   after_action :verify_authorized, except: PUBLIC_ACTIONS
   skip_before_action :require_account_email, only: PUBLIC_ACTIONS + %i[publish]
 
-  before_action :stick_to_primary_for_landing_iframe, only: %i[landing_iframe_content landing_version]
+  around_action :use_primary_for_landing_iframe, only: %i[landing_iframe_content landing_version]
   before_action :fetch_product_for_show, only: %i[show landing_iframe_content landing_version]
   before_action :check_banned, only: %i[show landing_iframe_content landing_version]
   before_action :ensure_seller_is_not_deleted, only: %i[show landing_iframe_content landing_version]
   before_action :set_x_robots_tag_header, only: :show
+  # Before render_custom_html_if_present, which ends the request for a custom HTML page.
+  before_action :set_noindex_header_for_hidden_product, only: %i[show landing_iframe_content]
   before_action :check_payment_details, only: :index
 
   before_action :set_affiliate_cookie, only: [:show]
@@ -44,7 +62,11 @@ class LinksController < ApplicationController
   before_action :render_custom_html_if_present, only: [:show]
   before_action :prepare_product_page, only: %i[show]
   before_action :fetch_product_and_enforce_ownership, only: %i[destroy]
-  before_action :fetch_product_and_enforce_access, only: %i[update publish unpublish release_preorder update_sections]
+  before_action :fetch_product_and_enforce_access, only: %i[update publish unpublish release_preorder update_sections disable_downloads_for_all_files stamp_all_pdfs]
+
+  # Declared after #show's other before_actions on purpose: this keeps the boundary the old
+  # in-action pin drew, leaving the product and seller lookups above on the replica.
+  around_action :use_primary_database, only: :show
 
   layout "inertia", only: %i[index new show cart_items_count edit]
 
@@ -126,8 +148,16 @@ class LinksController < ApplicationController
   end
 
   def show
-    return redirect_to custom_domain_coffee_path if @product.native_type == Link::NATIVE_TYPE_COFFEE
-    ActiveRecord::Base.connection.stick_to_primary!
+    if @product.native_type == Link::NATIVE_TYPE_COFFEE
+      # /coffee renders the product's custom landing page when it has one, so carry the two
+      # flags that opt out of it: ?wanted=true (the custom page's buy button) and
+      # ?native=true (the standard-page escape).
+      # _url carrying PROTOCOL for the same reason as AffiliateRequestsController#create: a bare
+      # path comes back http:// behind the custom-domain edge, whose http->https 301 drops these
+      # flags with the rest of the query string.
+      return redirect_to custom_domain_coffee_url(**params.permit(:wanted, :native).to_h.symbolize_keys,
+                                                 host: request.host_with_port, protocol: PROTOCOL)
+    end
     # Force a preload of all association data used in rendering
     preload_product
     set_favicon_meta_tags(@product.user)
@@ -142,11 +172,18 @@ class LinksController < ApplicationController
 
       unless (@product.customizable_price || cart_item[:option]&.[](:is_pwyw)) &&
              (params[:price].blank? || params[:price] < cart_item[:price])
+        # A signed-in member who already holds this subscription (active or lapsed) is offered
+        # "Start a new subscription" vs "Resume subscription" by SubscriptionChoiceModal on the
+        # product page. A ?wanted=true link (the custom HTML page's buy button, or a seller's own
+        # link) would skip that page, so send the member to it with the choice opened instead.
+        return redirect_to_subscription_choice if offers_subscription_choice_on_wanted?
+
         discount_result = BestOfferCodeService.new(
           product: @product,
           url_code: params[:offer_code] || params[:code],
           quantity: (params[:quantity] || 1).to_i,
-          buyer: logged_in_user
+          buyer: logged_in_user,
+          comparison_price_cents: cart_item[:price]
         ).result
         code = discount_result&.dig(:code) if discount_result&.dig(:valid)
         redirect_params = params.permit!.except(:code, :offer_code)
@@ -192,10 +229,9 @@ class LinksController < ApplicationController
       )
     end
 
-    set_noindex_header if !@product.alive?
-
     respond_to do |format|
       format.html do
+        set_product_page_crawl_fallback
         case params[:layout]
         when Product::Layout::PROFILE
           render inertia: "Products/Profile/Show", props: presenter.profile_product_props(**presenter_props)
@@ -225,28 +261,45 @@ class LinksController < ApplicationController
           end
         end
       end
-      format.json { render json: ProductPresenter::PublicApiProps.new(product: @product, seller_custom_domain_url:).props }
+      format.json do
+        # display_price depends on the visitor's IP and ?currency=, so no cache may share it.
+        response.cache_control.replace(private: true, no_store: true)
+        render json: ProductPresenter::PublicApiProps.new(
+          product: @product, seller_custom_domain_url:, ip: request.remote_ip, preferred_currency: buyer_currency_preference(request)
+        ).props
+      end
       format.any { e404 }
     end
   end
 
   def cart_items_count
     cart = Cart.fetch_by(user: logged_in_user, browser_guid: cookies[:_gumroad_guid])
-    render inertia: "Products/CartItemsCount", props: {
-      cart_items_count: cart&.cart_products&.alive&.count || 0
-    }
+    cart_items_count = cart&.cart_products&.alive&.count || 0
+    # A storefront host fetches the count with the page's own request, which carries the cart cookie;
+    # only a custom domain, which cannot read that cookie, still needs the frame.
+    respond_to do |format|
+      format.json { render json: { cart_items_count: } }
+      format.any { render inertia: "Products/CartItemsCount", props: { cart_items_count: } }
+    end
   end
 
   def landing_iframe_content
     return head :not_found unless custom_html_visible?
 
     apply_custom_html_response_headers
-    interpolated = Pages::Interpolator.interpolate(@product.custom_html, product: @product)
+    # The visitor's country and discount code can both change the price.
+    response.cache_control.replace(private: true, no_store: true)
+    interpolated = Pages::Interpolator.interpolate(
+      @product.custom_html,
+      product: @product,
+      offer_code: custom_html_offer_code,
+      visitor_ip: request.remote_ip
+    )
     render html: custom_html_document(interpolated).html_safe, layout: false
   end
 
   def landing_version
-    return render_landing_version(visible: false, page: nil) unless can_preview_custom_html?
+    return render_landing_version(visible: false, page: nil) unless can_preview_product_custom_html?(@product)
     page = @product&.page
     render_landing_version(visible: custom_html_visible? && page&.custom_html.present?, page:)
   end
@@ -385,7 +438,7 @@ class LinksController < ApplicationController
   end
 
   def edit
-    fetch_product_by_unique_permalink
+    fetch_product_for_edit
     authorize @product
 
     return redirect_to edit_bundle_product_path(@product.external_id) if @product.is_bundle?
@@ -417,10 +470,18 @@ class LinksController < ApplicationController
 
   def update
     authorize @product
+    # Every memo this save builds (permitted params it edits in place, the save
+    # contract, id mappings) is an ivar set after this line; a deadlock replay
+    # drops them so the second attempt starts from the request, not from the
+    # rolled-back attempt.
+    ivars_before_save = instance_variables
+    deadlock_retried = false
     begin
       if custom_html_removal_update?
-        @product.with_lock do
-          @product.update!(custom_html: nil)
+        with_editor_save_lock_wait_bound do
+          @product.with_lock do
+            @product.update!(custom_html: nil)
+          end
         end
         return render json: { success: true }
       end
@@ -441,7 +502,28 @@ class LinksController < ApplicationController
         # (dropping stale association caches) so the freshness check below
         # reads committed state. Without it, two saves echoing the same
         # timestamps both pass and the last writer silently wins.
-        @product.lock!
+        # Seller row first, as every other permalink claim takes it, so a save that locks nothing earlier cannot
+        # hold the seller row while waiting on this product row.
+        with_editor_save_lock_wait_bound { @product.lock_for_permalink_claim!(product_permitted_params[:custom_permalink]) }
+
+        # An old editor also sends null when the seller switches installments off.
+        # Without an intent marker, refuse the whole save rather than silently
+        # keeping an existing plan or clearing one added by another tab.
+        if params.key?(:installment_plan) && params[:installment_plan].nil? && !installment_plan_clear_requested? && @product.installment_plan.present?
+          log_editor_save_conflict("unmarked_installment_plan_clear_conflict")
+          return render json: {
+            error_message: "This page is out of date. Your changes weren't saved. Copy your edits before refreshing. Refreshing will erase them.",
+            error_code: "unmarked_installment_plan_clear_conflict",
+          }, status: :conflict
+        end
+
+        if (conflict_field = unverified_price_or_refund_write)
+          log_editor_save_conflict("unverified_#{conflict_field}_write")
+          return render json: {
+            error_message: "This page is out of date, so your #{conflict_field == :price ? "price" : "refund policy"} change wasn't saved. Your other edits were not applied either. Reloading discards the edits on this page, so copy anything you want to keep first, then reload and make the change again.",
+            error_code: "stale_price_or_refund_baseline",
+          }, status: :conflict
+        end
 
         # Capture the deletion-guard diagnostics (alive counts, persisted
         # shared-content flag) NOW, after the lock/reload but before
@@ -473,19 +555,37 @@ class LinksController < ApplicationController
         # a stale delete is not. Rejecting every stale save is what killed #6245.
         ensure_contract_deletions_are_fresh!
 
-        # Reject a stale in-place overwrite before any mutation. Deletion
-        # guards cannot catch this — an update under an existing id deletes
-        # nothing. Seller-visible 409 is gated OFF by default
-        # (`product_editor_stale_content_block`); without the flag this only
-        # reports to Sentry. See Product::StaleContentWriteGuard.
+        # Only an actual edit can conflict after we restore untouched pages from the locked product.
+        kept_pages = Product::StaleContentWriteGuard.keep_newer_unedited_pages!(
+          product: @product,
+          page_groups: permitted_page_groups,
+          files: product_permitted_params[:files],
+          diagnostics: deletion_guard_diagnostics
+        )
+        @kept_stale_page_ids = kept_pages.map(&:external_id).to_set
+        ensure_implicit_blank_pages_are_empty!
         Product::StaleContentWriteGuard.ensure_fresh!(
           product: @product,
-          pages_params: snapshot_pages_params,
+          pages_params: snapshot_pages_params.reject { @kept_stale_page_ids.include?(_1[:id]) },
           variants_params: snapshot_variants_params,
           diagnostics: deletion_guard_diagnostics
         )
 
         omit_unspecified_product_scalars!
+
+        # Read while the product is still on the SKU path: this save is about to leave it (the
+        # `skus_enabled = false` below). The per-option caps travel back in the payload, because
+        # the editor now serves them from the SKU row, but the sold counter has no field there
+        # and would otherwise start at zero on the Variant rows that count sales from here on.
+        # See Product::SkuCapCarryOver.
+        sku_caps_by_variant_id = Product::SkuCapCarryOver.pairs_by_variant_id(@product)
+        uncapped_sku_backed_variant_ids = if sku_caps_by_variant_id.empty?
+          []
+        else
+          BaseVariant.where(id: sku_caps_by_variant_id.keys, max_purchase_count: nil).pluck(:id)
+        end
+
+        rental_price_cents_before_save = @product.rental_price_cents if @product.buy_and_rent?
 
         @product.assign_attributes(product_permitted_params.except(
           :products,
@@ -505,11 +605,14 @@ class LinksController < ApplicationController
           :tags,
           :section_ids,
           :availabilities,
+          :weekly_availability_rules,
+          :closed_weekly_dates,
           :custom_domain,
           :rich_content,
           :files,
           :public_files,
           :shipping_destinations,
+          :shipping_excluded_country_codes,
           :call_limitation_info,
           :installment_plan,
           :community_chat_enabled,
@@ -519,7 +622,20 @@ class LinksController < ApplicationController
           :preserved_rich_content_ids,
           :rich_content_provenance_version
         ))
-        @product.description = SaveContentUpsellsService.new(seller: @product.user, content: product_permitted_params[:description], old_content: @product.description_was).from_html
+        # Prices are stored per currency and the editor has no rental price field, so carry the
+        # current rental price into the new currency, as API v2 does. A rent-only product's
+        # rental price is the submitted price_cents.
+        if @product.price_currency_type_changed? && rental_price_cents_before_save.present?
+          # The seller can't edit the rental price here, so name it instead of failing on a price they can't see.
+          if (violation = @product.price_range_violation(rental_price_cents_before_save))
+            @product.errors.add(:base, rental_price_currency_error(rental_price_cents_before_save, violation))
+            raise Link::LinkInvalid
+          end
+          @product.rental_price_cents = rental_price_cents_before_save
+        end
+        if product_permitted_params.key?(:description)
+          @product.description = SaveContentUpsellsService.new(seller: @product.user, content: product_permitted_params[:description], old_content: @product.description_was).from_html
+        end
         @product.skus_enabled = false
         @product.save_custom_button_text_option(product_permitted_params[:custom_button_text_option]) unless product_permitted_params[:custom_button_text_option].nil?
         @product.save_custom_summary(product_permitted_params[:custom_summary]) unless product_permitted_params[:custom_summary].nil?
@@ -536,19 +652,36 @@ class LinksController < ApplicationController
         @product.save_tags!(product_permitted_params[:tags] || [])
         @product.reorder_previews((product_permitted_params[:covers] || []).map.with_index.to_h)
         if !current_seller.account_level_refund_policy_enabled?
-          @product.product_refund_policy_enabled = product_permitted_params[:product_refund_policy_enabled]
-          if product_permitted_params[:refund_policy].present? && product_permitted_params[:product_refund_policy_enabled]
+          # A save that omits the flag means "not this session's to write", and the
+          # flags writer turns any non-true value into off — so assigning it
+          # unconditionally let a payload without the key clear a live policy.
+          @product.product_refund_policy_enabled = product_permitted_params[:product_refund_policy_enabled] if product_permitted_params.key?(:product_refund_policy_enabled)
+          # Read the flag off the record, not the params: terms submitted beside an
+          # omitted (unchanged) flag still belong to a policy that is on.
+          if product_permitted_params[:refund_policy].present? && @product.product_refund_policy_enabled?
             @product.find_or_initialize_product_refund_policy.update!(product_permitted_params[:refund_policy])
+          elsif refund_policy_terms_changed_while_off?
+            # Terms of a policy that stays off are never written, so refuse the save
+            # instead of answering "Changes saved!" for a write that kept nothing.
+            @product.errors.add(:base, "Your changes weren't saved. To change the refund policy, turn on \"Specify a refund policy for this product\".")
+            raise Link::LinkInvalid
           end
         end
         @product.show_in_sections!(product_permitted_params[:section_ids] || [])
         @product.save_shipping_destinations!(product_permitted_params[:shipping_destinations] || []) if @product.is_physical
+        if @product.is_physical && product_permitted_params.key?(:shipping_excluded_country_codes)
+          @product.save_shipping_exclusions!(product_permitted_params[:shipping_excluded_country_codes])
+        end
 
-        if Feature.active?(:cancellation_discounts, @product.user) && (product_permitted_params[:cancellation_discount].present? || @product.cancellation_discount_offer_code.present?)
+        if params.key?(:cancellation_discount) && Feature.active?(:cancellation_discounts, @product.user)
           begin
             Product::SaveCancellationDiscountService.new(@product, product_permitted_params[:cancellation_discount]).perform
           rescue ActiveRecord::RecordInvalid => e
-            return render json: { error_message: e.record.errors.full_messages.first }, status: :unprocessable_entity
+            # A `return` here would COMMIT the writes already made in this transaction
+            # (Rails 7+ non-local return), leaving a half-applied save behind the error.
+            # Roll back, then render once the transaction has unwound.
+            @cancellation_discount_error = e.record.errors.full_messages.first
+            raise ActiveRecord::Rollback
           end
         end
 
@@ -567,13 +700,19 @@ class LinksController < ApplicationController
         product_permitted_params[:variants].each { rich_content_params.push(*_1[:rich_content]) } if product_permitted_params[:variants].present?
         rich_content_params = rich_content_params.flat_map { _1[:description] = _1.dig(:description, :content) }
         rich_contents_to_keep = []
-        file_id_mappings = SaveFilesService.perform(@product, product_permitted_params, rich_content_params, contract: product_save_contract)
+        file_id_mappings = SaveFilesService.perform(
+          @product, product_permitted_params, rich_content_params,
+          contract: product_save_contract,
+          preserved_file_ids: kept_pages.flat_map(&:embedded_product_file_ids_in_order).to_set
+        )
         save_id_mappings[:files].merge!(file_id_mappings) if file_id_mappings.present?
         existing_rich_contents = @product.alive_rich_contents.to_a
         rich_content.each.with_index do |product_rich_content, index|
           rich_content = existing_rich_contents.find { |c| c.external_id === product_rich_content[:id] } || @product.alive_rich_contents.build
           product_rich_content[:description] = SaveContentUpsellsService.new(seller: @product.user, content: product_rich_content[:description], old_content: rich_content.description || []).from_rich_content
           rich_content.assign_attributes(title: product_rich_content[:title].presence, description: product_rich_content[:description].presence || [], position: index)
+          # An editor tab opened before the setting shipped sends no key; that must not reset the page.
+          rich_content.layout = product_rich_content[:layout] if product_rich_content.key?(:layout)
           legacy_source_id = product_rich_content[:source_id].presence || product_rich_content[:id]
           removed_file_embed_ids = rich_content.remove_stale_dead_cross_product_file_embeds(
             legacy_dead_file_ids: legacy_dead_file_embed_ids_by_rich_content_id[legacy_source_id]
@@ -613,23 +752,41 @@ class LinksController < ApplicationController
 
         Product::SaveIntegrationsService.perform(@product, product_permitted_params[:integrations], contract: product_save_contract)
         update_variants
+        # The caps come back in the payload (the editor serves them from the SKU row now), so
+        # this only fires for a page served before that change, which submitted "∞" for a
+        # colour that was in fact capped. The sold counts never appear in the payload at all.
+        Product::SkuCapCarryOver.restore_cap!(sku_caps_by_variant_id, uncapped_sku_backed_variant_ids)
+        Product::SkuCapCarryOver.carry_sold_counts!(sku_caps_by_variant_id)
+        # Versions are written after the first save in this action, so a $0-base product gaining its
+        # first paid version here had the flag forced on with no paid version yet. Re-apply what the
+        # seller submitted; the save below still forces it on when no paid version remains.
+        @product.customizable_price = product_permitted_params[:customizable_price] if product_permitted_params.key?(:customizable_price)
         update_removed_file_attributes
         update_custom_domain
         update_availabilities
+        update_weekly_availability_rules
+        update_closed_weekly_dates
         update_call_limitation_info
         update_installment_plan
         update_default_offer_code
 
         Product::SavePostPurchaseCustomFieldsService.new(@product).perform
 
-        @product.is_licensed = @product.has_embedded_license_key?
+        @product.recompute_is_licensed!
         unless @product.is_licensed
           @product.is_multiseat_license = false
         end
         @product.description = SavePublicFilesService.new(resource: @product, files_params: product_permitted_params[:public_files], content: @product.description, contract: product_save_contract).process
         @product.save!
         toggle_community_chat!(product_permitted_params[:community_chat_enabled])
-        @product.generate_product_files_archives!
+
+        # Same lock and commit as the content change: a ready archive must not
+        # outlive the content it was built from.
+        @product.invalidate_stale_product_files_archives!
+      end
+
+      if @cancellation_discount_error
+        return render json: { error_message: @cancellation_discount_error }, status: :unprocessable_entity
       end
     rescue Product::StaleContentWriteGuard::StaleContentConflict => e
       # Raised before any mutation: the payload's echoed snapshot timestamps
@@ -681,10 +838,45 @@ class LinksController < ApplicationController
         error_message = @product.errors.full_messages.first || e.message
       end
       return render json: { error_message: }, status: :unprocessable_entity
+    rescue ActiveRecord::LockWaitTimeout => e
+      # The transaction never committed, so nothing was written: another save of
+      # this product held `@product.lock!` past `innodb_lock_wait_timeout`. The
+      # catch-all below tells the client to refresh, which is the one thing that
+      # cannot work here — the reload queues behind the same lock.
+      report_editor_save_lock_contention(e)
+      return render_product_save_busy
+    rescue Link::PermalinkChangedDuringLock
+      # Another save changed this product's permalink while ours waited; nothing was written. No lock was
+      # contended, so it is not counted as contention.
+      return render_product_save_busy
+    rescue ActiveRecord::Deadlocked => e
+      # MySQL rolled the whole transaction back, so nothing was written. The save
+      # touches many rows (covers, profile sections, pages) that other paths lock
+      # in a different order, so per-table ordering cannot rule a deadlock out.
+      # Replay once, as the API save does; a second deadlock gets the retryable
+      # busy answer instead of the generic "refresh" card.
+      unless deadlock_retried || performed?
+        deadlock_retried = true
+        Rails.logger.info(
+          "[product_editor_save_deadlock_replay] product_id=#{@product.id} seller_id=#{@product.user_id} " \
+          "request_id=#{request.request_id}"
+        )
+        reset_editor_save_attempt!(ivars_before_save)
+        retry
+      end
+      return if performed?
+
+      ErrorNotifier.notify(e, product_id: @product.id, seller_id: @product.user_id, deadlock_replayed: true)
+      return render_product_save_busy
     rescue => e
       # Catch-all so an unanticipated failure never leaves the editor's save
       # request with no JSON body (gumroad-private#1784) — mirrors `publish`
-      # above.
+      # above. Sentry drops the classes listed in config/initializers/sentry.rb,
+      # so this line is the only record of the class behind the generic 422.
+      Rails.logger.error(
+        "[product_editor_save_unhandled] exception_class=#{e.class} message=#{e.message.to_s.truncate(300).inspect} " \
+        "product_id=#{@product.id} seller_id=#{@product.user_id} request_id=#{request.request_id}"
+      )
       ErrorNotifier.notify(e)
       return render json: { error_message: "Something went wrong while saving your changes. Please refresh the page and try again — if the problem continues, contact support." }, status: :unprocessable_entity
     end
@@ -729,7 +921,7 @@ class LinksController < ApplicationController
     authorize @product
 
     @product.unpublish!
-    render json: { success: true }
+    render json: { success: true, **discover_eligibility_response }
   end
 
   def publish
@@ -751,7 +943,13 @@ class LinksController < ApplicationController
       return render json: { success: false, error_message: "Something broke. We're looking into what happened. Sorry about this!" }
     end
 
-    render json: { success: true }
+    # The editor reads the recorded date back from this response, so a seller sees it as soon as
+    # the publish that set it lands instead of after a reload.
+    render json: {
+      success: true,
+      first_published_at: @product.first_published_at&.iso8601,
+      **discover_eligibility_response,
+    }
   end
 
   def destroy
@@ -759,6 +957,39 @@ class LinksController < ApplicationController
 
     @product.delete!
     render json: { success: true }
+  end
+
+  # Its own action because the editor save carries only the files embedded in the version
+  # being edited, so a bulk flip riding on it would cover a subset of the product.
+  def disable_downloads_for_all_files
+    authorize @product
+
+    result = Product::DisableDownloadsForAllFiles.new(@product).perform
+
+    render json: {
+      success: true,
+      disabled_count: result.disabled_count,
+      # The editor flips these in its own file state so a later save cannot send the
+      # old stream_only: false back and silently re-enable downloads.
+      disabled_file_ids: result.disabled_file_ids,
+      already_disabled_count: result.already_disabled_count,
+      ineligible_count: result.ineligible_count,
+    }
+  end
+
+  def stamp_all_pdfs
+    authorize @product
+
+    result = Product::StampAllPdfs.new(@product).perform
+
+    render json: {
+      success: true,
+      stamped_count: result.stamped_count,
+      stamped_file_ids: result.stamped_file_ids,
+      already_stamped_count: result.already_stamped_count,
+      already_stamped_file_ids: result.already_stamped_file_ids,
+      unstampable_count: result.unstampable_count,
+    }
   end
 
   def update_sections
@@ -779,6 +1010,8 @@ class LinksController < ApplicationController
     released_successfully = preorder_link.release!
     if released_successfully
       render json: { success: true }
+    elsif (message = preorder_link.errors[:deliverable].first)
+      render json: { success: false, error_message: message }
     else
       render json: { success: false,
                      error_message: !@product.has_content? ? "Sorry, your pre-order was not released due to no file or redirect URL being specified. Please do that and try again!" : "Your pre-order was released successfully." }
@@ -795,10 +1028,21 @@ class LinksController < ApplicationController
     new_price = price_cents_from_units(params.require(:amount))
     return render json: { success: false, error: "Invalid amount" }, status: :unprocessable_entity if new_price.nil?
 
+    # The date picker sends one, but a hand-made request can send `effective_date=garbage` or a
+    # nested `effective_date[x]=1`, which `Date.parse` answers with an `ArgumentError` or a
+    # `TypeError` and a 500 for a seller who is only previewing an email to themselves.
+    effective_date = if params[:effective_date].present?
+      DateParamParsing.parse(params[:effective_date])
+    else
+      tier.subscription_price_change_effective_date
+    end
+    invalid_date = params[:effective_date].present? && effective_date.nil?
+    return render json: { success: false, error: "Invalid effective date" }, status: :unprocessable_entity if invalid_date
+
     CustomerLowPriorityMailer.sample_subscription_price_change_notification(
       user: logged_in_user,
       tier:,
-      effective_date: params[:effective_date].present? ? Date.parse(params[:effective_date]) : tier.subscription_price_change_effective_date,
+      effective_date:,
       recurrence: params.require(:recurrence),
       new_price:,
       custom_message: strip_tags(params[:custom_message]).present? ? params[:custom_message] : nil,
@@ -808,6 +1052,16 @@ class LinksController < ApplicationController
   end
 
   private
+    # Publishing flips `Link#alive?`, which is one of the Discover gates, so the page-load snapshot
+    # the Share tab renders goes stale the moment a publish lands: a just-published listing kept
+    # saying "This product is deleted" until a reload. Send the gates the publish changed.
+    def discover_eligibility_response
+      {
+        is_listed_on_discover: @product.recommendable?,
+        discover_reasons: @product.recommendable_reasons,
+      }
+    end
+
     def external_analytics_view_id(analytics_view_payload:)
       Digest::SHA256.hexdigest([@product.id, analytics_view_payload.fetch("event_id")].join("\0"))
     end
@@ -895,30 +1149,363 @@ class LinksController < ApplicationController
       @product = Link.includes(
         :variant_categories_alive,
         :alive_prices,
-        { display_asset_previews: [:file_attachment, :file_blob] },
+        { display_asset_previews: { file_attachment: { blob: { variant_records: { image_attachment: :blob } } } } },
         :alive_third_party_analytics
       ).find(@product.id)
     end
 
     def product_permitted_params
       @_product_permitted_params ||= begin
+        normalize_page_descriptions!(params[:rich_content])
+        snapshot_variants_params.each { |variant| normalize_page_descriptions!(variant[:rich_content]) }
         permitted = params.permit(policy(@product).product_permitted_attributes)
         permitted.delete(:custom_html) unless Feature.active?(:custom_html_pages, @product.user)
-        permitted
+        sanitize_product_param_shapes!(permitted)
       end
     end
 
-    # Blank custom_permalink is "not specified" unless the current editor marks
-    # it as a deliberate clear. Older tabs send the whole snapshot without that
-    # marker, so their stale blank must not wipe a slug another tab set.
+    # Keys whose permitted value must be a list of objects. A form post sends
+    # `file_attributes[0][name]=...` as a numeric-keyed hash, which strong
+    # parameters keep as ActionController::Parameters; every caller of these
+    # keys then called Array methods on it (Sentry GUMROAD-2GS: `.map` on
+    # Parameters in #update_removed_file_attributes). Fold a numeric-keyed
+    # mapping into a list. A single object cannot replace a whole collection.
+    PRODUCT_OBJECT_LIST_KEYS = %i[
+      file_attributes custom_attributes public_files files variants rich_content
+      availabilities weekly_availability_rules shipping_destinations
+    ].freeze
+    # Keys whose permitted value must be one object, never a list.
+    PRODUCT_OBJECT_KEYS = %i[refund_policy installment_plan call_limitation_info].freeze
+
+    def sanitize_product_param_shapes!(permitted)
+      PRODUCT_OBJECT_LIST_KEYS.each do |key|
+        next unless params.key?(key)
+        submitted = key == :variants ? snapshot_variants_params : fold_object_list_param(params[key])
+        entries = checked_object_list(key, submitted, permitted[key])
+        permitted[key] = entries if permitted.key?(key)
+      end
+      sanitize_variant_shapes!(permitted[:variants]) if permitted[:variants].is_a?(Array)
+      validate_public_file_shapes!
+      PRODUCT_OBJECT_KEYS.each do |key|
+        next unless permitted.key?(key)
+        value = permitted[key]
+        next if object_param?(value)
+        raise Link::LinkInvalid, "#{key.to_s.humanize} must be sent as an object."
+      end
+      unless params[:installment_plan].nil?
+        count = permitted.dig(:installment_plan, :number_of_installments)
+        raise Link::LinkInvalid, "Enter the number of installments." unless whole_number_param?(count)
+      end
+      validate_integration_shapes!(permitted)
+      sanitize_cancellation_discount_shape!(permitted) if params.key?(:cancellation_discount) && Feature.active?(:cancellation_discounts, @product.user)
+      sanitize_provenance_version_shape!(permitted)
+      if !params[:taxonomy_attribute_values].nil? && !object_param?(params[:taxonomy_attribute_values])
+        raise Link::LinkInvalid, "We couldn't save your category attributes. Copy your edits before refreshing, then try again."
+      end
+      permitted
+    end
+
+    def checked_object_list(key, submitted, value)
+      entries = fold_object_list_param(value)
+      if submitted.length != entries.length || entries.any?(&:empty?)
+        raise Link::LinkInvalid, "#{key.to_s.humanize} must contain valid entries."
+      end
+      entries
+    end
+
+    def fold_object_list_param(value)
+      return [] if value.nil? || (value.respond_to?(:key?) && value.empty?)
+
+      entries = if keyed_param_mapping?(value)
+        value.keys.sort_by(&:to_i).map { |key| value[key] }
+      elsif value.is_a?(Array)
+        value
+      else
+        raise Link::LinkInvalid, "Send a list of objects."
+      end
+      raise Link::LinkInvalid, "Each list entry must be an object." unless entries.all? { |entry| object_param?(entry) }
+
+      entries
+    end
+
+    # A permitted hash whose keys are all numeric strings ("0", "1", ...):
+    # the shape a form-encoded list takes after Rack parses it.
+    def keyed_param_mapping?(value)
+      return false if value.is_a?(Array)
+      return false unless value.respond_to?(:key?) && value.present?
+      value.keys.all? { |key| key.to_s.match?(/\A-?\d+\z/) }
+    end
+
+    # A permitted nested object: hash-like, not a list, not a numeric-keyed mapping.
+    def object_param?(value)
+      value.respond_to?(:key?) && !value.is_a?(Array) && !keyed_param_mapping?(value)
+    end
+
+    # Older editors send stored nodes directly. Strong parameters would drop the array
+    # and clear the page, so wrap it in the editor's document shape before permit.
+    def normalize_page_descriptions!(pages)
+      fold_object_list_param(pages).each do |page|
+        next unless page.key?(:description)
+        description = page[:description]
+        # Keep an implicit blank distinct from an explicit clear, even on a deadlock retry.
+        if description == []
+          page[:description] = { type: "doc" }
+          next
+        end
+        next if object_param?(description) && description[:type] == "doc" && !description.key?(:content)
+        next if description.nil? && decrypt_rich_content_external_id(page[:id]).nil?
+        if object_param?(description)
+          content = description[:content]
+          next if content.is_a?(Array)
+          if keyed_param_mapping?(content)
+            description[:content] = fold_object_list_param(content)
+            next
+          end
+        end
+        if description.is_a?(Array) && description.any? && description.all? { |node| object_param?(node) && node[:type].is_a?(String) }
+          page[:description] = { type: "doc", content: description }
+          next
+        end
+
+        raise Link::LinkInvalid, "Content is invalid. Copy your edits before refreshing, then try again."
+      end
+    end
+
+    # Check the locked pages after restoring any newer text that the seller never edited.
+    def ensure_implicit_blank_pages_are_empty!
+      submitted_rich_content_page_references.each do |reference|
+        page = reference[:page]
+        next if page[:description]&.key?(:content)
+
+        ids = [page[:id], page[:source_id]].compact
+        next unless ids.any? { |id| owned_submitted_rich_content_pages_by_external_id[id]&.description.present? }
+
+        raise Link::LinkInvalid, "This save would erase existing text. Copy your edits before refreshing. Then check the page and try again."
+      end
+    end
+
+    def sanitize_variant_shapes!(variants)
+      snapshot_variants_params.each_with_index do |variant, index|
+        if variant.key?(:rich_content)
+          pages = fold_object_list_param(variant[:rich_content])
+          permitted = variants.fetch(index)
+          entries = checked_object_list(:rich_content, pages, permitted[:rich_content])
+          permitted[:rich_content] = entries if permitted.key?(:rich_content)
+        end
+        if !variant[:integrations].nil? && !object_param?(variant[:integrations])
+          raise Link::LinkInvalid, "Variant integrations must be sent as an object."
+        end
+        prices = variant[:recurrence_price_values]
+        next if prices.nil?
+        unless object_param?(prices) && prices.values.all? { |entry| object_param?(entry) }
+          raise Link::LinkInvalid, "Recurrence prices must include settings for each billing period."
+        end
+        prices.each_value do |entry|
+          next unless entry[:enabled].to_s == "true"
+
+          validate_tier_price!(entry, :price_cents, :price)
+          validate_tier_price!(entry, :suggested_price_cents, :suggested_price)
+        end
+      end
+      variants.each do |variant|
+        variant[:recurrence_price_values]&.each_value do |entry|
+          next unless entry[:enabled].to_s == "true"
+
+          # The editor prorates a tier across billing periods and displays the nearest cent.
+          entry[:price_cents] = entry[:price_cents].round if entry[:price_cents].is_a?(Float)
+          # A cleared suggestion can still carry the old formatted price.
+          entry.delete(:suggested_price) if entry.key?(:suggested_price_cents)
+        end
+      end
+    end
+
+    def validate_tier_price!(entry, cents, legacy)
+      if entry.key?(cents)
+        return if cents == :price_cents && entry[cents].is_a?(Float) && entry[cents].between?(0, 2_147_483_647)
+        return if entry[cents].nil? && cents == :suggested_price_cents
+        return if whole_number_param?(entry[cents])
+      else
+        amount = entry[legacy]
+        return if amount.nil? || (legacy == :suggested_price && amount == "")
+        return if amount.to_s.strip.match?(/\A\p{Sc}?[0-9.,]+\z/) && amount.to_s.match?(/[0-9]/)
+      end
+
+      raise Link::LinkInvalid, "Enter a valid price for each selected payment option."
+    end
+
+    def validate_public_file_shapes!
+      fold_object_list_param(params[:public_files]).each do |entry|
+        status = entry[:status]
+        next if object_param?(status) && status[:type].is_a?(String) && status[:type].present?
+
+        raise Link::LinkInvalid, "Each public file must include a status type."
+      end
+    end
+
+    # Removing a malformed provider from the submitted list can disconnect it.
+    def validate_integration_shapes!(permitted)
+      return unless params.key?(:integrations)
+      value = permitted[:integrations]
+      raise Link::LinkInvalid, "Integrations must be sent as an object." unless object_param?(value)
+
+      providers = params[:integrations]
+      # An unknown provider alone would be filtered out and could disconnect every integration.
+      has_current_provider = providers.keys.intersect?(Integration::ALL_NAMES)
+      providers.each_pair do |name, submitted|
+        next if submitted.nil? && has_current_provider
+        raise Link::LinkInvalid, "Unknown integration." unless Integration::ALL_NAMES.include?(name)
+
+        provider = value[name]
+        unless object_param?(provider) && provider.present?
+          raise Link::LinkInvalid, "Each integration must include its settings."
+        end
+        details = provider[:integration_details]
+        if provider.key?(:integration_details) && (!object_param?(details) || (details.empty? && provider.keys.one?))
+          raise Link::LinkInvalid, "Integration details must be sent as an object."
+        end
+      end
+    end
+
+    # Active Record casts invalid strings to zero, overwriting the saved value.
+    def whole_number_param?(value)
+      value.to_s.match?(/\A[0-9]+\z/) && value.to_i <= 2_147_483_647
+    end
+
+    def sanitize_cancellation_discount_shape!(permitted)
+      # Only an explicit null removes the discount. Strong parameters can drop malformed values.
+      return if params[:cancellation_discount].nil?
+
+      value = permitted[:cancellation_discount]
+      discount = value[:discount] if object_param?(value)
+      raise Link::LinkInvalid, "Cancellation discount must be sent as an object." unless object_param?(discount)
+
+      duration = params[:cancellation_discount][:duration_in_billing_cycles]
+      unless duration.nil? || duration.to_s.match?(/\A[0-9]+\z/)
+        raise Link::LinkInvalid, "Enter the cancellation discount duration in billing cycles."
+      end
+
+      amount = case discount[:type]
+               when "fixed" then discount[:cents]
+               when "percent" then discount[:percents]
+      end
+      return if whole_number_param?(amount)
+
+      raise Link::LinkInvalid, "Cancellation discount must include a whole number of cents or a whole percentage."
+    end
+
+    # Only one integer version marker: the raw `true`/hash form reached `.to_i`
+    # and raised NoMethodError in the provenance and conflict-log paths.
+    def sanitize_provenance_version_shape!(permitted)
+      return unless permitted.key?(:rich_content_provenance_version)
+      value = permitted[:rich_content_provenance_version]
+      permitted[:rich_content_provenance_version] =
+        case value
+        when Integer then value
+        when String then value.match?(/\A\d+\z/) ? value.to_i : 0
+        else 0
+        end
+    end
+
+    # Blank custom_permalink / description is unspecified unless marked a
+    # deliberate clear, so a content-tab snapshot cannot wipe another tab's copy.
     def omit_unspecified_product_scalars!
       permitted = product_permitted_params
       permitted.delete(:custom_permalink) if permitted[:custom_permalink].blank? && !custom_permalink_clear_requested?
+      permitted.delete(:description) if permitted[:description].blank? && !description_clear_requested?
       permitted.delete(:customizable_price) if permitted[:customizable_price].nil?
+      permitted.delete(:product_refund_policy_enabled) if permitted[:product_refund_policy_enabled].nil? || unedited_in_session?(:product_refund_policy_enabled)
+      [:price_cents, :price_currency_type].each { permitted.delete(_1) } if price_unedited_in_session?
+      permitted.delete(:installment_plan) if permitted[:installment_plan].blank? && !installment_plan_clear_requested?
+    end
+
+    # The editor echoes the value it last loaded or saved as `expected_<key>`. A
+    # payload equal to it was not edited in this session.
+    def unedited_in_session?(key)
+      expected = params["expected_#{key}"]
+      !expected.nil? && !params[key].nil? && ActiveModel::Type::Boolean.new.cast(params[key]) == ActiveModel::Type::Boolean.new.cast(expected)
+    end
+
+    # A price is its amount and currency together: the same amount in another
+    # currency is a different price. The editor omits an unchanged amount.
+    def baseline_price
+      return if params[:expected_price_cents].nil? || params[:expected_price_currency_type].blank?
+      [params[:expected_price_cents].to_s.to_i, params[:expected_price_currency_type].to_s.downcase]
+    end
+
+    def stored_price
+      [@product.price_cents.to_i, @product.price_currency_type]
+    end
+
+    def submitted_price
+      [
+        params[:price_cents].nil? ? stored_price.first : params[:price_cents].to_s.to_i,
+        params[:price_currency_type].presence&.to_s&.downcase || stored_price.last,
+      ]
+    end
+
+    def price_unedited_in_session?
+      baseline = baseline_price
+      return false if baseline.nil?
+      (params[:price_cents].nil? || params[:price_cents].to_s.to_i == baseline.first) &&
+        (params[:price_currency_type].blank? || params[:price_currency_type].to_s.downcase == baseline.last)
+    end
+
+    # Terms sent beside an omitted flag for a policy that is off: the only write they
+    # could mean is to the stored row, which an off policy never takes.
+    def refund_policy_terms_changed_while_off?
+      terms = product_permitted_params[:refund_policy]
+      return false if terms.blank? || @product.product_refund_policy_enabled?
+      return false if product_permitted_params.key?(:product_refund_policy_enabled)
+      stored = @product.product_refund_policy
+      return true if stored.nil?
+      boolean = ActiveModel::Type::Boolean.new
+      (terms.key?(:max_refund_period_in_days) && terms[:max_refund_period_in_days].to_i != stored.max_refund_period_in_days) ||
+        (terms.key?(:fine_print) && terms[:fine_print].to_s != stored.fine_print.to_s) ||
+        (terms.key?(:refund_approval_required) && boolean.cast(terms[:refund_approval_required]) != stored.refund_approval_required?)
+    end
+
+    # A deliberate price or refund-policy edit is accepted only when the tab's
+    # baseline still matches the stored record. Old tabs send no baseline, so an
+    # explicit value that disagrees with the record cannot be attributed to the
+    # seller and is refused instead of silently overwriting a newer save.
+    def unverified_price_or_refund_write
+      return :price if !price_unedited_in_session? && submitted_price != stored_price && baseline_price != stored_price
+      return if current_seller.account_level_refund_policy_enabled?
+      return if params[:product_refund_policy_enabled].nil? || unedited_in_session?(:product_refund_policy_enabled)
+      submitted = ActiveModel::Type::Boolean.new.cast(params[:product_refund_policy_enabled])
+      expected = params[:expected_product_refund_policy_enabled]
+      stored = @product.product_refund_policy_enabled?
+      return if submitted == stored || (!expected.nil? && ActiveModel::Type::Boolean.new.cast(expected) == stored)
+      :refund_policy
+    end
+
+    # The editor renders save errors as HTML, so every interpolated value is escaped. The amount moves across
+    # unconverted, so show it in the saved currency and in the one the seller picked.
+    def rental_price_currency_error(rental_price_cents, violation)
+      format_price = ->(currency_type) { MoneyFormatter.format(rental_price_cents, currency_type.to_sym, no_cents_if_whole: true, symbol: true) }
+      problem = case violation
+                when :below_minimum
+                  "below the #{@product.min_price_formatted} minimum"
+                when :above_unverified_maximum
+                  "worth more than the #{MoneyFormatter.format(@product.user.max_product_price, :usd, no_cents_if_whole: true, symbol: true)} USD limit for your account"
+                else
+                  "which is too high"
+      end
+      "Your changes weren't saved. Your #{ERB::Util.html_escape(format_price.(@product.price_currency_type_was))} rental price would become " \
+        "#{ERB::Util.html_escape(format_price.(@product.price_currency_type))}, #{ERB::Util.html_escape(problem)}. " \
+        "Switch back to the original currency, or contact support for help."
     end
 
     def custom_permalink_clear_requested?
       ActiveModel::Type::Boolean.new.cast(params[:custom_permalink_changed])
+    end
+
+    def description_clear_requested?
+      ActiveModel::Type::Boolean.new.cast(params[:description_changed])
+    end
+
+    def installment_plan_clear_requested?
+      ActiveModel::Type::Boolean.new.cast(params[:installment_plan_changed])
     end
 
     # Built from PERMITTED params so submitted? sees collections as strong
@@ -1084,6 +1671,191 @@ class LinksController < ApplicationController
       )
     end
 
+    # Bounds `innodb_lock_wait_timeout` around the product row lock, the save's only wait
+    # on a row a concurrent save holds. Lifted as soon as the lock resolves: the setting
+    # stays on the pooled connection, and a wider bound would fail unrelated writes at it.
+    def with_editor_save_lock_wait_bound
+      connection = ActiveRecord::Base.connection
+      previous = connection.select_value("SELECT @@SESSION.innodb_lock_wait_timeout")
+      connection.execute("SET SESSION innodb_lock_wait_timeout = #{EDITOR_SAVE_LOCK_WAIT_TIMEOUT_SECONDS}")
+      yield
+    ensure
+      connection.execute("SET SESSION innodb_lock_wait_timeout = #{previous.to_i}") if previous.present?
+    end
+
+    # Undo what a deadlocked attempt left in memory: reload drops the attributes it
+    # assigned (lock! refuses a dirty record) and the association caches it built,
+    # and every ivar it memoized goes, so the replay recomputes them from params.
+    def reset_editor_save_attempt!(ivars_before_save)
+      (instance_variables - ivars_before_save).each { remove_instance_variable(_1) }
+      @product.reload
+    end
+
+    def render_product_save_busy
+      response.set_header("Retry-After", EDITOR_SAVE_LOCK_RETRY_AFTER_SECONDS.to_s)
+      render json: {
+        error_message: "Another save for this product is still in progress. Please wait a few seconds, then try again.",
+        error_code: "product_save_busy",
+        retry_after: EDITOR_SAVE_LOCK_RETRY_AFTER_SECONDS,
+      }, status: :conflict
+    end
+
+    # Best-effort: this runs inside the rescue that owes the client a 409, so a
+    # tracker problem must not turn that into a 500.
+    def report_editor_save_lock_contention(exception)
+      key = "editor_save_lock_contention:#{@product.id}"
+      occurrences = $redis.incr(key)
+      # Repair ttl == -1 too: a counter that outlives its window would
+      # suppress this product's reports forever.
+      $redis.expire(key, EDITOR_SAVE_LOCK_REPORT_WINDOW.to_i) if occurrences == 1 || $redis.ttl(key) == -1
+
+      Rails.logger.info(
+        "[product_editor_save_lock_contention] product_id=#{@product.id} seller_id=#{@product.user_id} " \
+        "occurrences_in_window=#{occurrences} request_id=#{request.request_id}"
+      )
+      return unless occurrences == 1
+
+      ErrorNotifier.notify(exception, product_id: @product.id, seller_id: @product.user_id, **editor_save_lock_wait_probe)
+    rescue Redis::BaseError, RedisClient::Error => e
+      # RedisClient::Error is not a subclass of Redis::BaseError.
+      Rails.logger.warn(
+        "[product_editor_save_lock_contention] product_id=#{@product.id} report_skipped=#{e.class}"
+      )
+    end
+
+    # What the server can still say about the wait that just timed out. A lock wait
+    # leaves nothing behind once the transaction rolls back, so the reads below only
+    # work now: our thread history still holds the failed statement and the blocker is
+    # probably still holding the row. Best-effort — a failure here must not cost the
+    # caller its 409, so the payload records the error instead.
+    def editor_save_lock_wait_probe
+      hint = "/*+ MAX_EXECUTION_TIME(#{EDITOR_SAVE_LOCK_PROBE_TIMEOUT_MS}) */"
+      sql_length = EDITOR_SAVE_LOCK_PROBE_SQL_LENGTH
+      limit = EDITOR_SAVE_LOCK_PROBE_ROW_LIMIT
+
+      # This connection's own statement history, selected by MySQL error 1205
+      # (ER_LOCK_WAIT_TIMEOUT); TIMER_WAIT is how long it spent waiting. The history
+      # outlives the request, so the newest row is this failure and the rest are older.
+      waiting_statements = <<~SQL
+        SELECT #{hint} EVENT_ID, MYSQL_ERRNO, LEFT(SQL_TEXT, #{sql_length}) AS SQL_TEXT,
+               TIMER_WAIT, LOCK_TIME, ROWS_AFFECTED
+        FROM performance_schema.events_statements_history
+        WHERE THREAD_ID = (SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID())
+          AND MYSQL_ERRNO = 1205
+        ORDER BY EVENT_ID DESC
+        LIMIT #{limit}
+      SQL
+
+      # Who holds a record lock on this product's `links` row. Our transaction is gone,
+      # so any holder is another connection. `trx_query` is NULL between statements, so
+      # the transaction identity is the reliable half here and its SQL text is not.
+      link_row_lock_holders = <<~SQL
+        SELECT #{hint} locks.LOCK_MODE, locks.LOCK_DATA,
+               threads.PROCESSLIST_ID AS holder_connection_id,
+               trx.trx_id, trx.trx_started, trx.trx_state, trx.trx_rows_locked, trx.trx_rows_modified,
+               LEFT(trx.trx_query, #{sql_length}) AS holder_query
+        FROM performance_schema.data_locks AS locks
+        INNER JOIN performance_schema.threads AS threads ON threads.THREAD_ID = locks.THREAD_ID
+        LEFT JOIN information_schema.innodb_trx AS trx ON trx.trx_mysql_thread_id = threads.PROCESSLIST_ID
+        WHERE locks.OBJECT_SCHEMA = DATABASE() AND locks.OBJECT_NAME = 'links'
+          AND locks.LOCK_TYPE = 'RECORD' AND locks.LOCK_DATA = '#{@product.id}'
+          AND threads.PROCESSLIST_ID <> CONNECTION_ID()
+        LIMIT #{limit}
+      SQL
+
+      # Waits queued on this product's row right now, both sides named: a retry storm
+      # shows its tail here, because the request that reported has already given up.
+      link_row_lock_waits = <<~SQL
+        SELECT #{hint} requesting_thread.PROCESSLIST_ID AS waiting_connection_id,
+               LEFT(requesting_statement.SQL_TEXT, #{sql_length}) AS waiting_statement,
+               blocking_thread.PROCESSLIST_ID AS blocking_connection_id,
+               LEFT(blocking_statement.SQL_TEXT, #{sql_length}) AS blocking_statement,
+               requested.LOCK_MODE AS requested_lock_mode, requested.LOCK_DATA AS requested_lock_data,
+               blocking.LOCK_MODE AS blocking_lock_mode,
+               blocking_trx.trx_id AS blocking_trx_id, blocking_trx.trx_started AS blocking_trx_started
+        FROM performance_schema.data_lock_waits AS waits
+        INNER JOIN performance_schema.data_locks AS requested
+          ON requested.ENGINE_LOCK_ID = waits.REQUESTING_ENGINE_LOCK_ID
+        INNER JOIN performance_schema.data_locks AS blocking
+          ON blocking.ENGINE_LOCK_ID = waits.BLOCKING_ENGINE_LOCK_ID
+        INNER JOIN performance_schema.threads AS requesting_thread
+          ON requesting_thread.THREAD_ID = waits.REQUESTING_THREAD_ID
+        INNER JOIN performance_schema.threads AS blocking_thread
+          ON blocking_thread.THREAD_ID = waits.BLOCKING_THREAD_ID
+        LEFT JOIN performance_schema.events_statements_current AS requesting_statement
+          ON requesting_statement.THREAD_ID = waits.REQUESTING_THREAD_ID
+        LEFT JOIN performance_schema.events_statements_current AS blocking_statement
+          ON blocking_statement.THREAD_ID = waits.BLOCKING_THREAD_ID
+        LEFT JOIN information_schema.innodb_trx AS blocking_trx
+          ON blocking_trx.trx_mysql_thread_id = blocking_thread.PROCESSLIST_ID
+        WHERE requested.OBJECT_SCHEMA = DATABASE() AND requested.OBJECT_NAME = 'links'
+          AND requested.LOCK_DATA = '#{@product.id}'
+        LIMIT #{limit}
+      SQL
+
+      waiting_rows = editor_save_lock_probe_rows(waiting_statements)
+
+      {
+        lock_wait_probe: {
+          # Read after the failed transaction unwound, to record what state the probe
+          # itself ran in.
+          save_transaction_open: ActiveRecord::Base.connection.transaction_open?,
+          waiting_statements: waiting_rows,
+          link_row_lock_holders: editor_save_lock_probe_holders(link_row_lock_holders, waiting_rows),
+          link_row_lock_waits: editor_save_lock_probe_rows(link_row_lock_waits),
+        },
+      }
+    rescue => e
+      # The 409 the caller owes the client is the only thing that must survive this.
+      Rails.logger.warn(
+        "[product_editor_save_lock_contention] product_id=#{@product.id} probe_skipped=#{e.class}"
+      )
+      { lock_wait_probe: { error: e.class.name } }
+    end
+
+    # One read of the probe, isolated so a single unavailable table (privilege,
+    # instrumentation disabled, statement timeout) costs its own row set rather
+    # than the whole payload.
+    def editor_save_lock_probe_rows(sql)
+      ActiveRecord::Base.connection.select_all(sql).to_a
+    rescue => e
+      { error: e.class.name }
+    end
+
+    # The holders read only answers for the wait it was written for. The reporter runs
+    # for any lock-wait timeout in the editor save, so a wait on some other row would
+    # otherwise come back naming the holder of this product's `links` row.
+    def editor_save_lock_probe_holders(sql, waiting_rows)
+      return {
+        skipped: "wait was not on this product's links row",
+      } unless editor_save_lock_probe_lock_row_wait?(waiting_rows)
+
+      editor_save_lock_probe_rows(sql)
+    end
+
+    # A wait on the product's own row: the newest 1205 names `links` and compares
+    # something to this product's id. Only the newest answers — the history outlives this
+    # request, so an older row for this product would speak for a wait that happened elsewhere.
+    def editor_save_lock_probe_lock_row_wait?(waiting_rows)
+      return false unless waiting_rows.is_a?(Array)
+
+      sql = waiting_rows.first.to_h["SQL_TEXT"].to_s
+      sql.match?(/\blinks\b/i) && sql.match?(/=\s*#{@product.id}\b/)
+    end
+
+    # The editor posts saves to the unique permalink it was booted with, and the save resolves
+    # that through the visible-only Link.fetch. An unscoped lookup here would boot the editor
+    # on a soft-deleted sibling whose unique_permalink equals the live product's custom slug.
+    def fetch_product_for_edit
+      permalink = params[:id]
+      e404 if permalink.blank?
+
+      @product = Link.fetch(permalink, user: current_seller) ||
+                 Link.fetch_leniently(permalink, user: current_seller) ||
+                 Link.fetch(permalink) ||
+                 e404
+    end
+
     def check_banned
       e404 if @product.banned?
     end
@@ -1098,12 +1870,19 @@ class LinksController < ApplicationController
       end
     end
 
-    def custom_html_visible?
-      @product.present? && Feature.active?(:custom_html_pages, @product.user) && @product.custom_html.present? && (@product.alive? || can_preview_custom_html?)
+    def set_noindex_header_for_hidden_product
+      set_noindex_header if !@product.alive? || @product.exclude_from_search?
     end
 
-    def can_preview_custom_html?
-      logged_in_user.present? && (logged_in_user == @product.user || logged_in_user.collaborator_for?(@product) || logged_in_user.is_team_member?)
+    def custom_html_visible?
+      product_custom_html_visible?(@product)
+    end
+
+    # ?code= is the documented product-link parameter; ?offer_code= is the checkout one. Both mean
+    # the same code to the native page (show's own discount lookup reads them in this order), so the
+    # custom page prices with the same one instead of ignoring it.
+    def custom_html_offer_code
+      params[:offer_code].presence || params[:code].presence
     end
 
     def custom_html_removal_update?
@@ -1116,12 +1895,34 @@ class LinksController < ApplicationController
 
     def prepare_product_page
       @user                  = @product.user
+      set_analytics_meta_tags
       set_meta_tag(title: @product.name)
       set_product_page_meta(@product)
-      set_meta_tag(tag_name: "style", inner_content: @product.user.seller_profile.custom_styles.to_s, head_key: "custom_styles")
+      set_custom_styles_meta_tag(@product.user.seller_profile)
+      set_default_font_preload_meta_tag(@product.user.seller_profile)
       @body_id               = "product_page"
       @is_on_product_page    = true
       @debug                 = params[:debug] && !Rails.env.production?
+    end
+
+    # Skipped where the served document is not the public product page (Inertia visit, embed,
+    # overlay, Discover layout) and for a product that is not published.
+    def set_product_page_crawl_fallback
+      return if request.inertia? || params[:embed] || params[:overlay]
+      return if params[:layout] == Product::Layout::DISCOVER
+      return if @product.draft || !@product.alive?
+
+      # Starts from the page's own scrubbed description so crawlers get only the copy buyers see;
+      # :prune drops the text inside the embed <script> tags it allows. to_text decodes entities,
+      # so html_escape is what keeps a "</noscript" in the copy from closing the element.
+      plain_description = Loofah.fragment(@product.html_safe_description.to_s).scrub!(:prune).to_text(encode_special_chars: false).strip
+      @seo_product_fallback = {
+        name: @product.name,
+        seller: @product.user.name_or_username,
+        # Legacy rows can have no currency, which the price formatter cannot quote.
+        price: (@product.price_formatted_verbose(for_default_duration: true, discounted: true) if @product.price_currency_type.present?),
+        description: helpers.simple_format(ERB::Util.html_escape(plain_description), {}, sanitize: false),
+      }
     end
 
     def link_params
@@ -1314,6 +2115,7 @@ class LinksController < ApplicationController
         product_pages = product_permitted_params[:rich_content]
         ids = product_pages.is_a?(Array) ? product_pages.map { _1[:id] } : []
         (product_permitted_params[:variants] || []).each do |variant|
+          next unless variant.respond_to?(:key?)
           variant_pages = variant[:rich_content]
           ids.concat(variant_pages.map { _1[:id] }) if variant_pages.is_a?(Array)
         end
@@ -1329,15 +2131,14 @@ class LinksController < ApplicationController
     # params may have been consumed by earlier steps.
     def payload_page_descriptions
       @_payload_page_descriptions ||= begin
-        pages = params[:rich_content].is_a?(Array) ? params[:rich_content].to_a : []
-        (params[:variants].is_a?(Array) ? params[:variants] : []).each do |variant|
-          pages.concat(variant[:rich_content].to_a) if variant[:rich_content].is_a?(Array)
-        end
         known_page_ids = (@product.alive_rich_contents.map(&:external_id) +
           @product.current_base_variants.flat_map { |variant| variant.alive_rich_contents.map(&:external_id) }).to_set
-        pages.filter_map do |page|
+        submitted_pages.filter_map do |page|
           next if page[:id].present? && known_page_ids.include?(page[:id])
-          page[:description].present? ? page[:description][:content].as_json : nil
+          description = page[:description]
+          next unless description.respond_to?(:key?)
+
+          Product::RichContentDeletionGuard.rewrite_description(description.fetch(:content, []).as_json, title: page[:title])
         end
       end
     end
@@ -1351,16 +2152,23 @@ class LinksController < ApplicationController
       @_page_rewrite_budget ||= Product::RichContentDeletionGuard.build_rewrite_budget(payload_page_descriptions)
     end
 
-    # Every page in the save payload (product-level and variant-level) with the
-    # snapshot timestamp the editor echoed for it, for the stale-write guard
-    # (Product::StaleContentWriteGuard). Reads the RAW params like
-    # payload_page_descriptions does, and runs before the save mutates anything.
-    def snapshot_pages_params
-      pages = params[:rich_content].is_a?(Array) ? params[:rich_content].to_a : []
-      (params[:variants].is_a?(Array) ? params[:variants] : []).each do |variant|
-        pages.concat(variant[:rich_content].to_a) if variant[:rich_content].is_a?(Array)
+    # These are the same page objects that the save mutates, unlike the raw snapshot parameters.
+    def permitted_page_groups
+      groups = [Array.wrap(product_permitted_params[:rich_content])]
+      Array.wrap(product_permitted_params[:variants]).each do |variant|
+        groups << variant[:rich_content] if variant.respond_to?(:key?) && variant[:rich_content].is_a?(Array)
       end
-      pages.filter_map { |page| { id: page[:id], updated_at: page[:updated_at] } if page.is_a?(ActionController::Parameters) || page.is_a?(Hash) }
+      groups
+    end
+
+    def submitted_pages
+      pages = fold_object_list_param(params[:rich_content])
+      snapshot_variants_params.each { |variant| pages.concat(fold_object_list_param(variant[:rich_content])) }
+      pages
+    end
+
+    def snapshot_pages_params
+      submitted_pages.map { |page| { id: page[:id], updated_at: page[:updated_at] } }
     end
 
     # Every variant in the save payload with the snapshot timestamp the editor
@@ -1370,8 +2178,13 @@ class LinksController < ApplicationController
     # is also bumped by ordinary sales, so a newer timestamp alone doesn't mean
     # another editor session saved.
     def snapshot_variants_params
-      variants = params[:variants].is_a?(Array) ? params[:variants] : []
-      variants.select { |variant| variant.is_a?(ActionController::Parameters) || variant.is_a?(Hash) }
+      variants = params[:variants]
+      # The save contract treats a scalar dropped by strong parameters as an omitted list.
+      if !variants.nil? && !variants.is_a?(Array) && !variants.respond_to?(:key?) && Feature.active?(Product::SaveContract::FEATURE_NAME, @product.user)
+        return []
+      end
+
+      fold_object_list_param(variants)
     end
 
     # Non-PII diagnostics attached to every blocked-save notification so an
@@ -1382,7 +2195,7 @@ class LinksController < ApplicationController
     # assign_attributes and the value is memoized.
     def deletion_guard_diagnostics
       @_deletion_guard_diagnostics ||= {
-        submitted_variant_count: params[:variants].is_a?(Array) ? params[:variants].size : 0,
+        submitted_variant_count: snapshot_variants_params.size,
         alive_variant_count: @product.alive_variants.count,
         submitted_page_count: submitted_page_count,
         alive_page_count: @product.alive_rich_contents.count + @product.current_base_variants.sum { |variant| variant.alive_rich_contents.count },
@@ -1397,8 +2210,7 @@ class LinksController < ApplicationController
     end
 
     def submitted_page_count
-      count = params[:rich_content].is_a?(Array) ? params[:rich_content].size : 0
-      count + (params[:variants].is_a?(Array) ? params[:variants].sum { |variant| variant[:rich_content].is_a?(Array) ? variant[:rich_content].size : 0 } : 0)
+      submitted_pages.size
     end
 
     # Named-but-unapplied deletions look like a real 200 to the seller. After
@@ -1615,7 +2427,7 @@ class LinksController < ApplicationController
     end
 
     def rich_content_provenance_aware_request?
-      params[:rich_content_provenance_version].to_i >= 1
+      product_permitted_params[:rich_content_provenance_version].to_i >= 1
     end
 
     def submitted_rich_content_page_references
@@ -1743,6 +2555,9 @@ class LinksController < ApplicationController
         rich_content_removed_file_embed_ids: save_id_mappings[:removed_file_embeds],
         **content_updated_at_response,
         **editor_revision_response,
+        # A failed flag lookup saves files without deleting any (SaveFilesService), so the editor
+        # must keep the seller's removals and send them again instead of treating them as done.
+        **(product_save_contract.degraded? ? { file_deletions_skipped: true } : {}),
       }
     end
 
@@ -1754,9 +2569,13 @@ class LinksController < ApplicationController
     #
     # Only emitted when the contract is enforced: with the flag off the client
     # has no use for it, and computing it would put the fingerprint queries back
-    # on the default path that must stay free of them.
+    # on the default path that must stay free of them. A degraded save gets one
+    # too, so the deletions it skipped are not refused as stale once they are
+    # resent — but only for a client whose own token was current, or a stale tab
+    # would have its deletion authorized after the flag store recovers.
     def editor_revision_response
-      return {} unless product_save_contract.enforced?
+      contract = product_save_contract
+      return {} unless contract.enforced? || (contract.degraded? && contract.may_delete?)
 
       {
         editor_revision: Product::EditorRevision.current(@product.reload),
@@ -1809,7 +2628,10 @@ class LinksController < ApplicationController
       pages = @product.alive_rich_contents.reload.to_a +
         @product.current_base_variants.flat_map { _1.alive_rich_contents.to_a }
       {
-        rich_content_updated_at: pages.to_h { [_1.external_id, _1.updated_at] },
+        # A page kept over a stale tab's copy gets no fresh time: that tab still
+        # holds the old text, and its next save must be checked the same way.
+        **(@kept_stale_page_ids.any? ? { kept_newer_content: true } : {}),
+        rich_content_updated_at: pages.reject { @kept_stale_page_ids.include?(_1.external_id) }.to_h { [_1.external_id, _1.updated_at] },
         variant_updated_at: @product.current_base_variants.to_h { [_1.external_id, Product::StaleContentWriteGuard.snapshot_at(_1)] },
       }
     end
@@ -1842,6 +2664,7 @@ class LinksController < ApplicationController
 
     def update_availabilities
       return unless @product.native_type == Link::NATIVE_TYPE_CALL
+      return unless product_permitted_params.key?(:availabilities)
 
       existing_availabilities = @product.call_availabilities
       availabilities_to_keep = []
@@ -1853,14 +2676,62 @@ class LinksController < ApplicationController
       (existing_availabilities - availabilities_to_keep).each(&:destroy!)
     end
 
+    def update_weekly_availability_rules
+      return unless @product.native_type == Link::NATIVE_TYPE_CALL
+      return unless product_permitted_params.key?(:weekly_availability_rules)
+
+      desired = product_permitted_params[:weekly_availability_rules].map do |rule|
+        day_of_week = rule[:day_of_week].to_s
+        unless day_of_week.match?(/\A[0-6]\z/)
+          @product.errors.add(:base, "Choose a weekday for every weekly interval")
+          raise Link::LinkInvalid
+        end
+        [day_of_week, rule[:start_time], rule[:end_time]]
+      end.uniq.sort_by { _1.map(&:to_s) }
+      existing = @product.call_availability_rules.pluck(:day_of_week, :start_time, :end_time)
+        .map { |day_of_week, start_time, end_time| [day_of_week.to_s, start_time, end_time] }
+        .sort_by { _1.map(&:to_s) }
+      return if desired == existing
+
+      @product.call_availability_rules.destroy_all
+      desired.each do |day_of_week, start_time, end_time|
+        @product.call_availability_rules.create!(day_of_week:, start_time:, end_time:)
+      end
+    end
+
+    def update_closed_weekly_dates
+      return unless @product.native_type == Link::NATIVE_TYPE_CALL
+      return unless product_permitted_params.key?(:closed_weekly_dates)
+
+      desired = product_permitted_params[:closed_weekly_dates].map do |value|
+        date = Date.iso8601(value.to_s)
+        raise Date::Error unless value.to_s == date.iso8601
+
+        date.iso8601
+      rescue Date::Error
+        @product.errors.add(:base, "Choose a valid closed date")
+        raise Link::LinkInvalid
+      end.uniq
+      existing = @product.call_availability_exceptions.pluck(:date).map(&:iso8601)
+      return if desired.sort_by(&:to_s) == existing.sort
+
+      @product.call_availability_exceptions.destroy_all
+      desired.each do |date|
+        @product.call_availability_exceptions.create!(date:)
+      end
+    end
+
     def update_call_limitation_info
       return unless @product.native_type == Link::NATIVE_TYPE_CALL
+      return unless product_permitted_params.key?(:call_limitation_info)
 
       @product.call_limitation_info.update!(product_permitted_params[:call_limitation_info])
     end
 
     def update_installment_plan
       return unless @product.eligible_for_installment_plans?
+      # Absent means unspecified, not "remove": only a marked clear may delete the plan.
+      return unless product_permitted_params[:installment_plan].present? || installment_plan_clear_requested?
 
       if @product.installment_plan && product_permitted_params[:installment_plan].present?
         @product.installment_plan.assign_attributes(product_permitted_params[:installment_plan])
@@ -1879,6 +2750,11 @@ class LinksController < ApplicationController
       default_offer_code_id = product_permitted_params[:default_offer_code_id]
 
       return @product.default_offer_code = nil if default_offer_code_id.blank?
+
+      # The editor re-sends the current id on every save, so an unchanged id is not re-validated:
+      # a default that lapsed (or was deleted) since the tab loaded would otherwise fail every
+      # save, including the one that drops it.
+      return if @product.default_offer_code&.external_id == default_offer_code_id
 
       offer_code = @product.user.offer_codes.alive.find_by_external_id!(default_offer_code_id)
 
@@ -1993,6 +2869,19 @@ class LinksController < ApplicationController
       end
     end
 
+    def offers_subscription_choice_on_wanted?
+      return false unless logged_in_user && @product.is_recurring_billing?
+      return false if params[:force_new_subscription] == "true"
+
+      # SubscriptionChoiceModal renders only for a purchase that carries membership info.
+      @product.purchase_info_for_product_page(logged_in_user, nil)&.dig(:membership).present?
+    end
+
+    def redirect_to_subscription_choice
+      query = request.query_parameters.except("wanted").merge("native" => "true", "subscription_choice" => "true")
+      redirect_to "#{request.path}?#{query.to_query}"
+    end
+
     def render_custom_html_if_present
       return unless custom_html_visible?
       # The public JSON API (GET /l/:permalink.json) must return the documented
@@ -2001,15 +2890,23 @@ class LinksController < ApplicationController
       # Buyer clicked Buy — fall through to the show action's checkout-bearing
       # product page so the existing ?wanted=true flow handles the redirect.
       return if params[:wanted] == "true"
+      # ?native=true opens the standard page while custom HTML is live, for example to
+      # reach the review replies the custom page does not render.
+      return if params[:native] == "true"
+      # A review-reminder email links bundle buyers here with the purchase's external id
+      # and email digest; the custom page has no review form, so a verified review link
+      # falls through to the standard product page instead of failing silently.
+      return if use_primary_database { @product.review_link_purchase?(params[:purchase_id], params[:purchase_email_digest]) }
 
       nonce = SecureHeaders.content_security_policy_script_nonce(request)
-      render html: custom_html_wrapper_document(@product, nonce:, offer_code: params[:offer_code].presence || params[:code].presence).html_safe, layout: false
+      render html: product_custom_html_wrapper_document(@product, nonce:, offer_code: params[:offer_code].presence || params[:code].presence).html_safe, layout: false
     end
 
     def custom_html_document(custom_html)
+      waitlist_open = @product.accepts_waitlist_signups?
       <<~HTML
         <!doctype html>
-        <html>
+        <html#{@product.published? ? " data-gumroad-launched" : ""}>
           <head>
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -2034,235 +2931,11 @@ class LinksController < ApplicationController
                 parent.postMessage({type:"gumroad:checkout",params:params},"*");
               }, true);
             </script>
-            #{custom_html_navigation_bridge_script(allowed_hostnames: product_store_hostnames)}
+            #{custom_html_navigation_bridge_script(allowed_hostnames: product_custom_html_store_hostnames(@product))}
             #{BACKGROUND_BRIDGE_SCRIPT}
+            #{waitlist_open ? WAITLIST_BRIDGE_SCRIPT : ""}
           </body>
         </html>
-      HTML
-    end
-
-    # Hostnames the product landing page's navigation bridge accepts as "this
-    # seller's own store". Same shape as the profile's allowlist (see
-    # UsersController#profile_store_hostnames): only hosts this seller
-    # controls, never a shared Gumroad host, so the sandboxed seller HTML can
-    # never navigate the visitor's tab to arbitrary gumroad.com paths. Product
-    # links the seller writes point at their subdomain (Link#long_url), so a
-    # visitor browsing the custom domain still needs the subdomain
-    # allowlisted for those links to bridge.
-    def product_store_hostnames
-      user = @product&.user
-      return [] if user.nil?
-
-      hostnames = []
-      hostnames << request.host unless VALID_REQUEST_HOSTS.include?(request.host)
-      hostnames.concat(user.custom_html_store_hostnames)
-      hostnames.compact.uniq
-    end
-
-    # Omitting `allow-same-origin` keeps the seller's HTML on an opaque origin
-    # — no access to gumroad.com cookies or parent DOM. We also omit
-    # `allow-top-navigation`: the seller's HTML must never navigate the buyer's
-    # tab (that would let a malicious onclick redirect to a phishing site with
-    # gumroad.com still in the URL bar). Instead the buy button posts a message
-    # to this wrapper, which navigates to the one checkout URL we control here,
-    # and links to the seller's own Gumroad pages post `gumroad:navigate`,
-    # which this wrapper re-validates against the seller's own hostnames
-    # before navigating the top-level window. Without that second bridge a
-    # plain in-page link to the seller's storefront or another of their
-    # products could only work as `target="_blank"` — anything same-tab was
-    # blocked by the sandbox and the visitor landed on an error page.
-    def custom_html_wrapper_document(product, nonce:, offer_code: nil)
-      iframe_src = ERB::Util.h("/l/#{product.unique_permalink}/landing/embed")
-      checkout_params = { wanted: true }
-      checkout_params[:code] = offer_code if offer_code.present?
-      checkout_url_js = ERB::Util.json_escape("/l/#{product.unique_permalink}?#{Rack::Utils.build_query(checkout_params)}".to_json)
-      store_hostnames_js = ERB::Util.json_escape(product_store_hostnames.to_json)
-      title = ERB::Util.h(product.name.to_s)
-      canonical = ERB::Util.h(product.long_url(host: custom_domain_host_for_meta(product)).to_s)
-      # The wrapper is what search engines see at the canonical /l/<permalink>
-      # URL — the seller's HTML lives in a sandboxed, opaque-origin iframe whose
-      # content crawlers generally do NOT attribute to this page. Without the
-      # tags below, going custom made a product invisible to search (no meta
-      # description, no structured data, empty body). Mirror the standard
-      # product page's SEO signals here: same description source
-      # (PageMeta::Product) and the same JSON-LD (Product::StructuredData).
-      # All of this is trusted, Gumroad-authored data rendered in the trusted
-      # wrapper — none of it comes from the seller's custom HTML.
-      # `.presence` on the plaintext (not the raw description) so markup-only
-      # descriptions like "<p><br></p>" — present as raw HTML but empty once
-      # stripped to text — still fall back instead of emitting empty tags.
-      description = product.plaintext_description.presence || "Available on Gumroad"
-      # plaintext_description comes back from the Rails sanitizer, which strips
-      # tags and entity-encodes &/</> for text context but does NOT escape
-      # double quotes — and ERB::Util.h passes html_safe strings through
-      # untouched. Escape quotes explicitly so a description containing `"`
-      # can't break out of the meta tag's attribute value.
-      description_attr = description.gsub('"', "&quot;")
-      structured_data = product.structured_data(host: custom_domain_host_for_meta(product))
-      # json_escape keeps the JSON valid while escaping <, >, & so a
-      # description containing "</script>" can't break out of the script tag.
-      structured_data_tag = if structured_data.any?
-        %(<script type="application/ld+json">#{ERB::Util.json_escape(structured_data.to_json)}</script>)
-      else
-        ""
-      end
-      # Thumbnail first (the wrapper's original image source, kept as the
-      # winner), then the standard product page's fallback chain — cover image,
-      # then the thumbnail of a video/oembed cover — via
-      # Link#social_share_image. Without the fallbacks, products with a
-      # cover but no thumbnail (the common case) lost their link-preview image
-      # the moment they went custom (gumroad-private#1122).
-      share_image = product.thumbnail&.alive&.url || product.social_share_image
-      share_image_tags = if share_image
-        escaped_share_image = ERB::Util.h(share_image)
-        %(<meta property="og:image" content="#{escaped_share_image}">\n    <meta property="twitter:card" content="summary_large_image">\n    <meta property="twitter:image" content="#{escaped_share_image}">)
-      else
-        ""
-      end
-      <<~HTML
-        <!doctype html>
-        <html lang="en">
-          <head>
-            <meta charset="utf-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>#{title}</title>
-            <link rel="canonical" href="#{canonical}">
-            <meta name="description" content="#{description_attr}">
-            <meta property="og:title" content="#{title}">
-            <meta property="og:description" content="#{description_attr}">
-            <meta property="og:type" content="product">
-            <meta property="og:url" content="#{canonical}">
-            #{share_image_tags}
-            #{structured_data_tag}
-            <meta name="csrf-token" content="#{ERB::Util.h(form_authenticity_token)}">
-            #{custom_html_analytics_head(product)}
-            <style>html,body{margin:0;padding:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}.seo-summary{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}</style>
-          </head>
-          <body>
-            <div class="seo-summary">
-              <h1>#{title}</h1>
-              <p>#{description}</p>
-            </div>
-            <iframe
-              id="gumroad-landing-frame"
-              src="#{iframe_src}"
-              title="#{title}"
-              sandbox="#{CUSTOM_HTML_SANDBOX}"
-            ></iframe>
-            <script nonce="#{ERB::Util.h(nonce)}" data-cfasync="false">
-              var frame = document.getElementById("gumroad-landing-frame");
-              var BASE_CHECKOUT = #{checkout_url_js};
-              // Hosts this seller controls. A "gumroad:navigate" message is only
-              // honored for these, so the untrusted iframe can never send the
-              // visitor's tab off to a phishing site with gumroad.com still in
-              // the URL bar.
-              var STORE_HOSTNAMES = #{store_hostnames_js};
-              #{custom_html_navigation_allowlist_js.indent(14).strip}
-              // Whitelist the selection-state keys the checkout already accepts on the
-              // URL (see LinksController#show). The iframe is opaque-origin and untrusted,
-              // so anything not in this list is ignored even if the buy button claims it.
-              var ALLOWED_CHECKOUT_KEYS = ["variant","option","quantity","price","recurrence"];
-              function buildCheckoutUrl(base, params) {
-                if (!params || typeof params !== "object") return base;
-                try {
-                  var u = new URL(base, window.location.origin);
-                  for (var i = 0; i < ALLOWED_CHECKOUT_KEYS.length; i++) {
-                    var k = ALLOWED_CHECKOUT_KEYS[i], v = params[k];
-                    if (v == null || v === "") continue;
-                    u.searchParams.set(k, String(v));
-                  }
-                  return u.pathname + u.search;
-                } catch (_e) { return base; }
-              }
-              window.addEventListener("message", function (e) {
-                // Opaque-origin e.origin isn't a usable check — gate on e.source.
-                if (!frame || e.source !== frame.contentWindow) return;
-                // String form: back-compat for any caller still sending the old signal.
-                if (e.data === "gumroad:checkout") { window.location.href = BASE_CHECKOUT; return; }
-                // Structured form: {type:"gumroad:checkout", params:{variant,quantity,price,recurrence}}.
-                if (e.data && typeof e.data === "object" && e.data.type === "gumroad:checkout") {
-                  window.location.href = buildCheckoutUrl(BASE_CHECKOUT, e.data.params);
-                  return;
-                }
-                // Same-tab navigation to the seller's own Gumroad pages (their
-                // storefront, their other products) and to Gumroad's blessed
-                // account/cart paths. The sandbox deliberately withholds
-                // top-level navigation from the iframe, so a plain link inside
-                // the page can't do this itself — it asks here and we
-                // re-validate the destination.
-                if (e.data && typeof e.data === "object" && e.data.type === "gumroad:navigate" && typeof e.data.url === "string") {
-                  var url;
-                  try { url = new URL(e.data.url, window.location.href); } catch (_err) { return; }
-                  if (url.protocol !== "https:" && url.protocol !== "http:") return;
-                  var destination = gumroadNavigationTarget(url, STORE_HOSTNAMES);
-                  if (destination === null) return;
-                  window.location.href = destination;
-                }
-              });
-            </script>
-            #{custom_html_background_wrapper_script(nonce:)}
-            #{can_preview_custom_html? ? custom_html_live_reload_script(version_src: "/l/#{product.unique_permalink}/landing/version", nonce:) : ""}
-          </body>
-        </html>
-      HTML
-    end
-
-    # Custom HTML pages bypass the React product page, so the seller's analytics
-    # (Google Analytics, Facebook/TikTok pixels, and raw third-party snippets)
-    # never load. We inject them into the trusted wrapper — never the sandboxed
-    # landing iframe, whose strict CSP (connect-src 'none', no Google host in
-    # script-src) blocks them by design. The wrapper runs under the global site
-    # CSP, which allowlists those hosts, and the `custom_html_analytics` entry
-    # point reuses the same tracking modules the standard product page uses.
-    #
-    # The entry point fires the same events the standard product page would
-    # (product view + "I want this" on buy click) so switching to a custom page
-    # keeps the same analytics event names. begin_checkout and purchase stay on
-    # the standard checkout and receipt pages the buy button navigates to, which
-    # already fire them — firing them here too would double-count.
-    def custom_html_analytics_head(product)
-      tracking_enabled = analytics_enabled?(seller: product.user)
-      analytics = product.analytics_data
-      # When third-party tracking is off, blank the pixel ids before they reach
-      # the props JSON. The frontend never uses them in that case (every pixel
-      # call is gated on tracking_enabled), but without this a seller who
-      # disabled third-party analytics would still see their Google/Facebook/
-      # TikTok ids embedded in the page source for anyone to inspect.
-      analytics = analytics.merge(google_analytics_id: nil, facebook_pixel_id: nil, tiktok_pixel_id: nil) unless tracking_enabled
-      has_product_third_party_analytics = tracking_enabled && product.has_third_party_analytics?("product")
-      has_configured_pixel = tracking_enabled && analytics.values_at(:google_analytics_id, :facebook_pixel_id, :tiktok_pixel_id).any?(&:present?)
-
-      props = {
-        seller_id: product.user.external_id,
-        analytics:,
-        tracking_enabled:,
-        has_product_third_party_analytics:,
-        third_party_analytics_domain: THIRD_PARTY_ANALYTICS_DOMAIN,
-        permalink: product.unique_permalink,
-        name: product.name,
-      }
-
-      # The pixel meta tags render only when tracking is enabled and the seller has
-      # at least one pixel id configured. All three enabled flags are "true" rather
-      # than per-pixel because the frontend gates each pixel on its own configured
-      # id — mirroring PageMeta::Analytics#set_analytics_meta_tags, which the
-      # wrapper's layout-less document can't accumulate. The props JSON goes in a
-      # double-quoted attribute, so ERB::Util.h (which escapes ") is the right escape
-      # here — json_escape would leave quotes intact and break out of the attribute.
-      pixel_meta_tags = if has_configured_pixel
-        <<~HTML
-          <meta property="gr:google_analytics:enabled" content="true">
-          <meta property="gr:fb_pixel:enabled" content="true">
-          <meta property="gr:tiktok_pixel:enabled" content="true">
-        HTML
-      else
-        ""
-      end
-
-      <<~HTML.strip
-        #{pixel_meta_tags}
-        <meta name="gr:custom-html-analytics" content="#{ERB::Util.h(props.to_json)}">
-        #{helpers.vite_typescript_tag("custom_html_analytics")}
       HTML
     end
 end

@@ -1,8 +1,8 @@
 import { X } from "@boxicons/react";
 import * as React from "react";
-import typia from "typia";
 
 import { classNames } from "$app/utils/classNames";
+import { hasType, isBoolean, isOneOf, isRecord, isString } from "$app/utils/guards";
 
 import { Alert } from "$app/components/ui/Alert";
 import { useGlobalEventListener } from "$app/components/useGlobalEventListener";
@@ -13,10 +13,32 @@ const ALERT_KEY = "alert";
 // dismiss timer by its delay without duplicating the literal.
 export const DISMISS_DELAY_MS = 5000;
 
-export type AlertPayload = { message: string; status: "success" | "danger" | "info" | "warning"; html?: boolean };
+export type AlertPayload = {
+  message: string;
+  status: "success" | "danger" | "info" | "warning";
+  html?: boolean;
+  position?: "top" | "bottom";
+};
 
-const ToastAlert = ({ initial }: { initial: AlertPayload | null }) => {
-  const [alert, setAlert] = React.useState<AlertPayload | null>(initial);
+const isAlertPayload = (value: unknown): value is AlertPayload =>
+  isRecord(value) &&
+  isString(value.message) &&
+  isOneOf(value.status, ["success", "danger", "info", "warning"]) &&
+  (value.html === undefined || isBoolean(value.html)) &&
+  (value.position === undefined || isOneOf(value.position, ["top", "bottom"]));
+
+const ToastAlert = ({
+  initial,
+  defaultPosition = "top",
+  className,
+}: {
+  initial: AlertPayload | null;
+  defaultPosition?: AlertPayload["position"];
+  className?: string | undefined;
+}) => {
+  const [alert, setAlert] = React.useState<AlertPayload | null>(() =>
+    initial ? { ...initial, position: initial.position ?? defaultPosition } : null,
+  );
   const [isVisible, setIsVisible] = React.useState(!!initial);
   const [isClosing, setIsClosing] = React.useState(false);
   const timerRef = React.useRef<number | null>(null);
@@ -42,8 +64,9 @@ const ToastAlert = ({ initial }: { initial: AlertPayload | null }) => {
 
   useGlobalEventListener("message", (event: MessageEvent) => {
     if (event.origin !== window.location.origin) return;
-    if (typia.is<{ type: "alert"; payload: AlertPayload }>(event.data)) {
-      const newAlert = event.data.payload;
+    if (hasType(event.data, "alert") && isAlertPayload(event.data.payload)) {
+      const newAlert = { ...event.data.payload, position: event.data.payload.position ?? defaultPosition };
+      if (newAlert.position !== alert?.position) isHoveringRef.current = false;
       setAlert(newAlert);
       setIsClosing(false);
       setIsVisible(true);
@@ -60,15 +83,21 @@ const ToastAlert = ({ initial }: { initial: AlertPayload | null }) => {
     // Mount-once for the initial payload, matching the previous useRunOnce contract.
   }, []);
 
+  const isBottom = alert?.position === "bottom";
+
   return (
     <div
+      key={alert?.position ?? "top"}
       data-testid="toast-alert"
       className={classNames(
-        "fixed top-4 left-1/2 z-100 w-max max-w-[calc(100vw-2rem)] rounded bg-background md:max-w-md",
-        isVisible ? "visible" : "invisible",
+        "fixed left-1/2 z-100 w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 rounded bg-background shadow md:max-w-md starting:translate-y-(--toast-offset)",
+        isBottom
+          ? "bottom-[calc(var(--toast-bottom,1rem)+env(safe-area-inset-bottom))] [--toast-offset:calc(100%+var(--toast-bottom,1rem)+env(safe-area-inset-bottom))]"
+          : "top-4 [--toast-offset:calc(-100%-var(--spacer-4))]",
+        isVisible ? "visible translate-y-0" : "invisible translate-y-(--toast-offset)",
+        className,
       )}
       style={{
-        transform: `translateX(-50%) translateY(${isVisible ? 0 : "calc(-100% - var(--spacer-4))"})`,
         transition: isClosing ? "all 0.15s ease-out" : "all 0.3s ease-out 0.5s",
       }}
       onMouseEnter={() => {
@@ -102,12 +131,17 @@ const ToastAlert = ({ initial }: { initial: AlertPayload | null }) => {
 export const showAlert = (
   message: string,
   status: "success" | "error" | "info" | "warning",
-  options: { html?: boolean } = { html: false },
+  options: Pick<AlertPayload, "html" | "position"> = { html: false },
 ) => {
   window.postMessage(
     {
       type: ALERT_KEY,
-      payload: { message, status: status === "error" ? "danger" : status, html: options.html },
+      payload: {
+        message,
+        status: status === "error" ? "danger" : status,
+        html: options.html,
+        position: options.position,
+      },
     },
     window.location.origin,
   );

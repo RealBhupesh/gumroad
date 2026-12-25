@@ -1,12 +1,13 @@
 import { ArrowLeft, ArrowRight, ListUl } from "@boxicons/react";
 import { router } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
 
 import { getFolderArchiveDownloadUrl, getProductFileDownloadInfos, saveLastContentPage } from "$app/data/products";
 import { RichContent, RichContentPage } from "$app/parsers/richContent";
 import { assertDefined } from "$app/utils/assert";
 import FileUtils from "$app/utils/file";
+import { assertString } from "$app/utils/guards";
+import { purchaseConfirmationMessage } from "$app/utils/purchaseConfirmation";
 import {
   generatePageIcon,
   PAGE_ICON_COMPONENTS,
@@ -28,6 +29,7 @@ import {
   RichContentView,
 } from "$app/components/Download/RichContent";
 import { TranscodingNoticeModal } from "$app/components/Download/TranscodingNoticeModal";
+import { ZipDownloadTray } from "$app/components/Download/ZipDownloads";
 import { Popover, PopoverAnchor, PopoverClose, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { FileEmbed } from "$app/components/ProductEdit/ContentTab/FileEmbed";
 import { showAlert } from "$app/components/server-components/Alert";
@@ -42,9 +44,13 @@ import { useReactNativeMessage } from "$app/components/useReactNativeMessage";
 import { useRunOnce } from "$app/components/useRunOnce";
 import { WithTooltip } from "$app/components/WithTooltip";
 
+import { initialContentPageIndex, scrollWithinScrollableAncestor, urlWithContentPage } from "./contentPageNavigation";
 import { Layout, LayoutProps, PurchaseCustomField } from "./Layout";
 
 export type { PurchaseCustomField };
+
+// UrlRedirect#rich_content_json appends this page for a completed commission; it already embeds the deliverables.
+const COMMISSION_DOWNLOADS_PAGE_ID = "";
 
 const PageIcon = ({ iconKey }: { iconKey: PageIconType }) => {
   const Component = PAGE_ICON_COMPONENTS[iconKey];
@@ -65,6 +71,8 @@ const PurchaseInfoContext = React.createContext<{
   purchaseId: string | null;
   redirectId: string;
   token: string;
+  // Lets a video be sent to a Chromecast or AirPlay device (flag `video_casting`, per seller).
+  videoCastingEnabled?: boolean;
 } | null>(null);
 export const PurchaseInfoProvider = PurchaseInfoContext.Provider;
 export const usePurchaseInfo = () =>
@@ -92,6 +100,7 @@ export type ContentProps = {
   last_content_page_id: string | null;
   license: License | null;
   content_items: (FileItem | FolderItem)[];
+  commission_deliverables?: FileItem[];
   bundle_products: { id: string; name: string; thumbnail_url: string | null; url: string }[];
   posts: Post[];
   video_transcoding_info: { transcode_on_first_sale: boolean } | null;
@@ -99,7 +108,7 @@ export type ContentProps = {
   discord: { connected: boolean } | null;
   ios_app_url: string;
   android_app_url: string;
-  download_all_button: { files: { url: string; filename: string | null }[] } | null;
+  download_all_button: { name: string } | null;
   community_chat_url: string | null;
 };
 
@@ -111,6 +120,7 @@ export const WithContent = ({
   seller_analytics,
   audio_durations,
   latest_media_locations,
+  video_casting_enabled,
   ...props
 }: LayoutProps & {
   content: ContentProps;
@@ -118,6 +128,7 @@ export const WithContent = ({
   seller_analytics: SellerAnalyticsProps | null;
   audio_durations?: Record<string, FileItem["duration"]> | undefined;
   latest_media_locations?: Record<string, FileItem["latest_media_location"]> | undefined;
+  video_casting_enabled?: boolean | undefined;
 }) => {
   const url = new URL(useOriginalLocation());
   const addThirdPartyAnalytics = useAddThirdPartyAnalytics();
@@ -142,7 +153,14 @@ export const WithContent = ({
 
   useRunOnce(() => {
     if (url.searchParams.get("receipt") === "true" && props.purchase?.email) {
-      showAlert(`Your purchase was successful! We sent a receipt to ${props.purchase.email}.`, "success");
+      showAlert(
+        purchaseConfirmationMessage({
+          free: props.purchase.free,
+          sellerName: props.purchase.seller_name,
+          email: props.purchase.email,
+        }),
+        "success",
+      );
       url.searchParams.delete("receipt");
       router.replace({ url: url.toString(), preserveState: true, preserveScroll: true });
 
@@ -158,19 +176,40 @@ export const WithContent = ({
   });
   const isDesktop = useIsAboveBreakpoint("lg");
   const pages = content.rich_content_pages ?? [];
-  const getInitialPageIndex = () => {
-    if (!content.last_content_page_id) return 0;
-    const index = pages.findIndex((page) => page.page_id === content.last_content_page_id);
-    return index >= 0 ? index : 0;
-  };
-  const [activePageIndex, setActivePageIndex] = React.useState(getInitialPageIndex());
+  const [activePageIndex, setActivePageIndex] = React.useState(() =>
+    initialContentPageIndex(pages, url, content.last_content_page_id),
+  );
   const activePage = pages[activePageIndex];
+  const activePageId = activePage?.page_id ?? null;
+
+  // On a long course the active page sits far down the list, so a buyer who refreshes would
+  // otherwise see the list (and its highlight) starting from the first page and have to scroll to
+  // find where they are.
+  const scrollActivePageIntoView = React.useCallback(() => {
+    if (!activePageId) return;
+    const activePageElement = Array.from(document.querySelectorAll<HTMLElement>("[data-content-page-id]")).find(
+      (element) => element.dataset.contentPageId === activePageId,
+    );
+    if (activePageElement) scrollWithinScrollableAncestor(activePageElement);
+  }, [activePageId]);
+
+  React.useEffect(() => {
+    scrollActivePageIntoView();
+  }, [scrollActivePageIntoView, isDesktop]);
 
   const handlePageChange = React.useCallback(
     (newIndex: number) => {
       setActivePageIndex(newIndex);
       const newPage = pages[newIndex];
-      if (newPage && props.purchase) {
+      if (!newPage) return;
+      // Keep the URL on the page being read even when there is no purchase to save it to, and
+      // before the save below is known to have succeeded.
+      window.history.replaceState(
+        window.history.state,
+        "",
+        urlWithContentPage(new URL(window.location.href), newPage.page_id),
+      );
+      if (props.purchase) {
         void saveLastContentPage(props.token, newPage.page_id);
       }
     },
@@ -220,8 +259,11 @@ export const WithContent = ({
     downloadableFiles,
     pdfStampingEnabled: contentFiles.some((f) => f.pdf_stamp_enabled),
     isMobileAppWebView: props.is_mobile_app_web_view,
-    getFolderArchive: (folderId: string) =>
-      getFolderArchiveDownloadUrl(Routes.url_redirect_download_archive_path(props.token, { folder_id: folderId })),
+    getFolderArchive: (folderId: string, signal: AbortSignal) =>
+      getFolderArchiveDownloadUrl(
+        Routes.url_redirect_download_archive_path(props.token, { folder_id: folderId }),
+        signal,
+      ),
     getDownloadUrlsForFiles: async (ids: string[]) =>
       getProductFileDownloadInfos(
         Routes.url_redirect_download_product_files_path(props.token, { product_file_ids: ids }),
@@ -241,7 +283,12 @@ export const WithContent = ({
     total: content.rich_content_pages ? content.posts.length : 0,
   };
 
-  const purchaseInfo = { purchaseId: props.purchase?.id ?? null, redirectId: props.redirect_id, token: props.token };
+  const purchaseInfo = {
+    purchaseId: props.purchase?.id ?? null,
+    redirectId: props.redirect_id,
+    token: props.token,
+    videoCastingEnabled: video_casting_enabled ?? false,
+  };
 
   return (
     <Layout
@@ -249,7 +296,7 @@ export const WithContent = ({
       headerActions={
         <>
           {props.purchase && content.discord ? (
-            <DiscordButton purchaseId={props.purchase.id} connected={content.discord.connected} />
+            <DiscordButton purchaseId={props.purchase.id} token={props.token} connected={content.discord.connected} />
           ) : null}
           {content.community_chat_url ? (
             <Button asChild color="accent">
@@ -259,8 +306,14 @@ export const WithContent = ({
           <OpenInAppButton iosAppUrl={content.ios_app_url} androidAppUrl={content.android_app_url} />
           {content.download_all_button ? (
             <DownloadAllButton
+              key={props.token}
+              name={content.download_all_button.name}
               zip_path={Routes.url_redirect_download_archive_path(props.token)}
-              files={content.download_all_button.files}
+              getDropboxFiles={() =>
+                getProductFileDownloadInfos(
+                  Routes.url_redirect_download_product_files_path(props.token, { all_post_files: true }),
+                )
+              }
             />
           ) : null}
         </>
@@ -274,9 +327,13 @@ export const WithContent = ({
                 isSelected={index === activePageIndex}
                 onClick={() => handlePageChange(index)}
                 role="tab"
+                data-content-page-id={page.page_id}
               >
                 <PageIcon iconKey={pageIcons[index] ?? "text-only"} />
-                <span className="flex-1">{page.title ?? "Untitled"}</span>
+                {/* dir="auto" lets an RTL page title pick its own direction. */}
+                <span className="flex-1" dir="auto">
+                  {page.title ?? "Untitled"}
+                </span>
               </PageListItem>
             ))}
           </PageList>
@@ -305,6 +362,14 @@ export const WithContent = ({
                 ))}
               </div>
             ) : null}
+            {content.rich_content_pages !== null &&
+            activePage?.page_id !== COMMISSION_DOWNLOADS_PAGE_ID &&
+            (content.commission_deliverables?.length ?? 0) > 0 ? (
+              <section aria-label="Downloads" className="mb-4 flex flex-col gap-2">
+                <h3>Downloads</h3>
+                <DownloadFileList content_items={content.commission_deliverables ?? []} />
+              </section>
+            ) : null}
             {content.rich_content_pages !== null ? (
               activePage ? (
                 <ContentFilesProvider value={contentFiles}>
@@ -314,6 +379,7 @@ export const WithContent = ({
                         <RichContentView
                           key={activePage.page_id}
                           richContent={activePage.description}
+                          layout={activePage.layout}
                           saleInfo={
                             props.purchase
                               ? {
@@ -336,12 +402,13 @@ export const WithContent = ({
           </IsMobileAppViewProvider>
         </MediaUrlsProvider>
       </PurchaseInfoProvider>
+      <ZipDownloadTray floating={isDesktop} />
 
       {showPageList &&
       (!props.is_mobile_app_web_view || (typeof window !== "undefined" && !window.ReactNativeWebView)) ? (
         <div role="navigation" className="mt-auto flex gap-4 border-t border-border pt-4 lg:justify-end lg:pb-4">
           {isDesktop ? null : (
-            <Popover>
+            <Popover onOpenChange={(open) => open && window.requestAnimationFrame(scrollActivePageIntoView)}>
               <PopoverAnchor>
                 <PopoverTrigger aria-label="Table of Contents" asChild>
                   <Button size="icon">
@@ -361,9 +428,10 @@ export const WithContent = ({
                         onClick={() => {
                           handlePageChange(index);
                         }}
+                        data-content-page-id={page.page_id}
                       >
                         <PageIcon iconKey={pageIcons[index] ?? "text-only"} />
-                        {page.title ?? "Untitled"}
+                        <span dir="auto">{page.title ?? "Untitled"}</span>
                       </MenuItemRadio>
                     </PopoverClose>
                   ))}
@@ -409,7 +477,7 @@ export const WithContent = ({
 
 const findFileEmbeds = (node: RichContent): string[] =>
   node.content?.flatMap((child) => {
-    if (child.type === FileEmbed.name && child.attrs?.id) return typia.assert<string>(child.attrs.id);
+    if (child.type === FileEmbed.name && child.attrs?.id) return assertString(child.attrs.id);
     return findFileEmbeds(child);
   }) ?? [];
 

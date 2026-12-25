@@ -7,6 +7,26 @@ class Rack::Attack
   redis_client = Redis.new(url: "redis://#{redis_url}")
   Rack::Attack.cache.store = Rack::Attack::StoreProxy::RedisProxy.new(redis_client)
 
+  # Clients need the remaining time of the matched bucket: the exponential-backoff tiers can
+  # hold a request far longer than the base window.
+  Rack::Attack.throttled_response_retry_after_header = true
+
+  # API clients read the JSON envelope, so a throttled `/v2` call answers in JSON with the same
+  # retry-after math as the default responder. Web requests keep its plain-text body.
+  default_throttled_responder = Rack::Attack.configuration.throttled_responder
+  Rack::Attack.throttled_responder = lambda do |req|
+    next default_throttled_responder.call(req) unless req.path.match?(%r{\A/(?:api/)?v2/})
+
+    match_data = req.env["rack.attack.match_data"] || {}
+    period = match_data[:period].to_i
+    retry_after = period.positive? ? period - (match_data[:epoch_time].to_i % period) : 60
+    [
+      429,
+      { "content-type" => "application/json", "retry-after" => retry_after.to_s },
+      [{ success: false, message: "Rate limited. Retry after #{retry_after} seconds." }.to_json],
+    ]
+  end
+
   class Request < ::Rack::Request
     # When the server is behind a load balancer
     def remote_ip
@@ -24,6 +44,14 @@ class Rack::Attack
         body.rewind
       end
     end
+
+    # `throttle_with_exponential_backoff` re-runs a rule's block once per tier.
+    def memoize(key)
+      @memoized ||= {}
+      return @memoized[key] if @memoized.key?(key)
+
+      @memoized[key] = yield
+    end
   end
 
   def self.matches_path?(path:, request:)
@@ -32,6 +60,29 @@ class Rack::Attack
     else
       request.path == path
     end
+  end
+
+  # Resolved only after the path and method match, so unrelated requests never pay for the lookup.
+  def self.scoped?(path:, method:, request:, only_if:)
+    return true if only_if.nil?
+
+    matches_path?(path:, request:) &&
+      (method.blank? || request.request_method.to_s.upcase == method.to_s.upcase) &&
+      only_if.call(request)
+  end
+
+  # OAuth token -> owner is cached by token digest, so most requests skip the DB.
+  def self.vip_token?(token)
+    return false if token.blank?
+
+    Rails.cache.fetch("rack_attack:vip_token:#{Digest::SHA256.hexdigest(token)}", expires_in: 10.minutes) do
+      access_token = Doorkeeper::AccessToken.by_token(token)
+      owner = User.find_by(id: access_token.resource_owner_id) if access_token&.accessible? && access_token.resource_owner_id.present?
+      !!owner&.vip_creator?
+    end
+  rescue StandardError => e
+    Rails.logger.warn("Rack::Attack VIP lookup failed: #{e.class}")
+    false
   end
 
   def self.throttle_identifier(path:, method:, request:, identifier:)
@@ -53,12 +104,12 @@ class Rack::Attack
   def self.throttle_with_exponential_backoff(name:, requests:, period:, max_level: 5, &block_proc)
     block = Proc.new do |req|
       block_proc.call(req)
-    rescue Rack::QueryParser::InvalidParameterError, TypeError, Rack::Multipart::EmptyContentError
-      # Malformed request bodies (bad form encoding, or a multipart POST with an
-      # empty/truncated body) make `req.params` raise. These requests come from
-      # scanners and broken clients, not real users — skip this throttle rule for
-      # them instead of crashing the middleware with a 500. The dedicated
-      # "invalid_params" throttle below still rate-limits these senders.
+    rescue Rack::QueryParser::InvalidParameterError, Rack::QueryParser::QueryLimitError, TypeError, Rack::Multipart::EmptyContentError
+      # Malformed requests (bad form encoding, an empty multipart body, or a query
+      # string nested past Rack's depth/param limits) make `req.params` raise.
+      # Scanners and broken clients send these, so skip this rule rather than
+      # 500ing the middleware; the "invalid_params" throttle below still
+      # rate-limits the senders.
       nil
     end
 
@@ -80,17 +131,25 @@ class Rack::Attack
   end
 
   # Throttle by request parameters
-  def self.throttle_by_params(path:, requests:, period:, throttle_params:, method: nil)
-    block_proc = proc { |req| throttle_identifier(path:, method:, request: req, identifier: "#{throttle_params.call(req)}") }
-    name = throttle_name(prefix: "/params", path:, method:)
+  def self.throttle_by_params(path:, requests:, period:, throttle_params:, method: nil, only_if: nil, name_prefix: "/params")
+    block_proc = proc do |req|
+      next unless scoped?(path:, method:, request: req, only_if:)
+
+      throttle_identifier(path:, method:, request: req, identifier: "#{throttle_params.call(req)}")
+    end
+    name = throttle_name(prefix: name_prefix, path:, method:)
 
     throttle_with_exponential_backoff(name:, requests:, period:, max_level: 6, &block_proc)
   end
 
   # Throttle by IP with exponential backoff
-  def self.throttle_by_ip(path:, requests:, period:, max_level: 5, method: nil)
-    block_proc = proc { |req| throttle_identifier(path:, method:, request: req, identifier: req.remote_ip) }
-    name = throttle_name(prefix: "/ip", path:, method:)
+  def self.throttle_by_ip(path:, requests:, period:, max_level: 5, method: nil, only_if: nil, name_prefix: "/ip")
+    block_proc = proc do |req|
+      next unless scoped?(path:, method:, request: req, only_if:)
+
+      throttle_identifier(path:, method:, request: req, identifier: req.remote_ip)
+    end
+    name = throttle_name(prefix: name_prefix, path:, method:)
 
     throttle_with_exponential_backoff(name:, requests:, period:, max_level:, &block_proc)
   end
@@ -115,7 +174,7 @@ class Rack::Attack
     req.params # test that params are valid
 
     false
-  rescue Rack::QueryParser::InvalidParameterError, Rack::Multipart::EmptyContentError
+  rescue Rack::QueryParser::InvalidParameterError, Rack::QueryParser::QueryLimitError, Rack::Multipart::EmptyContentError
     "#{req.path}:#{req.remote_ip}"
   end
 
@@ -127,8 +186,6 @@ class Rack::Attack
     throttle_by_ip path: "/signup.json",                    requests: 3,  period: 20.seconds # Initial: 9rpm,   Max: 45  requests/9 hours
     throttle_by_ip path: "/follow", method: :post,          requests: 3,  period: 20.seconds # Initial: 9rpm,   Max: 45  requests/9 hours
     throttle_by_ip path: "/follow_from_embed_form",         requests: 3,  period: 20.seconds # Initial: 9rpm,   Max: 45  requests/9 hours
-    throttle_by_ip path: "/forgot_password.json",           requests: 3,  period: 20.seconds # Initial: 9rpm,   Max: 45  requests/9 hours
-    throttle_by_ip path: "/forgot_password",                requests: 3,  period: 20.seconds # Initial: 9rpm,   Max: 45  requests/9 hours
     throttle_by_ip path: "/users/auth/facebook",            requests: 3,  period: 20.seconds # Initial: 9rpm,   Max: 45  requests/9 hours
 
     # Don't allow spammer to send confirmation emails to many random emails
@@ -142,26 +199,6 @@ class Rack::Attack
     # and /login.json each have an entry).
     throttle_by_ip path: "/sellers/brand_accounts",      requests: 3, period: 20.seconds, method: :post # Initial: 9rpm, Max: 45 requests/9 hours
     throttle_by_ip path: "/sellers/brand_accounts.json", requests: 3, period: 20.seconds, method: :post # Initial: 9rpm, Max: 45 requests/9 hours
-
-    # Gumroad Walks: each successful realtime token gives the client up to 2h of OpenAI
-    # Realtime usage against our key, so a leaked/replayed JWS is capped here at ~$10/IP/hr.
-    # `max_level: 1` skips the backoff tiers — with a 1-hour base period `rpm * level` rounds
-    # to <1 and would block the very first escalation. Both `/api/v2/walks/...` and
-    # `/v2/walks/...` need entries since `api_routes` is mounted under both prefixes.
-    # Temporarily relaxed while debugging the App Attest reinstall flow (repeated reinstalls
-    # burn the 3/hr attestation cap below and surface as "attestation rejected"); restore once fixed.
-    # throttle_by_ip path: "/api/v2/walks/realtime_tokens", method: :post, requests: 5, period: 1.hour, max_level: 1
-    # throttle_by_ip path: "/v2/walks/realtime_tokens",     method: :post, requests: 5, period: 1.hour, max_level: 1
-    # throttle_by_ip path: "/api/v2/walks/synthesis",       method: :post, requests: 5, period: 1.hour, max_level: 1
-    # throttle_by_ip path: "/v2/walks/synthesis",           method: :post, requests: 5, period: 1.hour, max_level: 1
-
-    # App Attest bootstrap. `attestations` is once-per-install on the happy path, so 3/IP/hr
-    # lets a NAT recover from transient failures without letting a botnet fan out keys.
-    # `challenges` fires once per walks call plus once per attestation, so it needs more headroom.
-    # throttle_by_ip path: "/api/v2/walks/app_attest/attestations", method: :post, requests: 3,  period: 1.hour, max_level: 1
-    # throttle_by_ip path: "/v2/walks/app_attest/attestations",     method: :post, requests: 3,  period: 1.hour, max_level: 1
-    # throttle_by_ip path: "/api/v2/walks/app_attest/challenges",   method: :post, requests: 60, period: 1.hour, max_level: 1
-    # throttle_by_ip path: "/v2/walks/app_attest/challenges",       method: :post, requests: 60, period: 1.hour, max_level: 1
   end
 
   throttle_by_ip path: "/",                               requests: 60, period: 30.seconds # Initial: 120rpm, Max: 600 requests/9 hours
@@ -172,6 +209,9 @@ class Rack::Attack
   throttle_by_ip path: "/offer_codes/compute_discount",   requests: 60, period: 30.seconds # Initial: 120rpm, Max: 600 requests/9 hours
   throttle_by_ip path: "/purchases",                      requests: 40, period: 60.seconds # Initial: 40rpm,  Max: 200 requests/9 hours
   throttle_by_ip path: "/stripe/setup_intents",           requests: 40, period: 60.seconds # Initial: 40rpm,  Max: 200 requests/9 hours
+  throttle_with_exponential_backoff(name: "paypal_one_time_order/ip", requests: 20, period: 60.seconds) do |req|
+    req.remote_ip if req.post? && req.path.match?(%r{\A/+paypal/+one_time_order(?:\.[^/]+)?/*\z})
+  end
   throttle_by_ip path: "/settings/credit_card",           requests: 3,  period: 20.seconds # Initial: 9rpm,   Max: 45  requests/9 hours
   # Keyed per (token, file), not per token: one purchase legitimately fans out across every
   # file in a bundle or course, so a per-token counter would 429 a buyer part-way through a
@@ -187,6 +227,15 @@ class Rack::Attack
     "#{m[:token]}/#{m[:file]}" if m
   end
 
+  # Each poll for a folder ZIP that is not built yet can enqueue its build. Keyed per download-page
+  # token, so asking for folders that do not exist shares the bucket. A page polls a folder at most
+  # every two seconds, which leaves room for several folders at once.
+  throttle_with_exponential_backoff(name: "url_redirect_download_archive/token", requests: 120, period: 60.seconds, max_level: 1) do |req|
+    next unless %w[GET HEAD].include?(req.request_method)
+
+    req.path[%r{\A/zip/([^/.]+)}, 1]
+  end
+
   throttle_by_ip_for_period path: "/purchases", requests: 50, period: 1.hour
 
   # Help Center contact form. Each submission emails the support inbox, so an unthrottled IP
@@ -197,6 +246,13 @@ class Rack::Attack
   # shares one counter.
   throttle_with_exponential_backoff(name: "help_center_contact/ip", requests: 3, period: 60.seconds, max_level: 1) do |req|
     req.remote_ip if req.path.match?(%r{\A/help/contact(?:\.[^/]+)?\z}) && req.post?
+  end
+
+  # Same shape as the help-center form: each submission emails the seller and the buyer.
+  # The token segment differs per purchase, so key on IP only.
+  PURCHASE_REFUND_REQUEST_POSTS_PER_MINUTE = 3
+  throttle_with_exponential_backoff(name: "purchase_refund_request/ip", requests: PURCHASE_REFUND_REQUEST_POSTS_PER_MINUTE, period: 1.minute, max_level: 1) do |req|
+    req.remote_ip if req.path.match?(%r{\A/purchases/[^/]+/refund_request(?:\.[^/]+)?\z}) && req.post?
   end
 
   # Each hit that matches purchases sends a grouped receipt email to the given address,
@@ -237,8 +293,15 @@ class Rack::Attack
   throttle_with_exponential_backoff(name: "oauth_device_authorization_decision/ip", requests: 10, period: 60.seconds) do |req|
     req.remote_ip if req.path.match?(%r{\A/oauth/device(?:\.[^/]+)?\z}) && req.post?
   end
+  # The MCP connector aliases route to the same tokens controller as /oauth/token. Keyed on IP
+  # alone (not the `throttle_by_ip` regex form, which keys per path) so all four share one bucket.
   throttle_with_exponential_backoff(name: "oauth_token/ip", requests: 3000, period: 60.seconds) do |req|
-    req.remote_ip if req.path.match?(%r{\A/oauth/token(?:\.[^/]+)?\z})
+    req.remote_ip if req.path.match?(%r{\A(?:/oauth/token|/(?:muse|claude|chatgpt|cursor|antigravity)/v1/oauth2/token)(?:\.[^/]+)?\z})
+  end
+  # Anonymous dynamic client registration inserts an oauth_applications row per call.
+  # Initial: 20rpm, Max: 100 requests/9 hours (per IP, shared across the connector aliases)
+  throttle_with_exponential_backoff(name: "oauth_dynamic_registration/ip", requests: 20, period: 60.seconds) do |req|
+    req.remote_ip if req.path.match?(%r{\A/(?:muse|claude|chatgpt|cursor|antigravity)/v1/oauth2/register(?:\.[^/]+)?\z}) && req.post?
   end
   throttle("oauth_device_token/ip/device_code", limit: 120, period: 60.seconds) do |req|
     if req.path.match?(%r{\A/oauth/token(?:\.[^/]+)?\z}) && req.post?
@@ -248,7 +311,7 @@ class Rack::Attack
         "#{req.remote_ip}:#{Digest::SHA256.hexdigest(request_params["device_code"].to_s)}"
       end
     end
-  rescue Rack::QueryParser::InvalidParameterError, TypeError, Rack::Multipart::EmptyContentError
+  rescue Rack::QueryParser::InvalidParameterError, Rack::QueryParser::QueryLimitError, TypeError, Rack::Multipart::EmptyContentError
     nil
   end
 
@@ -279,6 +342,16 @@ class Rack::Attack
                             method: :get,
                             period: 60.seconds,
                             throttle_params: Proc.new { |req| req.host }
+
+  # A repeating search must be refused by us, well under the zone-wide edge limit that otherwise blocks
+  # the whole IP. Keyed on IP alone so every format suffix shares one bucket; GET/HEAD only, since a
+  # flood of other verbs is rejected by routing anyway but would still spend the bucket.
+  # Initial: 300rpm, Max: 1500 requests/9 hours
+  throttle_with_exponential_backoff(name: "products_search/ip", requests: 300, period: 60.seconds) do |req|
+    if %w[GET HEAD].include?(req.request_method) && req.path.match?(%r{\A/products/search(?:\.[^/]+)?\z})
+      req.remote_ip
+    end
+  end
 
   # Initial: 10rpm, Max: 60 requests/3 days (per user)
   throttle_by_params path: "/two-factor",
@@ -338,6 +411,19 @@ class Rack::Attack
     req.env["warden"]&.user&.id if req.path.match?(%r{\A/settings/passkeys(?:\.[^/]+)?\z}) && req.post?
   end
 
+  # Each execute is one outbound post as the seller. Initial: 5rpm, Max: 30 requests/3 days (per user)
+  throttle_with_exponential_backoff(name: "/params:/products/:id/marketing_actions/:id/execute:POST", requests: 5, period: 60.seconds, max_level: 6) do |req|
+    req.env["warden"]&.user&.id if req.path.match?(%r{\A/products/[^/]+/marketing_actions/[^/]+/execute(?:\.[^/]+)?\z}) && req.post?
+  end
+
+  # Each request reads the seller's itch.io account again: the profile, every project and one public page.
+  # The form itself (GET /imports/itch-io) reads nothing. Initial: 10rpm, Max: 60 requests/3 days (per user)
+  throttle_with_exponential_backoff(name: "/params:/imports/itch-io", requests: 10, period: 60.seconds, max_level: 6) do |req|
+    next unless req.path.match?(%r{\A/imports/itch-io(?:/projects)?(?:\.[^/]+)?/?\z})
+
+    req.env["warden"]&.user&.id if req.post? || req.path.include?("/projects")
+  end
+
   # Passkey login is unauthenticated, so throttle by IP. Initial: 10rpm, Max: 60 requests/3 days (per IP)
   throttle_with_exponential_backoff(name: "/ip:/login/passkey/options:POST", requests: 10, period: 60.seconds, max_level: 6) do |req|
     req.remote_ip if req.path.match?(%r{\A/login/passkey/options(?:\.[^/]+)?\z}) && req.post?
@@ -348,19 +434,42 @@ class Rack::Attack
     req.remote_ip if req.path.match?(%r{\A/login/passkey(?:\.[^/]+)?\z}) && req.post?
   end
 
-  # Initial: 4rpm, Max: 24 requests/9 hours
-  throttle_by_params path: "/forgot_password.json",
-                     method: :post,
-                     requests: 4,
-                     period: 60.seconds,
-                     throttle_params: Proc.new { |req| req.json_params.is_a?(Hash) && req.json_params.dig("user", "email").presence }
+  # A reset request emails whatever address is submitted, unauthenticated, so an unthrottled
+  # endpoint is a mailbomb that burns our email reputation. Both the web form and the mobile
+  # API reach `user/passwords#create`; regex-matched and keyed on IP alone so a format suffix
+  # (`.json`, `.xml`) shares one budget instead of buying a second.
+  PASSWORD_RESET_PATH = %r{\A/(?:users|mobile)/forgot_password(?:\.[^/]+)?\z}
 
+  # Initial: 9rpm, Max: 45 requests/9 hours
+  throttle_with_exponential_backoff(name: "password_reset/ip", requests: 3, period: 20.seconds) do |req|
+    req.remote_ip if req.path.match?(PASSWORD_RESET_PATH) && req.post?
+  end
+
+  # One budget per account the controller would email, so rotating IPs can't mailbomb an inbox. Keyed
+  # on the account because the column collation matches spellings a Ruby fold can't (accents, ß/ss,
+  # zero-width characters), and `user[email]` is read the way Rails does: body per its content type,
+  # query string wins. Prefixed so a submitted string can't land in an account's or an IP's bucket.
   # Initial: 4rpm, Max: 24 requests/9 hours
-  throttle_by_params path: "/forgot_password",
-                     method: :post,
-                     requests: 4,
-                     period: 60.seconds,
-                     throttle_params: Proc.new { |req| req.json_params.is_a?(Hash) && req.json_params.dig("user", "email").presence }
+  throttle_with_exponential_backoff(name: "password_reset/email", requests: 4, period: 60.seconds, max_level: 6) do |req|
+    next unless req.path.match?(PASSWORD_RESET_PATH) && req.post?
+
+    req.memoize(:password_reset_recipient) do
+      body_params = req.media_type&.include?("json") ? req.json_params : req.POST
+      request_params = body_params.is_a?(Hash) ? body_params.merge(req.GET) : req.GET
+      user_params = request_params["user"]
+      email = user_params["email"] if user_params.is_a?(Hash) && user_params["email"].is_a?(String)
+      user_id = User.alive.by_email(email).first&.id if EmailFormatValidator.valid?(email)
+      address = email.to_s.strip.downcase.presence
+
+      if user_id
+        "user:#{user_id}"
+      elsif address
+        "email:#{address}"
+      else
+        req.remote_ip
+      end
+    end
+  end
 
   # Throttle requests to Sales API with slow pagination; a non-scalar `page`
   # (JSON:API `page[size]=`) is treated as page 0 so it cannot crash with a 500.
@@ -368,7 +477,7 @@ class Rack::Attack
     page = req.params["page"]
     page_number = page.is_a?(Integer) || page.is_a?(String) ? page.to_i : 0
     req.remote_ip if req.path.ends_with?("/v2/sales") && page_number > 10
-  rescue Rack::QueryParser::InvalidParameterError, TypeError, Rack::Multipart::EmptyContentError, NoMethodError
+  rescue Rack::QueryParser::InvalidParameterError, Rack::QueryParser::QueryLimitError, TypeError, Rack::Multipart::EmptyContentError, NoMethodError
     nil
   end
 
@@ -380,7 +489,7 @@ class Rack::Attack
       # return the login if present, nil otherwise
       req.params["user"] && req.params["user"]["login"].presence
     end
-  rescue Rack::QueryParser::InvalidParameterError, TypeError, Rack::Multipart::EmptyContentError
+  rescue Rack::QueryParser::InvalidParameterError, Rack::QueryParser::QueryLimitError, TypeError, Rack::Multipart::EmptyContentError
     nil
   end
 
@@ -407,11 +516,13 @@ class Rack::Attack
                  period: 60.seconds
 
   # Throttle requests to resend receipts
-  # Initial: 2rpm, Max: 20 requests/9 hours (per purchase, per IP)
-  throttle_by_ip path: /\A\/(purchases|service_charges)\/.+\/resend_receipt\z/,
-                 method: :post,
-                 requests: 2,
-                 period: 60.seconds
+  # Initial: 2rpm, Max: 20 requests/9 hours (per purchase, per IP). Keyed on the path without its
+  # format suffix: `throttle_by_ip`'s regexp form keys on the whole path, so `/resend_receipt.json`
+  # would land in its own bucket and bypass the limit.
+  throttle_with_exponential_backoff(name: "/ip:resend_receipt", requests: 2, period: 60.seconds) do |req|
+    m = req.path.match(%r{\A(/(?:purchases|service_charges)/[^/]+/resend_receipt)(?:\.[^/]+)?\z})
+    "#{m[1]}:#{req.remote_ip}" if m && req.post?
+  end
 
   # Throttle community chat messages
   # 60 requests per 60 seconds (per community, per IP)
@@ -427,6 +538,20 @@ class Rack::Attack
                             requests: 10,
                             period: 60.seconds
 
+  # The re-auth code for a scheduled Relaunch send is checked here, so it is throttled like the login one.
+  # 10 requests per 60 seconds (per IP)
+  throttle_by_ip_for_period path: "/internal/relaunch",
+                            method: :post,
+                            requests: 10,
+                            period: 60.seconds
+
+  # Throttle media embed lookups, which fetch the pages sellers paste
+  # 60 requests per 60 seconds (per IP)
+  throttle_by_ip_for_period path: "/internal/media_embed",
+                            method: :get,
+                            requests: 60,
+                            period: 60.seconds
+
   # Throttle ACME challenge requests
   # 120 requests per 60 seconds (per IP)
   throttle_by_ip_for_period path: /\A\/\.well-known\/acme-challenge\//,
@@ -440,17 +565,24 @@ class Rack::Attack
   # Initial: 30rpm, Max: 150 requests/9 hours
   throttle_by_ip path: /\A\/(api\/)?v2\/products\/comps(\.\w+)?\z/, method: :get, requests: 30, period: 60.seconds
 
-  # Initial: 30rpm, Max: 150 requests/9 hours
-  throttle_by_ip path: /\A\/(api\/)?v2\/products\/[^\/]+(\.\w+)?\z/, method: :put, requests: 30, period: 60.seconds
-  throttle_by_ip path: /\A\/(api\/)?v2\/products\/[^\/]+(\.\w+)?\z/, method: :patch, requests: 30, period: 60.seconds
-
   # Per-token layer on top of the per-IP rules above. Blocks the IP-rotation
   # bypass and gives token-level attribution when an agent goes off the rails.
   v2_product_token = Proc.new do |req|
     req.params["access_token"].presence || req.env["HTTP_AUTHORIZATION"].to_s[/\Abearer\s+(\S+)/i, 1]
   end
-  throttle_by_params path: /\A\/(api\/)?v2\/products\/[^\/]+(\.\w+)?\z/, method: :put, requests: 30, period: 60.seconds, throttle_params: v2_product_token
-  throttle_by_params path: /\A\/(api\/)?v2\/products\/[^\/]+(\.\w+)?\z/, method: :patch, requests: 30, period: 60.seconds, throttle_params: v2_product_token
+  # Product writes: VIP creators (large API uploads place one file per PUT) get a higher
+  # ceiling, still capped. The VIP rules sit in their own buckets; non-VIP limits are unchanged.
+  # Initial: 30rpm, Max: 150 requests/9 hours (per IP); 30rpm, Max: 180 requests/3 days (per token)
+  # VIP initial: 150rpm, Max: 750 requests/9 hours (per IP); 150rpm, Max: 900 requests/3 days (per token)
+  v2_product_write_path = /\A\/(api\/)?v2\/products\/[^\/]+(\.\w+)?\z/
+  vip_product_writer = Proc.new { |req| req.memoize(:vip_product_writer) { vip_token?(v2_product_token.call(req)) } }
+  non_vip_product_writer = Proc.new { |req| !vip_product_writer.call(req) }
+  %i[put patch].each do |verb|
+    throttle_by_ip path: v2_product_write_path, method: verb, requests: 30, period: 60.seconds, only_if: non_vip_product_writer
+    throttle_by_params path: v2_product_write_path, method: verb, requests: 30, period: 60.seconds, throttle_params: v2_product_token, only_if: non_vip_product_writer
+    throttle_by_ip path: v2_product_write_path, method: verb, requests: 150, period: 60.seconds, only_if: vip_product_writer, name_prefix: "/vip/ip"
+    throttle_by_params path: v2_product_write_path, method: verb, requests: 150, period: 60.seconds, throttle_params: v2_product_token, only_if: vip_product_writer, name_prefix: "/vip/params"
+  end
   throttle_by_params path: /\A\/(api\/)?v2\/products\/comps(\.\w+)?\z/, method: :get, requests: 30, period: 60.seconds, throttle_params: v2_product_token
 
   # Preview is a non-mutating dry run intended for iteration, so it gets a
@@ -474,14 +606,13 @@ class Rack::Attack
 
   # Media uploads: each POST can synchronously download up to 10 MB from a remote URL
   # (CreatePublicMediaService), making this one of the priciest v2 endpoints — unthrottled,
-  # it ties up workers and bandwidth. 20/10min is plenty for a creator (or the store agent)
+  # it ties up workers and bandwidth. 20/10min is plenty for a creator (or an AI agent)
   # building a page. Keyed by OAuth token (IP-keyed fallback for tokenless probes) so
   # rotating IPs doesn't bypass it. Matches both `/api/v2/media` and `/v2/media` prefixes,
   # mirroring the products/custom_html throttles above.
   #
   # `max_level: 1` skips the backoff tiers: with a 10-minute base period the derived rpm is
-  # 2, so level 2 would allow only 4 requests/64s — stricter than the base limit (same trap
-  # as the walks throttles above).
+  # 2, so level 2 would allow only 4 requests/64s — stricter than the base limit.
   v2_media_path = /\A\/(api\/)?v2\/media(\.\w+)?\z/
   throttle_by_ip path: v2_media_path, method: :post, requests: 20, period: 10.minutes, max_level: 1
   throttle_with_exponential_backoff(name: "media_uploads/token", requests: 20, period: 10.minutes, max_level: 1) do |req|
@@ -489,6 +620,25 @@ class Rack::Attack
       token = req.params["access_token"].presence || req.env["HTTP_AUTHORIZATION"].to_s[/\Abearer\s+(\S+)/i, 1]
       token.presence
     end
+  end
+
+  # The public API's own rate limit: 1500 requests/minute per access token. The edge used to cap `/v2`
+  # per IP (6000/hour, plus an hour-long ban on the address) and a CLI customer-list export — one
+  # request per 10 sales — tripped it, taking the seller's browser down with it (coconut#568).
+  #
+  # `max_level: 1` skips the backoff tiers on purpose: theirs are a volume budget over 8^N-second
+  # windows, and a bulk export is exactly a long, high-volume read, so they would re-create the
+  # lockout this replaces. Holding the rate is the protection.
+  #
+  # Address-level limiting is deliberately not here: the middleware cannot tell a real token from a
+  # made-up string without a lookup, so an IP rule that trusts the token is free to bypass, and one
+  # that counts authenticated traffic charges every seller behind an integration's or an office's
+  # address to a shared budget. The zone's API backstop counts every `/v2` request per IP instead
+  # (gumroad-private#4747).
+  # Initial: 1500rpm, no backoff tiers
+  v2_api_path = %r{\A/(?:api/)?v2/}
+  throttle_with_exponential_backoff(name: "v2_api/token", requests: 1500, period: 60.seconds, max_level: 1) do |req|
+    v2_product_token.call(req) if req.path.match?(v2_api_path)
   end
 
   # Do not throttle for health check requests

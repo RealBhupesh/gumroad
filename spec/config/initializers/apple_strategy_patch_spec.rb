@@ -21,6 +21,12 @@ describe "Apple OmniAuth strategy cookie-based nonce patch" do
     env
   end
 
+  def apple_cookie_header(env)
+    response = Rack::Response.new
+    ActionDispatch::Request.new(env).cookie_jar.write(response)
+    response.headers["set-cookie"]
+  end
+
   def prepare_strategy(env)
     strategy.instance_variable_set(:@env, env)
     strategy.instance_variable_set(:@cookie_data, nil)
@@ -100,6 +106,28 @@ describe "Apple OmniAuth strategy cookie-based nonce patch" do
       expect(env["rack.request.form_hash"]["user"]["email"]).to eq("jane@example.com")
     end
 
+    it "parses JSON user param on ActionDispatch request_parameters" do
+      user_json = '{"name":{"firstName":"Jane","lastName":"Appleseed"},"email":"jane@example.com"}'
+      cookie_value = sign_cookie({ "nonce" => "test" })
+
+      env = build_env(
+        "/users/auth/apple/callback",
+        cookies: "#{APPLE_OAUTH_COOKIE_NAME}=#{Rack::Utils.escape(cookie_value)}"
+      )
+      env["action_dispatch.request.request_parameters"] = { "user" => user_json }
+      prepare_strategy(env)
+
+      begin
+        strategy.callback_phase
+      rescue
+      end
+
+      expect(env["action_dispatch.request.request_parameters"]["user"]).to be_a(Hash)
+      expect(env["action_dispatch.request.request_parameters"]["user"]["email"]).to eq("jane@example.com")
+      expect(ActionDispatch::Request.new(env).params["user"]).to be_a(Hash)
+      expect(ActionDispatch::Request.new(env).params["user"]["email"]).to eq("jane@example.com")
+    end
+
     it "leaves non-JSON user param as-is" do
       cookie_value = sign_cookie({ "nonce" => "test" })
 
@@ -133,9 +161,9 @@ describe "Apple OmniAuth strategy cookie-based nonce patch" do
       env = build_env("/users/auth/apple?referer=/library", method: "GET")
       prepare_strategy(env)
 
-      result = strategy.request_phase
+      strategy.request_phase
 
-      cookie_header = result[1]["set-cookie"] || result[1]["Set-Cookie"]
+      cookie_header = apple_cookie_header(env)
       expect(cookie_header).to be_present
       expect(cookie_header).to include(APPLE_OAUTH_COOKIE_NAME)
       expect(cookie_header.downcase).to include("samesite=none")
@@ -153,9 +181,9 @@ describe "Apple OmniAuth strategy cookie-based nonce patch" do
       env = build_env("/users/auth/apple", method: "GET")
       prepare_strategy(env)
 
-      result = strategy.request_phase
+      strategy.request_phase
 
-      cookie_header = result[1]["set-cookie"] || result[1]["Set-Cookie"]
+      cookie_header = apple_cookie_header(env)
       cookie_value = cookie_header.match(/#{APPLE_OAUTH_COOKIE_NAME}=([^;]+)/o)[1]
       decoded = Rails.application.message_verifier("apple_oauth").verified(
         Rack::Utils.unescape(cookie_value), purpose: :apple_oauth

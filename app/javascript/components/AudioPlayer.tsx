@@ -1,6 +1,7 @@
 import { PauseCircle, PlayCircle, RotateCcw10, RotateCw10 } from "@boxicons/react";
 import * as React from "react";
 
+import { isResumableMediaLocation } from "$app/utils/mediaLocation";
 import { asyncVoid } from "$app/utils/promise";
 
 import { LoadingSpinner } from "$app/components/LoadingSpinner";
@@ -10,7 +11,9 @@ import { useUserAgentInfo } from "$app/components/UserAgent";
 type Props = {
   src: string;
   startTime?: number;
+  contentLength?: number | null;
   onPlay?: () => void;
+  onPlayRequest?: () => void;
   onPause?: () => void;
   onSeeked?: (currentTime: number) => void;
   onTimeUpdate?: (currentTime: number) => void;
@@ -21,11 +24,28 @@ type Props = {
 
 export const AudioPlayer = (props: Props) => {
   const userAgentInfo = useUserAgentInfo();
-  const [isPlaying, setIsPlaying] = React.useState(props.isPlaying ?? false);
+  const [isPlaying, setIsPlaying] = React.useState(false);
   const [isLoaded, setIsLoaded] = React.useState(false);
+  // A file that fails to load or decode never fires loadedmetadata, so without
+  // this the row spins forever. The error doesn't say which, so the copy can't either.
+  const [hasError, setHasError] = React.useState(false);
   const [progress, setProgress] = React.useState(0);
   const [duration, setDuration] = React.useState(0);
+  React.useEffect(() => {
+    setHasError(false);
+    setIsLoaded(false);
+    setProgress(0);
+    setDuration(0);
+  }, [props.src]);
   const ref = React.useRef<HTMLAudioElement>(null);
+  const playbackRequest = React.useRef(0);
+  React.useEffect(() => {
+    const audio = ref.current;
+    return () => {
+      playbackRequest.current += 1;
+      audio?.pause();
+    };
+  }, [props.src]);
 
   const formattedTime = (num: number) => {
     num = Math.floor(num);
@@ -49,13 +69,22 @@ export const AudioPlayer = (props: Props) => {
 
   const playAudio = withAudio(
     asyncVoid(async (audio: HTMLAudioElement) => {
-      await audio.play();
+      const requestId = ++playbackRequest.current;
+      try {
+        await audio.play();
+      } catch {
+        // play() rejects for the same reasons the element's error event fires
+        // (and on a pause race, which is not an error) — never let it escape.
+        return;
+      }
+      if (requestId !== playbackRequest.current) return;
       setIsPlaying(true);
       props.onPlay?.();
     }),
   );
 
   const pauseAudio = withAudio((audio) => {
+    playbackRequest.current += 1;
     audio.pause();
     setIsPlaying(false);
     props.onPause?.();
@@ -81,8 +110,10 @@ export const AudioPlayer = (props: Props) => {
   const onLoadedMetadata = withAudio((audio) => {
     setDuration(audio.duration);
     setIsLoaded(true);
-    audio.currentTime = props.startTime ?? 0;
-    playAudio();
+    audio.currentTime = isResumableMediaLocation(props.startTime, props.contentLength ?? audio.duration)
+      ? props.startTime
+      : 0;
+    if (props.isPlaying !== false) playAudio();
     props.onLoadedMetadata?.(audio.duration);
   });
 
@@ -96,8 +127,11 @@ export const AudioPlayer = (props: Props) => {
         onSeeked={withAudio((audio) => props.onSeeked?.(audio.currentTime))}
         onEnded={onEnded}
         onLoadedMetadata={onLoadedMetadata}
+        onError={() => setHasError(true)}
       />
-      {isLoaded ? (
+      {hasError ? (
+        <p className="text-[0.875rem] leading-[1.3]">This file couldn't be played.</p>
+      ) : isLoaded ? (
         <>
           <div role="toolbar" className="flex items-center gap-2 text-[1.25rem]">
             {isPlaying ? (
@@ -105,7 +139,15 @@ export const AudioPlayer = (props: Props) => {
                 <PauseCircle className="size-5" />
               </button>
             ) : (
-              <button type="button" className="cursor-pointer all-unset" onClick={playAudio} aria-label="Play">
+              <button
+                type="button"
+                className="cursor-pointer all-unset"
+                onClick={() => {
+                  props.onPlayRequest?.();
+                  playAudio();
+                }}
+                aria-label="Play"
+              >
                 <PlayCircle className="size-5" />
               </button>
             )}
@@ -125,7 +167,7 @@ export const AudioPlayer = (props: Props) => {
             value={progress}
             max={duration}
             onChange={withAudio(
-              (audio, ev: React.ChangeEvent<HTMLInputElement>) => (audio.currentTime = parseInt(ev.target.value, 10)),
+              (audio, ev: React.ChangeEvent<HTMLInputElement>) => (audio.currentTime = Number(ev.target.value)),
             )}
             progress={(progress * 100) / duration}
             className="grow"

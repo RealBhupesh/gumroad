@@ -96,6 +96,28 @@ class LinkTest < ActiveSupport::TestCase
     assert_equal "Sorry, the price entered is too large.", error.message
   end
 
+  test "suggested price fails when it exceeds the maximum storable value" do
+    product = build_product(customizable_price: true, suggested_price_cents: BasePrice::Shared::MAX_PRICE_CENTS + 1)
+
+    assert_not product.valid?
+    assert_includes product.errors.full_messages, "Sorry, the suggested price entered is too large."
+  end
+
+  test "suggested price fails when it is below the minimum storable value" do
+    product = build_product(suggested_price_cents: BasePrice::Shared::MIN_PRICE_CENTS - 1)
+
+    assert_not product.valid?
+    assert_includes product.errors.full_messages, "Sorry, the suggested price entered is too low."
+  end
+
+  test "suggested price is valid at both ends of the storable range" do
+    product = build_product(price_cents: 100, customizable_price: true, suggested_price_cents: BasePrice::Shared::MAX_PRICE_CENTS)
+    assert product.valid?
+
+    product = build_product(suggested_price_cents: BasePrice::Shared::MIN_PRICE_CENTS)
+    assert product.valid?
+  end
+
   test "price fails when too low" do
     product = build_product(price_cents: 98)
     assert_not product.valid?
@@ -425,14 +447,35 @@ class LinkTest < ActiveSupport::TestCase
     assert_equal "buy_and_rent", product.purchase_type
   end
 
-  test "purchase_type= defaults to buy_only for an invalid value" do
-    product.purchase_type = "buy"
-    assert_equal "buy_only", product.purchase_type
+  test "purchase_type= defaults to buy_only for an invalid value on a new product" do
+    new_product = build_product
+    new_product.purchase_type = "buy"
+    assert_equal "buy_only", new_product.purchase_type
   end
 
   test "purchase_type= does not raise for an invalid value" do
     assert_nothing_raised { product.purchase_type = "invalid" }
     assert_equal "buy_only", product.purchase_type
+  end
+
+  test "purchase_type= keeps a persisted product's mode and rental price for an invalid value" do
+    rental_product = create_product(purchase_type: :buy_and_rent, price_cents: 500, rental_price_cents: 100)
+    rental_price = rental_product.prices.is_rental.first
+
+    rental_product.purchase_type = "buy"
+    rental_product.save!
+
+    assert_equal "buy_and_rent", rental_product.reload.purchase_type
+    assert_not rental_price.reload.deleted?
+  end
+
+  test "purchase_type= keeps rent_only for an invalid value" do
+    rental_only_product = create_product(purchase_type: :rent_only, rental_price_cents: 100)
+
+    rental_only_product.purchase_type = "invalid"
+    rental_only_product.save!
+
+    assert_equal "rent_only", rental_only_product.reload.purchase_type
   end
 
   # --- delete_unused_prices --------------------------------------------------
@@ -580,6 +623,32 @@ class LinkTest < ActiveSupport::TestCase
     product = create_product(user: seller)
 
     assert_equal [1, 2, 3, product.id].sort, section.reload.shown_products.sort
+  end
+
+  test "product creation succeeds when the seller's profile row still has NULL theme columns" do
+    seller = create_user
+    create_seller_profile_products_section(seller:)
+    seller.create_seller_profile!
+    # A profile row written before the theme columns existed has NULL there, which the model's
+    # after_initialize defaults turn into unpersisted changes on every load.
+    SellerProfile.where(seller_id: seller.id).update_all(border_radius: nil, button_hover: nil)
+    seller.reload
+
+    product = create_product(user: seller)
+
+    assert product.persisted?
+  end
+
+  test "showing a product in sections succeeds when the profile row still has NULL theme columns" do
+    seller = create_user
+    section = create_seller_profile_products_section(seller:)
+    seller.create_seller_profile!
+    product = create_product(user: seller)
+    SellerProfile.where(seller_id: seller.id).update_all(border_radius: nil, button_hover: nil)
+
+    product.show_in_sections!([section.external_id])
+
+    assert_includes section.reload.shown_products, product.id
   end
 
   test "adding to profile sections honors add_new_products on per-product sections" do
@@ -1827,6 +1896,15 @@ class LinkTest < ActiveSupport::TestCase
     assert_equal({}, two_files.multifile_aware_product_file_info)
   end
 
+  # A converted bundle keeps the files the product had. They are not what its page describes —
+  # buyers get its members' files — so one of them must not be reported as the bundle's size.
+  test "multifile_aware_product_file_info ignores the files a bundle still carries" do
+    bundle = create_product(is_bundle: true)
+    create_product_file(link: bundle, size: 300, pagelength: 7)
+
+    assert_equal({}, bundle.multifile_aware_product_file_info)
+  end
+
   test "removed_file_info_attributes accumulates removed attributes" do
     link = build_product
     assert_equal [], link.removed_file_info_attributes
@@ -1916,8 +1994,13 @@ class LinkTest < ActiveSupport::TestCase
     assert_equal "I like pie. Do you?", create_product(description: "I like <strong><u>pie</u></strong>. Do you?").plaintext_description
   end
 
-  test "plaintext_description encodes lone angle brackets" do
-    assert_equal "some &lt; text &gt;", create_product(description: "some < text >").plaintext_description
+  test "plaintext_description separates block elements" do
+    assert_equal "What you get A 25-page guide", create_product(description: "<h2>What you get</h2><p>A 25-page guide</p>").plaintext_description
+  end
+
+  test "plaintext_description leaves lone angle brackets literal" do
+    # Text comes back decoded; each caller escapes it for the context it renders in.
+    assert_equal "some < text >", create_product(description: "some < text >").plaintext_description
   end
 
   test "plaintext_description does not encode apostrophes" do
@@ -1991,6 +2074,23 @@ class LinkTest < ActiveSupport::TestCase
     product = create_product
     create_price(link: product)
     assert_nil product.default_price_recurrence
+  end
+
+  test "recurrences falls back to the first enabled interval when no default price row exists" do
+    product = create_membership_product
+    product.update_column(:subscription_duration, BasePrice::Recurrence::YEARLY)
+    product.reload
+    assert_nil product.default_price_recurrence
+    recurrences = product.recurrences
+    assert_equal "monthly", recurrences[:default]
+    assert recurrences[:enabled].any? { |entry| entry[:recurrence] == "monthly" }
+  end
+
+  test "recurrences returns nil when recurring billing has no alive buy prices" do
+    product = create_membership_product
+    product.prices.alive.each { |price| price.update!(deleted_at: Time.current) }
+    product.reload
+    assert_nil product.recurrences
   end
 
   # --- #price_range ----------------------------------------------------------
@@ -2435,6 +2535,21 @@ class LinkTest < ActiveSupport::TestCase
     assert_enqueued_in DeleteProductRichContentWorker, [product.id], delay: 10.minutes
   end
 
+  # --- #save_files! ---------------------------------------------------------
+
+  test "save_files! does not write a client-supplied id into the primary key" do
+    product = create_product
+    existing_file = create_readable_document(link: product)
+    product.product_files.reload
+    original_id = existing_file.id
+
+    product.save_files!([{ external_id: "cli-upload-1", id: existing_file.external_id, url: existing_file.url, display_name: "Renamed" }])
+
+    surviving = ProductFile.find_by(id: original_id)
+    assert_not_nil surviving, "the row must keep its primary key"
+    assert_equal "Renamed", surviving.display_name
+  end
+
   test "delete! enqueues product file and archive deletion after a 10-minute delay" do
     product = create_product
     product.product_files << create_readable_document(link: product)
@@ -2780,6 +2895,19 @@ class LinkTest < ActiveSupport::TestCase
     assert build_product(user: create_user(username: "futa123")).has_adult_keywords?
   end
 
+  test "hides_paypal_as_adult? counts product fields and the seller's name and username, not the bio" do
+    assert build_product(name: "abs punch product").hides_paypal_as_adult?
+    assert build_product(description: "NSFW product").hides_paypal_as_adult?
+    assert build_product(is_adult: true).hides_paypal_as_adult?
+    assert build_product(user: create_user(all_adult_products: true)).hides_paypal_as_adult?
+    assert build_product(user: create_user(name: "NsfwUser")).hides_paypal_as_adult?
+    assert build_product(user: create_user(username: "futa123")).hides_paypal_as_adult?
+
+    bio_only = build_product(user: create_user(bio: "Graphic design, Lingerie Manufacturer/sales, printing"))
+    assert bio_only.rated_as_adult?
+    assert_not bio_only.hides_paypal_as_adult?
+  end
+
   test "has_adult_keywords? classifies descriptions, avoiding false positives" do
     {
       "squirtle is a Pokémon" => false,
@@ -3024,13 +3152,35 @@ class LinkTest < ActiveSupport::TestCase
   end
 
   test "html_safe_description adds a protocol to protocol-relative URLs" do
-    product = create_product(description: "<iframe src='//cdn.iframe.ly'></iframe><img src='//example.com/image.jpg'>")
-    assert_equal "<iframe src=\"http://cdn.iframe.ly\"></iframe><img src=\"http://example.com/image.jpg\">", product.html_safe_description
+    product = create_product(description: "<img src='//example.com/image.jpg'>")
+    assert_equal "<img src=\"http://example.com/image.jpg\">", product.html_safe_description
   end
 
-  test "html_safe_description keeps an iframely.net iframe" do
+  test "html_safe_description plays an embed Iframely framed in the provider's player" do
     product = create_product(description: "<iframe src=\"https://iframely.net/api/iframe?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DzumvXpa7kGY&key=31708e31\" allowfullscreen></iframe>")
-    assert_includes product.html_safe_description, "iframely.net/api/iframe"
+    assert_equal %(<iframe src="https://www.youtube-nocookie.com/embed/zumvXpa7kGY" allowfullscreen></iframe>), product.html_safe_description
+  end
+
+  test "html_safe_description shows an embed Iframely framed in Gumroad's frame when no provider plays it" do
+    product = create_product(description: %(<iframe src="//cdn.iframe.ly/api/iframe?url=https%3A%2F%2Fexample.com%2Fposts%2Flaunch&amp;key=1234"></iframe>))
+    assert_equal %(<iframe src="#{PROTOCOL}://#{DOMAIN}/media_embeds/frame?url=https%3A%2F%2Fexample.com%2Fposts%2Flaunch"></iframe>), product.html_safe_description
+  end
+
+  test "html_safe_description removes a frame Iframely served that names no page" do
+    product = create_product(description: %(before<iframe src="//cdn.iframe.ly/api/iframe?key=0123abcd"></iframe><iframe src="https://iframely.net/api/iframe"></iframe>after))
+    assert_equal "beforeafter", product.html_safe_description
+  end
+
+  test "html_safe_description keeps a media provider's player with its title" do
+    product = create_product(description: %(<div style="left: 0; width: 100%; height: 0; position: relative; padding-bottom: 56.25%;"><iframe src="https://www.youtube-nocookie.com/embed/Qku-fDzi3Os" title="Launch" style="top: 0; left: 0; width: 100%; height: 100%; position: absolute; border: 0;" allowfullscreen allow="encrypted-media *;" onload="alert(1)"></iframe></div>))
+
+    assert_equal %(<div style="width:100%;height:0;position:relative;padding-bottom:56.25%;"><iframe src="https://www.youtube-nocookie.com/embed/Qku-fDzi3Os" title="Launch" style="top: 0; left: 0; width: 100%; height: 100%; position: absolute; border: 0;" allowfullscreen allow="encrypted-media *;"></iframe></div>), product.html_safe_description
+  end
+
+  test "html_safe_description removes a frame that only looks like a media provider's player" do
+    product = create_product(description: %(before<iframe src="https://www.youtube-nocookie.com.example.com/embed/Qku-fDzi3Os"></iframe><iframe src="http://www.youtube-nocookie.com/embed/Qku-fDzi3Os"></iframe>after))
+
+    assert_equal "beforeafter", product.html_safe_description
   end
 
   test "html_safe_description removes an iframe from an untrusted host" do
@@ -3043,17 +3193,16 @@ class LinkTest < ActiveSupport::TestCase
     assert_equal "some textevil script", product.html_safe_description
   end
 
-  test "html_safe_description removes a non-embed.js iframe.ly script but keeps embed.js" do
-    removed = create_product(description: "some text<script src='https://cdn.iframe.ly/script.js'></script>evil script")
-    assert_equal "some textevil script", removed.html_safe_description
-
-    kept = create_product(description: "some text<script src='https://cdn.iframe.ly/embed.js'></script>evil script")
-    assert_equal "some text<script src=\"https://cdn.iframe.ly/embed.js\"></script>evil script", kept.html_safe_description
+  test "html_safe_description removes Iframely's scripts, which nothing needs once its embeds are rewritten" do
+    %w[script.js embed.js].each do |script|
+      product = create_product(description: "some text<script src='https://cdn.iframe.ly/#{script}'></script>evil script")
+      assert_equal "some textevil script", product.html_safe_description
+    end
   end
 
   test "html_safe_description strips unsafe and unknown tags and attributes" do
     description = "<h1><span>Heading in span</span></h1><b>Bold</b><p><style>color: red</style><strong class=\"something\">Strong</strong></p><p onclick=\"alert('hi')\"><em>Italic</em></p><p><u>Underline</u></p><p><s>Strkethrough</s></p><h1>Heading 1</h1><h2>Heading 2</h2><h3>Heading 3</h3><h4>Heading 4</h4><h5>Heading 5</h5><h6>Heading 6</h6><pre><code>Code</code></pre><ul><li>Bullet list</li></ul><ol><li>Numbered list</li></ol><p>Horizontal line</p><hr><blockquote><p>Quote</p></blockquote><p><a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"https://example.com/\">Link</a></p><figure><img src=\"https://example.com/test.jpg\"><p class=\"figcaption\">Image</p></figure><div class=\"tiptap__raw\"><div><div style=\"left: 0; width: 100%; height: 0; position: relative; padding-bottom: 56.25%;\"><iframe src=\"//cdn.iframe.ly/api/iframe?url=https%3A%2F%2Fyoutu.be%2Fu80Ey6lSRyE&amp;key=1234\" style=\"top: 0; left: 0; width: 100%; height: 100%; position: absolute; border: 0;\" allowfullscreen=\"\" scrolling=\"no\" allow=\"accelerometer *; clipboard-write *; encrypted-media *; gyroscope *; picture-in-picture *; web-share *;\"></iframe></div></div></div><div class=\"tiptap__raw\"><div class=\"iframely-embed\" style=\"max-width: 550px;\"><div class=\"iframely-responsive\" style=\"padding-bottom: 56.25%;\"><a href=\"https://twitter.com/shl/status/1678978982019223553\" data-iframely-url=\"//cdn.iframe.ly/api/iframe?url=https%3A%2F%2Ftwitter.com%2Fshl%2Fstatus%2F1678978982019223553&amp;key=1234\"></a></div></div><script async=\"\" src=\"//cdn.iframe.ly/embed.js\" charset=\"utf-8\"></script></div><p><br></p><a class=\"tiptap__button button primary\" target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"https://example.com/\">Button</a><a href=\"javascript:void(0)\">Click me</a><br><script>var a = 2;</script><iframe src=\"https://example.com\">Lorem ipsum</iframe><public-file-embed id=\"1234567890abcdef\"></public-file-embed>"
-    expected = %(<h1><span>Heading in span</span></h1><b>Bold</b><p><strong class="something">Strong</strong></p><p><em>Italic</em></p><p><u>Underline</u></p><p><s>Strkethrough</s></p><h1>Heading 1</h1><h2>Heading 2</h2><h3>Heading 3</h3><h4>Heading 4</h4><h5>Heading 5</h5><h6>Heading 6</h6><pre><code>Code</code></pre><ul><li>Bullet list</li></ul><ol><li>Numbered list</li></ol><p>Horizontal line</p><hr><blockquote><p>Quote</p></blockquote><p><a target="_blank" rel="noopener noreferrer nofollow" href="https://example.com/">Link</a></p><figure><img src="https://example.com/test.jpg"><p class="figcaption">Image</p></figure><div class="tiptap__raw"><div><div style="width:100%;height:0;position:relative;padding-bottom:56.25%;"><iframe src="http://cdn.iframe.ly/api/iframe?url=https%3A%2F%2Fyoutu.be%2Fu80Ey6lSRyE&amp;key=1234" style="top: 0; left: 0; width: 100%; height: 100%; position: absolute; border: 0;" allowfullscreen="" scrolling="no" allow="accelerometer *; clipboard-write *; encrypted-media *; gyroscope *; picture-in-picture *; web-share *;"></iframe></div></div></div><div class="tiptap__raw">\n<div class="iframely-embed" style="max-width:550px;"><div class="iframely-responsive" style="padding-bottom:56.25%;"><a href="https://twitter.com/shl/status/1678978982019223553" data-iframely-url="//cdn.iframe.ly/api/iframe?url=https%3A%2F%2Ftwitter.com%2Fshl%2Fstatus%2F1678978982019223553&amp;key=1234"></a></div></div>\n<script src="http://cdn.iframe.ly/embed.js" charset="utf-8"></script>\n</div><p><br></p><a class="tiptap__button button primary" target="_blank" rel="noopener noreferrer nofollow" href="https://example.com/">Button</a><a>Click me</a><br><public-file-embed id="1234567890abcdef"></public-file-embed>)
+    expected = %(<h1><span>Heading in span</span></h1><b>Bold</b><p><strong class="something">Strong</strong></p><p><em>Italic</em></p><p><u>Underline</u></p><p><s>Strkethrough</s></p><h1>Heading 1</h1><h2>Heading 2</h2><h3>Heading 3</h3><h4>Heading 4</h4><h5>Heading 5</h5><h6>Heading 6</h6><pre><code>Code</code></pre><ul><li>Bullet list</li></ul><ol><li>Numbered list</li></ol><p>Horizontal line</p><hr><blockquote><p>Quote</p></blockquote><p><a target="_blank" rel="noopener noreferrer nofollow" href="https://example.com/">Link</a></p><figure><img src="https://example.com/test.jpg"><p class="figcaption">Image</p></figure><div class="tiptap__raw"><div><div style="width:100%;height:0;position:relative;padding-bottom:56.25%;"><iframe src="https://www.youtube-nocookie.com/embed/u80Ey6lSRyE" style="top: 0; left: 0; width: 100%; height: 100%; position: absolute; border: 0;" allowfullscreen="" scrolling="no" allow="accelerometer *; clipboard-write *; encrypted-media *; gyroscope *; picture-in-picture *; web-share *;"></iframe></div></div></div><div class="tiptap__raw"><div style="max-width:550px;"><div style="width:100%;height:600px;position:relative;"><iframe src="https://platform.twitter.com/embed/Tweet.html?dnt=true&amp;id=1678978982019223553" title="X" style="top: 0; left: 0; width: 100%; height: 100%; position: absolute; border: 0;" allowfullscreen allow="accelerometer *; clipboard-write *; encrypted-media *; fullscreen *; gyroscope *; picture-in-picture *; web-share *;"></iframe></div></div></div><p><br></p><a class="tiptap__button button primary" target="_blank" rel="noopener noreferrer nofollow" href="https://example.com/">Button</a><a>Click me</a><br><public-file-embed id="1234567890abcdef"></public-file-embed>)
     product = create_product(description:)
 
     assert_equal expected, product.html_safe_description
@@ -3656,6 +3805,23 @@ class LinkTest < ActiveSupport::TestCase
     assert_equal "Memberships should only have one Tier version category.", error.message
   end
 
+  test "unpublish! is allowed even when a version category has no alive options" do
+    product = create_product
+    category = create_variant_category(link: product)
+    create_variant(variant_category: category).update!(deleted_at: Time.current)
+
+    assert_nothing_raised { product.unpublish! }
+    assert product.reload.purchase_disabled_at.present?
+  end
+
+  test "an empty version category still fails on non-unpublish updates" do
+    product = create_product
+    category = create_variant_category(link: product)
+    create_variant(variant_category: category).update!(deleted_at: Time.current)
+
+    assert_raises(ActiveRecord::RecordInvalid) { product.update!(name: "New Name") }
+  end
+
   # --- #alive? / #published? -------------------------------------------------
 
   test "alive? reflects purchasable state" do
@@ -3892,6 +4058,21 @@ class LinkTest < ActiveSupport::TestCase
     assert_equal community, product.active_community
   end
 
+  test "toggle_community_chat! repairs a row whose flag is on with no live community" do
+    # Product duplication used to copy the flag without creating a Community, so these rows
+    # exist in production; re-saving with the switch on must give them a working chat.
+    product = create_product
+    product.update!(community_chat_enabled: true)
+    assert_nil product.active_community
+
+    assert_difference -> { product.reload.communities.alive.count }, 1 do
+      product.toggle_community_chat!(true)
+    end
+
+    assert_equal true, product.reload.community_chat_enabled
+    assert_equal product.communities.alive.last, product.active_community
+  end
+
   test "toggle_community_chat! does nothing when already enabled" do
     product = create_product
     product.update!(community_chat_enabled: true)
@@ -3930,6 +4111,59 @@ class LinkTest < ActiveSupport::TestCase
     assert_kind_of Hash, result
     assert result.key?(:option)
     assert result.key?(:price)
+  end
+
+  test "cart_item does not raise when no default recurrence price exists" do
+    product = create_membership_product
+    product.update_column(:subscription_duration, BasePrice::Recurrence::YEARLY)
+    product.reload
+    assert_nil product.default_price_recurrence
+    result = product.cart_item({})
+    assert_kind_of Hash, result
+    assert_equal "monthly", result[:recurrence]
+    assert result[:price].is_a?(Integer)
+  end
+
+  test "cart_item falls back to the same shortest interval recurrences advertises" do
+    product = create_membership_product
+    default_tier = product.default_tier
+    default_tier.prices.alive.each(&:mark_deleted!)
+    product.prices.alive.each(&:mark_deleted!)
+    default_tier.save_recurring_prices!(
+      BasePrice::Recurrence::YEARLY => { enabled: true, price: "10" },
+      BasePrice::Recurrence::MONTHLY => { enabled: true, price: "1" }
+    )
+    product.update_column(:subscription_duration, BasePrice::Recurrence::QUARTERLY)
+    product.reload
+    assert_nil product.default_price_recurrence
+    assert_equal "yearly", default_tier.prices.is_buy.alive.order(:id).first.recurrence
+    recurrences = product.recurrences
+    result = product.cart_item({})
+    assert_equal "monthly", recurrences[:default]
+    assert_equal recurrences[:default], result[:recurrence]
+  end
+
+  test "recurrences ignores buy prices with a blank recurrence when picking the default interval" do
+    product = create_membership_product
+    product.update_column(:subscription_duration, BasePrice::Recurrence::YEARLY)
+    blank = product.prices.build(price_cents: 999, recurrence: nil)
+    blank.save!(validate: false)
+    product.reload
+    recurrences = product.recurrences
+    assert_equal "monthly", recurrences[:default]
+    assert recurrences[:enabled].none? { |entry| entry[:recurrence].blank? }
+  end
+
+  test "cart_item does not raise when a variant has a blank-recurrence buy price" do
+    product = create_membership_product
+    product.update_column(:subscription_duration, BasePrice::Recurrence::YEARLY)
+    product.reload
+    blank = product.default_tier.prices.build(price_cents: 999, recurrence: nil)
+    blank.save!(validate: false)
+    result = product.cart_item({})
+    assert_kind_of Hash, result
+    assert_equal "monthly", result[:recurrence]
+    assert result[:price].is_a?(Integer)
   end
 
   # --- currencies ------------------------------------------------------------
@@ -4073,45 +4307,9 @@ class LinkTest < ActiveSupport::TestCase
     assert_equal expected, product.display_asset_previews.pluck(:id)
   end
 
-  # --- #generate_product_files_archives! -------------------------------------
+  # --- #invalidate_stale_product_files_archives! -----------------------------
 
-  test "generate_product_files_archives! generates folder archives for product-level rich content" do
-    product = create_product
-    file1 = create_product_file(link: product)
-    file2 = create_product_file(link: product)
-    create_rich_content(entity: product, description: [file_embed_group("folder 1", [file1, file2])])
-
-    assert_difference -> { product.product_files_archives.folder_archives.alive.size }, 1 do
-      product.generate_product_files_archives!
-    end
-  end
-
-  test "generate_product_files_archives! generates folder archives for variant-level rich content" do
-    product = create_product
-    category = create_variant_category(link: product)
-    version1 = create_variant(variant_category: category, name: "V1")
-    version2 = create_variant(variant_category: category, name: "V2")
-
-    file1 = create_product_file(link: product, display_name: "File 1")
-    file2 = create_product_file(link: product, display_name: "File 2")
-    file3 = create_product_file(link: product, display_name: "File 3")
-    file4 = create_product_file(link: product, display_name: "File 4")
-    product.product_files = [file1, file2, file3, file4]
-    version1.product_files = [file1, file2]
-    version2.product_files = [file3, file4]
-    create_rich_content(entity: version1, description: [file_embed_group("folder 1", [file1, file2])])
-    create_rich_content(entity: version2, description: [file_embed_group("folder 1", [file3, file4])])
-
-    assert_no_difference -> { product.product_files_archives.folder_archives.size } do
-      assert_difference -> { version1.product_files_archives.folder_archives.alive.size }, 1 do
-        assert_difference -> { version2.product_files_archives.folder_archives.alive.size }, 1 do
-          product.generate_product_files_archives!
-        end
-      end
-    end
-  end
-
-  test "generate_product_files_archives! regenerates archives containing the provided files" do
+  test "invalidate_stale_product_files_archives! deletes stale product-level folder archives without building replacements" do
     product = create_product
     file1 = create_product_file(link: product)
     file2 = create_product_file(link: product)
@@ -4123,13 +4321,27 @@ class LinkTest < ActiveSupport::TestCase
     archive.mark_ready!
 
     assert_no_difference -> { archive.reload.deleted? ? 1 : 0 } do
-      product.generate_product_files_archives!
+      product.invalidate_stale_product_files_archives!
     end
     assert_difference -> { archive.reload.deleted? ? 1 : 0 }, 1 do
-      product.generate_product_files_archives!(for_files: [file1])
+      product.invalidate_stale_product_files_archives!(for_files: [file1])
     end
-    assert_equal 1, product.product_files_archives.folder_archives.alive.size
-    assert_equal folder_id, product.product_files_archives.folder_archives.alive.first.folder_id
+    assert_empty product.product_files_archives.folder_archives.alive
+  end
+
+  test "invalidate_stale_product_files_archives! deletes version archives once content is product-level" do
+    product = create_product
+    category = create_variant_category(link: product)
+    version = create_variant(variant_category: category, name: "V1")
+    file1 = create_product_file(link: product)
+    file2 = create_product_file(link: product)
+    version.product_files = [file1, file2]
+    archive = version.product_files_archives.create!(folder_id: SecureRandom.uuid, product_files: [file1, file2])
+    product.update!(has_same_rich_content_for_all_variants: true)
+
+    product.invalidate_stale_product_files_archives!
+
+    assert archive.reload.deleted?
   end
 
   # --- installment plan ------------------------------------------------------
@@ -4252,7 +4464,7 @@ class LinkTest < ActiveSupport::TestCase
 
   private
     # A rich-content fileEmbedGroup node wrapping the given product files —
-    # the shape generate_product_files_archives! walks to build folder archives.
+    # the shape folder archives are built from.
     def file_embed_group(name, files, folder_id: SecureRandom.uuid)
       {
         "type" => "fileEmbedGroup",

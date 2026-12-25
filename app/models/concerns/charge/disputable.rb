@@ -52,6 +52,21 @@ module Charge::Disputable
       is_a?(Charge) ? amount_cents : total_transaction_cents
     end
 
+    # What the processor actually disputed, in canonical USD at this sale's own presentment rate.
+    # nil when no amount was recorded or it is in a currency the sale has no rate for.
+    def dispute_amount_usd_cents
+      amount = dispute&.processor_amount_cents
+      return if amount.nil?
+
+      currency = dispute.processor_currency.to_s.downcase
+      return amount if currency == Currency::USD
+
+      presentment_total_cents = presentment_refundable_amount_cents.to_i
+      return unless currency == presentment_currency.to_s.downcase && presentment_total_cents.positive?
+
+      (amount * disputed_amount_cents.to_r / presentment_total_cents).round
+    end
+
     # The disputed amount as it appears to everyone outside Gumroad's own accounting.
     #
     # Consumers are all human-facing, not machine-parsed: the seller chargeback notice /
@@ -72,7 +87,21 @@ module Charge::Disputable
       currency = presentment_currency
       return canonical if presentment_cents.blank? || currency.blank?
 
-      presentment = MoneyFormatter.format(presentment_cents, currency.to_sym, no_cents_if_whole: false, symbol: true)
+      presentment = StripeChargeProcessor.format_charge_presentment_amount(presentment_cents, currency, no_cents_if_whole: false)
+      "#{presentment} (#{canonical})"
+    end
+
+    # The processor's own disputed amount, formatted like formatted_disputed_amount, but only when it
+    # differs from the sale's (a partial or rolled-up dispute). The contest minimum reads this amount.
+    def formatted_processor_dispute_amount
+      usd_cents = dispute_amount_usd_cents
+      return if usd_cents.nil? || usd_cents == disputed_amount_cents
+
+      canonical = formatted_dollar_amount(usd_cents)
+      currency = dispute.processor_currency.to_s.downcase
+      return canonical if currency == Currency::USD
+
+      presentment = StripeChargeProcessor.format_charge_presentment_amount(dispute.processor_amount_cents, currency, no_cents_if_whole: false)
       "#{presentment} (#{canonical})"
     end
 
@@ -127,6 +156,8 @@ module Charge::Disputable
       return
     end
 
+    # Read before the line below can fill it in with the full sale.
+    processor_disputed_amount = event.flow_of_funds&.issued_amount
     if event.flow_of_funds.nil? && event.charge_processor_id != StripeChargeProcessor.charge_processor_id
       event.flow_of_funds = FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -disputed_amount_cents)
     end
@@ -139,6 +170,18 @@ module Charge::Disputable
       # re-delivers the webhook; resume the remaining work instead of skipping it.
       # Every step inside is guarded so already-completed work is not applied twice.
       perform_dispute_formalized_side_effects!(event, dispute)
+      return
+    end
+
+    if dispute.lost? && dispute.formalized_side_effects_finished_at.nil?
+      # The close arrived before the withdrawal. Some networks (Discover is one) take the funds
+      # only when the dispute is lost, so Stripe sends `charge.dispute.closed` and
+      # `charge.dispute.funds_withdrawn` within the same second, and the close can be handled
+      # first: it builds the dispute and moves it straight to lost. Without this branch the
+      # withdrawal then reads as a replay and returns, so the processor keeps the money while
+      # the seller's balance is never debited and the sale keeps no chargeback flag
+      # (gumroad-private#2502: a $500 Discover sale, $434.70 short for ten months).
+      book_withdrawal_for_lost_dispute!(event, dispute, processor_disputed_amount)
       return
     end
 
@@ -175,6 +218,11 @@ module Charge::Disputable
       end
     end
 
+    # The contest threshold reads this: a partial dispute is below the sale, a rolled-up one above it.
+    if processor_disputed_amount.present? && eligible_for_dispute_evidence?
+      dispute.processor_amount_cents = -processor_disputed_amount.cents
+      dispute.processor_currency = processor_disputed_amount.currency
+    end
     dispute.mark_formalized!
 
     perform_dispute_formalized_side_effects!(event, dispute)
@@ -353,15 +401,14 @@ module Charge::Disputable
   end
 
   def eligible_for_dispute_evidence?
-    return false unless charge_processor == StripeChargeProcessor.charge_processor_id
-    return false if merchant_account&.is_a_stripe_connect_account?
-    true
+    charge_processor == StripeChargeProcessor.charge_processor_id
   end
 
   def fight_chargeback
     dispute_evidence = dispute.dispute_evidence
 
-    ChargeProcessor.fight_chargeback(charge_processor, charge_processor_transaction_id, dispute_evidence)
+    ChargeProcessor.fight_chargeback(charge_processor, charge_processor_transaction_id, dispute_evidence,
+                                     merchant_account:)
   end
 
   private
@@ -371,51 +418,7 @@ module Charge::Disputable
     # before writing formalized_side_effects_finished_at, so each step is either guarded here
     # or idempotent on its own.
     def perform_dispute_formalized_side_effects!(event, dispute)
-      disputed_purchases.each do |purchase|
-        flow_of_funds = build_flow_of_funds(event.flow_of_funds, purchase)
-        # Replay-safe without a guard here: decrement_balance_for_refund_or_chargeback! checks
-        # seller_balance_update_eligible? internally and returns early once the purchase already
-        # has a purchase_chargeback_balance, so a replay never debits the seller twice.
-        purchase.decrement_balance_for_refund_or_chargeback!(flow_of_funds, dispute:)
-
-        # Read the purchase's own subscription: a seller converting a membership to a one-off flips
-        # link.is_recurring_billing for every past sale, live ones included.
-        #
-        # Installment plans must stay out: installment_plans_cannot_be_cancelled_by_buyer rejects
-        # the by_buyer cancel below, and raising here would strand every later side effect
-        # (payout pause, dispute evidence, FightDisputeJob) on every webhook redelivery.
-        subscription = Subscription.find_by(id: purchase.subscription_id)
-        subscription = nil if subscription&.is_installment_plan?
-        # Only cancel a live subscription: re-cancelling one that a previous attempt already
-        # deactivated would re-fire the cancellation webhooks and customer emails on replay.
-        # The review exclusion stays inside this guard because it is tied to the cancellation.
-        if subscription.present? && subscription.deactivated_at.nil?
-          subscription.cancel_effective_immediately!(by_buyer: true)
-          subscription.original_purchase.update!(should_exclude_product_review: true) if subscription.should_exclude_product_review_on_charge_reversal?
-        end
-
-        purchase.enqueue_update_sales_related_products_infos_job(false)
-        purchase.mark_giftee_purchase_as_chargeback if purchase.is_gift_sender_purchase
-
-        # No replay guard needed for these writes: the same event always carries the same
-        # date and reason, so rewriting them is a no-op.
-        purchase.chargeback_date = event.created_at
-        purchase.chargeback_reason = event.extras.try(:[], :reason)
-        purchase.save!
-
-        purchase.mark_product_purchases_as_chargedback!
-
-        # pause_payouts_for_seller_based_on_chargeback_rate! and block_buyer_based_on_chargeback_count!
-        # are both idempotent (they recompute from current data and re-apply the same state),
-        # so replays can safely call them again.
-        purchase.pause_payouts_for_seller_based_on_chargeback_rate!
-        # Enforcement runs as a background job rather than inline: the dispute was already
-        # marked formalized above, so an inline failure here would otherwise be skipped on
-        # webhook retry. The job gets its own Sidekiq retries and the enforcement method is
-        # idempotent.
-        EnforceRefundPolicyForSellerJob.perform_async(purchase.id)
-        purchase.block_buyer_based_on_chargeback_count!
-      end
+      apply_chargeback_to_disputed_purchases!(event, dispute)
 
       dispute_evidence = create_dispute_evidence_if_needed!
       # Claim rather than check-then-stamp: CreateMissingDisputeEvidenceJob opens the same window
@@ -434,8 +437,8 @@ module Charge::Disputable
       # All three shapes are reachable on a re-delivery, because losing the claim above does not
       # stop this path: CreateMissingDisputeEvidenceJob may have opened this window hours earlier
       # and backdated it past its own end, or had the evidence answered and submitted before the
-      # re-delivery arrived. A dispute with no evidence surface at all (PayPal, Stripe Connect)
-      # still gets the plain notice, as it always has.
+      # re-delivery arrived. A dispute with no evidence surface at all (PayPal) still gets the
+      # plain notice, as it always has.
       #
       # Read the columns rather than #reload: claim_seller_contacted_window! writes through
       # update_all and leaves this object stale, and reloading it here would reset the attachment
@@ -472,7 +475,94 @@ module Charge::Disputable
 
       FightDisputeJob.perform_async(dispute.id) if dispute_evidence.present?
 
+      # PayPal Connect: answer with our delivery record where PayPal lets us. A case often only
+      # opens to supporting info once it moves to review, so look again a week later; the job's
+      # own claim keeps the note to one submission.
+      if charge_processor == PaypalChargeProcessor.charge_processor_id
+        SubmitPaypalDisputeEvidenceJob.perform_in(10.minutes, dispute.id)
+        SubmitPaypalDisputeEvidenceJob.perform_in(7.days, dispute.id)
+      end
+
       # Completion marker: a replayed webhook only re-runs these side effects while this is nil.
       dispute.update!(formalized_side_effects_finished_at: Time.current)
+    end
+
+    # The ledger and flag half of formalization: seller balance decrement, subscription
+    # cancellation, chargeback flags, refund-policy enforcement, buyer block, payout pause.
+    # Every step is replay-safe on its own (see the comments inside).
+    # A withdrawal for a dispute that is already lost books the money and the flags only. The
+    # case is closed, so there is no evidence to gather, no window to offer the seller and nothing
+    # for FightDisputeJob to submit; the lost handler already sent the closing mail. The state
+    # stays `lost` (mark_formalized! does not leave a terminal state), so formalized_at is written
+    # as a column to record when the funds left.
+    def book_withdrawal_for_lost_dispute!(event, dispute, processor_disputed_amount)
+      mark_as_disputed!(disputed_at: event.created_at) unless disputed?
+
+      attributes = {}
+      attributes[:formalized_at] = event.created_at if dispute.formalized_at.nil?
+      if processor_disputed_amount.present? && eligible_for_dispute_evidence? && dispute.processor_amount_cents.nil?
+        attributes[:processor_amount_cents] = -processor_disputed_amount.cents
+        attributes[:processor_currency] = processor_disputed_amount.currency
+      end
+      dispute.update!(attributes) if attributes.any?
+
+      apply_chargeback_to_disputed_purchases!(event, dispute)
+
+      AdminMailer.chargeback_notify(dispute.id).deliver_later
+      dispute.update!(formalized_side_effects_finished_at: Time.current)
+    end
+
+    def apply_chargeback_to_disputed_purchases!(event, dispute)
+      disputed_purchases.each do |purchase|
+        flow_of_funds = build_flow_of_funds(event.flow_of_funds, purchase)
+        # Replay-safe without a guard here: decrement_balance_for_refund_or_chargeback! checks
+        # seller_balance_update_eligible? internally and returns early once the purchase already
+        # has a purchase_chargeback_balance, so a replay never debits the seller twice.
+        purchase.decrement_balance_for_refund_or_chargeback!(flow_of_funds, dispute:)
+
+        # Read the purchase's own subscription: a seller converting a membership to a one-off flips
+        # link.is_recurring_billing for every past sale, live ones included.
+        #
+        # Installment plans must stay out: installment_plans_cannot_be_cancelled_by_buyer rejects
+        # the by_buyer cancel below, and raising here would strand every later side effect
+        # (payout pause, dispute evidence, FightDisputeJob) on every webhook redelivery.
+        subscription = Subscription.find_by(id: purchase.subscription_id)
+        subscription = nil if subscription&.is_installment_plan?
+        # Only cancel a live subscription: re-cancelling one that a previous attempt already
+        # deactivated would re-fire the cancellation webhooks and customer emails on replay.
+        # The review exclusion stays inside this guard because it is tied to the cancellation.
+        if subscription.present? && subscription.deactivated_at.nil?
+          subscription.cancel_effective_immediately!(by_buyer: true)
+          subscription.original_purchase.update!(should_exclude_product_review: true) if subscription.should_exclude_product_review_on_charge_reversal?
+        end
+
+        purchase.enqueue_update_sales_related_products_infos_job(false)
+        purchase.mark_giftee_purchase_as_chargeback if purchase.is_gift_sender_purchase
+
+        # No replay guard needed for these writes: the same event always carries the same
+        # date and reason, so rewriting them is a no-op.
+        purchase.chargeback_date = event.created_at
+        purchase.chargeback_reason = event.extras.try(:[], :reason)
+        purchase.save!
+
+        purchase.mark_product_purchases_as_chargedback!
+
+        # Enforcement runs as a background job rather than inline: the dispute was already
+        # marked formalized above, so an inline failure here would otherwise be skipped on
+        # webhook retry. The job gets its own Sidekiq retries and the enforcement method is
+        # idempotent.
+        EnforceRefundPolicyForSellerJob.perform_async(purchase.id)
+        # Idempotent (it recomputes from current data and re-applies the same state), so a replay
+        # can safely call it again.
+        purchase.block_buyer_based_on_chargeback_count!
+      end
+    ensure
+      # The gate reads a seller-level ratio whose trailing-window aggregate takes ~90s on a
+      # large catalog: run it once per seller, after every purchase above is marked charged
+      # back, rather than once per purchase. `ensure` so a purchase raising partway cannot
+      # defer the hold behind the rest of this method.
+      disputed_purchases.uniq(&:seller_id).each do |purchase|
+        purchase.pause_payouts_for_seller_based_on_chargeback_rate!
+      end
     end
 end

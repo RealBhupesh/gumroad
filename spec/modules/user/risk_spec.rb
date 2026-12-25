@@ -151,6 +151,18 @@ describe User::Risk do
       expect(sibling.reload).to be_suspended_for_tos_violation
     end
 
+    it "leaves a sibling that only shares the form's example account number suspended" do
+      user = create(:user)
+      user.suspend_for_fraud!(author_name: "admin", content: "reviewed")
+      sibling = create(:user)
+      sibling.suspend_for_fraud!(author_name: "suspend_sellers_other_accounts", content: "cascade")
+      [user, sibling].each { create(:ach_account, user: _1, account_number: "1234567890", stripe_fingerprint: "example") }
+
+      user.mark_compliant!(author_name: "admin", clear_suspension: true)
+
+      expect(sibling.reload).to be_suspended
+    end
+
     it "leaves a sibling alone when another lane suspends it mid-cascade" do
       # Ownership of the suspension is decided inside the transition, under the row lock, not
       # when the cascade picks the sibling up. Here the sibling starts out cascade-suspended
@@ -201,6 +213,73 @@ describe User::Risk do
       expect { user.check_for_high_balance_and_remove_low_balance_probation! }
         .not_to change { user.reload.user_risk_state }
       expect(user.reload).to be_suspended_for_tos_violation
+    end
+  end
+
+  describe "marking an account compliant while payouts are held" do
+    let(:admin) { create(:admin_user) }
+    let!(:user) { create(:user, user_risk_state: "on_probation", refunds_disabled: true) }
+
+    # refunds_disabled and payouts_paused_internally share the `flags` integer, and re-enabling
+    # refunds on the way to compliant writes that whole integer from the caller's copy.
+    it "keeps an admin payout pause written after the caller loaded the account" do
+      stale_copy = User.find(user.id)
+      User.find(user.id).update!(payouts_paused_internally: true, payouts_paused_by: admin.id)
+
+      stale_copy.mark_compliant!(author_id: admin.id)
+
+      user.reload
+      expect(user).to be_compliant
+      expect(user.refunds_disabled?).to be(false)
+      expect(user.payouts_paused_internally?).to be(true)
+      expect(user.payouts_paused_by).to eq(admin.id)
+    end
+
+    it "keeps an admin payout pause the account already had when it was loaded" do
+      user.update!(payouts_paused_internally: true, payouts_paused_by: admin.id)
+
+      User.find(user.id).mark_compliant!(author_id: admin.id)
+
+      user.reload
+      expect(user).to be_compliant
+      expect(user.payouts_paused_internally?).to be(true)
+      expect(user.payouts_paused_by_source).to eq(User::PAYOUT_PAUSE_SOURCE_ADMIN)
+    end
+
+    it "re-enables refunds and leaves payouts unpaused on an account with no hold" do
+      user.mark_compliant!(author_id: admin.id)
+
+      user.reload
+      expect(user).to be_compliant
+      expect(user.refunds_disabled?).to be(false)
+      expect(user.payouts_paused_internally?).to be(false)
+      expect(user.payouts_paused_by).to be_nil
+    end
+
+    it "still writes the caller's own unsaved flag changes alongside a concurrent pause" do
+      stale_copy = User.find(user.id)
+      stale_copy.disable_comments_email = true
+      User.find(user.id).update!(payouts_paused_internally: true, payouts_paused_by: admin.id)
+
+      stale_copy.mark_compliant!(author_id: admin.id)
+
+      user.reload
+      expect(user.disable_comments_email?).to be(true)
+      expect(user.payouts_paused_internally?).to be(true)
+      expect(user.refunds_disabled?).to be(false)
+    end
+
+    it "still clears a pause the caller itself cleared before the transition" do
+      user.update!(payouts_paused_internally: true, payouts_paused_by: admin.id)
+      caller_copy = User.find(user.id)
+      caller_copy.payouts_paused_internally = false
+      User.find(user.id).update!(disable_comments_email: true)
+
+      caller_copy.mark_compliant!(author_id: admin.id)
+
+      user.reload
+      expect(user.payouts_paused_internally?).to be(false)
+      expect(user.disable_comments_email?).to be(true)
     end
   end
 
@@ -329,6 +408,21 @@ describe User::Risk do
       expect(stats[:disputing_buyers_count]).to eq(1)
       expect(stats[:rate]).to eq(1 * 100.0 / 3)
     end
+
+    it "ignores PayPal-processor sales and chargebacks, and still counts Stripe ones" do
+      create(:purchase, link: product, email: "stripe-clean@example.com")
+      create(:purchase, link: product, email: "stripe-disputed@example.com", chargeback_date: Time.current)
+      paypal_clean = create(:purchase, link: product, email: "paypal-clean@example.com")
+      paypal_clean.update_column(:charge_processor_id, PaypalChargeProcessor.charge_processor_id)
+      paypal_disputed = create(:purchase, link: product, email: "paypal-disputed@example.com", chargeback_date: Time.current)
+      paypal_disputed.update_column(:charge_processor_id, PaypalChargeProcessor.charge_processor_id)
+
+      stats = seller.dispute_rate_stats
+      expect(stats[:settled_count]).to eq(2)
+      expect(stats[:settled_buyers_count]).to eq(2)
+      expect(stats[:disputing_buyers_count]).to eq(1)
+      expect(stats[:rate]).to eq(50.0)
+    end
   end
 
   describe "#clear_refund_policy_enforcement!" do
@@ -370,6 +464,92 @@ describe User::Risk do
           seller.clear_refund_policy_enforcement!
         end.to_not change { seller.comments.count }
       end
+    end
+  end
+  describe "#risk_review_reason" do
+    it "returns nil for an account that is not under review" do
+      expect(create(:user).risk_review_reason).to be_nil
+    end
+
+    it "returns nil for a compliant account even when an old probation comment is still on the record" do
+      seller = create(:user, user_risk_state: "on_probation")
+      seller.comments.create!(
+        author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate],
+        content: "Payouts automatically paused due to chargeback rate (5%) exceeding 3% volume.",
+        comment_type: Comment::COMMENT_TYPE_ON_PROBATION
+      )
+      seller.mark_compliant!(author_name: "test")
+
+      expect(seller.reload.risk_review_reason).to be_nil
+    end
+
+    it "names a policy violation in product terms" do
+      seller = create(:user, user_risk_state: "flagged_for_tos_violation")
+
+      expect(seller.risk_review_reason).to eq("a listing or activity on your account may break Gumroad's terms or our payment partners' rules")
+    end
+
+    it "names a fraud flag without naming the check that fired" do
+      seller = create(:user, user_risk_state: "flagged_for_fraud")
+
+      expect(seller.risk_review_reason).to eq("activity on your account matched a pattern we check before releasing payouts")
+    end
+
+    it "names a chargeback-rate hold without quoting the rate in the comment" do
+      seller = create(:user, user_risk_state: "on_probation")
+      seller.comments.create!(
+        author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate],
+        content: "Payouts automatically paused due to chargeback rate (5%) exceeding 3% volume.",
+        comment_type: Comment::COMMENT_TYPE_ON_PROBATION
+      )
+      seller.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+
+      expect(seller.reload.risk_review_reason).to eq("your chargeback rate is higher than we can accept")
+      expect(seller.risk_review_reason).not_to include("5%")
+    end
+
+    it "names a low-balance probation as the refunds and chargebacks it came from" do
+      seller = create(:user, user_risk_state: "on_probation")
+      seller.comments.create!(
+        author_name: LowBalanceProbationRecovery::PROBATION_AUTHOR_NAME,
+        content: "Probated (payouts suspended) automatically on January 1, 2026 because of suspicious refund activity",
+        comment_type: Comment::COMMENT_TYPE_ON_PROBATION
+      )
+
+      expect(seller.reload.risk_review_reason).to eq("refunds and chargebacks on your account took your balance below zero")
+    end
+
+    it "names an automatic payout pause as a pattern check" do
+      seller = create(:user, user_risk_state: "on_probation")
+      seller.comments.create!(
+        author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:repeated_failed_payouts],
+        content: "Payouts automatically paused after 3 failed payouts.",
+        comment_type: Comment::COMMENT_TYPE_ON_PROBATION
+      )
+
+      expect(seller.reload.risk_review_reason).to eq("activity on your account matched a pattern we check before releasing payouts")
+    end
+
+    it "falls back to a plain description when no check can be named" do
+      seller = create(:user, user_risk_state: "on_probation")
+
+      expect(seller.risk_review_reason).to eq("our team is looking at activity on your account before releasing your payouts")
+    end
+
+    it "reads the newest probation comment, not the oldest" do
+      seller = create(:user, user_risk_state: "on_probation")
+      seller.comments.create!(
+        author_name: LowBalanceProbationRecovery::PROBATION_AUTHOR_NAME,
+        content: "Probated (payouts suspended) automatically on January 1, 2026 because of suspicious refund activity",
+        comment_type: Comment::COMMENT_TYPE_ON_PROBATION
+      )
+      seller.comments.create!(
+        author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:repeated_failed_payouts],
+        content: "Payouts automatically paused after 3 failed payouts.",
+        comment_type: Comment::COMMENT_TYPE_ON_PROBATION
+      )
+
+      expect(seller.reload.risk_review_reason).to eq("activity on your account matched a pattern we check before releasing payouts")
     end
   end
 end

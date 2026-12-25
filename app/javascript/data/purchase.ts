@@ -1,9 +1,9 @@
 import { StripeError } from "@stripe/stripe-js";
-import typia from "typia";
 
 import { AnyPaymentMethodResult } from "$app/data/payment_method_result";
 import { Discount } from "$app/parsers/checkout";
 import { ProductNativeType } from "$app/parsers/product";
+import { cast } from "$app/utils/cast";
 import { assertResponseError, request, ResponseError } from "$app/utils/request";
 import { getConnectedAccountStripeInstance, getStripeInstance } from "$app/utils/stripe_loader";
 
@@ -45,6 +45,13 @@ type LineItemPaymentErrorFull = {
   card_country: string | null;
   ip_country: string | null;
   updated_product: ProductToAdd | null;
+  // Present only when a guest was refused by the free-download block that the seller's own
+  // sign-in lifts.
+  owner_sign_in_remedy?: boolean;
+  // Present only when a new-customers-only code was refused for this order's account or email.
+  new_customer_offer_code_refused?: boolean;
+  // Sent with that refusal only when the server kept the buyer's cart, so checkout can remove the code.
+  cart_retained?: boolean;
 };
 export type ErrorLineItemResult = LineItemPaymentErrorFull | LineItemPaymentErrorShort;
 
@@ -78,11 +85,13 @@ export type PurchaseLineItemPayload = {
   recommenderModelName: string | null;
   affiliateId: string | null;
   customFields: CustomFields;
+  withdrawalConsent?: { version: string; immediateSupply: boolean; lossOfRight: boolean } | null;
   urlParameters: string | null;
   referrer: string;
   isPppDiscounted: boolean;
   acceptsPppDiscount?: boolean;
   forceNewSubscription: boolean;
+  restartIntent?: string | null;
   // Set once the buyer has explicitly confirmed a same-product repeat charge that
   // Purchase#not_double_charged flagged — see confirmedDuplicatePurchaseUidsRef in Checkout/Show.tsx.
   confirmedDuplicatePurchase: boolean;
@@ -110,10 +119,12 @@ export type StartCartPurchaseRequestPayload = {
     | {
         gifteeEmail: string;
         giftNote: string;
+        hideGifter?: boolean;
       }
     | {
         gifteeId: string;
         giftNote: string;
+        hideGifter?: boolean;
       }
     | null;
   eventAttributes: {
@@ -130,6 +141,9 @@ export type StartCartPurchaseRequestPayload = {
   usedStripePaymentElement: boolean;
   buyerCurrencyQuote: string | null;
   directListedAmountToken: string | null;
+  // Server-confirm same-currency membership: the listed currency the Payment Element mounted in
+  // and the signed rate token it was issued with. Null on every other order.
+  serverConfirmDirectListed?: { mountCurrency: string; methodListToken: string } | null;
 };
 
 export type PaymentDetailsSource = "card_element" | "payment_element" | "payment_request" | "saved_payment_method";
@@ -223,6 +237,8 @@ export type ConfirmedPurchaseResponse = {
   has_third_party_analytics: boolean;
   currency_type: string;
   non_formatted_price: number;
+  is_free_purchase: boolean;
+  seller_name: string;
   subscription_has_lapsed: boolean;
   extra_purchase_notice: string | null;
   account_by_this_email_exists: boolean;
@@ -307,8 +323,12 @@ export const createPurchasesRequestData = (
       is_purchasing_power_parity_discounted: lineItem.isPppDiscounted,
       accepts_purchasing_power_parity_discount: lineItem.acceptsPppDiscount,
       force_new_subscription: lineItem.forceNewSubscription || false,
+      restart_intent: lineItem.restartIntent ?? undefined,
       confirmed_duplicate_purchase: lineItem.confirmedDuplicatePurchase,
       custom_fields: lineItem.customFields,
+      withdrawal_consent_version: lineItem.withdrawalConsent?.version,
+      immediate_supply_consent: lineItem.withdrawalConsent?.immediateSupply,
+      loss_of_right_acknowledged: lineItem.withdrawalConsent?.lossOfRight,
     })),
   };
   if (payload.fullName) {
@@ -324,6 +344,11 @@ export const createPurchasesRequestData = (
     purchase.country = payload.shippingInfo.country;
   } else if (payload.taxCountryElection === "US") {
     purchase.zip_code = payload.zipCode || "";
+  } else if (payload.taxCountryElection === "ES" && payload.zipCode) {
+    // A Spanish postal code is what exempts a Canary Islands / Ceuta / Melilla buyer from VAT, and
+    // the surcharge quote was already priced with it. Only set it when the buyer supplied one: an
+    // empty string would beat the geoip fallback in Purchase#zip_code_from_geoip (`zip_code ||= …`).
+    purchase.zip_code = payload.zipCode;
   } else if (payload.taxCountryElection === "CA") {
     purchase.state = payload.state || "";
   }
@@ -334,6 +359,7 @@ export const createPurchasesRequestData = (
       data.giftee_email = payload.giftInfo.gifteeEmail;
     }
     data.gift_note = payload.giftInfo.giftNote;
+    data.hide_gifter = payload.giftInfo.hideGifter === true;
   }
 
   const paymentDetailsSource = getPaymentDetailsSource(payload.paymentMethod, payload.usedStripePaymentElement);
@@ -342,6 +368,11 @@ export const createPurchasesRequestData = (
     data.payment_element_mount_currency = payload.paymentMethod.mountCurrency;
     if (payload.paymentMethod.methodListToken !== null)
       data.payment_method_list_token = payload.paymentMethod.methodListToken;
+  }
+
+  if (payload.serverConfirmDirectListed) {
+    data.payment_element_mount_currency = payload.serverConfirmDirectListed.mountCurrency;
+    data.payment_method_list_token = payload.serverConfirmDirectListed.methodListToken;
   }
 
   // Client-confirm wallet payments: the payment details live in the ConfirmationToken, so the
@@ -381,7 +412,13 @@ export const createPurchasesRequestData = (
       }
 
       if (paymentParams.type === "paypal-native") {
-        data.billing_agreement_id = paymentParams.billing_agreement_id;
+        if (paymentParams.reusable) {
+          data.billing_agreement_id = paymentParams.billing_agreement_id;
+        } else {
+          // One-time PayPal: the buyer approved an order instead of a saved agreement, and the
+          // server captures that order when it creates the purchase.
+          data.paypal_order_id = paymentParams.paypal_order_id;
+        }
         data.visual = paymentParams.visual;
         data.card_country = paymentParams.card_country;
       }
@@ -463,5 +500,5 @@ const confirmPaymentAfterAction = async ({
     },
   });
   if (!response.ok) throw new ResponseError();
-  return typia.assert<LineItemResult>(await response.json());
+  return cast<LineItemResult>(await response.json());
 };

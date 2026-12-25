@@ -1,5 +1,4 @@
-import typia from "typia";
-
+import { cast } from "$app/utils/cast";
 import { request, ResponseError } from "$app/utils/request";
 
 import { PaginationProps } from "$app/components/Pagination";
@@ -10,6 +9,7 @@ export const setProductRating = async ({
   purchaseEmailDigest,
   rating,
   message,
+  anonymous,
   videoOptions,
 }: {
   permalink: string;
@@ -17,6 +17,7 @@ export const setProductRating = async ({
   purchaseEmailDigest: string;
   rating: number;
   message?: string | null;
+  anonymous?: boolean;
   videoOptions?: {
     create?: { url: string; thumbnail_signed_id: string | undefined };
     destroy?: { id: string };
@@ -32,14 +33,16 @@ export const setProductRating = async ({
       purchase_email_digest: purchaseEmailDigest,
       rating,
       message,
+      anonymous,
       video_options: videoOptions,
     },
   });
 
-  const json = typia.assert<
+  const json = cast<
     | {
         success: true;
         review: {
+          anonymous: boolean;
           rating: number;
           message: string | null;
           video: { id: string; thumbnail_url: string | null } | null;
@@ -57,7 +60,8 @@ export type Review = {
   rating: number;
   message: string | null;
   rater: { name: string; avatar_url: string };
-  purchase_id: string;
+  // Present only when the viewer is the product's seller or the review's buyer.
+  purchase_id: string | null;
   created_at: string;
   is_new: boolean;
   response: {
@@ -78,7 +82,7 @@ export const getReviews = async (productId: string, page: number) => {
 
   if (!response.ok) throw new ResponseError();
 
-  return typia.assert<{ reviews: Review[]; pagination: PaginationProps }>(await response.json());
+  return cast<{ reviews: Review[]; pagination: PaginationProps }>(await response.json());
 };
 
 export const getReview = async (reviewId: string): Promise<{ review: Review }> => {
@@ -90,7 +94,7 @@ export const getReview = async (reviewId: string): Promise<{ review: Review }> =
 
   if (!response.ok) throw new ResponseError();
 
-  return typia.assert<{ review: Review }>(await response.json());
+  return cast<{ review: Review }>(await response.json());
 };
 
 export const getStreamingUrls = async (id: string) => {
@@ -102,7 +106,7 @@ export const getStreamingUrls = async (id: string) => {
 
   if (!response.ok) throw new ResponseError();
 
-  return typia.assert<{ streaming_urls: string[] }>(await response.json());
+  return cast<{ streaming_urls: string[] }>(await response.json());
 };
 
 export type ReviewVideoUploadContext = {
@@ -120,5 +124,5 @@ export const getReviewVideoUploadContext = async (): Promise<ReviewVideoUploadCo
 
   if (!response.ok) throw new ResponseError();
 
-  return typia.assert<ReviewVideoUploadContext>(await response.json());
+  return cast<ReviewVideoUploadContext>(await response.json());
 };

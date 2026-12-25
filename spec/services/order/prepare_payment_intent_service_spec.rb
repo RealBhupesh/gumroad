@@ -83,6 +83,60 @@ describe Order::PreparePaymentIntentService, :vcr do
       end
     end
 
+    context "with a card cart and the 3DS challenge flag" do
+      before { create(:merchant_account, user: seller) }
+
+      after { Feature.deactivate_user(Checkout::ThreeDSecure::FEATURE, seller) }
+
+      def card_intent_create_args
+        preview = Stripe::StripeObject.construct_from(type: "card", card: { country: "US" })
+        allow(Stripe::ConfirmationToken).to receive(:retrieve)
+          .and_return(Stripe::StripeObject.construct_from(payment_method_preview: preview))
+
+        charge_intent = instance_double(StripeChargeIntent, id: "pi_3ds", client_secret: "pi_3ds_secret")
+        create_args = nil
+        allow(StripeDeferredPaymentIntent).to receive(:create) do |**kwargs|
+          create_args = kwargs
+          charge_intent
+        end
+
+        order, params = build_order
+        described_class.new(order:, params:, confirmation_token: "ctoken_3ds").perform
+        create_args
+      end
+
+      it "asks the Payment Element to request authentication when the flag is on for the seller" do
+        Feature.activate_user(Checkout::ThreeDSecure::FEATURE, seller)
+
+        expect(card_intent_create_args[:payment_method_options]).to eq(card: { request_three_d_secure: "any" })
+      end
+
+      it "leaves the decision to Stripe when the flag is off" do
+        expect(card_intent_create_args[:payment_method_options].to_h[:card]).to be_nil
+      end
+    end
+
+    context "when the previewed card country does not satisfy the tax-location guard" do
+      before { create(:merchant_account, user: seller, charge_processor_merchant_id: "acct_taxloc4959") }
+
+      it "fails the purchase before creating an intent, after create deferred the guard" do
+        order, params = build_order
+        purchase = order.purchases.first
+        purchase.update_columns(country: "United States", ip_country: "Spain")
+        preview = { type: "card", card: { country: "FR", wallet: { type: "apple_pay" } } }
+        allow(Stripe::ConfirmationToken).to receive(:retrieve).and_return(double(payment_method_preview: preview))
+
+        responses = described_class.new(order:, params:, confirmation_token: "ctoken_test").perform
+
+        response = responses["unique-id-0"]
+        expect(response[:success]).to eq(false)
+        expect(response[:error_code]).to eq(PurchaseErrorCode::TAX_VALIDATION_FAILED)
+        expect(response[:error_message]).to include("couldn't confirm the country")
+        expect(order.charges).to be_empty
+        expect(purchase.reload).to be_failed
+      end
+    end
+
     context "when the previewed card country fails purchasing power parity verification" do
       before { create(:merchant_account, user: seller) }
 
@@ -153,6 +207,16 @@ describe Order::PreparePaymentIntentService, :vcr do
       it "verifies a UPI preview as IN via the region lock" do
         preview = preview_from(type: "upi", upi: {}, card: nil)
         expect(service.send(:previewed_country, preview)).to eq("IN")
+      end
+
+      it "verifies a Multibanco preview as PT via the region lock" do
+        preview = preview_from(type: "multibanco", multibanco: {}, card: nil)
+        expect(service.send(:previewed_country, preview)).to eq("PT")
+      end
+
+      it "verifies an MB WAY preview as PT via the region lock" do
+        preview = preview_from(type: "mb_way", mb_way: {}, card: nil)
+        expect(service.send(:previewed_country, preview)).to eq("PT")
       end
 
       # Klarna's US-only rule is a launch decision, not a Stripe funding-country lock: its preview
@@ -252,6 +316,29 @@ describe Order::PreparePaymentIntentService, :vcr do
         expect(purchase).to be_failed
         expect(purchase.error_code).to eq(PurchaseErrorCode::PROCESSOR_INVALID_REQUEST)
         expect(purchase.stripe_error_code).to eq("resource_missing")
+      end
+    end
+
+    context "when Stripe refuses the destination transfer as an insufficient capability" do
+      before { create(:merchant_account, user: seller) }
+
+      it "names the seller's account as the cause and does not ask the buyer to retry" do
+        order, params = build_order
+        stripe_error = Stripe::InvalidRequestError.new(
+          "Invalid request.", nil, code: "insufficient_capabilities_for_transfer"
+        )
+        allow(Stripe::ConfirmationToken).to receive(:retrieve).and_raise(stripe_error)
+
+        responses = described_class.new(order:, params:, confirmation_token: "ctoken_test").perform
+
+        expect(responses["unique-id-0"][:success]).to eq(false)
+        purchase = order.purchases.first.reload
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::PROCESSOR_MERCHANT_CANNOT_RECEIVE_TRANSFERS)
+        expect(purchase.stripe_error_code).to eq("insufficient_capabilities_for_transfer")
+        # The client-confirm route must carry the named copy itself: the caller's generic fill
+        # only writes when `errors` is empty, so relying on it leaves the buyer told to retry.
+        expect(responses["unique-id-0"][:error_message]).to include("isn't able to accept payments")
       end
     end
 
@@ -507,6 +594,51 @@ describe Order::PreparePaymentIntentService, :vcr do
         expect(responses["unique-id-0"][:error_code]).to eq(PurchaseErrorCode::BLOCKED_CUSTOMER_EMAIL_ADDRESS)
         expect(order.charges).to be_empty
         expect(order.purchases.first.reload).to be_failed
+      end
+    end
+
+    context "when the seller matches the chargeback-ring signal with enforcement on" do
+      before do
+        MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id) ||
+          create(:merchant_account, user: nil, charge_processor_merchant_id: "acct_#{SecureRandom.hex(8)}")
+        create(:merchant_account, user: seller, charge_processor_merchant_id: "acct_test")
+        # Seeded before the flags so the history itself isn't evaluated.
+        ring_product = create(:product, user: seller, price_cents: 2200)
+        5.times { |i| create(:purchase, link: ring_product, seller:, card_country: "BR", ip_address: "151.240.1.#{i + 1}") }
+        Feature.activate_user(Purchase::ChargebackRingSignal::FEATURE_FLAG, seller)
+        Feature.activate_user(Purchase::ChargebackRingSignal::ENFORCE_FLAG, seller)
+        allow(ErrorNotifier).to receive(:notify)
+
+        preview = Stripe::StripeObject.construct_from(card: { country: "BR" })
+        allow(Stripe::ConfirmationToken).to receive(:retrieve)
+          .and_return(Stripe::StripeObject.construct_from(payment_method_preview: preview))
+      end
+
+      it "refuses a buyer carrying the ring evidence before the PaymentIntent exists" do
+        order, params = build_order
+        order.purchases.each { _1.update!(ip_address: "151.240.7.7") }
+        expect(StripeDeferredPaymentIntent).not_to receive(:create)
+
+        responses = described_class.new(order:, params:, confirmation_token: "ctoken_ring").perform
+
+        expect(responses["unique-id-0"][:success]).to eq(false)
+        expect(responses["unique-id-0"][:error_code]).to eq(PurchaseErrorCode::CHARGEBACK_RING_SIGNAL)
+        expect(responses["unique-id-0"][:error_message]).to eq("Your card was not charged.")
+        expect(order.charges).to be_empty
+        purchase = order.purchases.first.reload
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::CHARGEBACK_RING_SIGNAL)
+      end
+
+      it "creates the PaymentIntent as usual for a buyer on a non-hosting IP" do
+        order, params = build_order
+        charge_intent = instance_double(StripeChargeIntent, id: "pi_ring_allowed", client_secret: "pi_ring_allowed_secret")
+        expect(StripeDeferredPaymentIntent).to receive(:create).once.and_return(charge_intent)
+
+        responses = described_class.new(order:, params:, confirmation_token: "ctoken_ring").perform
+
+        expect(responses["unique-id-0"][:requires_payment_confirmation]).to eq(true)
+        expect(order.purchases.first.reload).to be_in_progress
       end
     end
 
@@ -1107,6 +1239,9 @@ describe Order::PreparePaymentIntentService, :vcr do
         described_class.new(order:, params:, confirmation_token: "ctoken_ach_not_opted_in").perform
 
         expect(create_args[:payment_method_types]).to eq(%w[card link cashapp])
+        # Options for a method the intent does not list would be meaningless at best; Stripe also
+        # rejects manual entry under `instant`, so this option must never ride an unlisted ACH.
+        expect(create_args[:payment_method_options]).to be_nil
       end
 
       it "appends a us_bank_account token when the seller HAS opted into ACH — the drift safety net still covers the opt-in method" do
@@ -1128,6 +1263,9 @@ describe Order::PreparePaymentIntentService, :vcr do
         described_class.new(order:, params:, confirmation_token: "ctoken_ach_opted_in").perform
 
         expect(create_args[:payment_method_types]).to include("us_bank_account")
+        # gumroad-private#2502: automatic verification lets the buyer fall back to manual entry plus
+        # microdeposits, which settles days later on a lane with no pending state. Instant only.
+        expect(create_args[:payment_method_options]).to eq(us_bank_account: { verification_method: "instant" })
       ensure
         seller.update!(ach_payments_enabled: false)
       end
@@ -1516,14 +1654,8 @@ describe Order::PreparePaymentIntentService, :vcr do
           expect(create_args[:payment_method_types]).not_to include("cashapp", "us_bank_account")
         end
 
-        # A destination-charge seller (Gumroad-managed Stripe Custom account) with the
-        # destination-charge ramp flag off. Charge::MethodForcedPresentment returns nil here,
-        # and on THIS lane nil is not the card path's quiet canonical-USD fallback: the buyer
-        # already confirmed on a forced-currency element, so #client_confirm_presentment_required?
-        # turns the nil into a clean synchronous failure with no PaymentIntent and no Stripe
-        # quote call. Pinned because the alternative — creating a USD intent — would produce an
-        # intent the EUR ConfirmationToken can never confirm, leaving the purchase in_progress
-        # until the abandonment worker.
+        # With the destination ramp off, MethodForcedPresentment returns nil. Fail synchronously:
+        # a USD fallback cannot confirm the EUR token and strands the purchase until abandonment.
         context "with a destination-charge seller and the destination ramp flag off" do
           let(:seller) { create(:user, disable_buyer_local_currency: false) }
           let!(:connect_account) { create(:merchant_account, user: seller, currency: Currency::USD) }
@@ -1609,6 +1741,94 @@ describe Order::PreparePaymentIntentService, :vcr do
           expect(purchase.reload).to be_failed
           expect(order.charges.last.charge_presentment).to be_nil
           expect(purchase.purchase_presentment).to be_nil
+        end
+
+        it "rejects a shipping snapshot that does not match the purchase" do
+          order, params = build_order
+          purchase = order.purchases.first
+          purchase.update!(displayed_price_cents: 15_00,
+                           displayed_price_currency_type: Currency::EUR,
+                           rate_converted_to_usd: BigDecimal("0.8"))
+          params[:payment_details_source] = PurchasePaymentFlow::PAYMENT_ELEMENT
+          params[:payment_element_mount_currency] = Currency::EUR
+          params[:direct_listed_amount_token] = Checkout::DirectListedAmountToken.issue(
+            allocations: [{
+              permalink: product.unique_permalink,
+              price_cents: 15_00,
+              tip_cents: 0,
+              tax_cents: 0,
+              shipping_cents: 5_00,
+              total_cents: 20_00,
+            }],
+            sellers: [seller],
+            currency: Currency::EUR
+          )
+
+          create_args, responses = perform_with_ideal_preview(order, params, confirmation_token: "ctoken_shipping_mismatch_method_forced")
+
+          expect(create_args).to be_nil
+          expect(responses["unique-id-0"][:error_code]).to eq(PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID)
+        end
+
+        it "refuses a method-forced allocation whose tax rose above the total the Element mounted with" do
+          order, params = build_order
+          purchase = order.purchases.first
+          purchase.update!(displayed_price_cents: 15_00,
+                           displayed_price_currency_type: Currency::EUR,
+                           rate_converted_to_usd: BigDecimal("0.8"),
+                           gumroad_tax_cents: 1_25,
+                           was_purchase_taxable: true)
+          params[:payment_details_source] = PurchasePaymentFlow::PAYMENT_ELEMENT
+          params[:payment_element_mount_currency] = Currency::EUR
+          params[:direct_listed_amount_token] = Checkout::DirectListedAmountToken.issue(
+            allocations: [{
+              permalink: product.unique_permalink,
+              price_cents: 15_00,
+              tip_cents: 0,
+              tax_cents: 0,
+              shipping_cents: 0,
+              total_cents: 15_00,
+            }],
+            sellers: [seller],
+            currency: Currency::EUR
+          )
+
+          create_args, responses = perform_with_ideal_preview(order, params, confirmation_token: "ctoken_tax_rose_method_forced")
+
+          expect(create_args).to be_nil
+          expect(responses["unique-id-0"][:success]).to eq(false)
+          expect(responses["unique-id-0"][:error_code]).to eq(PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID)
+          expect(purchase.reload).to be_failed
+          expect(order.charges.last.charge_presentment).to be_nil
+        end
+
+        it "charges the lower prepare-time total on a method-forced allocation minted with a higher tax" do
+          order, params = build_order
+          purchase = order.purchases.first
+          purchase.update!(displayed_price_cents: 15_00,
+                           displayed_price_currency_type: Currency::EUR,
+                           rate_converted_to_usd: BigDecimal("0.8"))
+          params[:payment_details_source] = PurchasePaymentFlow::PAYMENT_ELEMENT
+          params[:payment_element_mount_currency] = Currency::EUR
+          params[:direct_listed_amount_token] = Checkout::DirectListedAmountToken.issue(
+            allocations: [{
+              permalink: product.unique_permalink,
+              price_cents: 15_00,
+              tip_cents: 0,
+              tax_cents: 1_00,
+              shipping_cents: 0,
+              total_cents: 16_00,
+            }],
+            sellers: [seller],
+            currency: Currency::EUR
+          )
+
+          create_args, responses = perform_with_ideal_preview(order, params, confirmation_token: "ctoken_tax_fell_method_forced")
+
+          expect(responses["unique-id-0"][:success]).to eq(true)
+          expect(create_args[:currency]).to eq(Currency::EUR)
+          expect(create_args[:amount_cents]).to eq(15_00)
+          expect(order.charges.last.charge_presentment).to have_attributes(presentment_currency: Currency::EUR, presentment_total_cents: 15_00)
         end
 
         it "prepares one forced-currency intent for a multi-item cart uniformly priced in the forced currency" do
@@ -1758,7 +1978,8 @@ describe Order::PreparePaymentIntentService, :vcr do
         # shape, so a card ConfirmationToken minted on it is an EUR token — it can never confirm
         # a USD intent. Every method on the forced-currency element must charge through the
         # forced-currency intent, not just iDEAL/Bancontact.
-        def perform_with_card_preview(order, params, confirmation_token: "ctoken_card_eur")
+        def perform_with_card_preview(order, params, confirmation_token: "ctoken_card_eur", ip_country: "Netherlands")
+          order.purchases.each { _1.update!(ip_country:) }
           preview = Stripe::StripeObject.construct_from(type: "card", card: { country: "NL" })
           allow(Stripe::ConfirmationToken).to receive(:retrieve)
             .and_return(Stripe::StripeObject.construct_from(payment_method_preview: preview))
@@ -1817,6 +2038,16 @@ describe Order::PreparePaymentIntentService, :vcr do
             .to have_attributes(presentment_currency: Currency::EUR, presentment_total_cents: 15_00)
         end
 
+        it "prepares a USD intent for a card buyer outside the eurozone, who is never offered the EUR-forced methods" do
+          order, params = build_order
+          create_args, responses = perform_with_card_preview(order, params, ip_country: "United States")
+
+          expect(create_args[:currency]).to eq(Checkout::StripePaymentPresenter::CLIENT_CONFIRM_CURRENCY)
+          expect(create_args[:payment_method_types]).not_to include("ideal", "bancontact")
+          expect(responses["unique-id-0"][:success]).to eq(true)
+          expect(order.charges.last.charge_presentment).to be_nil
+        end
+
         it "fails closed instead of creating a USD intent when the card-path presentment build fails" do
           allow(ErrorNotifier).to receive(:notify)
           allow(Charge::PresentmentOrchestrator).to receive(:persist!).and_raise("presentment persist failed")
@@ -1873,15 +2104,9 @@ describe Order::PreparePaymentIntentService, :vcr do
           expect(order.purchases.first.reload).to be_failed
         end
 
-        # gumroad-private#1382, the dominant shape (54 of 57 affected orders). The checkout page
-        # computes the element's currency when it renders and this service recomputes it when the
-        # buyer pays, so a cart that becomes uniformly EUR-priced mid-session (or a seller whose
-        # local-method flag turns on in between) leaves the element mounted in dollars while
-        # prepare would independently conclude euros. The buyer's ConfirmationToken was minted on
-        # the dollar element, so a EUR intent is one Stripe can never confirm it against: it
-        # rejected the confirm in the browser with "The provided currency (eur) does not match the
-        # expected currency (usd)", leaving no charge and no payment_failed webhook. The browser's
-        # report is the authority — build the dollar intent it can actually pay.
+        # Cart or launch-flag changes after mount can make prepare infer EUR for a USD token.
+        # Honor the reported mount currency: Stripe rejects a mismatch in the browser without
+        # a charge or payment_failed webhook (gumroad-private#1382).
         it "creates the canonical USD intent when the browser reports a USD-mounted element on this EUR cart" do
           expect(StripeFxQuote).not_to receive(:create)
 
@@ -1919,14 +2144,8 @@ describe Order::PreparePaymentIntentService, :vcr do
           Feature.deactivate_user(:checkout_local_method_ideal, seller)
         end
 
-        # The other direction of the same divergence, and the remaining 1 of the 57 orders: the
-        # element mounted in euros while the pay-time recomputation concluded dollars. Staged the
-        # way that really happens — the connected account's capability snapshot lost
-        # ideal_payments after the element mounted, so the resolver no longer offers a euro-forcing
-        # method and the old server-side inference gave up. Before this change that made the euro
-        # token fail closed; now we honor the report and build the euro intent it can confirm,
-        # because the presentment machinery gates on the seller's launch flag rather than on the
-        # capability snapshot the drift touched.
+        # Losing ideal_payments after an EUR mount makes the resolver infer USD. The reported EUR
+        # remains chargeable through the direct-listed or uniform-cart checks, not the capability snapshot.
         it "creates the EUR intent when the browser reports a EUR-mounted element" do
           expect(StripeFxQuote).not_to receive(:create)
           connect_account.update!(stripe_capabilities_snapshot: {
@@ -2239,6 +2458,284 @@ describe Order::PreparePaymentIntentService, :vcr do
       end
     end
 
+    # Stripe may accept an FX quote but reject it when creating the intent on the
+    # platform account; record the mismatch there, not on the destination account.
+    context "when Stripe rejects the quote at intent create because the platform settles the currency itself" do
+      let(:seller) { create(:user, check_merchant_account_is_linked: true, disable_buyer_local_currency: false) }
+      let!(:destination_account) { create(:merchant_account, user: seller, country: "JP", currency: "jpy") }
+      let!(:platform_account) do
+        MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id)&.tap do |account|
+          account.update!(charge_processor_merchant_id: "acct_gumroad_platform", currency: Currency::USD)
+        end || create(:merchant_account, user: nil, charge_processor_merchant_id: "acct_gumroad_platform", currency: Currency::USD)
+      end
+      let(:settlement_mismatch) do
+        stripe_error = Stripe::InvalidRequestError.new(
+          %(The FX Quote's to_currency: "usd" must match the payment intent's settlement currency: "eur".), nil
+        )
+        ChargeProcessorInvalidRequestError.new(original_error: stripe_error)
+      end
+
+      before do
+        Feature.activate_user(:buyer_local_currency, seller)
+        Feature.activate_user(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, seller)
+        Feature.activate_user(Checkout::BuyerCurrencyEligibility::DESTINATION_CHARGE_FEATURE_NAME, seller)
+        allow(Stripe).to receive(:api_key).and_return("sk_tes...tive")
+        allow(StripeFxQuote).to receive(:create).and_return(
+          StripeFxQuote::Quote.new(id: "fxq_destination_eur", expires_at: 30.minutes.from_now, fx_rate: BigDecimal("1.1"))
+        )
+      end
+
+      after do
+        Feature.deactivate_user(:buyer_local_currency, seller)
+        Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, seller)
+        Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::DESTINATION_CHARGE_FEATURE_NAME, seller)
+      end
+
+      def prepare_destination_eur_order
+        quote = Checkout::BuyerCurrencyQuote.create(
+          line_items: [
+            Checkout::BuyerCurrencyQuote::LineItem.new(
+              uid: line_item[:uid], line_index: 0, permalink: product.unique_permalink, product:,
+              price_cents: product.price_cents, tip_cents: 0, seller_tax_cents: 0, gumroad_tax_cents: 0, shipping_cents: 0
+            )
+          ],
+          canonical_total_cents: product.price_cents,
+          ip: "203.0.113.1",
+          currency: Currency::EUR
+        )
+        expect(quote).to be_present
+        params = {
+          line_items: [line_item],
+          buyer_currency_quote: quote.token,
+          payment_details_source: PurchasePaymentFlow::PAYMENT_ELEMENT,
+          payment_element_mount_currency: Currency::EUR,
+          payment_method_list_token: Checkout::PaymentMethodListToken.issue(
+            payment_method_types: %w[card link], sellers: [seller], quoted_payment_method_types: %w[card link]
+          ),
+        }.merge(common_params)
+        order, = Order::CreateService.new(params:).perform
+        preview = Stripe::StripeObject.construct_from(type: "card", card: { country: "NL" })
+        allow(Stripe::ConfirmationToken).to receive(:retrieve)
+          .and_return(Stripe::StripeObject.construct_from(payment_method_preview: preview))
+        [order, params]
+      end
+
+      it "records the mismatch on the platform account and asks the buyer to review the updated total" do
+        order, params = prepare_destination_eur_order
+        allow(StripeDeferredPaymentIntent).to receive(:create).and_raise(settlement_mismatch)
+
+        responses = described_class.new(order:, params:, confirmation_token: "ctoken_destination_eur").perform
+
+        expect(responses["unique-id-0"][:success]).to eq(false)
+        expect(responses["unique-id-0"][:error_code]).to eq(PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID)
+        expect(responses["unique-id-0"][:error_message]).to eq(Charge::CreateService::BUYER_CURRENCY_QUOTE_INVALID_MESSAGE)
+        purchase = order.purchases.first.reload
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID)
+        expect(platform_account.reload.settlement_currency_mismatch_active?(Currency::EUR)).to eq(true)
+        expect(platform_account.settlement_currency_mismatch_active?(Currency::GBP)).to eq(false)
+        expect(destination_account.reload.settlement_currency_mismatch_active?(Currency::EUR)).to eq(false)
+        expect(order.charges.last&.charge_presentment).to be_nil
+      end
+
+      it "keeps other invalid-request rejections as processor_invalid_request" do
+        order, params = prepare_destination_eur_order
+        other = ChargeProcessorInvalidRequestError.new(original_error: Stripe::InvalidRequestError.new("Something else.", nil))
+        allow(StripeDeferredPaymentIntent).to receive(:create).and_raise(other)
+
+        described_class.new(order:, params:, confirmation_token: "ctoken_destination_other").perform
+
+        expect(order.purchases.first.reload.error_code).to eq(PurchaseErrorCode::PROCESSOR_INVALID_REQUEST)
+        expect(platform_account.reload.settlement_currency_mismatch_active?(Currency::EUR)).to eq(false)
+      end
+
+      it "stops quoting that currency on the next checkout once the mismatch is learned" do
+        order, params = prepare_destination_eur_order
+        allow(StripeDeferredPaymentIntent).to receive(:create).and_raise(settlement_mismatch)
+        described_class.new(order:, params:, confirmation_token: "ctoken_destination_eur").perform
+
+        expect(
+          Checkout::BuyerCurrencyEligibility.usd_settling_merchant_account?(destination_account, presentment_currency: Currency::EUR, seller:)
+        ).to eq(false)
+        expect(StripeFxQuote).not_to receive(:create)
+        expect(
+          Checkout::BuyerCurrencyQuote.create(
+            line_items: [
+              Checkout::BuyerCurrencyQuote::LineItem.new(
+                uid: line_item[:uid], line_index: 0, permalink: product.unique_permalink, product:,
+                price_cents: product.price_cents, tip_cents: 0, seller_tax_cents: 0, gumroad_tax_cents: 0, shipping_cents: 0
+              )
+            ],
+            canonical_total_cents: product.price_cents,
+            ip: "203.0.113.1",
+            currency: Currency::EUR
+          )
+        ).to be_nil
+      end
+    end
+
+    # Native EUR charging mints a EUR quote from the cached rate with no Stripe FX quote id, for
+    # card/Link on the platform account only. A quote token sends prepare straight down
+    # #buyer_currency_quote_presentment_for, which never reaches the guard in
+    # Charge::MethodForcedPresentment#quoted_result, and eligibility's USD-settling branch passes
+    # a forced-currency method whenever the mismatch marker is absent. The token route has to
+    # refuse the same shape itself.
+    context "with a native EUR quote on the platform account" do
+      let(:seller) { create(:user, disable_buyer_local_currency: false, disable_buyer_currency_rounding: true) }
+      let(:product) { create(:product, user: seller, price_cents: 10_00) }
+      let!(:platform_account) do
+        MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id)&.tap do |account|
+          account.update!(charge_processor_merchant_id: "acct_gumroad_platform", currency: Currency::USD)
+        end || create(:merchant_account, user: nil, charge_processor_merchant_id: "acct_gumroad_platform", currency: Currency::USD)
+      end
+      let(:fx_rate) { BigDecimal("1.1") }
+
+      before do
+        Feature.activate_user(:buyer_local_currency, seller)
+        Feature.activate_user(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, seller)
+        Feature.activate_user(Checkout::BuyerCurrencyEligibility::EUR_NATIVE_CHARGING_FEATURE_NAME, seller)
+        allow(Stripe).to receive(:api_key).and_return("sk_test_eur_native")
+        allow_any_instance_of(Checkout::BuyerCurrencyQuote).to receive(:buyer_local_currency_rate).and_return(fx_rate)
+      end
+
+      after do
+        Feature.deactivate_user(:buyer_local_currency, seller)
+        Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, seller)
+        Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::EUR_NATIVE_CHARGING_FEATURE_NAME, seller)
+      end
+
+      def mint_eur_quote
+        quote = Checkout::BuyerCurrencyQuote.create(
+          line_items: [
+            Checkout::BuyerCurrencyQuote::LineItem.new(
+              uid: line_item[:uid],
+              line_index: 0,
+              permalink: product.unique_permalink,
+              product:,
+              price_cents: product.price_cents,
+              tip_cents: 0,
+              seller_tax_cents: 0,
+              gumroad_tax_cents: 0,
+              shipping_cents: 0
+            )
+          ],
+          canonical_total_cents: product.price_cents,
+          ip: "203.0.113.1",
+          currency: Currency::EUR
+        )
+        expect(quote).to be_present
+        quote
+      end
+
+      def build_eur_quoted_order(quote)
+        params = {
+          line_items: [line_item],
+          buyer_currency_quote: quote.token,
+          payment_details_source: PurchasePaymentFlow::PAYMENT_ELEMENT,
+          payment_element_mount_currency: Currency::EUR,
+          payment_method_list_token: Checkout::PaymentMethodListToken.issue(
+            payment_method_types: %w[card link],
+            sellers: [seller],
+            quoted_payment_method_types: %w[card link],
+          ),
+        }.merge(common_params)
+        order, = Order::CreateService.new(params:).perform
+        [order, params]
+      end
+
+      def prepare_with_preview(order, params, payment_method_type:, confirmation_token:)
+        preview = if payment_method_type == "card"
+          Stripe::StripeObject.construct_from(type: "card", card: { country: "NL" })
+        else
+          Stripe::StripeObject.construct_from(type: payment_method_type, payment_method_type.to_sym => {}, card: nil)
+        end
+        allow(Stripe::ConfirmationToken).to receive(:retrieve)
+          .and_return(Stripe::StripeObject.construct_from(payment_method_preview: preview))
+
+        charge_intent = instance_double(StripeChargeIntent, id: "pi_eur_native", client_secret: "pi_eur_native_secret")
+        create_args = nil
+        allow(StripeDeferredPaymentIntent).to receive(:create) do |**kwargs|
+          create_args = kwargs
+          charge_intent
+        end
+
+        responses = described_class.new(order:, params:, confirmation_token:).perform
+        [create_args, responses]
+      end
+
+      it "rejects an iDEAL token against the native EUR quote before any processor call, with the mismatch marker absent" do
+        quote = mint_eur_quote
+        signed = Rails.application.message_verifier(:buyer_currency_quote).verify(quote.token)
+        expect(signed["stripe_fx_quote_id"]).to be_nil
+        expect(platform_account.settlement_currency_mismatch_active?(Currency::EUR)).to eq(false)
+        order, params = build_eur_quoted_order(quote)
+        expect(StripeFxQuote).not_to receive(:create)
+
+        create_args, responses = prepare_with_preview(order, params, payment_method_type: "ideal", confirmation_token: "ctoken_ideal_native_eur")
+
+        expect(create_args).to be_nil
+        expect(StripeDeferredPaymentIntent).not_to have_received(:create)
+        expect(responses["unique-id-0"]).to include(
+          success: false,
+          error_code: PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID,
+          error_message: Charge::CreateService::BUYER_CURRENCY_QUOTE_INVALID_MESSAGE
+        )
+        purchase = order.purchases.first.reload
+        expect(purchase).to be_failed
+        expect(purchase.merchant_account).to eq(platform_account)
+        expect(order.charges.last.charge_presentment).to be_nil
+        expect(purchase.purchase_presentment).to be_nil
+      end
+
+      it "prepares the native EUR intent for card with no Stripe FX quote" do
+        quote = mint_eur_quote
+        order, params = build_eur_quoted_order(quote)
+        expect(StripeFxQuote).not_to receive(:create)
+
+        create_args, responses = prepare_with_preview(order, params, payment_method_type: "card", confirmation_token: "ctoken_card_native_eur")
+
+        expect(responses["unique-id-0"][:success]).to eq(true), responses.inspect
+        expect(create_args).to include(
+          merchant_account: platform_account,
+          currency: Currency::EUR,
+          amount_cents: quote.charge_presentment_total_cents,
+          stripe_fx_quote_id: nil
+        )
+        expect(create_args[:payment_method_types]).to eq(%w[card link])
+        expect(order.charges.last.charge_presentment).to have_attributes(
+          presentment_currency: Currency::EUR,
+          presentment_total_cents: quote.charge_presentment_total_cents,
+          stripe_fx_quote_id: nil,
+          fx_rate:
+        )
+      end
+
+      # The legacy quoted local-method flow: with native EUR off, the same seller's EUR quote
+      # carries a Stripe FX quote id, and iDEAL may still charge through the token route.
+      it "still prepares an iDEAL intent through a EUR quote that carries a Stripe FX quote id" do
+        Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::EUR_NATIVE_CHARGING_FEATURE_NAME, seller)
+        allow(StripeFxQuote).to receive(:create).and_return(
+          StripeFxQuote::Quote.new(id: "fxq_ideal_platform", expires_at: 30.minutes.from_now, fx_rate: BigDecimal("1.25"))
+        )
+        quote = mint_eur_quote
+        order, params = build_eur_quoted_order(quote)
+
+        create_args, responses = prepare_with_preview(order, params, payment_method_type: "ideal", confirmation_token: "ctoken_ideal_fx_quote")
+
+        expect(responses["unique-id-0"][:success]).to eq(true), responses.inspect
+        expect(create_args).to include(
+          currency: Currency::EUR,
+          amount_cents: quote.charge_presentment_total_cents,
+          stripe_fx_quote_id: "fxq_ideal_platform"
+        )
+        expect(create_args[:payment_method_types]).to include("ideal")
+        expect(order.charges.last.charge_presentment).to have_attributes(
+          presentment_currency: Currency::EUR,
+          stripe_fx_quote_id: "fxq_ideal_platform"
+        )
+      end
+    end
+
     context "with a direct-listed client-confirm card" do
       let(:seller) { create(:user, check_merchant_account_is_linked: true, disable_buyer_local_currency: false) }
       let(:product) { create(:product, user: seller, price_currency_type: Currency::CAD, price_cents: 15_00) }
@@ -2262,7 +2759,7 @@ describe Order::PreparePaymentIntentService, :vcr do
         Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
       end
 
-      def perform_with_direct_listed_card(order, params, mount_currency: Currency::CAD)
+      def perform_with_direct_listed_card(order, params, mount_currency: Currency::CAD, wallet: nil)
         params[:payment_details_source] = PurchasePaymentFlow::PAYMENT_ELEMENT
         params[:payment_element_mount_currency] = mount_currency
         purchase = order.purchases.first
@@ -2281,7 +2778,7 @@ describe Order::PreparePaymentIntentService, :vcr do
             currency: mount_currency
           )
         end
-        preview = Stripe::StripeObject.construct_from(type: "card", card: { country: "CA" })
+        preview = Stripe::StripeObject.construct_from(type: "card", card: { country: "CA", wallet: wallet && { type: wallet } }.compact)
         allow(Stripe::ConfirmationToken).to receive(:retrieve)
           .and_return(Stripe::StripeObject.construct_from(payment_method_preview: preview))
 
@@ -2457,6 +2954,184 @@ describe Order::PreparePaymentIntentService, :vcr do
         expect(purchase.reload).to be_failed
         expect(order.charges.last.charge_presentment).to be_nil
         expect(purchase.purchase_presentment).to be_nil
+      end
+
+      context "when the buyer pays with a wallet" do
+        before do
+          Feature.activate_user(Checkout::BuyerCurrencyEligibility::PAYMENT_ELEMENT_WALLETS_FEATURE_NAME, seller)
+          Feature.activate_user(Checkout::BuyerCurrencyEligibility::WALLETS_FEATURE_NAME, seller)
+        end
+
+        after do
+          Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::PAYMENT_ELEMENT_WALLETS_FEATURE_NAME, seller)
+          Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::WALLETS_FEATURE_NAME, seller)
+        end
+
+        def wallet_order(tax_cents: 0)
+          order, params = build_order
+          purchase = order.purchases.first
+          purchase.update!(displayed_price_cents: 15_00,
+                           displayed_price_currency_type: Currency::CAD,
+                           rate_converted_to_usd: BigDecimal("0.8"))
+          params[:wallet_type] = "apple_pay"
+          params[:direct_listed_amount_token] = Checkout::DirectListedAmountToken.issue(
+            allocations: [{
+              permalink: product.unique_permalink,
+              price_cents: 15_00,
+              tip_cents: 0,
+              tax_cents:,
+              shipping_cents: 0,
+              total_cents: 15_00 + tax_cents,
+            }],
+            sellers: [seller],
+            currency: Currency::CAD
+          )
+          [order, params, purchase]
+        end
+
+        it "charges exactly the listed total the wallet sheet showed" do
+          order, params, = wallet_order
+
+          create_args, responses = perform_with_direct_listed_card(order, params, wallet: "apple_pay")
+
+          expect(responses["unique-id-0"][:success]).to eq(true)
+          expect(create_args[:currency]).to eq(Currency::CAD)
+          expect(create_args[:amount_cents]).to eq(15_00)
+        end
+
+        # A card buyer may be charged less than the reviewed total; a wallet sheet already
+        # authorized one exact amount, so a lower prepare total is refused instead.
+        it "refuses a prepare total below the total the wallet sheet showed" do
+          order, params, purchase = wallet_order(tax_cents: 1_00)
+
+          create_args, responses = perform_with_direct_listed_card(order, params, wallet: "apple_pay")
+
+          expect(create_args).to be_nil
+          expect(responses["unique-id-0"][:error_code]).to eq(PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID)
+          expect(purchase.reload).to be_failed
+        end
+
+        it "refuses a wallet that sent no listed amount token" do
+          order, params, purchase = wallet_order
+          params[:direct_listed_amount_token] = nil
+
+          create_args, responses = perform_with_direct_listed_card(order, params, wallet: "apple_pay")
+
+          expect(create_args).to be_nil
+          expect(responses["unique-id-0"][:success]).to eq(false)
+          expect(purchase.reload).to be_failed
+        end
+
+        it "still charges a USD-mounted wallet in USD when the buyer-currency wallet flag is off" do
+          Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::WALLETS_FEATURE_NAME, seller)
+          order, params, = wallet_order
+          params[:direct_listed_amount_token] = nil
+
+          create_args, responses = perform_with_direct_listed_card(order, params, mount_currency: Currency::USD, wallet: "apple_pay")
+
+          expect(responses["unique-id-0"][:success]).to eq(true)
+          expect(create_args[:currency]).to eq(Currency::USD)
+        end
+
+        it "refuses a Stripe-previewed wallet when the buyer-currency wallet flag is off, even without wallet_type" do
+          Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::WALLETS_FEATURE_NAME, seller)
+          order, params, purchase = wallet_order
+          params.delete(:wallet_type)
+
+          create_args, responses = perform_with_direct_listed_card(order, params, wallet: "google_pay")
+
+          expect(create_args).to be_nil
+          expect(responses["unique-id-0"][:success]).to eq(false)
+          expect(responses["unique-id-0"][:error_message]).to eq(described_class::WALLET_UNAVAILABLE_MESSAGE)
+          expect(purchase.reload).to be_failed
+        end
+      end
+
+      it "rejects a tampered tip even when the listed price matches" do
+        order, params = build_order
+        purchase = order.purchases.first
+        purchase.update!(displayed_price_cents: 15_00,
+                         displayed_price_currency_type: Currency::CAD,
+                         rate_converted_to_usd: BigDecimal("0.8"))
+        params[:direct_listed_amount_token] = Checkout::DirectListedAmountToken.issue(
+          allocations: [{
+            permalink: product.unique_permalink,
+            price_cents: 15_00,
+            tip_cents: 2_00,
+            tax_cents: 0,
+            shipping_cents: 0,
+            total_cents: 17_00,
+          }],
+          sellers: [seller],
+          currency: Currency::CAD
+        )
+
+        create_args, responses = perform_with_direct_listed_card(order, params)
+
+        expect(create_args).to be_nil
+        expect(responses["unique-id-0"][:error_code]).to eq(PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID)
+        expect(purchase.reload).to be_failed
+      end
+
+      it "refuses to confirm above the Element total when the tax rose after the token was minted" do
+        order, params = build_order
+        purchase = order.purchases.first
+        # The token was minted when the surcharge request computed no tax; the purchase now
+        # carries Gumroad-collected tax (a different tax location, VAT ID state, or rate).
+        purchase.update!(displayed_price_cents: 15_00,
+                         displayed_price_currency_type: Currency::CAD,
+                         rate_converted_to_usd: BigDecimal("0.8"),
+                         gumroad_tax_cents: 1_25,
+                         was_purchase_taxable: true)
+        params[:direct_listed_amount_token] = Checkout::DirectListedAmountToken.issue(
+          allocations: [{
+            permalink: product.unique_permalink,
+            price_cents: 15_00,
+            tip_cents: 0,
+            tax_cents: 0,
+            shipping_cents: 0,
+            total_cents: 15_00,
+          }],
+          sellers: [seller],
+          currency: Currency::CAD
+        )
+
+        create_args, responses = perform_with_direct_listed_card(order, params)
+
+        expect(create_args).to be_nil
+        expect(responses["unique-id-0"][:success]).to eq(false)
+        expect(responses["unique-id-0"][:error_code]).to eq(PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID)
+        expect(purchase.reload).to be_failed
+        expect(order.charges.last.charge_presentment).to be_nil
+        expect(purchase.purchase_presentment).to be_nil
+      end
+
+      it "charges the lower prepare-time total when the token was minted with a higher tax" do
+        order, params = build_order
+        purchase = order.purchases.first
+        purchase.update!(displayed_price_cents: 15_00,
+                         displayed_price_currency_type: Currency::CAD,
+                         rate_converted_to_usd: BigDecimal("0.8"))
+        params[:direct_listed_amount_token] = Checkout::DirectListedAmountToken.issue(
+          allocations: [{
+            permalink: product.unique_permalink,
+            price_cents: 15_00,
+            tip_cents: 0,
+            tax_cents: 1_00,
+            shipping_cents: 0,
+            total_cents: 16_00,
+          }],
+          sellers: [seller],
+          currency: Currency::CAD
+        )
+
+        create_args, responses = perform_with_direct_listed_card(order, params)
+
+        expect(responses["unique-id-0"][:success]).to eq(true)
+        expect(create_args[:currency]).to eq(Currency::CAD)
+        expect(create_args[:amount_cents]).to eq(15_00)
+        expect(purchase.reload.purchase_presentment)
+          .to have_attributes(presentment_price_cents: 15_00, presentment_gumroad_tax_cents: 0, presentment_total_cents: 15_00)
       end
 
       it "preserves a token-less checkout opened before the snapshot deployed" do
@@ -2850,14 +3525,14 @@ describe Order::PreparePaymentIntentService, :vcr do
         Feature.deactivate_user(:checkout_local_method_upi, seller)
       end
 
-      def locked_inr_quote
+      def locked_inr_quote(presentment_total_cents: 83_000, fx_rate: BigDecimal("83.0"))
         Checkout::BuyerCurrencyQuote::Result.new(
           currency: Currency::INR,
-          presentment_total_cents: 83_000,
-          charge_presentment_total_cents: 83_000,
+          presentment_total_cents:,
+          charge_presentment_total_cents: presentment_total_cents,
           rounding_delta_cents: 0,
           stripe_fx_quote_id: "fxq_displayed_inr",
-          fx_rate: BigDecimal("83.0"),
+          fx_rate:,
           stripe_fx_quote_expires_at: 30.minutes.from_now,
         )
       end
@@ -2896,6 +3571,62 @@ describe Order::PreparePaymentIntentService, :vcr do
 
         expect(responses["unique-id-0"][:success]).to eq(true), responses.inspect
         expect(create_args[:currency]).to eq(Currency::INR)
+        expect(create_args[:payment_method_types]).to eq(%w[card link upi])
+      end
+
+      def inr_intent_create_args(presentment_total_cents:, previewed_type:)
+        order, params = build_order
+        params = params.merge(
+          payment_element_mount_currency: Currency::INR,
+          buyer_currency_quote: "displayed-inr-quote",
+          payment_method_list_token: Checkout::PaymentMethodListToken.issue(
+            payment_method_types: %w[card link],
+            sellers: [seller],
+            inr_payment_method_types: %w[card link upi],
+          ),
+        )
+        order.purchases.each { _1.update!(ip_country: "India") }
+        allow(Checkout::BuyerCurrencyQuote).to receive(:quoted_currency_hint)
+          .with("displayed-inr-quote")
+          .and_return(Currency::INR)
+        quote = locked_inr_quote(presentment_total_cents:, fx_rate: BigDecimal(presentment_total_cents) / product.price_cents)
+        allow(Checkout::BuyerCurrencyQuote).to receive(:verify!).and_return(quote)
+        allow(Checkout::BuyerCurrencyEligibility).to receive(:stripe_test_mode?).and_return(false)
+
+        preview = Stripe::StripeObject.construct_from(type: previewed_type, card: { country: "IN" })
+        allow(Stripe::ConfirmationToken).to receive(:retrieve)
+          .and_return(Stripe::StripeObject.construct_from(payment_method_preview: preview))
+
+        charge_intent = instance_double(StripeChargeIntent, id: "pi_inr_cap", client_secret: "pi_inr_cap_secret")
+        create_args = nil
+        allow(StripeDeferredPaymentIntent).to receive(:create) do |**kwargs|
+          create_args = kwargs
+          charge_intent
+        end
+
+        responses = described_class.new(order:, params:, confirmation_token: "ctoken_inr_cap").perform
+
+        expect(responses["unique-id-0"][:success]).to eq(true), responses.inspect
+        expect(create_args[:currency]).to eq(Currency::INR)
+        expect(create_args[:amount_cents]).to eq(presentment_total_cents)
+        create_args
+      end
+
+      it "drops UPI from a card buyer's INR intent when the total is above Stripe's UPI cap" do
+        create_args = inr_intent_create_args(presentment_total_cents: Checkout::PaymentMethodResolver::UPI_MAX_INR_CENTS + 1, previewed_type: "card")
+
+        expect(create_args[:payment_method_types]).to eq(%w[card link])
+      end
+
+      it "keeps UPI on an over-cap INR intent the buyer confirmed with UPI" do
+        create_args = inr_intent_create_args(presentment_total_cents: Checkout::PaymentMethodResolver::UPI_MAX_INR_CENTS + 1, previewed_type: "upi")
+
+        expect(create_args[:payment_method_types]).to eq(%w[card link upi])
+      end
+
+      it "keeps UPI on a card buyer's INR intent at exactly Stripe's UPI cap" do
+        create_args = inr_intent_create_args(presentment_total_cents: Checkout::PaymentMethodResolver::UPI_MAX_INR_CENTS, previewed_type: "card")
+
         expect(create_args[:payment_method_types]).to eq(%w[card link upi])
       end
 
@@ -3096,10 +3827,10 @@ describe Order::PreparePaymentIntentService, :vcr do
         mandate_options = create_args.dig(:payment_method_options, :card, :mandate_options)
         expect(mandate_options).to include(
           amount_type: "maximum",
-          currency: Currency::INR,
           interval: "sporadic",
           supported_types: ["india"]
         )
+        expect(mandate_options).not_to have_key(:currency)
         expect(mandate_options[:amount]).to be > Checkout::PaymentMethodResolver::UPI_RECURRING_MAX_INR_CENTS
       end
 
@@ -3437,6 +4168,223 @@ describe Order::PreparePaymentIntentService, :vcr do
       end
     end
 
+    context "with a method-forced Multibanco payment" do
+      let(:seller) { create(:user, check_merchant_account_is_linked: true, disable_buyer_local_currency: false) }
+      let(:product) { create(:product, user: seller, price_currency_type: Currency::EUR, price_cents: 34_30) }
+      let!(:connect_account) { create(:merchant_account_stripe_connect, user: seller) }
+
+      before do
+        connect_account.update!(stripe_capabilities_snapshot: {
+                                  "capabilities" => { "link_payments" => "active", "multibanco_payments" => "active" },
+                                  "refreshed_at" => Time.current.iso8601,
+                                })
+        Feature.activate_user(:buyer_local_currency, seller)
+        Feature.activate_user(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, seller)
+        Feature.activate_user(:checkout_local_method_multibanco, seller)
+        allow(Stripe).to receive(:api_key).and_return("sk_test_currency")
+      end
+
+      def prepare_multibanco(buyer_country: "Portugal")
+        order, params = build_order
+        order.purchases.each { _1.update!(ip_country: buyer_country) }
+        preview = Stripe::StripeObject.construct_from(type: "multibanco", multibanco: {}, card: nil)
+        allow(Stripe::ConfirmationToken).to receive(:retrieve)
+          .and_return(Stripe::StripeObject.construct_from(payment_method_preview: preview))
+
+        intent = instance_double(StripeChargeIntent, id: "pi_multibanco", client_secret: "pi_multibanco_secret")
+        create_args = nil
+        allow(StripeDeferredPaymentIntent).to receive(:create) do |**kwargs|
+          create_args = kwargs
+          intent
+        end
+
+        [order, -> {
+          responses = described_class.new(order:, params:, confirmation_token: "ctoken_multibanco").perform
+          [create_args, responses]
+        }]
+      end
+
+      it "creates a EUR intent for a Portuguese buyer with the active capability" do
+        order, perform = prepare_multibanco
+        create_args, responses = perform.call
+
+        expect(responses["unique-id-0"][:success]).to be(true), responses.inspect
+        expect(create_args[:currency]).to eq(Currency::EUR)
+        expect(create_args[:payment_method_types]).to include("multibanco")
+        expect(order.purchases.first.reload).to be_in_progress
+      end
+
+      it "rejects a Multibanco token from a buyer outside Portugal before creating an intent" do
+        order, perform = prepare_multibanco(buyer_country: "France")
+        create_args, responses = perform.call
+
+        expect(create_args).to be_nil
+        expect(responses["unique-id-0"][:success]).to be(false)
+        expect(order.purchases.first.reload).to be_failed
+      end
+
+      it "blocks a final EUR amount above Stripe's limit before creating an intent" do
+        allow_any_instance_of(Charge::MethodForcedPresentment).to receive(:perform).and_wrap_original do |original|
+          result = original.call
+          result.presentment_total_cents = Checkout::PaymentMethodResolver::MULTIBANCO_MAX_EUR_CHARGE_CENTS + 1
+          result
+        end
+        order, perform = prepare_multibanco
+        create_args, responses = perform.call
+
+        expect(create_args).to be_nil
+        expect(responses["unique-id-0"]).to include(
+          success: false,
+          error_message: described_class::MULTIBANCO_AMOUNT_INELIGIBLE_MESSAGE
+        )
+        expect(order.purchases.first.reload).to be_failed
+        expect(ChargePresentment.count).to eq(0)
+        expect(PurchasePresentment.count).to eq(0)
+      end
+
+      it "blocks a final EUR amount below Stripe's floor before creating an intent" do
+        allow_any_instance_of(Charge::MethodForcedPresentment).to receive(:perform).and_wrap_original do |original|
+          result = original.call
+          result.presentment_total_cents = Checkout::PaymentMethodResolver::MULTIBANCO_MIN_EUR_CHARGE_CENTS - 1
+          result
+        end
+        order, perform = prepare_multibanco
+        create_args, responses = perform.call
+
+        expect(create_args).to be_nil
+        expect(responses["unique-id-0"][:error_message]).to eq(described_class::MULTIBANCO_AMOUNT_INELIGIBLE_MESSAGE)
+        expect(order.purchases.first.reload).to be_failed
+        expect(ChargePresentment.count).to eq(0)
+        expect(PurchasePresentment.count).to eq(0)
+      end
+
+      it "blocks a Multibanco token on a capped product before creating an intent" do
+        product.update!(max_purchase_count: 10)
+        order, perform = prepare_multibanco
+        create_args, responses = perform.call
+
+        expect(create_args).to be_nil
+        expect(responses["unique-id-0"]).to include(
+          success: false,
+          error_message: described_class::MULTIBANCO_LIMITED_INVENTORY_MESSAGE
+        )
+        expect(order.purchases.first.reload).to be_failed
+      end
+
+      it "removes Multibanco from a card intent on a capped product" do
+        service = described_class.allocate
+        allow(service).to receive(:resolved_payment_method_types).and_return(%w[card link multibanco])
+        allow(service).to receive(:appendable_previewed_payment_method_type).and_return("card")
+        allow(service).to receive(:klarna_final_amount_within_window?).and_return(true)
+        allow(service).to receive(:recurring_upi_registration?).and_return(false)
+        allow(service).to receive(:limited_inventory_cart?).and_return(true)
+        presentment = Struct.new(:presentment_currency, :presentment_total_cents).new(Currency::EUR, 34_30)
+
+        expect(service.send(:intent_payment_method_types, presentment)).to eq(%w[card link])
+      end
+
+      it "removes Multibanco from an over-limit EUR card intent" do
+        service = described_class.allocate
+        allow(service).to receive(:resolved_payment_method_types).and_return(%w[card link multibanco])
+        allow(service).to receive(:appendable_previewed_payment_method_type).and_return("card")
+        allow(service).to receive(:klarna_final_amount_within_window?).and_return(true)
+        allow(service).to receive(:recurring_upi_registration?).and_return(false)
+        presentment = Struct.new(:presentment_currency, :presentment_total_cents).new(
+          Currency::EUR, Checkout::PaymentMethodResolver::MULTIBANCO_MAX_EUR_CHARGE_CENTS + 1
+        )
+
+        expect(service.send(:intent_payment_method_types, presentment)).to eq(%w[card link])
+      end
+    end
+
+    context "with a method-forced MB WAY payment" do
+      let(:seller) { create(:user, check_merchant_account_is_linked: true, disable_buyer_local_currency: false) }
+      let(:product) { create(:product, user: seller, price_currency_type: Currency::EUR, price_cents: 34_30) }
+      let!(:connect_account) { create(:merchant_account_stripe_connect, user: seller) }
+
+      before do
+        connect_account.update!(stripe_capabilities_snapshot: {
+                                  "capabilities" => { "link_payments" => "active", "mb_way_payments" => "active" },
+                                  "refreshed_at" => Time.current.iso8601,
+                                })
+        Feature.activate_user(:buyer_local_currency, seller)
+        Feature.activate_user(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, seller)
+        Feature.activate_user(:checkout_local_method_mb_way, seller)
+        allow(Stripe).to receive(:api_key).and_return("sk_test_currency")
+      end
+
+      def prepare_mb_way(buyer_country: "Portugal")
+        order, params = build_order
+        order.purchases.each { _1.update!(ip_country: buyer_country) }
+        preview = Stripe::StripeObject.construct_from(type: "mb_way", mb_way: {}, card: nil)
+        allow(Stripe::ConfirmationToken).to receive(:retrieve)
+          .and_return(Stripe::StripeObject.construct_from(payment_method_preview: preview))
+
+        intent = instance_double(StripeChargeIntent, id: "pi_mb_way", client_secret: "pi_mb_way_secret")
+        create_args = nil
+        allow(StripeDeferredPaymentIntent).to receive(:create) do |**kwargs|
+          create_args = kwargs
+          intent
+        end
+
+        [order, -> {
+          responses = described_class.new(order:, params:, confirmation_token: "ctoken_mb_way").perform
+          [create_args, responses]
+        }]
+      end
+
+      it "creates a EUR intent for a Portuguese buyer with the active capability" do
+        order, perform = prepare_mb_way
+        create_args, responses = perform.call
+
+        expect(responses["unique-id-0"][:success]).to be(true), responses.inspect
+        expect(create_args[:currency]).to eq(Currency::EUR)
+        expect(create_args[:payment_method_types]).to include("mb_way")
+        expect(order.purchases.first.reload).to be_in_progress
+      end
+
+      it "rejects an MB WAY token from a buyer outside Portugal before creating an intent" do
+        order, perform = prepare_mb_way(buyer_country: "France")
+        create_args, responses = perform.call
+
+        expect(create_args).to be_nil
+        expect(responses["unique-id-0"][:success]).to be(false)
+        expect(order.purchases.first.reload).to be_failed
+      end
+
+      it "blocks a final EUR amount above Stripe's limit before creating an intent" do
+        allow_any_instance_of(Charge::MethodForcedPresentment).to receive(:perform).and_wrap_original do |original|
+          result = original.call
+          result.presentment_total_cents = Checkout::PaymentMethodResolver::MB_WAY_MAX_EUR_CHARGE_CENTS + 1
+          result
+        end
+        order, perform = prepare_mb_way
+        create_args, responses = perform.call
+
+        expect(create_args).to be_nil
+        expect(responses["unique-id-0"]).to include(
+          success: false,
+          error_message: described_class::MB_WAY_AMOUNT_INELIGIBLE_MESSAGE
+        )
+        expect(order.purchases.first.reload).to be_failed
+        expect(ChargePresentment.count).to eq(0)
+        expect(PurchasePresentment.count).to eq(0)
+      end
+
+      it "removes MB WAY from an over-limit EUR card intent" do
+        service = described_class.allocate
+        allow(service).to receive(:resolved_payment_method_types).and_return(%w[card link mb_way])
+        allow(service).to receive(:appendable_previewed_payment_method_type).and_return("card")
+        allow(service).to receive(:klarna_final_amount_within_window?).and_return(true)
+        allow(service).to receive(:recurring_upi_registration?).and_return(false)
+        presentment = Struct.new(:presentment_currency, :presentment_total_cents).new(
+          Currency::EUR, Checkout::PaymentMethodResolver::MB_WAY_MAX_EUR_CHARGE_CENTS + 1
+        )
+
+        expect(service.send(:intent_payment_method_types, presentment)).to eq(%w[card link])
+      end
+    end
+
     context "when a purchase matches no line item in params" do
       # A bundle child (or any purchase whose permalink/variant is absent from params) must not be
       # keyed under nil, which silently drops its response and collides across purchases.
@@ -3489,6 +4437,50 @@ describe Order::PreparePaymentIntentService, :vcr do
         expect(charge.successful_purchases).to include(free_purchase)
         # The charge amount stays paid-only; the free item contributes nothing.
         expect(charge.amount_cents).to eq(paid_purchase.total_transaction_cents)
+      end
+
+      # Marking the free line successful enqueues its purchase receipt before the line joins the
+      # charge; that job runs while the paid line is still being confirmed (gp#4453).
+      it "waits for the paid line before sending receipts when the free line's receipt job runs first" do
+        free_product = create(:product, user: seller, price_cents: 0, name: "Free Line")
+        product.update!(name: "Paid Line")
+        params = {
+          line_items: [
+            line_item,
+            { uid: "unique-id-1", permalink: free_product.unique_permalink, perceived_price_cents: 0, quantity: 1 },
+          ],
+        }.merge(common_params)
+        order, = Order::CreateService.new(params:).perform
+        paid_purchase = order.purchases.find { _1.link_id == product.id }
+
+        free_purchase = order.purchases.find { _1.link_id == free_product.id }
+        receipts = -> { ActionMailer::Base.deliveries.select { _1.to == [common_params[:email]] } }
+
+        preview = Stripe::StripeObject.construct_from(card: { country: "US" })
+        # The token lookup runs after the free line is marked successful and before build_charge.
+        allow(Stripe::ConfirmationToken).to receive(:retrieve) do
+          SendPurchaseReceiptJob.perform_one
+          Stripe::StripeObject.construct_from(payment_method_preview: preview)
+        end
+        charge_intent = instance_double(StripeChargeIntent, id: "pi_test", client_secret: "pi_test_secret")
+        allow(StripeDeferredPaymentIntent).to receive(:create).and_return(charge_intent)
+
+        described_class.new(order:, params:, confirmation_token: "ctoken_test").perform
+        expect(receipts.call).to be_empty
+        expect(SendPurchaseReceiptJob).to have_enqueued_sidekiq_job(free_purchase.id, false, 1)
+
+        expect(paid_purchase.reload).to be_in_progress
+        SendPurchaseReceiptJob.drain
+        expect(receipts.call).to be_empty
+
+        paid_purchase.update!(purchase_state: "successful", stripe_transaction_id: "ch_test", stripe_fingerprint: "fp_test")
+        order.send_charge_receipts
+        SendChargeReceiptJob.drain
+
+        # Two lines on one charge get one receipt per line.
+        bodies = receipts.call.map { _1.body.encoded }
+        expect(bodies.size).to eq(2)
+        expect(bodies.join).to include("Free Line").and include("Paid Line")
       end
     end
   end

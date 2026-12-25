@@ -32,10 +32,11 @@ describe BalanceController, type: :controller, inertia: true do
                                                               should_be_shown_currencies_always: false,
                                                               minimum_payout_amount_cents: 10_000,
                                                               is_user_payable: false,
+                                                              is_current_period: true,
                                                               status: "not_payable",
                                                               balance_cents: 0,
                                                               payout_note: nil,
-                                                              has_stripe_connect: false
+                                                              stripe_connect_routing_active: false
                                                             })
       expect(inertia.props[:past_payout_period_data]).to be_present
       expect(inertia.props[:pagination]).to be_present
@@ -98,6 +99,72 @@ describe BalanceController, type: :controller, inertia: true do
 
           expect(inertia.props[:scheduled_payout]).to be_nil
         end
+      end
+    end
+
+    describe "props that name the payout hold" do
+      def pause_for_chargeback_rate!(user)
+        user.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+        user.comments.create!(
+          content: "Payouts automatically paused due to chargeback rate.",
+          comment_type: Comment::COMMENT_TYPE_ON_PROBATION,
+          author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate]
+        )
+      end
+
+      it "names the chargeback-rate hold while the creator has not paused payouts themselves" do
+        pause_for_chargeback_rate!(seller)
+
+        get :index
+
+        expect(inertia.props[:payouts_paused_by]).to eq("system")
+        expect(inertia.props[:automatic_payout_hold]).to eq({ reason: "chargeback_rate", limit_percent: 1.5, reserve_percent: 25, progress: { volume: nil, window_days: 365 } })
+        expect(inertia.props[:payouts_paused_by_user]).to be(false)
+      end
+
+      it "still names the chargeback-rate hold when the creator also paused their own payouts" do
+        pause_for_chargeback_rate!(seller)
+        seller.update!(payouts_paused_by_user: true)
+
+        get :index
+
+        expect(inertia.props[:automatic_payout_hold]).to eq({ reason: "chargeback_rate", limit_percent: 1.5, reserve_percent: 25, progress: { volume: nil, window_days: 365 } })
+        expect(inertia.props[:payouts_paused_by_user]).to be(true)
+      end
+
+      it "reports the trailing volume percentage used by the hold check" do
+        create(:purchase, chargeback_date: Time.current, link: create(:product, price_cents: 800, user: seller))
+        create(:purchase, link: create(:product, price_cents: 19_200, user: seller))
+        pause_for_chargeback_rate!(seller)
+
+        get :index
+
+        expect(inertia.props[:automatic_payout_hold][:progress]).to eq(volume: "4.0%", window_days: 365)
+      end
+
+      it "still renders the hold when the rate query times out" do
+        pause_for_chargeback_rate!(seller)
+        allow_any_instance_of(User).to receive(:lost_chargebacks_for_payout_gate).and_raise(WithMaxExecutionTime::QueryTimeoutError)
+
+        get :index
+
+        expect(response).to be_successful
+        expect(inertia.props[:automatic_payout_hold]).to include(reason: "chargeback_rate", progress: nil)
+      end
+
+      it "names a failed-payouts hold" do
+        expect_any_instance_of(User).not_to receive(:lost_chargebacks_for_payout_gate)
+        seller.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+        seller.comments.create!(
+          content: "Payouts automatically paused after repeated failures.",
+          comment_type: Comment::COMMENT_TYPE_ON_PROBATION,
+          author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:repeated_failed_payouts]
+        )
+
+        get :index
+
+        expect(inertia.props[:payouts_paused_by]).to eq("system")
+        expect(inertia.props[:automatic_payout_hold]).to eq({ reason: "failed_payout" })
       end
     end
 

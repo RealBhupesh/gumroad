@@ -20,6 +20,11 @@ class ContentModeration::ContentExtractor
   # publishing surface's abuse is most likely to be carried by.
   MAX_PAGE_LINK_TEXT_LENGTH = 5_000
 
+  # Link targets in a post get their own slice, like a page's: an anchor-wrapped
+  # image carries no prose, so its destination is the whole signal, and prose a
+  # seller pads without limit must not starve it.
+  MAX_POST_LINK_TEXT_LENGTH = 5_000
+
   # Budget for the source of inline SVG images reviewed as text (see
   # `partition_page_images`). Its own slice, like links, so SVG markup can
   # neither starve the prose nor be starved by it. Aggregate across the page's
@@ -49,15 +54,24 @@ class ContentModeration::ContentExtractor
 
   def extract_from_product(product)
     description_text = Nokogiri::HTML(product.description.to_s).text
-    text = "Name: #{product.name} Description: #{description_text} " + rich_content_text(product.alive_rich_contents)
+    # Unlabelled on purpose: wrapping benign copy in "Name: ... Description: ..."
+    # was enough on its own to push the moderation classifier over the
+    # sexual/minors threshold for a listing whose name and description were each
+    # compliant, alone and joined plainly. The labels add nothing a classifier
+    # needs, so the parts are joined as the buyer reads them.
+    text = [product.name, description_text, rich_content_text(product.alive_rich_contents)].map(&:to_s).reject(&:blank?).join(" ")
     text = strip_seller_first_party_urls(text, product.user)
     Result.new(text: text, image_urls: product_image_urls(product))
   end
 
   def extract_from_post(installment)
     parsed_message = Nokogiri::HTML(installment.message)
-    text = "Name: #{installment.name} Message: #{parsed_message.text}"
-    text = strip_seller_first_party_urls(text, installment.user)
+    # A bare link has no visible text and an image can be wrapped in an anchor,
+    # so the destination reaches moderation only if the href is collected — the
+    # same reason `extract_from_page` collects link targets.
+    links = strip_seller_first_party_urls(link_targets(parsed_message).join(" "), installment.user)
+    prose = strip_seller_first_party_urls("Name: #{installment.name} Message: #{parsed_message.text}", installment.user)
+    text = [truncate_on_boundary(links, MAX_POST_LINK_TEXT_LENGTH), prose].reject(&:blank?).join(" ")
     image_urls = parsed_message.css("img").filter_map { |img| img["src"] }.reject(&:empty?)
     Result.new(text: text, image_urls: image_urls)
   end
@@ -73,7 +87,7 @@ class ContentModeration::ContentExtractor
     document = page_document(page)
 
     links = strip_seller_first_party_urls(link_targets(document).join(" "), page.seller)
-    prose = strip_seller_first_party_urls("Title: #{page.title} #{document.text}".squish, page.seller)
+    prose = strip_seller_first_party_urls("Title: #{page.title} #{page.seo_title} #{page.seo_description} #{document.text}".squish, page.seller)
 
     # Every image the RENDERED page displays, not a subset: the service rejects a
     # page carrying more than MAX_PAGE_IMAGE_URLS rather than narrowing here, so

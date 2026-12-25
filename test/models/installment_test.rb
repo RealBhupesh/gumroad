@@ -91,6 +91,46 @@ class InstallmentTest < ActiveSupport::TestCase
     assert_equal true, @installment.is_downloadable?
   end
 
+  # --- post ZIPs -------------------------------------------------------------
+
+  test "post_archive_buildable? needs a file that can be zipped, within the ZIP size limit" do
+    assert_equal false, @installment.post_archive_buildable?
+
+    file = create_installment_file(:readable_document, installment: @installment)
+    assert_equal true, Installment.find(@installment.id).post_archive_buildable?
+
+    file.update!(size: UpdateProductFilesArchiveWorker::PRODUCT_FILES_ARCHIVE_FILE_SIZE_LIMIT + 1)
+    assert_equal false, Installment.find(@installment.id).post_archive_buildable?
+  end
+
+  test "generate_post_archive! creates one ZIP of the post's files and leaves a building one alone" do
+    file = create_installment_file(:readable_document, installment: @installment)
+
+    @installment.generate_post_archive!
+    archive = @installment.product_files_archives.alive.sole
+    assert_equal [file], archive.product_files.to_a
+    assert_nil archive.folder_id
+
+    @installment.generate_post_archive!
+    assert_equal [archive], @installment.product_files_archives.alive.to_a
+  end
+
+  test "generate_post_archive! replaces a failed ZIP once its rebuild cooldown has passed" do
+    create_installment_file(:readable_document, installment: @installment)
+    @installment.generate_post_archive!
+    failed = @installment.product_files_archives.alive.sole
+    failed.mark_failed!
+
+    @installment.generate_post_archive!
+    assert_equal [failed], @installment.product_files_archives.alive.to_a
+
+    travel ProductFilesArchive::FAILED_REBUILD_COOLDOWN + 1.minute do
+      @installment.generate_post_archive!
+    end
+    assert failed.reload.deleted?
+    assert_not_equal failed, @installment.product_files_archives.alive.sole
+  end
+
   # --- #display_type ---------------------------------------------------------
 
   test "display_type returns published for a published post" do
@@ -387,7 +427,7 @@ class InstallmentTest < ActiveSupport::TestCase
     HTML
 
     assert_equal(%(<p>hello, <code>world</code>!</p>
-<pre style="white-space: revert; overflow: auto; border: 1px solid currentColor; border-radius: 4px; background-color: #fff;"><code style="max-width: unset; border-width: 0; width: 100vw; background-color: #fff;">// bad
+<pre><code>// bad
 var a = 1;
 var b = 2;
 
@@ -395,12 +435,12 @@ var b = 2;
 const a = 1;
 const b = 2;</code></pre>
 <p>Ruby code:</p>
-<pre style="white-space: revert; overflow: auto; border: 1px solid currentColor; border-radius: 4px; background-color: #fff;"><code style="max-width: unset; border-width: 0; width: 100vw; background-color: #fff;"><span style="color: #9d0006">def</span> <span style="color: #282828;background-color: #fff">hello_world</span>
-  <span style="color: #282828;background-color: #fff">puts</span> <span style="color: #79740e;font-style: italic">"Hello, World!"</span>
+<pre><code><span style="color: #9d0006">def</span> <span style="color: #282828;background-color: #f8f8f5">hello_world</span>
+  <span style="color: #282828;background-color: #f8f8f5">puts</span> <span style="color: #79740e;font-style: italic">"Hello, World!"</span>
 <span style="color: #9d0006">end</span></code></pre>
 <p>TypeScript code:</p>
-<pre style="white-space: revert; overflow: auto; border: 1px solid currentColor; border-radius: 4px; background-color: #fff;"><code style="max-width: unset; border-width: 0; width: 100vw; background-color: #fff;"><span style="color: #af3a03">function</span> <span style="color: #282828;background-color: #fff">greet</span><span style="color: #282828">(</span><span style="color: #282828;background-color: #fff">name</span><span style="color: #282828">:</span> <span style="color: #9d0006">string</span><span style="color: #282828">):</span> <span style="color: #9d0006">void</span> <span style="color: #282828">{</span>
-  <span style="color: #282828;background-color: #fff">console</span><span style="color: #282828">.</span><span style="color: #282828;background-color: #fff">log</span><span style="color: #282828">(</span><span style="color: #79740e;font-style: italic">`Hello, </span><span style="color: #282828">${</span><span style="color: #282828;background-color: #fff">name</span><span style="color: #282828">}</span><span style="color: #79740e;font-style: italic">!`</span><span style="color: #282828">);</span>
+<pre><code><span style="color: #af3a03">function</span> <span style="color: #282828;background-color: #f8f8f5">greet</span><span style="color: #282828">(</span><span style="color: #282828;background-color: #f8f8f5">name</span><span style="color: #282828">:</span> <span style="color: #9d0006">string</span><span style="color: #282828">):</span> <span style="color: #9d0006">void</span> <span style="color: #282828">{</span>
+  <span style="color: #282828;background-color: #f8f8f5">console</span><span style="color: #282828">.</span><span style="color: #282828;background-color: #f8f8f5">log</span><span style="color: #282828">(</span><span style="color: #79740e;font-style: italic">`Hello, </span><span style="color: #282828">${</span><span style="color: #282828;background-color: #f8f8f5">name</span><span style="color: #282828">}</span><span style="color: #79740e;font-style: italic">!`</span><span style="color: #282828">);</span>
 <span style="color: #282828">}</span></code></pre>
 <p>Bye!</p>
 ), @installment.message_with_inline_syntax_highlighting_and_upsells)
@@ -417,23 +457,20 @@ const b = 2;</code></pre>
     HTML
 
     assert_equal(%(<p>Check out these products:</p>
-<div class="item">
-  <div class="product-checkout-cell">
-    <div class="figure">
-        <img alt="The Works of Edgar Gumstein" src="/images/native_types/thumbnails/digital.png">
-    </div>
-    <div class="section">
-      <div class="content">
-        <div class="section">
-          <h4><a href="http://app.test.gumroad.com:31337/checkout?accepted_offer_id=#{CGI.escape(upsell.external_id)}&amp;product=#{product.unique_permalink}">The Works of Edgar Gumstein</a></h4>
-        </div>
-        <div class="section">
-            <s style="display: inline;">$10</s>
-          $8
-        </div>
-      </div>
-    </div>
-  </div>
+<div class="card">
+  <table class="product" role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+  <tr>
+      <td class="product-thumbnail" width="64">
+        <a target="_blank" href="http://app.test.gumroad.com:31337/checkout?accepted_offer_id=#{CGI.escape(upsell.external_id)}&amp;product=#{product.unique_permalink}"><img alt="The Works of Edgar Gumstein" width="64" height="64" src="/images/native_types/thumbnails/digital.png"></a>
+      </td>
+    <td class="product-info">
+      <h4 class="product-name"><a target="_blank" href="http://app.test.gumroad.com:31337/checkout?accepted_offer_id=#{CGI.escape(upsell.external_id)}&amp;product=#{product.unique_permalink}">The Works of Edgar Gumstein</a></h4>
+    </td>
+      <td class="product-price">
+<s>$10</s> $8</td>
+  </tr>
+</table>
+
 </div>
 
 <p>Great deals!</p>
@@ -441,13 +478,13 @@ const b = 2;</code></pre>
   end
 
   test "message_with_inline_syntax_highlighting_and_upsells replaces a media embed with a link to its thumbnail" do
-    @installment.update!(message: %(<div class="tiptap__raw" data-title="Q4 2024 Antiwork All Hands" data-url="https://www.youtube.com/watch?v=drMMDclhgsc" data-thumbnail="https://i.ytimg.com/vi/drMMDclhgsc/maxresdefault.jpg"><div><div style="left: 0; width: 100%; height: 0; position: relative; padding-bottom: 56.25%;"><iframe src="//cdn.iframe.ly/api/iframe?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdrMMDclhgsc&amp;key=31708e31359468f73bc5b03e9dcab7da" style="top: 0; left: 0; width: 100%; height: 100%; position: absolute; border: 0;" allowfullscreen="" scrolling="no" allow="accelerometer *; clipboard-write *; encrypted-media *; gyroscope *; picture-in-picture *; web-share *;"></iframe></div></div></div>))
+    @installment.update!(message: %(<div class="tiptap__raw" data-title="Q4 2024 Antiwork All Hands" data-url="https://www.youtube.com/watch?v=drMMDclhgsc" data-thumbnail="https://i.ytimg.com/vi/drMMDclhgsc/maxresdefault.jpg"><div><div style="left: 0; width: 100%; height: 0; position: relative; padding-bottom: 56.25%;"><iframe src="https://www.youtube-nocookie.com/embed/drMMDclhgsc" style="top: 0; left: 0; width: 100%; height: 100%; position: absolute; border: 0;" allowfullscreen="" scrolling="no" allow="accelerometer *; clipboard-write *; encrypted-media *; gyroscope *; picture-in-picture *; web-share *;"></iframe></div></div></div>))
     assert_equal(%(<p><a href="https://www.youtube.com/watch?v=drMMDclhgsc" target="_blank" rel="noopener noreferrer"><img src="https://i.ytimg.com/vi/drMMDclhgsc/maxresdefault.jpg" alt="Q4 2024 Antiwork All Hands"></a></p>),
                  @installment.message_with_inline_syntax_highlighting_and_upsells)
   end
 
   test "message_with_inline_syntax_highlighting_and_upsells replaces a media embed with a link to its title when the thumbnail is missing" do
-    @installment.update!(message: %(<div class="tiptap__raw" data-title="Ben Holmes on Twitter / X" data-url="https://twitter.com/BHolmesDev/status/1858141344008405459">\n<div class="iframely-embed" style="max-width: 550px;"><div class="iframely-responsive" style="padding-bottom: 56.25%;"><a href="https://twitter.com/BHolmesDev/status/1858141344008405459" data-iframely-url="//cdn.iframe.ly/api/iframe?url=https%3A%2F%2Fx.com%2Fbholmesdev%2Fstatus%2F1858141344008405459%3Fs%3D46&amp;key=31708e31359468f73bc5b03e9dcab7da"></a></div></div>\n<script async="" src="//cdn.iframe.ly/embed.js" charset="utf-8"></script>\n</div>))
+    @installment.update!(message: %(<div class="tiptap__raw" data-title="Ben Holmes on Twitter / X" data-url="https://twitter.com/BHolmesDev/status/1858141344008405459">\n<div style="max-width: 550px;"><div style="left: 0; width: 100%; height: 600px; position: relative;"><iframe src="https://platform.twitter.com/embed/Tweet.html?dnt=true&amp;id=1858141344008405459" title="Ben Holmes on Twitter / X" style="top: 0; left: 0; width: 100%; height: 100%; position: absolute; border: 0;" allowfullscreen allow="accelerometer *; clipboard-write *; encrypted-media *; fullscreen *; gyroscope *; picture-in-picture *; web-share *;"></iframe></div></div>\n</div>))
     assert_equal(%(<p><a href="https://twitter.com/BHolmesDev/status/1858141344008405459" target="_blank" rel="noopener noreferrer">Ben Holmes on Twitter / X</a></p>),
                  @installment.message_with_inline_syntax_highlighting_and_upsells)
   end

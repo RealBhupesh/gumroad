@@ -358,12 +358,13 @@ describe ProductFile do
         create(:readable_document),
         create(:non_streamable_video),
         create(:streamable_video),
-        create(:readable_document, stream_only: true),
         create(:non_readable_document),
         create(:listenable_audio)
       ]
       non_archivable = [
         create(:streamable_video, stream_only: true),
+        # Downloads are off, so the file must not reach the buyer inside an archive.
+        create(:readable_document, stream_only: true),
         create(:product_file, filetype: "link", url: "http://gumroad.com")
       ]
 
@@ -373,7 +374,7 @@ describe ProductFile do
   end
 
   describe "#stream_only?" do
-    it "returns false for non-video file" do
+    it "returns false for a readable document that is not marked as stream_only" do
       product_file = create(:readable_document)
 
       expect(product_file.stream_only?).to eq(false)
@@ -391,16 +392,86 @@ describe ProductFile do
       expect(product_file.stream_only?).to eq(false)
     end
 
-    it "returns false for non-video file marked as stream_only" do
-      product_file = create(:readable_document, stream_only: true)
-
-      expect(product_file.stream_only?).to eq(false)
-    end
-
     it "returns true for streamable video file marked as stream_only" do
       product_file = create(:streamable_video, stream_only: true)
 
       expect(product_file.stream_only?).to eq(true)
+    end
+
+    it "returns true for a readable document marked as stream_only" do
+      product_file = create(:readable_document, stream_only: true)
+
+      expect(product_file.stream_only?).to eq(true)
+    end
+
+    it "returns true for an EPUB marked as stream_only" do
+      product_file = create(:epub_product_file, stream_only: true, size: 1.megabyte)
+
+      expect(product_file.stream_only?).to eq(true)
+    end
+
+    it "returns false for files with no other way to open them" do
+      product_files = [
+        create(:non_readable_document, stream_only: true),
+        create(:listenable_audio, stream_only: true),
+        # Too large for the in-browser reader, so the download has to stay.
+        create(:epub_product_file, stream_only: true, size: 33.megabytes)
+      ]
+
+      expect(product_files.map(&:stream_only?)).to eq([false, false, false])
+    end
+  end
+
+  describe "#as_json download-disable eligibility" do
+    it "reports the same eligibility the download gate uses" do
+      expect(create(:epub_product_file, stream_only: true, size: 33.megabytes).as_json).to include(can_disable_downloads: false)
+      expect(create(:readable_document).as_json).to include(can_disable_downloads: true)
+      expect(create(:streamable_video).as_json).to include(can_disable_downloads: true)
+    end
+  end
+
+  describe "#as_json web build label" do
+    it "leaves the label nil for a file the seller uploaded by hand" do
+      expect(create(:readable_document).as_json).to include(web_build: nil)
+    end
+
+    it "labels the zip a promoted web build put in the content" do
+      product = create(:product)
+      file = create(:readable_document, link: product)
+      build = create(:product_build, product:, product_file: file, number: 3, status: "live",
+                                     source_url: "https://example.com/game.zip", storage_key: "builds/#{product.id}/3/build.zip",
+                                     byte_size: 10)
+
+      expect(file.reload.as_json).to include(web_build: { number: 3, status: "live", deployed_at: build.created_at, playable: false, version_history: false })
+    end
+
+    it "answers playability for the buyer's purchase, as the play route does" do
+      seller = create(:user, created_at: 1.day.ago, email: "new-#{SecureRandom.hex(4)}@example.com")
+      product = create(:product, user: seller, price_cents: 500)
+      file = create(:readable_document, link: product)
+      create(:product_build, :live, product:, product_file: file, number: 3, site_unpacked_at: Time.current)
+      Feature.activate_user(:product_build_player, seller)
+
+      expect(file.reload.web_build_summary(create(:purchase, link: product, price_cents: 0))).to include(playable: false)
+      expect(file.reload.web_build_summary(build_stubbed(:purchase, link: product, price_cents: 500))).to include(playable: true)
+      expect(file.reload.web_build_summary).to include(playable: true)
+    end
+
+    it "marks the build playable once it is unpacked and the player is on for the seller" do
+      product = create(:product)
+      file = create(:readable_document, link: product)
+      build = create(:product_build, :live, product:, product_file: file, number: 3)
+
+      expect(file.reload.as_json[:web_build]).to include(playable: false)
+
+      build.update!(site_unpacked_at: Time.current)
+      expect(file.reload.as_json[:web_build]).to include(playable: false)
+
+      Feature.activate_user(:product_build_player, product.user)
+      expect(file.reload.as_json[:web_build]).to include(playable: true)
+
+      build.update!(status: "superseded")
+      expect(file.reload.as_json[:web_build]).to include(playable: false)
     end
   end
 
@@ -556,6 +627,310 @@ describe ProductFile do
       end
     end
 
+    describe "a file stored without an extension" do
+      def fixture_bytes(name)
+        File.binread(Rails.root.join("spec/support/fixtures", name))
+      end
+
+      def mobi_bytes
+        "Synthetic Mobi".ljust(32, "\0") + ("\0" * 28) + "BOOKMOBI" + ("\0" * 100)
+      end
+
+      def stored_without_extension(bytes, **attributes)
+        key = "attachments/#{SecureRandom.hex}/original/Synthetic Book"
+        Aws::S3::Resource.new.bucket(S3_BUCKET).object(key).put(body: bytes)
+        create(:product_file, url: "#{S3_BASE_URL}#{key}", **attributes)
+      end
+
+      def requested_ranges
+        ranges = []
+        allow_any_instance_of(Aws::S3::Client).to receive(:get_object).and_wrap_original do |method, *args, &block|
+          ranges << args.first[:range]
+          method.call(*args, &block)
+        end
+        ranges
+      end
+
+      it "is typed as a PDF from its bytes, so it can be read, sent to Kindle and stamped" do
+        product_file = stored_without_extension(fixture_bytes("billion-dollar-company-chapter-0.pdf"))
+        expect(product_file.filetype).to be_nil
+        allow(ProductIndexingService).to receive(:perform).and_call_original
+        expect(ProductIndexingService).to receive(:perform).with(product: product_file.link, action: "update", attributes_to_update: ["filetypes"], on_failure: :async)
+
+        product_file.analyze
+        product_file.reload
+
+        expect(product_file).to have_attributes(filetype: "pdf", filegroup: "document", size: 111_237, pagelength: 6, display_extension: "PDF")
+        expect(product_file.browser_readable?).to be(true)
+        expect(product_file.can_send_to_kindle?).to be(true)
+        product_file.update!(pdf_stamp_enabled: true)
+        expect(product_file.must_be_pdf_stamped?).to be(true)
+      end
+
+      it "checks a stamp-enabled PDF can be stamped once typed" do
+        product_file = stored_without_extension(fixture_bytes("billion-dollar-company-chapter-0.pdf"), pdf_stamp_enabled: true)
+
+        freeze_time do
+          product_file.analyze
+
+          expect(PdfUnstampableNotifierJob).to have_enqueued_sidekiq_job(product_file.link_id).in(5.seconds)
+        end
+        PdfUnstampableNotifierJob.drain
+        expect(product_file.reload.stampable_pdf).to be(true)
+        expect(BackfillPdfStampsJob.jobs.map { _1["args"] }).to eq([[product_file.link_id]])
+      end
+
+      it "keeps its type when renamed to a name with a dot", :sidekiq_inline do
+        product_file = stored_without_extension(fixture_bytes("billion-dollar-company-chapter-0.pdf"), display_name: "Synthetic Book")
+        product_file.analyze
+
+        product_file.update!(display_name: "Synthetic Book Vol. 2")
+
+        expect(product_file.reload).to have_attributes(filetype: "pdf", s3_filename: "Synthetic Book Vol. 2.pdf")
+      end
+
+      it "gives the detected extension to the names it hands out" do
+        product_file = stored_without_extension(fixture_bytes("billion-dollar-company-chapter-0.pdf"))
+
+        product_file.analyze
+
+        expect(product_file.reload.mobile_json_data[:name]).to eq("Synthetic Book.pdf")
+        expect(CGI.unescape(product_file.signed_url)).to include('filename="Synthetic Book.pdf"')
+      end
+
+      def put_object(bytes, name, owner: nil)
+        key = "attachments/#{owner ? "#{owner.external_id}/" : ""}#{SecureRandom.hex}/original/#{name}"
+        Aws::S3::Resource.new.bucket(S3_BUCKET).object(key).put(body: bytes)
+        "#{S3_BASE_URL}#{key}"
+      end
+
+      it "stays a stamped PDF when a re-upload of the same bytes without an extension reuses it" do
+        bytes = fixture_bytes("billion-dollar-company-chapter-0.pdf")
+        product = create(:product)
+        product_file = create(:product_file, link: product, url: put_object(bytes, "Book.pdf", owner: product.user), size: bytes.bytesize, pdf_stamp_enabled: true)
+        retried_url = put_object(bytes, "Book", owner: product.user)
+        AnalyzeFileWorker.jobs.clear
+
+        product.save_files!([{ external_id: SecureRandom.uuid, url: retried_url, size: bytes.bytesize }], delete_missing: false)
+
+        expect(product_file.reload).to have_attributes(url: retried_url, filetype: "pdf")
+        expect(product_file.must_be_pdf_stamped?).to be(true)
+        expect(AnalyzeFileWorker.jobs.map { _1["args"] }).to eq([[product_file.id, "ProductFile"]])
+        product_file.analyze
+        expect(product_file.reload).to have_attributes(filetype: "pdf", filename_with_extension: "Book.pdf")
+      end
+
+      it "stays a stream-only video when a re-upload of the same bytes without an extension reuses it" do
+        bytes = fixture_bytes("small.m4v")
+        product = create(:product)
+        product_file = create(:product_file, link: product, url: put_object(bytes, "Lesson.m4v", owner: product.user), size: bytes.bytesize, stream_only: true)
+        allow(FFMPEG::Movie).to receive(:new).and_return(double(frame_rate: 60, duration: 13, width: 320, height: 240, bitrate: 125_779))
+
+        retried_url = put_object(bytes, "Lesson", owner: product.user)
+
+        product.save_files!([{ external_id: SecureRandom.uuid, url: retried_url, size: bytes.bytesize }], delete_missing: false)
+        expect(product_file.reload.url).to eq(retried_url)
+        product_file.analyze
+
+        expect(product_file.reload).to have_attributes(filetype: "m4v", filegroup: "video")
+        expect(product_file.stream_only?).to be(true)
+      end
+
+      it "is typed from its new bytes when its url moves to a key without an extension" do
+        product_file = create(:product_file, url: put_object("Synthetic notes", "notes.txt"))
+
+        product_file.update!(url: put_object(fixture_bytes("billion-dollar-company-chapter-0.pdf"), "Synthetic Book"))
+        product_file.analyze
+
+        expect(product_file.reload).to have_attributes(filetype: "pdf", filename_with_extension: "Synthetic Book.pdf")
+      end
+
+      it "is not analyzed again when its url keeps an extension or does not change" do
+        product_file = create(:product_file, url: put_object("Synthetic notes", "notes.txt"))
+        AnalyzeFileWorker.jobs.clear
+
+        product_file.update!(description: "Synthetic description")
+        product_file.update!(url: put_object("Synthetic notes", "notes-2.txt"))
+
+        expect(AnalyzeFileWorker.jobs.size).to eq(0)
+      end
+
+      # v2 API clients must echo the stored url to update a file, so typing must not move the object.
+      it "keeps its stored url once typed", :sidekiq_inline do
+        product_file = stored_without_extension(fixture_bytes("billion-dollar-company-chapter-0.pdf"), display_name: "Synthetic Book")
+        stored_url = product_file.url
+
+        product_file.analyze
+
+        expect(product_file.reload).to have_attributes(filetype: "pdf", url: stored_url)
+      end
+
+      {
+        "an EPUB" => [-> { fixture_bytes("test.epub") }, { filetype: "epub", filegroup: "document", pagelength: 13, display_extension: "EPUB" }],
+        "a MOBI" => [-> { mobi_bytes }, { filetype: "mobi", filegroup: "document", display_extension: "MOBI" }],
+        "a PNG" => [-> { fixture_bytes("kFDzu.png") }, { filetype: "png", filegroup: "image", width: 1633, height: 512, display_extension: "PNG" }],
+        "a JPEG" => [-> { fixture_bytes("test-small.jpg") }, { filetype: "jpg", filegroup: "image", width: 25, height: 25, display_extension: "JPG" }],
+        "a GIF" => [-> { fixture_bytes("test-small.gif") }, { filetype: "gif", filegroup: "image", width: 25, height: 25, display_extension: "GIF" }],
+      }.each do |description, (bytes, expected)|
+        it "is typed as #{description} from its bytes" do
+          product_file = stored_without_extension(instance_exec(&bytes))
+
+          product_file.analyze
+
+          expect(product_file.reload).to have_attributes(expected)
+        end
+      end
+
+      it "can read an EPUB and send it to Kindle once typed" do
+        product_file = stored_without_extension(fixture_bytes("test.epub"))
+
+        product_file.analyze
+        product_file.reload
+
+        expect(product_file.browser_readable?).to be(true)
+        expect(product_file.can_send_to_kindle?).to be(true)
+      end
+
+      {
+        "plain text" => -> { "Synthetic notes that mention no file format." },
+        "a ZIP archive" => -> { fixture_bytes("test.zip") },
+        "an MP3" => -> { fixture_bytes("magic.mp3") },
+      }.each do |description, bytes|
+        it "leaves #{description} untyped, reading only its leading bytes" do
+          content = instance_exec(&bytes)
+          product_file = stored_without_extension(content)
+          ranges = requested_ranges
+
+          expect { product_file.analyze }.not_to raise_error
+
+          expect(product_file.reload).to have_attributes(filetype: nil, filegroup: nil, size: content.bytesize, display_extension: "")
+          expect(ranges).to eq(["bytes=0-#{ProductFile::CONTENT_SNIFF_BYTES - 1}"])
+        end
+      end
+
+      it "does not read an empty file" do
+        product_file = stored_without_extension("")
+        ranges = requested_ranges
+
+        product_file.analyze
+
+        expect(product_file.reload).to have_attributes(filetype: nil, size: 0)
+        expect(ranges).to be_empty
+      end
+
+      it "is typed from its bytes only when the stored name has no extension" do
+        bytes = fixture_bytes("billion-dollar-company-chapter-0.pdf")
+        key = "attachments/#{SecureRandom.hex}/original/notes.txt"
+        Aws::S3::Resource.new.bucket(S3_BUCKET).object(key).put(body: bytes)
+        named_file = create(:product_file, url: "#{S3_BASE_URL}#{key}")
+        unnamed_file = stored_without_extension(bytes)
+        ranges = requested_ranges
+
+        named_file.analyze
+        unnamed_file.analyze
+
+        expect(named_file.reload).to have_attributes(filetype: "txt", display_extension: "TXT")
+        expect(unnamed_file.reload).to have_attributes(filetype: "pdf", display_extension: "PDF")
+        expect(ranges).to eq(["bytes=0-#{ProductFile::CONTENT_SNIFF_BYTES - 1}", nil])
+      end
+
+      describe "ZIP archives" do
+        let(:pdf_bytes) { fixture_bytes("billion-dollar-company-chapter-0.pdf") }
+
+        def run_archive_jobs
+          allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("production"))
+          GenerateProductFilesArchivesJob.drain
+          GeneratePostArchiveJob.drain
+          UpdateProductFilesArchiveWorker.drain
+        ensure
+          allow(Rails).to receive(:env).and_call_original
+        end
+
+        def zip_entries(archive)
+          body = Aws::S3::Client.new.get_object(bucket: S3_BUCKET, key: archive.s3_key).body.read
+          names = []
+          Zip::File.open_buffer(body) { |zip| zip.each { names << _1.name.force_encoding("UTF-8") } }
+          names.sort
+        end
+
+        def product_with_folder(*files)
+          folder_id = SecureRandom.uuid
+          create(:rich_content, entity: files.first.link, description: [
+                   { "type" => "fileEmbedGroup", "attrs" => { "name" => "Folder", "uid" => folder_id }, "content" => files.map do |file|
+                     { "type" => "fileEmbed", "attrs" => { "id" => file.external_id, "uid" => SecureRandom.uuid } }
+                   end }])
+          Link.find(files.first.link_id).generate_folder_archive!(folder_id)
+          run_archive_jobs
+          folder_id
+        end
+
+        it "adds a file typed from its bytes to the product's folder ZIP once requested, without serving the stale one" do
+          product = create(:product)
+          book = create(:product_file, link: product, url: put_object(pdf_bytes, "Synthetic Book"), display_name: "Synthetic Book")
+          notes = create(:product_file, link: product, url: put_object("Synthetic notes", "notes.txt"), display_name: "notes")
+          folder_id = product_with_folder(book, notes)
+          url_redirect = create(:url_redirect, link: product, purchase: create(:purchase, link: product))
+          stale_archive = url_redirect.folder_archive(folder_id)
+          expect(zip_entries(stale_archive)).to eq(["notes.txt"])
+
+          book.reload.analyze
+
+          expect(stale_archive.reload).to be_deleted
+          expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
+          expect(url_redirect.reload.folder_archive(folder_id)).to be_nil
+          expect(GenerateProductFilesArchivesJob.jobs.map { _1["args"] }).to eq([[product.id, folder_id, nil]])
+          run_archive_jobs
+          expect(zip_entries(url_redirect.reload.folder_archive(folder_id))).to eq(["Synthetic Book.pdf", "notes.txt"])
+        end
+
+        it "adds a file typed from its bytes to a post's ZIP once requested, without serving the stale one" do
+          installment = create(:installment)
+          book = create(:product_file, link: nil, installment:, url: put_object(pdf_bytes, "Synthetic Book"), display_name: "Synthetic Book")
+          create(:product_file, link: nil, installment:, url: put_object("Synthetic notes", "notes.txt"), display_name: "notes")
+          installment.generate_post_archive!
+          run_archive_jobs
+          stale_archive = installment.product_files_archives.latest_ready_entity_archive
+          expect(zip_entries(stale_archive)).to eq(["notes.txt"])
+
+          book.reload.analyze
+
+          expect(ProductFilesArchive.request_post_archive(installment.reload).first).to be_nil
+          expect(stale_archive.reload).to be_deleted
+          expect(GeneratePostArchiveJob.jobs.map { _1["args"] }).to eq([[installment.id]])
+          run_archive_jobs
+          expect(zip_entries(installment.product_files_archives.latest_ready_entity_archive)).to eq(["Synthetic Book.pdf", "notes.txt"])
+        end
+
+        it "keeps ZIPs when analyze detects no new type" do
+          product = create(:product)
+          typed_book = create(:product_file, link: product, url: put_object(pdf_bytes, "Synthetic Book"), display_name: "Synthetic Book")
+          typed_book.analyze
+          unknown = create(:product_file, link: product, url: put_object(fixture_bytes("test.zip"), "Synthetic Archive"), display_name: "Synthetic Archive")
+          notes = create(:product_file, link: product, url: put_object("Synthetic notes", "notes.txt"), display_name: "notes")
+          folder_id = product_with_folder(typed_book, unknown, notes)
+          archive = create(:url_redirect, link: product, purchase: create(:purchase, link: product)).folder_archive(folder_id)
+          GenerateProductFilesArchivesJob.jobs.clear
+
+          [typed_book, unknown, notes].each { _1.reload.analyze }
+
+          expect(archive.reload).to have_attributes(deleted?: false, product_files_archive_state: "ready")
+          expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
+          expect(zip_entries(archive)).to eq(["Synthetic Book.pdf", "notes.txt"])
+        end
+
+        it "keeps the digest of names that have their own extension, and adds the detected one" do
+          product = create(:product)
+          notes = create(:product_file, link: product, url: put_object("Synthetic notes", "notes.txt"), display_name: "notes")
+          book = create(:product_file, link: product, url: put_object(pdf_bytes, "Synthetic Book"), display_name: "Synthetic Book")
+          book.analyze
+          archive = product.product_files_archives.new
+
+          expect(archive.digest_for_files([notes])).to eq(Digest::SHA1.hexdigest("#{notes.external_id}/notes"))
+          expect(archive.digest_for_files([book.reload])).to eq(Digest::SHA1.hexdigest("#{book.external_id}/Synthetic Book.pdf"))
+        end
+      end
+    end
+
     it "creates the product file with filetype set to lowercase" do
       product_file = create(:product_file, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/fc34ee33bae54181badd048c71209d24/original/sample.PDF")
       expect(product_file.filetype).to eq("pdf")
@@ -643,6 +1018,26 @@ describe ProductFile do
     it "returns `true` if the there are no 'processing' or 'completed' transcoding jobs" do
       expect(product_file.attempt_to_transcode?).to be(true)
     end
+
+    it "returns `true` when the only 'processing' row never got a job_id and is older than the grace period" do
+      create(:transcoded_video, streamable: product_file, original_video_key: product_file.s3_key, state: "processing",
+                                job_id: nil, created_at: TranscodedVideo::UNSUBMITTED_GRACE_PERIOD.ago - 1.minute)
+
+      expect(product_file.attempt_to_transcode?).to be(true)
+    end
+
+    it "returns `false` while a row that never got a job_id is still within the grace period" do
+      create(:transcoded_video, streamable: product_file, original_video_key: product_file.s3_key, state: "processing", job_id: nil)
+
+      expect(product_file.attempt_to_transcode?).to be(false)
+    end
+
+    it "returns `false` for a job that was submitted, however old the row is" do
+      create(:transcoded_video, streamable: product_file, original_video_key: product_file.s3_key, state: "processing",
+                                job_id: "job-1", created_at: 6.months.ago)
+
+      expect(product_file.attempt_to_transcode?).to be(false)
+    end
   end
 
   describe "s3 properties" do
@@ -666,6 +1061,32 @@ describe ProductFile do
       expect(@product_file.s3_display_name).to eq("black/white")
       expect(@product_file.s3_extension).to eq("")
       expect(@product_file.s3_display_extension).to eq("")
+    end
+
+    it "reads the file name when the key is namespaced by the owning seller's external id" do
+      @product_file.update!(url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@product_file.user.external_id}/43a5363194e74e9ee75b6203eaea6705/original/black/white.mp4")
+
+      expect(@product_file.s3_filename).to eq("black/white.mp4")
+    end
+
+    # A collaborator's uploads are namespaced by their own external id, not the product owner's.
+    it "reads the file name when the key is namespaced by another account's external id" do
+      collaborator = create(:user)
+      @product_file.update!(url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{collaborator.external_id}/43a5363194e74e9ee75b6203eaea6705/original/black/white.mp4")
+
+      expect(@product_file.s3_filename).to eq("black/white.mp4")
+    end
+  end
+
+  describe "marking a file deleted" do
+    it "marks its transcoded videos deleted so their HLS renditions are removed from S3" do
+      product_file = create(:streamable_video, is_transcoded_for_hls: true)
+      transcoded_video = create(:transcoded_video, streamable: product_file, original_video_key: product_file.s3_key)
+
+      product_file.mark_deleted
+
+      expect(transcoded_video.reload).to be_deleted
+      expect(product_file.reload.is_transcoded_for_hls?).to be(false)
     end
   end
 
@@ -1234,6 +1655,15 @@ describe ProductFile do
         expect(product_file.thumbnail_url).to match("https://public-files.gumroad.com/#{product_file.thumbnail_variant.key}")
       end
 
+      it "returns a thumbnail for images a browser can draw, and none for other image formats" do
+        png = create(:product_file, url: "#{S3_BASE_URL}specs/brick-albedo.png", filetype: "png", filegroup: "image")
+        tga = create(:product_file, url: "#{S3_BASE_URL}specs/brick-height.tga", filetype: "tga", filegroup: "url")
+        [png, tga].each { _1.thumbnail.attach(io: File.open(Rails.root.join("spec", "support", "fixtures", "smilie.png")), filename: "smilie.png") }
+
+        expect(png.thumbnail_url).to be_present
+        expect(tga.thumbnail_url).to be_nil
+      end
+
       it "returns the original thumbnail URL when the thumbnail variant processing fails" do
         product_file = create(:streamable_video)
         product_file.thumbnail.attach(io: File.open(Rails.root.join("spec", "support", "fixtures", "smilie.png")), filename: "smilie.png")
@@ -1338,6 +1768,37 @@ describe ProductFile do
           expect(product_file.errors.full_messages).to include("Isbn must be blank")
         end
       end
+
+      context "when the row already holds an ISBN the validator rejects" do
+        # The grammar guard arrived in #6102; rows written before it can hold anything, and the
+        # bulk disable-downloads action re-saves every file of a product.
+        def legacy_isbn_file
+          file = create(:pdf_product_file, isbn: nil)
+          file.update_column(:isbn, "NOT-APPLICABLE")
+          file
+        end
+
+        it "saves a change to another column" do
+          file = legacy_isbn_file
+
+          expect(file.update(stream_only: true)).to eq(true)
+          expect(file.reload.stream_only?).to eq(true)
+        end
+
+        it "still rejects an invalid ISBN the save writes" do
+          file = legacy_isbn_file
+
+          expect(file.update(isbn: "still-not-an-isbn")).to eq(false)
+          expect(file.errors.full_messages).to include(a_string_including("is not a valid ISBN-10 or ISBN-13"))
+        end
+
+        it "accepts a valid ISBN the save writes" do
+          file = legacy_isbn_file
+
+          expect(file.update(isbn: "097522980X")).to eq(true)
+          expect(file.reload.isbn).to eq("097522980X")
+        end
+      end
     end
   end
 
@@ -1429,7 +1890,22 @@ describe ProductFile do
       context "when PDF stamping is newly enabled" do
         it "enqueues a job to stamp existing PDFs if needed" do
           file.update!(pdf_stamp_enabled: true)
-          expect(StampPdfForPurchaseJob).to have_enqueued_sidekiq_job(purchase.id)
+          expect(BackfillPdfStampsJob).to have_enqueued_sidekiq_job(file.link.id)
+        end
+      end
+
+      context "when the same save makes the file a PDF" do
+        it "checks it can be stamped once and starts one backfill" do
+          text_file = create(:product_file, url: "#{S3_BASE_URL}attachments/#{SecureRandom.hex}/original/notes.txt")
+          key = "attachments/#{text_file.link.user.external_id}/#{SecureRandom.hex}/original/notes.pdf"
+          Aws::S3::Resource.new.bucket(S3_BUCKET).object(key).put(body: File.binread(Rails.root.join("spec/support/fixtures/billion-dollar-company-chapter-0.pdf")))
+
+          text_file.link.save_files!([{ external_id: text_file.external_id, url: "#{S3_BASE_URL}#{key}", pdf_stamp_enabled: true }])
+
+          expect(PdfUnstampableNotifierJob.jobs.size).to eq(1)
+          PdfUnstampableNotifierJob.drain
+          expect(text_file.reload.stampable_pdf).to be(true)
+          expect(BackfillPdfStampsJob.jobs.map { _1["args"] }).to eq([[text_file.link_id]])
         end
       end
 
@@ -1438,7 +1914,7 @@ describe ProductFile do
 
         it "does not enqueue a job to stamp existing PDFs" do
           file.update!(pdf_stamp_enabled: false)
-          expect(StampPdfForPurchaseJob).not_to have_enqueued_sidekiq_job(purchase.id)
+          expect(BackfillPdfStampsJob).not_to have_enqueued_sidekiq_job(file.link.id)
         end
       end
     end
@@ -1478,6 +1954,41 @@ describe ProductFile do
       video = create(:streamable_video, width: nil, height: nil)
 
       expect(video.as_json).to include(width: nil, height: nil)
+    end
+  end
+
+  describe "subtitle file whose url is not in storage" do
+    let(:product_file) { create(:product_file) }
+    let(:english_srt_url) { "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/english.srt" }
+    let(:stored_subtitle) { create(:subtitle_file, language: "English", url: english_srt_url, product_file:) }
+    # A legacy row from before the subtitle URL was validated (Sentry GUMROAD-2H5); the validator
+    # refuses this url today, so it is written straight to the column.
+    let!(:legacy_subtitle) do
+      sf = create(:subtitle_file, language: "Legacy", product_file:)
+      sf.update_column(:url, "undefined")
+      sf
+    end
+
+    before do
+      allow_any_instance_of(SignedUrlHelper).to(
+        receive(:signed_download_url_for_s3_key_and_filename)
+          .with(stored_subtitle.s3_key, stored_subtitle.s3_filename, is_video: true).and_return(english_srt_url))
+      # What Aws::S3::Resource#object(nil) does, so a nil key fails in these examples as it does in prod.
+      allow_any_instance_of(SignedUrlHelper).to(
+        receive(:signed_download_url_for_s3_key_and_filename)
+          .with(nil, nil, is_video: true).and_raise(ArgumentError, "missing required option :key"))
+    end
+
+    it "leaves it out of as_json instead of raising" do
+      expect(product_file.as_json[:subtitle_files].map { |sf| sf[:language] }).to eq(["English"])
+    end
+
+    it "leaves it out of subtitle_files_for_mobile instead of raising" do
+      expect(product_file.subtitle_files_for_mobile).to eq([{ url: english_srt_url, language: "English" }])
+    end
+
+    it "signs nothing for a subtitle that has no storage key" do
+      expect(product_file.safe_signed_download_url(legacy_subtitle.s3_key, legacy_subtitle.s3_filename, is_video: true)).to be_nil
     end
   end
 

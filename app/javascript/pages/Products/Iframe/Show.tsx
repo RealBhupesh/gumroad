@@ -1,14 +1,16 @@
 import { usePage } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
+
+import { cast } from "$app/utils/cast";
 
 import { PoweredByFooter } from "$app/components/PoweredByFooter";
 import { Product, useSelectionFromUrl, Props as ProductProps } from "$app/components/Product";
+import { useSelectionDiscounts } from "$app/components/Product/selectionDiscounts";
 import { useElementDimensions } from "$app/components/useElementDimensions";
 import { useRunOnce } from "$app/components/useRunOnce";
 
 function IframeProductShowPage() {
-  const props = typia.assert<ProductProps>(usePage().props);
+  const props = cast<ProductProps>(usePage().props);
 
   useRunOnce(() => window.parent.postMessage({ type: "loaded" }, "*"));
   useRunOnce(() => window.parent.postMessage({ type: "translations", translations: { close: "Close" } }, "*"));
@@ -21,6 +23,13 @@ function IframeProductShowPage() {
   }, [dimensions]);
 
   const [selection, setSelection] = useSelectionFromUrl(props.product);
+  const { discountCode, selectionDiscountCode, quote } = useSelectionDiscounts({
+    product: props.product,
+    discountCode: props.discount_code,
+    saleLabel: null,
+    initial: props.selection_discounts,
+    selection,
+  });
 
   return (
     <div>
@@ -28,10 +37,11 @@ function IframeProductShowPage() {
         <section>
           <Product
             {...props}
-            discountCode={props.discount_code}
+            discountCode={discountCode}
+            selectionDiscountCode={selectionDiscountCode}
+            quote={quote}
             selection={selection}
             setSelection={setSelection}
-            ctaLabel="Add to cart"
           />
         </section>
         <PoweredByFooter className="p-0" />

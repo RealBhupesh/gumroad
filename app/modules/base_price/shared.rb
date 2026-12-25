@@ -2,15 +2,14 @@
 
 module BasePrice::Shared
   def clean_price(price_string)
-    clean = price_string.to_s
-    unless single_unit_currency?
-      clean = clean.gsub(/[^-0-9.,]/, "")      # allow commas for now
-      if clean.rindex(/,/) == clean.length - 3 # euro style!
-        clean = clean.delete(".") # remove euro 1000^x delimiters
-        clean = clean.tr(",", ".")             # replace euro comma with decimal
-      end
+    clean = price_string.to_s.gsub(/[^-0-9.,]/, "") # allow commas for now
+    # A comma before one or two digits is a decimal point in every currency, JPY and VND included:
+    # they have no minor units, but "150,50" is the seller writing 150.50 (which rounds to 151).
+    if clean.match?(/,\d{1,2}\z/) # euro style, incl. one-digit decimal
+      clean = clean.delete(".") # remove euro 1000^x delimiters
+      clean = clean.tr(",", ".") # replace euro comma with decimal
     end
-    clean = clean.gsub(/[^-0-9.]/, "")         # remove commas
+    clean = clean.gsub(/[^-0-9.]/, "") # remove commas
     string_to_price_cents(price_currency_type.to_sym, clean)
   end
 
@@ -53,10 +52,17 @@ module BasePrice::Shared
     save!
   end
 
-  # Maximum price_cents storable in a 32-bit signed integer column.
+  # Bounds of a 32-bit signed integer column; outside them the write raises ActiveModel::RangeError.
+  MIN_PRICE_CENTS = -2_147_483_648
   MAX_PRICE_CENTS = 2_147_483_647
 
   def price_must_be_within_range
+    # A stored price written before the currency's current minimum (a legacy ₹1 product, say)
+    # must not stop the product from being deleted: the delete save only stamps `deleted_at`, and
+    # the seller cannot edit their way out of a floor that their row predates. A restore and every
+    # other save still run this validation.
+    return if being_marked_as_deleted?
+
     currency_config = CURRENCY_CHOICES[price_currency_type]
     unless currency_config
       errors.add(:base, "'#{price_currency_type}' is not a supported currency.")
@@ -65,15 +71,30 @@ module BasePrice::Shared
     min_price = currency_config["min_price"]
 
     prices_to_validate.compact.each do |price_cents_to_validate|
-      next if price_cents_to_validate == 0
-
-      if price_cents_to_validate > MAX_PRICE_CENTS
+      case price_range_violation(price_cents_to_validate)
+      when :too_large
         errors.add(:base, "Sorry, the price entered is too large.")
-      elsif price_cents_to_validate < min_price
+      when :below_minimum
         errors.add(:base, "Sorry, a product must be at least #{MoneyFormatter.format(min_price, price_currency_type.to_sym, no_cents_if_whole: true, symbol: true)}.")
-      elsif user.max_product_price && get_usd_cents(price_currency_type, price_cents_to_validate) > user.max_product_price
+      when :above_unverified_maximum
         errors.add(:base, "Sorry, we don't support pricing products above $5,000.")
       end
+    end
+  end
+
+  # Why price_must_be_within_range would reject this amount in the current currency, or nil.
+  def price_range_violation(price_cents)
+    return if price_cents == 0
+
+    min_price = CURRENCY_CHOICES.dig(price_currency_type, "min_price")
+    return if min_price.nil?
+
+    if price_cents > MAX_PRICE_CENTS
+      :too_large
+    elsif price_cents < min_price
+      :below_minimum
+    elsif user.max_product_price && get_usd_cents(price_currency_type, price_cents) > user.max_product_price
+      :above_unverified_maximum
     end
   end
 

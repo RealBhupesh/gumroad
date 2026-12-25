@@ -9,6 +9,95 @@ describe CheckoutController, type: :controller, inertia: true do
   let!(:seller) { create(:named_seller) }
 
   describe "GET show" do
+    describe "checkout page view tracking" do
+      let(:browser_guid) { SecureRandom.uuid }
+      let(:product) { create(:product) }
+
+      before do
+        $redis.scan_each(match: "checkout_page_view:*") { $redis.del(_1) }
+        cookies[:_gumroad_guid] = browser_guid
+        create(:cart, :guest, browser_guid:).tap { create(:cart_product, cart: _1, product:) }
+      end
+
+      def recorded
+        ElasticsearchIndexerWorker.jobs.count { _1["args"].last["class_name"] == "CheckoutPageView" }
+      end
+
+      it "records a full page load" do
+        get :show
+
+        expect(recorded).to eq(1)
+      end
+
+      it "does not record a partial reload" do
+        request.headers["X-Inertia-Partial-Data"] = "checkout_payment"
+        get :show
+
+        expect(recorded).to eq(0)
+      end
+
+      it "does not record bots" do
+        request.headers["User-Agent"] = "Googlebot/2.1"
+        get :show
+
+        expect(recorded).to eq(0)
+      end
+
+      it "still renders when recording fails" do
+        allow($redis).to receive(:set).and_raise(Redis::CannotConnectError)
+        expect(ErrorNotifier).to receive(:notify)
+
+        get :show
+
+        expect(response).to be_successful
+      end
+    end
+
+    describe "cart_share_url" do
+      let(:browser_guid) { SecureRandom.uuid }
+
+      before { cookies[:_gumroad_guid] = browser_guid }
+
+      it "is a cart_id link that resolves to the browser's cart and expires" do
+        cart = create(:cart, :guest, browser_guid:)
+        create(:cart_product, cart:, product: create(:product))
+
+        get :show
+
+        url = URI.parse(inertia.props[:cart_share_url])
+        expect(url.path).to eq("/checkout")
+        token = Rack::Utils.parse_query(url.query).fetch("cart_id")
+        expect(Cart.find_by_secure_external_id(token, scope: "cart_login")).to eq(cart)
+        travel_to(CheckoutController::CART_SHARE_URL_TTL.from_now + 1.minute) do
+          expect(Cart.find_by_secure_external_id(token, scope: "cart_login")).to be_nil
+        end
+      end
+
+      it "is nil when the browser has no cart" do
+        get :show
+
+        expect(inertia.props[:cart_share_url]).to be_nil
+      end
+
+      it "is nil when the cart has no lines" do
+        create(:cart, :guest, browser_guid:)
+
+        get :show
+
+        expect(inertia.props[:cart_share_url]).to be_nil
+      end
+
+      it "comes back on the partial reload the cart save makes" do
+        create(:cart, :guest, browser_guid:).tap { create(:cart_product, cart: _1, product: create(:product)) }
+        request.headers["X-Inertia-Partial-Component"] = "Checkout/Show"
+        request.headers["X-Inertia-Partial-Data"] = "cart,cart_share_url"
+
+        get :show
+
+        expect(inertia.props[:cart_share_url]).to include("cart_id=")
+      end
+    end
+
     it "return inertia component with correct props and force enables analytics" do
       browser_guid = SecureRandom.uuid
       cookies[:_gumroad_guid] = browser_guid
@@ -31,6 +120,7 @@ describe CheckoutController, type: :controller, inertia: true do
         payment_element_wallets: false,
         flat_payment_methods: false,
         india_card_mandate_reliability: false,
+        stripe_link_enabled: true,
         elements_options: nil,
       )
       expect(inertia.props[:checkout]).to eq({
@@ -64,6 +154,245 @@ describe CheckoutController, type: :controller, inertia: true do
         "gr:logged_in_user:id" => "",
         "gr:page:type" => ""
       )
+    end
+
+    describe "third-party analytics opt-out" do
+      let(:browser_guid) { SecureRandom.uuid }
+      let(:other_seller) { create(:user) }
+
+      def google_analytics_enabled
+        inertia.props[:_inertia_meta].find { _1[:property] == "gr:google_analytics:enabled" }[:content]
+      end
+
+      def cart_with(*products)
+        cookies[:_gumroad_guid] = browser_guid
+        create(:cart, :guest, browser_guid:).tap { |cart| products.each { create(:cart_product, cart:, product: _1) } }
+      end
+
+      before { allow(Rails.env).to receive(:production?).and_return(true) }
+
+      it "loads no analytics when the cart's seller opted out" do
+        product = create(:product, user: seller)
+        seller.update!(disable_third_party_analytics: true)
+        cart_with(product)
+
+        get :show
+
+        expect(google_analytics_enabled).to eq("false")
+      end
+
+      it "loads no analytics when any seller in a multi-seller cart opted out" do
+        other_seller.update!(disable_third_party_analytics: true)
+        cart_with(create(:product, user: seller), create(:product, user: other_seller))
+
+        get :show
+
+        expect(google_analytics_enabled).to eq("false")
+      end
+
+      it "ignores an opted-out seller in the saved cart when a gift-wishlist arrival clears it" do
+        seller.update!(disable_third_party_analytics: true)
+        cart_with(create(:product, user: seller))
+        wishlist_product = create(:wishlist_product, wishlist: create(:wishlist), product: create(:product, user: other_seller))
+
+        get :show, params: { gift_wishlist_product: wishlist_product.external_id }
+
+        expect(google_analytics_enabled).to eq("true")
+      end
+
+      it "ignores an opted-out seller's arriving product that the full cart rejects" do
+        stub_const("Cart::MAX_ALLOWED_CART_PRODUCTS", 1)
+        other_seller.update!(disable_third_party_analytics: true)
+        cart_with(create(:product, user: seller))
+
+        get :show, params: { product: create(:product, user: other_seller).unique_permalink }
+
+        expect(google_analytics_enabled).to eq("true")
+      end
+
+      it "counts an arrival that fits once a membership arrival collapses the saved cart's tiers" do
+        stub_const("Cart::MAX_ALLOWED_CART_PRODUCTS", 2)
+        other_seller.update!(disable_third_party_analytics: true)
+        membership = create(:membership_product_with_preset_tiered_pricing, user: seller, recurrence_price_values: 3.times.map { { "monthly" => { enabled: true, price: 3 } } })
+        first_tier, second_tier, third_tier = membership.tiers
+        cart = cart_with
+        create(:cart_product, cart:, product: membership, option: first_tier)
+        create(:cart_product, cart:, product: membership, option: second_tier)
+        wishlist = create(:wishlist)
+        create(:wishlist_product, wishlist:, product: membership, variant: third_tier, recurrence: BasePrice::Recurrence::MONTHLY)
+        create(:wishlist_product, wishlist:, product: create(:product, user: other_seller))
+
+        get :show, params: { wishlist: wishlist.external_id }
+
+        expect(google_analytics_enabled).to eq("false")
+      end
+
+      it "counts an arrival that fits because it replaces a saved line whose option the page re-resolves" do
+        stub_const("Cart::MAX_ALLOWED_CART_PRODUCTS", 2)
+        other_seller.update!(disable_third_party_analytics: true)
+        product = create(:product, user: seller)
+        category = create(:variant_category, link: product)
+        removed_variant = create(:variant, variant_category: category)
+        fallback_variant = create(:variant, variant_category: category)
+        cart = cart_with
+        create(:cart_product, cart:, product:, option: removed_variant)
+        removed_variant.update!(deleted_at: Time.current)
+        wishlist = create(:wishlist)
+        create(:wishlist_product, wishlist:, product:, variant: fallback_variant)
+        create(:wishlist_product, wishlist:, product: create(:product, user: other_seller))
+
+        get :show, params: { wishlist: wishlist.external_id }
+
+        expect(cart.visible_cart_products.map(&:option)).to eq([removed_variant])
+        expect(inertia.props[:cart][:items].map { _1[:option_id] }).to eq([fallback_variant.external_id])
+        expect(google_analytics_enabled).to eq("false")
+      end
+
+      it "keeps analytics on when no seller in the cart opted out" do
+        cart_with(create(:product, user: seller), create(:product, user: other_seller))
+
+        get :show
+
+        expect(google_analytics_enabled).to eq("true")
+      end
+
+      it "loads no analytics when a logged-in buyer's cart has an opted-out seller" do
+        buyer = create(:user)
+        create(:cart, user: buyer).tap { create(:cart_product, cart: _1, product: create(:product, user: other_seller)) }
+        other_seller.update!(disable_third_party_analytics: true)
+        sign_in buyer
+
+        get :show
+
+        expect(google_analytics_enabled).to eq("false")
+      end
+
+      it "loads no analytics when a wishlist arrival adds an opted-out seller's product" do
+        other_seller.update!(disable_third_party_analytics: true)
+        cart_with(create(:product, user: seller))
+        wishlist = create(:wishlist)
+        create(:wishlist_product, wishlist:, product: create(:product, user: other_seller))
+
+        get :show, params: { wishlist: wishlist.external_id }
+
+        expect(google_analytics_enabled).to eq("false")
+      end
+
+      it "loads no analytics when a gift-wishlist arrival's seller opted out" do
+        seller.update!(disable_third_party_analytics: true)
+        cart_with(create(:product, user: other_seller))
+        wishlist_product = create(:wishlist_product, wishlist: create(:wishlist), product: create(:product, user: seller))
+
+        get :show, params: { gift_wishlist_product: wishlist_product.external_id }
+
+        expect(google_analytics_enabled).to eq("false")
+      end
+
+      it "loads no analytics on the partial reload the frontend makes after a cart edit" do
+        # The inertia matcher captures only full renders, so inspect the partial response body.
+        other_seller.update!(disable_third_party_analytics: true)
+        cart_with(create(:product, user: seller), create(:product, user: other_seller))
+        request.headers["X-Inertia"] = "true"
+        request.headers["X-Inertia-Partial-Component"] = "Checkout/Show"
+        request.headers["X-Inertia-Partial-Data"] = "cart,flash,checkout_payment,checkout_style"
+
+        get :show
+
+        meta = response.parsed_body.dig("props", "_inertia_meta").find { _1["property"] == "gr:google_analytics:enabled" }
+        expect(meta["content"]).to eq("false")
+      end
+
+      it "loads no analytics on a recommendations reload sent before the cart save that adds an opted-out seller" do
+        other_seller.update!(disable_third_party_analytics: true)
+        saved_product = create(:product, user: seller)
+        cart_with(saved_product)
+        added_product = create(:product, user: other_seller)
+        allow(RecommendedProducts::CheckoutService).to receive(:fetch_for_cart).and_return([])
+        request.headers["X-Inertia"] = "true"
+        request.headers["X-Inertia-Partial-Component"] = "Checkout/Show"
+        request.headers["X-Inertia-Partial-Data"] = "recommended_products"
+
+        get :show, params: { cart_product_ids: [saved_product.external_id, added_product.external_id] }
+
+        meta = response.parsed_body.dig("props", "_inertia_meta").find { _1["property"] == "gr:google_analytics:enabled" }
+        expect(meta["content"]).to eq("false")
+      end
+    end
+
+    it "names the product and the real state when a membership link's only tier is closed to new buyers" do
+      membership = create(:membership_product, user: seller)
+      tier = membership.tiers.first
+      Feature.activate_user(:close_membership_tier_to_new_buyers, seller)
+      tier.update!(closed_to_new_purchases: true)
+
+      get :show, params: { product: membership.unique_permalink, option: tier.external_id }
+
+      expect(inertia.props[:sold_out_arrival]).to eq(
+        message: "#{membership.name} isn't open to new members right now.",
+        url: membership.long_url,
+      )
+      expect(inertia.props[:checkout][:add_products]).to be_empty
+    end
+
+    it "names the product and the real state when the tier a membership link names has sold out" do
+      membership = create(:membership_product, user: seller)
+      tier = membership.tiers.first
+      tier.update!(max_purchase_count: 0)
+
+      get :show, params: { product: membership.unique_permalink, option: tier.external_id }
+
+      expect(inertia.props[:sold_out_arrival]).to eq(
+        message: "#{membership.name} is sold out.",
+        url: membership.long_url,
+      )
+      expect(inertia.props[:checkout][:add_products]).to be_empty
+    end
+
+    it "says the product is sold out when no option is named and every tier is out of inventory" do
+      membership = create(:membership_product, user: seller)
+      membership.tiers.first.update!(max_purchase_count: 0)
+
+      get :show, params: { product: membership.unique_permalink }
+
+      expect(inertia.props[:sold_out_arrival]).to eq(message: "#{membership.name} is sold out.", url: membership.long_url)
+    end
+
+    it "names the requested tier when only that tier has sold out and another has inventory" do
+      membership = create(:membership_product_with_preset_tiered_pricing, user: seller)
+      sold_out = membership.tiers.first
+      sold_out.update!(max_purchase_count: 0)
+
+      get :show, params: { product: membership.unique_permalink, option: sold_out.external_id }
+
+      expect(inertia.props[:sold_out_arrival][:message]).to eq("#{membership.name} (#{sold_out.name}) is sold out.")
+    end
+
+    it "says nothing about a sold-out arrival when the link adds a product" do
+      product = create(:product, user: seller)
+
+      get :show, params: { product: product.unique_permalink }
+
+      expect(inertia.props[:sold_out_arrival]).to be_nil
+      expect(inertia.props[:checkout][:add_products]).to be_present
+    end
+
+    it "adds every product a link lists" do
+      products = create_list(:product, 3, user: seller)
+      permalinks = products.map(&:unique_permalink)
+
+      get :show, params: { product: permalinks }
+
+      expect(inertia.props[:checkout][:add_products].map { _1[:product][:permalink] }).to eq(permalinks)
+      expect(inertia.props[:sold_out_arrival]).to be_nil
+    end
+
+    it "skips what a product list cannot add" do
+      product = create(:product, user: seller)
+
+      get :show, params: { product: ["no-such-product", product.unique_permalink, product.unique_permalink, ""] }
+
+      expect(response).to be_successful
+      expect(inertia.props[:checkout][:add_products].map { _1[:product][:permalink] }).to eq([product.unique_permalink])
     end
 
     it "does not raise when checkout params contain nested values" do
@@ -117,7 +446,17 @@ describe CheckoutController, type: :controller, inertia: true do
                                                text_color: "#000000",
                                                danger_color: "#9b1c12",
                                                font_family: %("Roboto Mono", "ABC Favorit", monospace),
+                                               border_radius: "0.25rem",
                                              })
+      end
+
+      it "sends the seller's radius as a literal length for Stripe's appearance variables" do
+        seller = create(:user).tap { _1.seller_profile.update!(border_radius: "large") }
+        cart_with(create(:product, user: seller))
+
+        get :show
+
+        expect(inertia.props.dig(:checkout_style, :theme, :border_radius)).to eq("1rem")
       end
 
       it "floors the indicator colour when the seller's accent is invisible on their background" do
@@ -235,6 +574,22 @@ describe CheckoutController, type: :controller, inertia: true do
         wishlist = create(:wishlist)
         create(:wishlist_product, wishlist:, product: create(:product, user: branded_seller))
         create(:wishlist_product, wishlist:, product: create(:product, user: branded_seller))
+
+        get :show, params: { wishlist: wishlist.external_id }
+
+        expect(inertia.props[:checkout_style]).to be_nil
+      end
+
+      it "sends no styles when a membership arrival collapses the saved cart's tiers to fit another seller's product" do
+        stub_const("Cart::MAX_ALLOWED_CART_PRODUCTS", 2)
+        membership = create(:membership_product_with_preset_tiered_pricing, user: branded_seller, recurrence_price_values: 3.times.map { { "monthly" => { enabled: true, price: 3 } } })
+        first_tier, second_tier, third_tier = membership.tiers
+        cart = cart_with
+        create(:cart_product, cart:, product: membership, option: first_tier)
+        create(:cart_product, cart:, product: membership, option: second_tier)
+        wishlist = create(:wishlist)
+        create(:wishlist_product, wishlist:, product: membership, variant: third_tier, recurrence: BasePrice::Recurrence::MONTHLY)
+        create(:wishlist_product, wishlist:, product: create(:product, user: create(:user)))
 
         get :show, params: { wishlist: wishlist.external_id }
 
@@ -439,6 +794,7 @@ describe CheckoutController, type: :controller, inertia: true do
           recommender_model_name:,
           limit: 5,
           recommendation_type: nil,
+          prefer_paid_products: true,
         ).and_call_original
         expect(RecommendedProductsService).to receive(:fetch).with(
           {
@@ -454,7 +810,27 @@ describe CheckoutController, type: :controller, inertia: true do
 
         expect(response).to be_successful
         expect(inertia.component).to eq("Checkout/Show")
-        expect(inertia.props.deep_symbolize_keys[:recommended_products]).to eq([product_cards.first])
+        expect(inertia.props.deep_symbolize_keys[:recommended_products]).to eq([product_cards.first.merge(co_purchase: true)])
+      end
+
+      it "falls back to the default limit when limit is not a single integer" do
+        expect(RecommendedProducts::CheckoutService).to receive(:fetch_for_cart).with(hash_including(limit: 6)).and_return([])
+
+        get :show, params: { cart_product_ids: [cart_product.external_id], on_discover_page: "false", limit: ["5"] }, session: { recommender_model_name: }
+
+        expect(response).to be_successful
+      end
+
+      it "falls back to the default limit when limit is zero or negative" do
+        expect(RecommendedProducts::CheckoutService).to receive(:fetch_for_cart).with(hash_including(limit: 6)).and_return([]).twice
+
+        get :show, params: { cart_product_ids: [cart_product.external_id], on_discover_page: "false", limit: "-1" }, session: { recommender_model_name: }
+
+        expect(response).to be_successful
+
+        get :show, params: { cart_product_ids: [cart_product.external_id], on_discover_page: "false", limit: "0" }, session: { recommender_model_name: }
+
+        expect(response).to be_successful
       end
 
       it "returns empty array when recommendations time out" do
@@ -467,6 +843,68 @@ describe CheckoutController, type: :controller, inertia: true do
         expect(inertia.props.deep_symbolize_keys[:recommended_products]).to eq([])
       end
 
+      describe "recommendation experiments" do
+        let(:experiment) { RecommendedProducts::CheckoutExperiment }
+        let(:fetch_params) { { cart_product_ids: [cart_product.external_id], on_discover_page: "false", limit: "5" } }
+
+        def guid_in_arm(treatment:, &block)
+          (1..500).map { "guid-#{_1}" }.find { block.call(_1) == treatment }
+        end
+
+        before { allow(RecommendedProducts::CheckoutService).to receive(:fetch_for_cart).and_return([]) }
+
+        it "keeps paid-first ordering and records no exposure while both flags are off" do
+          expect(RecommendedProducts::CheckoutService).to receive(:fetch_for_cart).with(hash_including(prefer_paid_products: true))
+
+          expect { get :show, params: fetch_params, session: { recommender_model_name: } }.not_to change(Event, :count)
+        end
+
+        context "with the ordering flag on" do
+          before { Feature.activate(experiment::ORDERING) }
+
+          it "uses co-purchase ordering for a treatment buyer" do
+            cookies[:_gumroad_guid] = guid_in_arm(treatment: true) { experiment.co_purchase_ordering_treatment?(_1) }
+
+            expect(RecommendedProducts::CheckoutService).to receive(:fetch_for_cart).with(hash_including(prefer_paid_products: false))
+
+            get :show, params: fetch_params, session: { recommender_model_name: }
+          end
+
+          it "keeps paid-first ordering for a control buyer" do
+            cookies[:_gumroad_guid] = guid_in_arm(treatment: false) { experiment.co_purchase_ordering_treatment?(_1) }
+
+            expect(RecommendedProducts::CheckoutService).to receive(:fetch_for_cart).with(hash_including(prefer_paid_products: true))
+
+            get :show, params: fetch_params, session: { recommender_model_name: }
+          end
+
+          it "records one exposure per buyer per window" do
+            cookies[:_gumroad_guid] = "exposure-guid"
+
+            expect do
+              2.times { get :show, params: fetch_params, session: { recommender_model_name: } }
+            end.to change { Event.where(event_name: Event::NAME_CHECKOUT_RECOMMENDATIONS_VIEW, browser_guid: "exposure-guid").count }.by(1)
+          end
+        end
+
+        context "with the phone placement flag on" do
+          before do
+            Feature.activate(experiment::PHONE_PLACEMENT)
+            request.headers["X-Inertia-Partial-Data"] = "recommendations_above_payment_form"
+          end
+
+          [true, false].each do |treatment|
+            it "sends recommendations_above_payment_form=#{treatment} to a #{treatment ? "treatment" : "control"} buyer" do
+              cookies[:_gumroad_guid] = guid_in_arm(treatment:) { experiment.phone_placement_treatment?(_1) }
+
+              get :show, params: fetch_params
+
+              expect(inertia.props.deep_symbolize_keys[:recommendations_above_payment_form]).to be(treatment)
+            end
+          end
+        end
+      end
+
       it "treats hash-form cart_product_ids as empty instead of raising" do
         expect(RecommendedProducts::CheckoutService).to receive(:fetch_for_cart).with(
           purchaser:,
@@ -474,9 +912,27 @@ describe CheckoutController, type: :controller, inertia: true do
           recommender_model_name:,
           limit: 5,
           recommendation_type: nil,
+          prefer_paid_products: true,
         ).and_return([])
 
         get :show, params: { cart_product_ids: { "0" => "somevalue", "1" => "anothervalue" }, on_discover_page: "false", limit: "5" }, session: { recommender_model_name: }
+
+        expect(response).to be_successful
+        expect(inertia.component).to eq("Checkout/Show")
+        expect(inertia.props.deep_symbolize_keys[:recommended_products]).to eq([])
+      end
+
+      it "ignores a cart product id that cannot be decrypted" do
+        expect(RecommendedProducts::CheckoutService).to receive(:fetch_for_cart).with(
+          purchaser:,
+          cart_product_ids: [cart_product.id],
+          recommender_model_name:,
+          limit: 5,
+          recommendation_type: nil,
+          prefer_paid_products: true,
+        ).and_return([])
+
+        get :show, params: { cart_product_ids: ["bogus", cart_product.external_id], on_discover_page: "false", limit: "5" }, session: { recommender_model_name: }
 
         expect(response).to be_successful
         expect(inertia.component).to eq("Checkout/Show")
@@ -497,13 +953,34 @@ describe CheckoutController, type: :controller, inertia: true do
         sign_in(seller)
       end
 
+      it "keeps the trial and Stripe setup mode when the member chooses a new subscription" do
+        membership = create(:membership_product, :with_free_trial_enabled, user: create(:named_user))
+        Feature.activate_user(Checkout::StripePaymentPresenter::STRIPE_PAYMENT_ELEMENT_CHECKOUT_FEATURE_NAME, membership.user)
+        subscription = create(:subscription, link: membership, user: seller, cancelled_at: 1.day.ago, deactivated_at: 1.day.ago, free_trial_ends_at: 1.day.ago)
+        create(:free_trial_membership_purchase, link: membership, purchaser: seller, subscription:)
+        request.headers["X-Inertia-Partial-Data"] = "cart,checkout_payment"
+        item = { product: { id: membership.external_id }, price: 1000, quantity: 1, recurrence: "monthly", referrer: "direct" }
+
+        [true, false].each do |force_new_subscription|
+          patch :update, params: { cart: { items: [item.merge(force_new_subscription:)] } }, as: :json
+
+          props = response.parsed_body.fetch("props")
+          line = props.dig("cart", "items").sole
+          expect(line["force_new_subscription"]).to eq(force_new_subscription)
+          expect(line["restart_intent"]).to be_nil
+          expect(line.dig("product", "restart_url")).to eq(force_new_subscription ? nil : manage_subscription_path(subscription.external_id))
+          expect(line.dig("product", "restarts_lapsed_membership")).to eq(force_new_subscription ? nil : true)
+          expect(props.dig("checkout_payment", "elements_options", "stripe_elements_mode")).to eq(force_new_subscription ? "setup" : "payment")
+        end
+      end
+
       it "creates an empty cart" do
         expect do
           patch :update, params: { cart: { items: [], discountCodes: [] } }, as: :json
         end.to change(Cart, :count).by(1)
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
 
         expect(controller.logged_in_user.carts.alive).to be_present
       end
@@ -532,8 +1009,8 @@ describe CheckoutController, type: :controller, inertia: true do
           }, as: :json
         end.to change(Cart, :count).by(1)
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
 
         cart = controller.logged_in_user.alive_cart
         expect(cart).to have_attributes(
@@ -554,6 +1031,28 @@ describe CheckoutController, type: :controller, inertia: true do
           url_parameters: {},
           pay_in_installments: false
         )
+      end
+
+      it "does not store a collaborator id sent as a cart item's affiliate" do
+        product = create(:product, user: seller)
+        collaborator = create(:collaborator)
+
+        patch :update, params: {
+          cart: {
+            items: [{
+              product: { id: product.external_id },
+              price: product.price_cents,
+              quantity: 1,
+              rent: false,
+              referrer: "direct",
+              url_parameters: {},
+              affiliate_id: collaborator.external_id_numeric
+            }]
+          }
+        }, as: :json
+
+        expect(response).to have_http_status(:ok)
+        expect(controller.logged_in_user.alive_cart.cart_products.sole.affiliate).to be_nil
       end
 
       it "updates an existing cart" do
@@ -612,8 +1111,8 @@ describe CheckoutController, type: :controller, inertia: true do
           }, as: :json
         end.not_to change(Cart, :count)
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
 
         cart.reload
         expect(cart.return_url).to be_nil
@@ -681,8 +1180,8 @@ describe CheckoutController, type: :controller, inertia: true do
           }
         }, as: :json
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
         expect(cart_product.reload).to have_attributes(accepted_offer: nil, accepted_offer_details: {})
       end
 
@@ -691,7 +1190,7 @@ describe CheckoutController, type: :controller, inertia: true do
 
         patch :update, params: { cart: { email: "stale@example.com", items: [], discountCodes: [] } }, as: :json
 
-        expect(response).to have_http_status(:see_other)
+        expect(response).to have_http_status(:ok)
         expect(cart.reload.email).to eq(seller.email)
       end
 
@@ -701,8 +1200,8 @@ describe CheckoutController, type: :controller, inertia: true do
         expect do
           patch :update, params: { cart: { email: "john@example.com", items: [], discountCodes: [] } }, as: :json
         end.not_to change { Cart.count }
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
         expect(cart.reload.browser_guid).to eq("456")
       end
 
@@ -733,8 +1232,8 @@ describe CheckoutController, type: :controller, inertia: true do
           }, as: :json
         end.not_to change { deleted_cart_product.reload.updated_at }
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
 
         cart.reload
         expect(cart.cart_products.deleted.sole).to eq(deleted_cart_product)
@@ -777,10 +1276,68 @@ describe CheckoutController, type: :controller, inertia: true do
           }, as: :json
         end.to change(CartProduct, :count).by(1)
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
         expect(flash[:alert]).to be_nil
         expect(CartProduct.last).to have_attributes(product:, url_parameters: {}, referrer: "direct")
+      end
+
+      # Regression: a client that serializes its absent URL params as empty strings sends `rent: ""`.
+      # A boolean attribute casts that to nil, which the NOT NULL column rejects, and the raise rolls
+      # back the whole cart save.
+      it "saves a cart product when the item sends a blank rent" do
+        product = create(:product)
+
+        expect do
+          patch :update, params: {
+            cart: {
+              items: [
+                {
+                  product: { id: product.external_id },
+                  option_id: nil,
+                  recurrence: nil,
+                  price: 100,
+                  quantity: 1,
+                  rent: "",
+                  referrer: "direct",
+                  url_parameters: {}
+                }
+              ],
+              discountCodes: []
+            }
+          }, as: :json
+        end.to change(CartProduct, :count).by(1)
+
+        expect(response).to have_http_status(:ok)
+        expect(flash[:alert]).to be_nil
+        expect(CartProduct.last.rent).to be(false)
+      end
+
+      it "saves a stringified rent as a rental" do
+        product = create(:product)
+
+        expect do
+          patch :update, params: {
+            cart: {
+              items: [
+                {
+                  product: { id: product.external_id },
+                  option_id: nil,
+                  recurrence: nil,
+                  price: 100,
+                  quantity: 1,
+                  rent: "true",
+                  referrer: "direct",
+                  url_parameters: {}
+                }
+              ],
+              discountCodes: []
+            }
+          }, as: :json
+        end.to change(CartProduct, :count).by(1)
+
+        expect(response).to have_http_status(:ok)
+        expect(CartProduct.last.rent).to be(true)
       end
 
       it "keeps the stored url_parameters and referrer when the item omits them" do
@@ -804,7 +1361,7 @@ describe CheckoutController, type: :controller, inertia: true do
           }
         }, as: :json
 
-        expect(response).to have_http_status(:see_other)
+        expect(response).to have_http_status(:ok)
         expect(flash[:alert]).to be_nil
         expect(cart.cart_products.alive.sole).to have_attributes(
           url_parameters: { "utm_source" => "google" },
@@ -844,8 +1401,8 @@ describe CheckoutController, type: :controller, inertia: true do
           }
         }, as: :json
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
 
         cart.reload
         expect(cart_product1.reload).to be_deleted
@@ -877,8 +1434,8 @@ describe CheckoutController, type: :controller, inertia: true do
           }
         }, as: :json
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
         expect(flash[:alert]).to be_nil
 
         cart.reload
@@ -907,8 +1464,8 @@ describe CheckoutController, type: :controller, inertia: true do
           }, as: :json
         end.not_to change(CartProduct, :count)
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
         expect(controller.logged_in_user.alive_cart.alive_cart_products).to be_empty
       end
 
@@ -1156,8 +1713,8 @@ describe CheckoutController, type: :controller, inertia: true do
           patch :update, params: { cart: { discountCodes: [] } }, as: :json
         end.to change(Cart, :count).by(1)
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
       end
 
       it "creates a cart when the `discountCodes` key is missing from params" do
@@ -1165,8 +1722,8 @@ describe CheckoutController, type: :controller, inertia: true do
           patch :update, params: { cart: { items: [] } }, as: :json
         end.to change(Cart, :count).by(1)
 
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
         expect(Cart.last.discount_codes).to eq([])
       end
 
@@ -1177,7 +1734,7 @@ describe CheckoutController, type: :controller, inertia: true do
 
         patch :update, params: { cart: { items: [], discountCodes: [] } }, as: :json
 
-        expect(response).to have_http_status(:see_other)
+        expect(response).to have_http_status(:ok)
       end
 
       it "rescues ActiveRecord::Deadlocked and redirects with an error" do
@@ -1204,12 +1761,43 @@ describe CheckoutController, type: :controller, inertia: true do
     end
 
     context "when user is not signed in" do
+      # A guest checkout framed on a seller's site may not send `_gumroad_guid` back, so the page
+      # must get the cart it just saved from the save itself, not from a later cookie lookup (gp#6033).
+      it "answers the save with the cart it just wrote, without a second cookie lookup" do
+        product = create(:product, price_cents: 2499)
+        request.headers["X-Inertia-Partial-Data"] = "cart,checkout_payment"
+        # The browser drops the cookie, so no lookup by it finds the cart.
+        allow(Cart).to receive(:fetch_by).and_return(nil)
+
+        patch :update, params: {
+          cart: {
+            email: "", items: [{ product: { id: product.external_id }, price: 2499, quantity: 1, rent: false, referrer: "direct", url_parameters: {} }], discountCodes: []
+          }
+        }, as: :json
+
+        expect(response).to have_http_status(:ok)
+        cart = Cart.last
+        props = inertia.props.deep_symbolize_keys
+        expect(props[:cart][:items].map { _1[:product][:id] }).to eq([product.external_id])
+        expect(props[:cart]).to eq(CartPresenter.new(logged_in_user: nil, ip: request.remote_ip, browser_guid: nil, cart:).cart_props.as_json.deep_symbolize_keys)
+        expect(props[:checkout_payment][:fallback_reason]).not_to eq("empty_cart")
+        expect(props[:checkout_payment]).to eq(CheckoutPresenter.new(logged_in_user: nil, ip: request.remote_ip).checkout_payment_props(params: {}, cart:).as_json.deep_symbolize_keys)
+      end
+
+      it "redirects a save that is not an Inertia request" do
+        request.env.delete("HTTP_X_INERTIA")
+        patch :update, params: { cart: { items: [], discountCodes: [] } }, as: :json
+
+        expect(response).to have_http_status(:see_other)
+        expect(response).to redirect_to(checkout_path)
+      end
+
       it "creates a new cart" do
         expect do
           patch :update, params: { cart: { email: "john@example.com", items: [], discountCodes: [] } }, as: :json
         end.to change(Cart, :count).by(1)
-        expect(response).to have_http_status(:see_other)
-        expect(response).to redirect_to(checkout_path)
+        expect(response).to have_http_status(:ok)
+        expect(inertia.component).to eq("Checkout/Show")
         cart = Cart.last
         expect(cart.user).to be_nil
         expect(cart.email).to eq("john@example.com")

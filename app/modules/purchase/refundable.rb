@@ -11,6 +11,9 @@ class Purchase
     INSUFFICIENT_FUNDS_STRIPE_BALANCE_ERROR_MESSAGE = "The Stripe account holding the funds does not have sufficient funds to process this refund. Try again later or contact support."
     INSUFFICIENT_FUNDS_CREATOR_STRIPE_BALANCE_ERROR_MESSAGE = "Your connected Stripe account does not have sufficient funds to process this refund."
     INSUFFICIENT_FUNDS_PAYPAL_BALANCE_ERROR_MESSAGE = "Your PayPal account does not have sufficient funds to make this refund."
+    INSUFFICIENT_FUNDS_DISCONNECTED_PAYPAL_BALANCE_ERROR_MESSAGE = "This sale was paid into a PayPal account that is no longer connected to Gumroad " \
+                                                                   "(PayPal merchant ID %{merchant_id}). PayPal takes the refund from that account, " \
+                                                                   "so it needs enough funds to cover the refund. Connecting a different PayPal account does not change this."
     ALREADY_REFUNDED_ERROR_MESSAGE = "The payment processor reports this purchase as already refunded. " \
                                      "If the refund is not reflected here, contact support."
     PROCESSOR_REJECTED_REFUND_ERROR_MESSAGE = "The payment processor rejected this refund. " \
@@ -42,11 +45,22 @@ class Purchase
       end
     end
 
+    attr_reader :refund_refusal_code
+
+    # True when the last refund_and_save! failed because the account that holds the money is
+    # disconnected or short of funds, or the processor rejected the refund. An outage is not a refusal.
+    def refund_refused?
+      @refund_refused == true
+    end
+
     # Refunds purchase through charge processor if price > 0. Is idempotent. Returns false on failure.
     # refunding_user_id can't be enforced from console, in which case it will be nil
     #
     # * amount - the amount to refund (out of `Purchase#price_cents`, VAT-exclusive). VAT will be refunded proportinally to this amount.
-    def refund_and_save!(refunding_user_id, amount_cents: nil, is_for_fraud: false, reason: nil)
+    def refund_and_save!(refunding_user_id, amount_cents: nil, is_for_fraud: false, reason: nil, block_job_id: nil, paypal_request_id: nil)
+      @refund_refused = false
+      @refund_refusal_code = nil
+
       if stripe_transaction_id.blank? || stripe_refunded || amount_refundable_cents <= 0
         # Returning nil (not false) is deliberate: callers like refund_for_fraud! use nil
         # to mean "nothing left to refund, skip cleanly". Still populate errors so UIs
@@ -65,6 +79,7 @@ class Purchase
               !seller_native_paypal_payment_enabled?)
         errors.add :base, "We cannot refund this sale because you have disconnected the associated payment account on " \
                         "#{charge_processor_id.titleize}. Please connect it and try again."
+        @refund_refused = true
         return false
       end
 
@@ -89,7 +104,9 @@ class Purchase
         return false
       end
 
-      unless refunded_by_team_member
+      # Fraud refunds skip the creator refund guards like a staff refund: the buyer's money goes back
+      # regardless and the seller's balance may go negative.
+      unless refunded_by_team_member || is_for_fraud
         if seller.refunds_disabled?
           errors.add :base, "Refunds are temporarily disabled in your account."
           return false
@@ -145,7 +162,10 @@ class Purchase
                                                 reverse_transfer: !chargedback? || !chargeback_reversed,
                                                 paypal_order_purchase_unit_refund:,
                                                 is_for_fraud:,
-                                                purchase: self)
+                                                purchase: self,
+                                                **(paypal_request_id ? { paypal_request_id: } : {}),
+                                                # Presentment refunds book a pinned canonical amount, so only USD ones may be resized.
+                                                cap_to_unrefunded_amount: is_part_of_combined_charge? && presentment_refund.nil?)
         logger.info("Refunding purchase: #{id} completed with ID: #{charge_refund.id}, Flow of Funds: #{charge_refund.flow_of_funds.to_h}")
         purchase_event = Event.where(purchase_id: id, event_name: "purchase").last
         unless purchase_event.nil?
@@ -160,10 +180,19 @@ class Purchase
         if charge_refund.flow_of_funds.nil? && StripeChargeProcessor.charge_processor_id != charge_processor_id
           charge_refund.flow_of_funds = FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -(gross_amount_cents.presence || gross_amount_refundable_cents))
         end
+        # A PayPal capture in a non-USD merchant account is refunded in that currency; keep
+        # what PayPal returned so receipts and invoices can state the purchase net of the
+        # refund in the currency it was charged in. Documents only: the refund is still
+        # booked from the USD flow of funds above.
+        document_refund = presentment_refund || (paypal_charge_currency_refund_snapshot(charge_refund) if paypal_order_purchase_unit_refund)
         refunded = refund_purchase!(charge_refund.flow_of_funds, refunding_user_id, charge_refund.refund, is_for_fraud,
                                     canonical_gross_refund_cents: (presentment_refund ? (gross_amount_cents.presence || gross_amount_refundable_cents) : nil),
-                                    presentment_refund:,
-                                    note: reason)
+                                    presentment_refund: document_refund,
+                                    note: reason, block_job_id:)
+        unless refunded
+          ErrorNotifier.notify("Processor refund succeeded but no local refund was recorded",
+                               context: { purchase_id: id, processor_refund_id: charge_refund.id })
+        end
         # When a Gumroad team member (support/admin) refunds a sale on the creator's
         # behalf, tell the creator by email — otherwise they only discover the refund by
         # stumbling on the refunded row in their dashboard. Creator-initiated refunds stay
@@ -184,15 +213,33 @@ class Purchase
       rescue ChargeProcessorInsufficientFundsError => e
         logger.error "Insufficient funds to refund purchase: #{external_id}. Response: #{e.message}"
         errors.add :base, insufficient_funds_refund_error_message
+        @refund_refused = true
         false
       rescue ChargeProcessorInvalidRequestError => e
         logger.error "Charge refund encountered an invalid request error in purchase: #{external_id}. Response: #{e.message}. #{e.backtrace_locations}"
-        errors.add :base, PROCESSOR_REJECTED_REFUND_ERROR_MESSAGE
+        if e.is_a?(PaypalChargeProcessor::RefundOrderMismatch)
+          @refund_refused = true
+          errors.add :base, "PayPal could not match the order to this charge. Check the payment in PayPal before issuing a manual refund."
+        else
+          if is_for_fraud && paypal_charge_processor? && PaypalChargeProcessor::REFUND_REFUSALS.include?(e.processor_error_code)
+            @refund_refused = true
+            @refund_refusal_code = e.processor_error_code
+          end
+          errors.add :base, PROCESSOR_REJECTED_REFUND_ERROR_MESSAGE
+        end
         false
       rescue ChargeProcessorUnavailableError => e
         logger.error "Charge processor unavailable in purchase: #{external_id}. Response: #{e.message}"
         errors.add :base, "There is a temporary problem. Try to refund later."
         false
+      rescue StandardError => e
+        # The caller's rollback will discard this purchase's Refund row while the processor refund
+        # stands, so this report is the only record tying the money back to the purchase.
+        if charge_refund
+          ErrorNotifier.notify(e, context: { purchase_id: id, charge_id: stripe_transaction_id, processor_refund_id: charge_refund.id,
+                                             **reported_processor_refund_amount(charge_refund) })
+        end
+        raise
       end
     end
 
@@ -231,8 +278,7 @@ class Purchase
     end
 
     def build_partial_refund(gross_refund_amount: nil, refunding_user_id:)
-      return nil if gross_refund_amount <= 0
-      return nil if gross_refund_amount > gross_amount_refundable_cents
+      return nil unless partial_refund_amount_acceptable?(gross_refund_amount)
 
       creator_tax_cents_refunded = 0
       gumroad_tax_cents_refunded = 0
@@ -273,7 +319,8 @@ class Purchase
   # consistent derivation is possible the refund fails closed rather than booking buyer-currency
   # cents as canonical USD.
   def refund_purchase!(flow_of_funds, refunding_user_id, stripe_refund = nil, is_for_fraud = false,
-                       canonical_gross_refund_cents: nil, presentment_refund: nil, note: nil)
+                       canonical_gross_refund_cents: nil, presentment_refund: nil, note: nil, gumroad_funded: false,
+                       balance_reconciliation_needed: false, block_job_id: nil)
     if buyer_presentment? && canonical_gross_refund_cents.nil?
       derived = derive_presentment_refund_from_flow_of_funds(flow_of_funds)
       return false if derived.blank?
@@ -323,26 +370,33 @@ class Purchase
         # settled facts on the refund so treasury can reconcile the per-refund FX delta
         # against the canonical balance debit.
         settled_amount = flow_of_funds&.settled_amount
-        if settled_amount.present?
+        if settled_amount.present? && buyer_presentment?
           refund.presentment_settled_currency = settled_amount.currency
           refund.presentment_settled_amount_cents = settled_amount.cents
         end
       end
       refund.is_for_fraud = is_for_fraud
+      refund.gumroad_funded = true if gumroad_funded
+      refund.balance_reconciliation_needed = true if balance_reconciliation_needed
+      skip_seller_balance = gumroad_funded || balance_reconciliation_needed
       # Free-text explanation of why the refund happened (e.g. "Buyer was charged twice").
       # Shown to the creator in the notification email when a team member issued the refund.
       refund.note = note if note.present?
+      # A capped refund and the remaining refund can belong to different jobs.
+      refund.fraud_refund_block_job_id = block_job_id if is_for_fraud && block_job_id
       refunds << refund
       self.is_refund_chargeback_fee_waived = !charged_using_gumroad_merchant_account? || is_for_fraud
       mark_giftee_purchase_as_refunded(is_partially_refunded: self.stripe_partially_refunded?) if is_gift_sender_purchase
       subscription.cancel_immediately_if_pending_cancellation! if subscription.present?
-      decrement_balance_for_refund_or_chargeback!(flow_of_funds, refund:) unless chargedback_not_reversed?
+      decrement_balance_for_refund_or_chargeback!(flow_of_funds, refund:) unless chargedback_not_reversed? || skip_seller_balance
       mark_product_purchases_as_refunded!(is_partially_refunded: self.stripe_partially_refunded?)
       save!
-      reverse_the_transfer_made_for_dispute_win! if chargedback? && chargeback_reversed
-      reverse_excess_amount_from_stripe_transfer(refund:) if stripe_partially_refunded && vat_already_refunded
-      debit_processor_fee_from_merchant_account!(refund) unless is_refund_chargeback_fee_waived || chargedback_not_reversed?
-      Credit.create_for_vat_exclusive_refund!(refund:) if (paypal_order_id.present? || merchant_account&.is_a_stripe_connect_account?) && !chargedback_not_reversed?
+      # skip_seller_balance means this refund must not move the seller's money. The dispute-win
+      # transfer is a seller debit, so it stays with the paths that already debit the seller.
+      reverse_the_transfer_made_for_dispute_win!(refund:) if chargedback? && chargeback_reversed && !skip_seller_balance
+      reverse_excess_amount_from_stripe_transfer(refund:) if stripe_partially_refunded && vat_already_refunded && !skip_seller_balance
+      debit_processor_fee_from_merchant_account!(refund) unless is_refund_chargeback_fee_waived || chargedback_not_reversed? || skip_seller_balance
+      Credit.create_for_vat_exclusive_refund!(refund:) if (paypal_order_id.present? || merchant_account&.is_a_stripe_connect_account?) && !chargedback_not_reversed? && !skip_seller_balance
       subscription.original_purchase.update!(should_exclude_product_review: true) if subscription&.should_exclude_product_review_on_charge_reversal?
       send_refunded_notification_webhook
       if partially_refunded_previously || self.stripe_partially_refunded
@@ -418,7 +472,7 @@ class Purchase
     end
   end
 
-  def refund_gumroad_taxes!(refunding_user_id:, note: nil, business_vat_id: nil)
+  def refund_gumroad_taxes!(refunding_user_id:, note: nil, business_vat_id: nil, vat_exempt_territory: false)
     gumroad_tax_refundable_cents = self.gumroad_tax_refundable_cents
     if stripe_refunded || gumroad_tax_refundable_cents <= 0
       # Populate a user-facing message so callers that render errors.full_messages
@@ -438,9 +492,14 @@ class Purchase
     # denominates refunds in the original charge currency, so a standalone VAT refund
     # must send the remaining presentment Gumroad-tax amount, never canonical USD cents.
     # Fail closed when no consistent tax-only presentment amount can be computed.
+    # The presentment math re-reads refunds.effective; it must see the same primary
+    # state the canonical refundable amount above was computed from, or a lagging
+    # replica could produce a processor amount that disagrees with it.
     presentment_refund = nil
     if buyer_presentment?
-      presentment_refund = Purchase::PresentmentRefund.new(purchase: self, canonical_gross_refund_cents: gumroad_tax_refundable_cents).tax_only_result if stripe_charge_processor?
+      ApplicationRecord.connected_to(role: :writing) do
+        presentment_refund = Purchase::PresentmentRefund.new(purchase: self, canonical_gross_refund_cents: gumroad_tax_refundable_cents).tax_only_result if stripe_charge_processor?
+      end
       return false if presentment_refund.blank? && buyer_presentment_refund_blocked?
     end
     processor_refund_amount_cents = presentment_refund ? presentment_refund.presentment_amount_cents : gumroad_tax_refundable_cents
@@ -493,6 +552,7 @@ class Purchase
         # Store VAT ID on subscription so future recurring charges are automatically VAT-exempt.
         # Use the pre-reload instance: callers may hold it and read business_vat_id in memory.
         subscription_to_update&.update_business_vat_id!(business_vat_id) if business_vat_id.present?
+        subscription_to_update&.mark_vat_exempt_territory! if vat_exempt_territory
       end
       true
     rescue ChargeProcessorAlreadyRefundedError => e
@@ -514,6 +574,10 @@ class Purchase
     end
   end
 
+  def refunded_by_fraud_job?(job_id)
+    job_id.present? && refunds.any? { |refund| refund.fraud_refund_block_job_id == job_id }
+  end
+
   def refund_for_fraud_and_block_buyer!(refunding_user_id, skip_already_refunded: false)
     result = refund_for_fraud!(refunding_user_id, skip_already_refunded:)
     # nil means there was nothing to refund (see refund_for_fraud!); in that case the
@@ -523,8 +587,8 @@ class Purchase
     block_buyer!(blocking_user_id: refunding_user_id)
   end
 
-  def refund_for_fraud!(refunding_user_id, skip_already_refunded: false)
-    result = refund_and_save!(refunding_user_id, is_for_fraud: true)
+  def refund_for_fraud!(refunding_user_id, skip_already_refunded: false, block_job_id: nil, paypal_request_id: nil)
+    result = refund_and_save!(refunding_user_id, is_for_fraud: true, block_job_id:, paypal_request_id:)
     return false if result == false
     # refund_and_save! returns nil (not false) when there is nothing left to refund:
     # already refunded, no processor transaction, or nothing refundable. Bulk callers
@@ -533,7 +597,9 @@ class Purchase
     return nil if skip_already_refunded && result.nil?
 
     subscription.cancel_effective_immediately! if subscription.present? && !subscription.deactivated?
-    ContactingCreatorMailer.purchase_refunded_for_fraud(id).deliver_later(queue: "default") unless seller.suspended?
+    # A free item on a fraud charge has nothing to refund, so there is nothing to tell the creator.
+    nothing_refunded = result.nil? && price_cents.zero?
+    ContactingCreatorMailer.purchase_refunded_for_fraud(id).deliver_later(queue: "default") unless seller.suspended? || nothing_refunded
     # Covers already-refunded retries: refund_and_save! is a no-op then, so the
     # post-commit hook on refund_purchase! never ran.
     disable_attached_license_if_fully_refunded!(for_fraud: true)
@@ -600,16 +666,33 @@ class Purchase
     true
   end
 
+  # Stricter than refund_purchase! for a full refund: build_refund's full-refund branches skip the amount check.
+  def refund_recordable_from?(flow_of_funds)
+    issued_amount = flow_of_funds&.issued_amount
+    return false if issued_amount.nil?
+
+    gross_cents = buyer_presentment? ? presentment_refund_from_flow_of_funds(flow_of_funds)&.canonical_gross_refund_cents : issued_amount.cents.abs
+    gross_cents.present? && partial_refund_amount_acceptable?(gross_cents)
+  end
+
+  def partial_refund_amount_acceptable?(gross_refund_cents)
+    gross_refund_cents.positive? && gross_refund_cents <= gross_amount_refundable_cents
+  end
+
+  def presentment_refund_from_flow_of_funds(flow_of_funds)
+    issued_amount = flow_of_funds&.issued_amount
+    return unless issued_amount&.currency.to_s.downcase == purchase_presentment.presentment_currency.to_s.downcase
+
+    Purchase::PresentmentRefund.from_presentment_amount(purchase: self, presentment_amount_cents: issued_amount.cents.abs)
+  end
+
   # Derives the canonical refund amount + presentment snapshot for a refund that arrived with
   # only a buyer-currency flow of funds (refund webhooks, settlement declines). Returns nil —
   # and notifies — when the flow of funds is not in the presentment currency or no consistent
   # derivation is possible, so the caller fails closed.
   def derive_presentment_refund_from_flow_of_funds(flow_of_funds)
     issued_amount = flow_of_funds&.issued_amount
-    derived = if issued_amount&.currency.to_s.downcase == purchase_presentment.presentment_currency.to_s.downcase
-      Purchase::PresentmentRefund.from_presentment_amount(purchase: self,
-                                                          presentment_amount_cents: issued_amount.cents.abs)
-    end
+    derived = presentment_refund_from_flow_of_funds(flow_of_funds)
     return derived if derived.present?
 
     errors.add :base, BUYER_PRESENTMENT_REFUND_ERROR_MESSAGE
@@ -647,6 +730,39 @@ class Purchase
   end
 
   private
+    # The charge-currency snapshot of a PayPal order refund, in the units of the purchase's
+    # charge-currency snapshot (Stripe charge subunits, see Purchase::PaypalChargeCurrencySnapshot).
+    # nil when PayPal did not report the amount or it cannot be matched; never raises, since
+    # the money has already moved.
+    def paypal_charge_currency_refund_snapshot(charge_refund)
+      reported_amount = charge_refund.refund.try(:amount)
+      return unless reported_amount.respond_to?(:value) && reported_amount.respond_to?(:currency_code)
+
+      currency = reported_amount.currency_code.to_s.downcase
+      units = BigDecimal(reported_amount.value.to_s) * StripeChargeProcessor.charge_subunit_to_unit(currency)
+      return unless units.finite? && units == units.to_i
+
+      Purchase::PresentmentRefund.from_paypal_charge_currency_refund(purchase: self, currency:, amount_cents: units.to_i)
+    rescue StandardError => e
+      ErrorNotifier.notify("PayPal charge currency refund snapshot failed", context: { purchase_id: id, error_class: e.class.name, error: e.message })
+      nil
+    end
+
+    # Stripe reports the refunded amount in minor units; a PayPal order refund returns a money
+    # object instead (`value` is a decimal string), so scale it and report the currency it was
+    # refunded in rather than passing the object off as cents.
+    def reported_processor_refund_amount(charge_refund)
+      reported_amount = charge_refund.refund.try(:amount)
+      if reported_amount.respond_to?(:value) && reported_amount.value.present?
+        { processor_refund_amount_cents: (BigDecimal(reported_amount.value.to_s) * unit_scaling_factor(reported_amount.currency_code)).to_i,
+          processor_refund_currency: reported_amount.currency_code.to_s.downcase }
+      else
+        # Accounting amounts can be synthetic USD, so leave missing processor details unknown.
+        { processor_refund_amount_cents: reported_amount,
+          processor_refund_currency: charge_refund.refund.try(:currency)&.to_s&.downcase }
+      end
+    end
+
     def refundable_amounts
       amounts_query = "COALESCE(SUM(total_transaction_cents), 0) AS tt_cents, COALESCE(SUM(amount_cents), 0) AS p_cents, " \
                         "COALESCE(SUM(creator_tax_cents), 0) AS ct_cents, COALESCE(SUM(gumroad_tax_cents), 0) as gt_cents," \
@@ -663,21 +779,54 @@ class Purchase
         gumroad_tax_cents: (gumroad_tax_cents - existing_refunds.gt_cents) }
     end
 
-    def reverse_the_transfer_made_for_dispute_win!
+    def reverse_the_transfer_made_for_dispute_win!(refund:)
       return unless merchant_account&.holder_of_funds == HolderOfFunds::STRIPE
       return unless dispute&.won_at.present?
 
       transfers = Stripe::Transfer.list({ destination: merchant_account.charge_processor_merchant_id, created: { gte: dispute.won_at.to_i - 60000 },  limit: 100 })
       transfer = transfers.select { |tr| tr["description"]&.include?("Dispute #{dispute.charge_processor_dispute_id} won") }.first
-      Stripe::Transfer.create_reversal(transfer.id, { amount: amount_refundable_cents }) if transfer.present?
+      return if transfer.blank?
+
+      # The dispute-win transfer holds the seller's share of the whole charge. Reverse the share of
+      # every refund that debited the seller, less what is already reversed: tax-only refunds and
+      # refunds that did not debit the seller then add nothing, and each refund corrects rounding.
+      purchases = charge ? charge.successful_purchases.to_a : [self]
+      refunds = Refund.where(purchase_id: purchases.map(&:id)).select(&:effective?)
+      exempt, debited = refunds.partition { _1.gumroad_funded || _1.balance_reconciliation_needed }
+      debited_cents = debited.sum { _1.total_transaction_cents - _1.gumroad_tax_cents.to_i }
+      base_cents = purchases.sum { _1.total_transaction_cents - _1.gumroad_tax_cents.to_i }
+      return unless base_cents.positive?
+
+      target = if exempt.empty? && purchases.all?(&:stripe_refunded?)
+        transfer.amount
+      else
+        [(transfer.amount * debited_cents / base_cents.to_r).round, transfer.amount].min
+      end
+      amount = target - transfer.amount_reversed.to_i
+      return unless amount.positive?
+
+      Stripe::Transfer.create_reversal(transfer.id, { amount: }, { idempotency_key: "dispute_win_reversal_#{refund.processor_refund_id || refund.id}" })
     end
 
+    # Stripe collection waits for the OUTERMOST commit: Charge#refund_and_save! wraps several
+    # purchase refunds in one transaction, and a crash mid-collection must not roll back a
+    # refund Stripe already paid. The committed pending marker lets the hourly job finish it.
     def debit_processor_fee_from_merchant_account!(refund)
       Credit.create_for_refund_fee_retention!(refund:)
+      return unless refund.fee_retention_pending
+
+      refund_id = refund.id
+      purchase_id = id
+      AfterCommitEverywhere.after_commit do
+        Refund.find(refund_id).recover_pending_fee_retention!
+      rescue StandardError => e
+        Rails.logger.error("Refund fee collection after commit failed (refund_id=#{refund_id}): #{e.class}: #{e.message}")
+        ErrorNotifier.notify(e, context: { refund_id:, purchase_id: })
+      end
     end
 
     def insufficient_funds_refund_error_message
-      return INSUFFICIENT_FUNDS_PAYPAL_BALANCE_ERROR_MESSAGE unless charge_processor_id == StripeChargeProcessor.charge_processor_id
+      return insufficient_funds_paypal_refund_error_message unless charge_processor_id == StripeChargeProcessor.charge_processor_id
 
       case merchant_account&.holder_of_funds
       when HolderOfFunds::CREATOR
@@ -687,6 +836,17 @@ class Purchase
       else
         INSUFFICIENT_FUNDS_GUMROAD_BALANCE_ERROR_MESSAGE
       end
+    end
+
+    # A PayPal order refund is drawn from the merchant account that received the capture (the
+    # purchase's merchant_account), never from whichever PayPal account the seller has connected now.
+    # When that account has since been disconnected, say so: reconnecting a different account
+    # cannot fund the refund, and "your PayPal account" would point the seller at the wrong one.
+    def insufficient_funds_paypal_refund_error_message
+      return INSUFFICIENT_FUNDS_PAYPAL_BALANCE_ERROR_MESSAGE if merchant_account.nil?
+      return INSUFFICIENT_FUNDS_PAYPAL_BALANCE_ERROR_MESSAGE if merchant_account.alive? && merchant_account.charge_processor_alive?
+
+      format(INSUFFICIENT_FUNDS_DISCONNECTED_PAYPAL_BALANCE_ERROR_MESSAGE, merchant_id: merchant_account.charge_processor_merchant_id)
     end
 
     def reverse_excess_amount_from_stripe_transfer(refund:)
@@ -735,12 +895,22 @@ class Purchase
       end
       return unless amount_to_reverse_cents.positive?
 
-      existing_reversal = transfer.reversals.data.find { |reversal| reversal.source_refund == refund.processor_refund_id }
+      # A retry can find its earlier reversal beyond the ten embedded results, so search every page.
+      existing_reversal = StripeChargeProcessor.each_refund_fee_reversal(transfer.reversals).find do |reversal|
+        reversal.source_refund == refund.processor_refund_id ||
+          StripeChargeProcessor.external_refund_reversal_for?(reversal, refund.processor_refund_id)
+      end
       amount_already_reversed_cents = existing_reversal&.amount&.abs || 0
 
       return unless amount_already_reversed_cents < amount_to_reverse_cents
 
-      reversal_amount_cents = amount_to_reverse_cents - amount_already_reversed_cents
+      # Reversals not tied to this refund — a dispute withdrawal, an earlier refund on the same
+      # charge — still consume the transfer's reversibility, so the request has to fit in what
+      # Stripe has left.
+      transfer_cents_available_to_reverse = transfer.amount.to_i - transfer.amount_reversed.to_i
+      reversal_amount_cents = [amount_to_reverse_cents - amount_already_reversed_cents,
+                               transfer_cents_available_to_reverse].min
+      return unless reversal_amount_cents.positive?
 
       # Gumroad's ledger stays in USD regardless of the transfer's currency, so the credit's
       # canonical leg comes from the USD figure rather than by converting the reversal amount
@@ -755,7 +925,16 @@ class Purchase
           (canonical_amount_cents * reversal_amount_cents.to_d / amount_to_reverse_cents).round
         end
 
-      transfer_reversal = Stripe::Transfer.create_reversal(transfer.id, { amount: reversal_amount_cents })
+      transfer_reversal = begin
+        Stripe::Transfer.create_reversal(transfer.id, { amount: reversal_amount_cents })
+      rescue Stripe::InvalidRequestError => e
+        # Stripe has already taken the refund, so letting this out rolls the refund bookkeeping
+        # back; nothing is owed once the transfer is fully reversed.
+        raise unless e.message.match?(/already fully reversed/i)
+
+        ErrorNotifier.notify(e, context: { purchase_id: id, refund_id: refund.id, transfer_id: transfer.id })
+        return
+      end
 
       destination_refund = Stripe::Refund.retrieve(transfer_reversal.destination_payment_refund,
                                                    stripe_account: refund.purchase.merchant_account.charge_processor_merchant_id)

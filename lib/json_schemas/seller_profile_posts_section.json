@@ -8,6 +8,14 @@
         "type": "integer"
       },
       "uniqueItems": true
+    },
+    "add_new_posts": {
+      "type": "boolean",
+      "default": false
+    },
+    "layout": {
+      "type": "string",
+      "enum": ["list", "grid"]
     }
   },
   "required": ["shown_posts"],

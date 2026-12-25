@@ -5,6 +5,11 @@ module Purchase::Risk
   CHECK_FOR_FRAUD_TIMEOUT_SECONDS = 4
   CHARGEBACK_GRACE_PERIOD = 1.year
   CHARGEBACK_GRACE_LIMIT = 1
+  RISK_BLOCK_LOG_HASH_LENGTH = 12
+
+  # The buyer-account columns #check_for_past_fraudulent_ips matches. Reporting paths read the same
+  # list (Purchase.checkout_account_ips_by_email) so they cannot miss a column checkout enforces.
+  ACCOUNT_IP_COLUMNS = [:current_sign_in_ip, :last_sign_in_ip, :account_created_ip].freeze
 
   # Shown when an identifier-level block stopped the purchase. Deliberately suggests nothing the
   # payer can change themselves: we cannot see from here which identifiers are blocked, and every
@@ -36,8 +41,8 @@ module Purchase::Risk
 
   def find_past_chargebacked_purchases
     @_find_past_chargebacked_purchases_for_purchases ||= begin
-      past_email_purchases = Purchase.where(email:).chargedback.not_chargeback_reversed.order(chargeback_date: :desc)
-      past_guid_purchases = Purchase.where("browser_guid is not null").where(browser_guid:).chargedback.not_chargeback_reversed.order(chargeback_date: :desc)
+      past_email_purchases = Purchase.excluding_paypal_processor.where(email:).chargedback.not_chargeback_reversed.order(chargeback_date: :desc)
+      past_guid_purchases = Purchase.excluding_paypal_processor.where("browser_guid is not null").where(browser_guid:).chargedback.not_chargeback_reversed.order(chargeback_date: :desc)
 
       past_email_purchases + past_guid_purchases
     end
@@ -67,6 +72,7 @@ module Purchase::Risk
     def check_for_past_blocked_guids
       return unless past_blocked_object(browser_guid)
 
+      log_risk_block(:browser_guid, browser_guid)
       self.error_code = PurchaseErrorCode::BLOCKED_BROWSER_GUID
       # A browser block is usually written alongside a block on the buyer's email address
       # (#block_buyer! does both), so switching browser, network or payment method changes nothing.
@@ -83,12 +89,46 @@ module Purchase::Risk
     end
 
     def chargebacks_within_grace_period?(chargebacked_purchases)
-      unique_chargebacked_purchases = chargebacked_purchases.uniq do |purchase|
-        purchase.bundle_purchase&.id || purchase.id
-      end
-      return false if unique_chargebacked_purchases.count > CHARGEBACK_GRACE_LIMIT
+      cutoff = CHARGEBACK_GRACE_PERIOD.ago
+      return false unless chargebacked_purchases.all? { _1.chargeback_date.present? && _1.chargeback_date < cutoff }
 
-      unique_chargebacked_purchases.all? { _1.chargeback_date < CHARGEBACK_GRACE_PERIOD.ago }
+      ActiveRecord::Associations::Preloader.new(records: chargebacked_purchases, associations: :bundle_purchase).call
+      payments = chargebacked_purchases.map { _1.bundle_purchase || _1 }.uniq(&:id)
+      ActiveRecord::Associations::Preloader.new(records: payments, associations: [:merchant_account, :disputes, :charge_purchase, { charge: [:merchant_account, :dispute] }]).call
+
+      payment_groups = payments.group_by { chargeback_payment_identity(_1) }
+      return false if payment_groups.size > CHARGEBACK_GRACE_LIMIT
+
+      payment_groups.values.all? do |purchases|
+        next true if purchases.one?
+
+        # A shared transaction cannot resolve conflicting explicit dispute identifiers.
+        disputes = purchases.flat_map { _1.disputes.to_a + [_1.charge&.dispute].compact }.uniq(&:id)
+        processor = purchases.first.charge&.processor.presence || purchases.first.charge_processor_id.presence
+        disputes.map { _1.charge_processor_dispute_id.presence }.compact.uniq.size <= 1 &&
+          disputes.all? { processor.nil? || _1.charge_processor_id.blank? || _1.charge_processor_id == processor }
+      end
+    end
+
+    def chargeback_payment_identity(purchase)
+      fallback = [:purchase, purchase.id]
+      charge = purchase.charge
+      if charge
+        return fallback unless charge.processor.present? && charge.processor_transaction_id.present? &&
+          charge.merchant_account.present? && charge.merchant_account.charge_processor_id == charge.processor &&
+          charge.seller_id == purchase.seller_id &&
+          (purchase.charge_processor_id.blank? || purchase.charge_processor_id == charge.processor) &&
+          (purchase.merchant_account_id.nil? || purchase.merchant_account_id == charge.merchant_account_id) &&
+          (purchase.stripe_transaction_id.blank? || purchase.stripe_transaction_id == charge.processor_transaction_id)
+
+        return [:charge, charge.id]
+      end
+      return fallback if purchase.charge_purchase.present?
+
+      return fallback unless purchase.charge_processor_id.present? && purchase.stripe_transaction_id.present? &&
+        purchase.merchant_account.present? && purchase.merchant_account.charge_processor_id == purchase.charge_processor_id
+
+      [:transaction, purchase.charge_processor_id, purchase.merchant_account_id, purchase.stripe_transaction_id]
     end
 
     def check_for_past_fraudulent_buyers
@@ -103,7 +143,7 @@ module Purchase::Risk
       return if is_recurring_subscription_charge
       return if free_purchase?
 
-      buyer_ip_addresses = User.where(email: blockable_emails_if_fraudulent_transaction).pluck(:current_sign_in_ip, :last_sign_in_ip, :account_created_ip).flatten.compact.uniq
+      buyer_ip_addresses = User.where(email: blockable_emails_if_fraudulent_transaction).pluck(*ACCOUNT_IP_COLUMNS).flatten.compact.uniq
       seller_ip_addresses = [seller.current_sign_in_ip, seller.last_sign_in_ip, seller.account_created_ip].compact
       buyer_side_ip_addresses = ([ip_address].compact + buyer_ip_addresses).uniq
       ip_addresses_to_check = seller_ip_addresses + buyer_side_ip_addresses
@@ -121,13 +161,20 @@ module Purchase::Risk
       # The previous carve-out short-circuited on "any seller IP is blocked" and was gated on
       # compliant?, so it both skipped the buyer check outright and excluded every never-reviewed
       # seller — not_reviewed being the initial risk state (gumroad-private#1755).
-      return if (blocked_ip_addresses & buyer_side_ip_addresses).empty?
+      matched_ip_addresses = blocked_ip_addresses & buyer_side_ip_addresses
+      return if matched_ip_addresses.empty?
 
+      matched_ip_addresses.each { log_risk_block(:ip_address, _1) }
       self.error_code = PurchaseErrorCode::BLOCKED_IP_ADDRESS
       # The blocked address may be the buyer's account IP rather than the one this request came
       # from, and a browser switch never moves an IP at all, so the old "different browser and/or
       # internet connection" wording was advice that frequently could not work.
       errors.add :base, BLOCKED_IDENTIFIER_ERROR
+    end
+
+    # Hashed so a support lookup can match a value without raw identifiers landing in logs.
+    def log_risk_block(object_type, value)
+      Rails.logger.warn("risk_block object_type=#{object_type} sha=#{Digest::SHA256.hexdigest(value.to_s)[0, RISK_BLOCK_LOG_HASH_LENGTH]} seller_id=#{seller_id}")
     end
 
     def past_blocked_object(object)

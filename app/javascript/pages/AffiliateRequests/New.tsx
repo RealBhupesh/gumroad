@@ -1,8 +1,8 @@
 import { useForm, usePage } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
 
 import { CreatorProfile } from "$app/parsers/profile";
+import { cast } from "$app/utils/cast";
 
 import { Button } from "$app/components/Button";
 import { useAppDomain } from "$app/components/DomainSettings";
@@ -24,9 +24,7 @@ type Props = {
 };
 
 const AffiliateRequestsNew = () => {
-  const { creator_profile, success, requester_has_existing_account, email_param } = typia.assert<Props>(
-    usePage().props,
-  );
+  const { creator_profile, success, requester_has_existing_account, email_param } = cast<Props>(usePage().props);
 
   const appDomain = useAppDomain();
   const loggedInUser = useLoggedInUser();
@@ -52,10 +50,13 @@ const AffiliateRequestsNew = () => {
 
   return (
     <Layout creatorProfile={creator_profile}>
-      <PageHeader
-        title={`Become an affiliate for ${creator_profile.name}`}
-        className="mx-auto w-full max-w-6xl border-0 lg:px-0"
-      />
+      {/* Gutter outside the cap, matching the form below, keeps the title on the form's left edge. */}
+      <div className="px-4 lg:px-0">
+        <PageHeader
+          title={`Become an affiliate for ${creator_profile.name}`}
+          className="mx-auto w-full max-w-6xl border-0"
+        />
+      </div>
       <form className="border-y border-border px-4 pt-8 lg:px-0" onSubmit={onSubmit}>
         <FormSection
           className="mx-auto w-full max-w-6xl"

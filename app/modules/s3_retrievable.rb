@@ -22,11 +22,20 @@ module S3Retrievable
     extname = File.extname(s3_url)
     basename = Digest::MD5.hexdigest(File.basename(s3_url, extname))
     tempfile = Tempfile.new([basename, extname], encoding:)
-    self.s3_object.download_file(tempfile.path)
+    begin
+      s3_object.download_file(tempfile.path)
+    rescue Aws::S3::Errors::NotFound => e
+      # S3 compares keys byte-for-byte, so a row whose key is in the other Unicode normalization
+      # form than the object (NFC in our data, NFD from a macOS upload) misses. A URL-only caller
+      # can heal that itself; a caller that must read the bytes — stamping — has no way out.
+      normalized_key = S3KeyUnicodeNormalization.existing_variant(s3_key)
+      raise e.exception("Key = #{s3_key} -- #{self.class.name}.id = #{id}") if normalized_key.nil?
+
+      File.truncate(tempfile.path, 0) # a failed download can leave a partial object behind
+      Aws::S3::Resource.new.bucket(S3_BUCKET).object(normalized_key).download_file(tempfile.path)
+    end
     tempfile.rewind
     yield tempfile
-  rescue Aws::S3::Errors::NotFound => e
-    raise e.exception("Key = #{s3_key} -- #{self.class.name}.id = #{id}")
   ensure
     tempfile&.close!
   end
@@ -58,14 +67,16 @@ module S3Retrievable
       define_method(:s3_filename) do
         return unless s3?
 
-        splitted = send(column).split("/")
-        user_external_id = user.try(:external_id)
-        starting_index = 7
-        max_split_count = 8
-        if user_external_id && send(column) =~ %r{\A#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/\w+/#{user_external_id}/}
-          starting_index = 8
-          max_split_count = 9
-        end
+        url = send(column)
+        splitted = url.split("/")
+        # Upload keys are namespaced by the external id of the account that uploaded them, which for
+        # a file a collaborator added is not `user`'s, so accept a guid-shaped namespace as well as
+        # the owner's (archives carry the owner's id but have no guid segment).
+        relative = url.start_with?(S3_BASE_URL) ? url.delete_prefix(S3_BASE_URL) : ""
+        namespaced = relative.match?(%r{\A[^/]+/[^/]+/[A-Za-z0-9]{32}/original/}) ||
+          (user.try(:external_id).present? && relative.split("/")[1] == user.external_id)
+        starting_index = namespaced ? 8 : 7
+        max_split_count = namespaced ? 9 : 8
         splitted.count > max_split_count ? splitted[starting_index..-1].join("/") : splitted.last # to handle file names that have / in them.
       end
 

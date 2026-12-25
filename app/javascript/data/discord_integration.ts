@@ -1,5 +1,4 @@
-import typia from "typia";
-
+import { cast } from "$app/utils/cast";
 import { request } from "$app/utils/request";
 
 type ServerInfo = { ok: true; serverName: string; serverId: string; username: string } | { ok: false };
@@ -10,7 +9,7 @@ export const fetchServerInfo = async (code: string): Promise<ServerInfo> => {
     accept: "json",
   });
   if (response.ok) {
-    const responseData = typia.assert<
+    const responseData = cast<
       { success: true; server_id: string; server_name: string; username: string } | { success: false }
     >(await response.json());
     if (responseData.success) {
@@ -29,16 +28,16 @@ export const fetchServerInfo = async (code: string): Promise<ServerInfo> => {
 export const joinServer = async (
   code: string,
   purchaseId: string,
+  token?: string | null,
 ): Promise<{ ok: true; serverName: string } | { ok: false }> => {
   const response = await request({
-    method: "GET",
-    url: Routes.join_server_integrations_discord_index_path({ format: "json", code, purchase_id: purchaseId }),
+    method: "POST",
+    url: Routes.join_server_integrations_discord_index_path({ format: "json" }),
+    data: { code, purchase_id: purchaseId, token: token ?? undefined },
     accept: "json",
   });
   if (response.ok) {
-    const responseData = typia.assert<{ success: true; server_name: string } | { success: false }>(
-      await response.json(),
-    );
+    const responseData = cast<{ success: true; server_name: string } | { success: false }>(await response.json());
     if (responseData.success) {
       return { ok: true, serverName: responseData.server_name };
     }
@@ -47,16 +46,18 @@ export const joinServer = async (
   return { ok: false };
 };
 
-export const leaveServer = async (purchaseId: string): Promise<{ ok: true; serverName: string } | { ok: false }> => {
+export const leaveServer = async (
+  purchaseId: string,
+  token?: string | null,
+): Promise<{ ok: true; serverName: string } | { ok: false }> => {
   const response = await request({
-    method: "GET",
-    url: Routes.leave_server_integrations_discord_index_path({ format: "json", purchase_id: purchaseId }),
+    method: "POST",
+    url: Routes.leave_server_integrations_discord_index_path({ format: "json" }),
+    data: { purchase_id: purchaseId, token: token ?? undefined },
     accept: "json",
   });
   if (response.ok) {
-    const responseData = typia.assert<{ success: true; server_name: string } | { success: false }>(
-      await response.json(),
-    );
+    const responseData = cast<{ success: true; server_name: string } | { success: false }>(await response.json());
     if (responseData.success) {
       return { ok: true, serverName: responseData.server_name };
     }

@@ -4,7 +4,9 @@ import * as React from "react";
 import { createPortal } from "react-dom";
 
 import { Button } from "$app/components/Button";
+import { HeaderNavContext } from "$app/components/HeaderNavContext";
 import { useIsAboveBreakpoint } from "$app/components/useIsAboveBreakpoint";
+import { useWindowDimensions } from "$app/components/useWindowDimensions";
 import { WithTooltip } from "$app/components/WithTooltip";
 
 // On desktop the preview renders as a persistent sidebar next to the edit form. Below the lg
@@ -200,14 +202,33 @@ export const PreviewSidebar = ({
   children: React.ReactNode;
 } & React.ComponentProps<"aside">) => {
   const isDesktop = useIsAboveBreakpoint("lg");
+  // `useWindowDimensions` measures in a passive effect, so its first value is null — and on that
+  // first commit `useIsAboveBreakpoint` guesses from the user agent, which reads as desktop for a
+  // desktop window narrower than lg. Rendering the copy here then put a live page inside this
+  // `display:none` aside, and the pane below mounted its own copy once the width was known.
+  // Waiting for the measurement costs desktop one effect tick; SSR and the first client render
+  // both omit the preview, so it stays hydration-safe and mounts once, where it is on screen.
+  const dimensions = useWindowDimensions();
   const modeContext = React.useContext(MobilePreviewModeContext);
   const mode = modeContext?.mode ?? "edit";
+  // Under the header nav the page's buttons are in a bar along the bottom, which the pill clears.
+  const pillBottom = React.useContext(HeaderNavContext) ? "5.5rem" : "1rem";
+  // Below lg the aside is `display:none` and the pane below renders the same preview, so rendering
+  // it here as well mounts the preview twice — and in Edit mode mounts one the seller can never
+  // see. Previews are live pages, not thumbnails, so that is a whole page load.
+  const mobilePaneRendersPreview = !isDesktop && modeContext !== null;
 
   return (
     <>
+      {/* `[scrollbar-gutter:stable]` keeps the scrollbar's space reserved whether or not the pane
+          overflows. Without it, a preview whose height grows with its width (cover images keep their
+          aspect ratio) can sit right at the overflow edge: the scrollbar appears, the pane narrows,
+          the scaled preview gets shorter, the scrollbar goes away, the pane widens, and so on every
+          frame. With classic scrollbars (Windows) that is a visible shake; page zoom moves the edge,
+          which is why changing the zoom can start or stop it. */}
       <aside
         className={cx(
-          "sticky top-0 hidden h-screen flex-col gap-4 self-start overflow-y-auto bg-background p-6 lg:flex lg:border-l lg:border-border",
+          "sticky top-0 hidden h-[calc(100dvh-var(--dashboard-header-height,0px))] [scrollbar-gutter:stable] flex-col gap-4 self-start overflow-y-auto bg-background p-6 lg:flex lg:border-l lg:border-border",
           className,
         )}
         // The old visible "Preview" heading is gone (the PreviewChrome bar announces the
@@ -215,7 +236,7 @@ export const PreviewSidebar = ({
         aria-label="Preview"
         {...props}
       >
-        {children}
+        {mobilePaneRendersPreview || dimensions === null ? null : children}
       </aside>
       {/* The desktop sidebar above is display:none below lg, which used to mean mobile sellers
           had NO way to see the preview at all (real support tickets). Below lg the page instead
@@ -236,7 +257,7 @@ export const PreviewSidebar = ({
           {createPortal(
             <div
               className="fixed inset-x-0 z-[9] flex justify-center lg:hidden"
-              style={{ bottom: "calc(1rem + env(safe-area-inset-bottom))" }}
+              style={{ bottom: `calc(${pillBottom} + env(safe-area-inset-bottom))` }}
             >
               <div
                 role="tablist"

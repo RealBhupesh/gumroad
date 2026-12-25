@@ -59,6 +59,18 @@ describe StripeMerchantAccountManager, ".payout_setup_rejection_seller_message" 
     expect(message).not_to include("US number")
   end
 
+  # Stripe names this field `ssn_last_4`, not `id_number`, and its own wording for the two
+  # differs — so the label lookup has to know both spellings.
+  it "names a rejected SSN last 4 as the Tax ID the seller typed" do
+    create(:user_compliance_info, user:, country: "United States")
+
+    message = described_class.payout_setup_rejection_seller_message(
+      rejection("Invalid SSN last 4. 0000 is not an allowed value.", "individual[ssn_last_4]"), user
+    )
+
+    expect(message).to include("couldn't accept the Tax ID you entered")
+  end
+
   it "falls back to a generic sentence for a rejection carrying no param" do
     create(:user_compliance_info, user:)
 
@@ -67,6 +79,52 @@ describe StripeMerchantAccountManager, ".payout_setup_rejection_seller_message" 
     )
 
     expect(message).to include("couldn't accept the details you entered")
+  end
+
+  it "names the address for a Japanese address Stripe cannot find, which carries no param" do
+    create(:user_compliance_info, user:, country: "Japan")
+
+    message = described_class.payout_setup_rejection_seller_message(
+      rejection("Invalid address for Japan. We cannot find an address with town of 梅田 for postal_code 530-0001.", nil), user
+    )
+
+    expect(message).to include("couldn't accept the address you entered")
+  end
+
+  # Stripe names the key inside an address sub-hash, while the form shows one Address field, so the
+  # lookup has to answer for the whole block instead of falling through to the generic sentence.
+  it "names the address for a rejection inside the address sub-hash" do
+    create(:user_compliance_info, user:, country: "Pakistan")
+
+    message = described_class.payout_setup_rejection_seller_message(
+      rejection('Invalid string: "…"; must be at most 200 characters', "individual[address][line1]"), user
+    )
+
+    expect(message).to include("couldn't accept the address you entered")
+    expect(message).to include("It has to be 200 characters or fewer.")
+  end
+
+  it "names the business address for a company address rejection" do
+    create(:user_compliance_info_business, user:, country: "Pakistan",
+                                           business_type: UserComplianceInfo::BusinessTypes::SOLE_PROPRIETORSHIP)
+
+    message = described_class.payout_setup_rejection_seller_message(
+      rejection('Invalid string: "…"; must be at most 200 characters', "company[address][line1]"), user
+    )
+
+    expect(message).to include("couldn't accept the address you entered")
+  end
+
+  # Stripe states the cap only inside the message it refuses with, so a seller over it re-saves the
+  # same value and reads the same sentence back.
+  it "states no cap for a rejection whose message carries none" do
+    create(:user_compliance_info, user:, country: "United States")
+
+    message = described_class.payout_setup_rejection_seller_message(
+      rejection("Invalid SSN last 4. 0000 is not an allowed value.", "individual[ssn_last_4]"), user
+    )
+
+    expect(message).not_to include("characters or fewer")
   end
 
   # These two already have dedicated seller-facing copy and their own retry loops; a second message
@@ -95,5 +153,11 @@ describe StripeMerchantAccountManager, ".payout_setup_rejection_seller_message" 
         Stripe::APIConnectionError.new("connection failed"), user
       )
     ).to be_nil
+  end
+
+  it "tells the seller a no-verdict failure was not a rejection of their details" do
+    expect(described_class.no_verdict_seller_message(Stripe::APIError.new("An unknown error occurred")))
+      .to include("Nothing you entered was rejected")
+    expect(described_class.no_verdict_seller_message(rejection("Invalid value", "individual[id_number]"))).to be_nil
   end
 end

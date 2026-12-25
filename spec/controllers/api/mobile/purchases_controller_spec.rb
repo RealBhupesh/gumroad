@@ -14,6 +14,95 @@ describe Api::Mobile::PurchasesController do
     }
   end
 
+  describe "unconfirmed account" do
+    before do
+      @purchaser.update_column(:confirmed_at, nil)
+      @purchase = create(:purchase, purchaser: @purchaser)
+    end
+
+    it "refuses to list purchases" do
+      get :index, params: @params
+
+      expect(response).to have_http_status(:forbidden)
+      expect(response.parsed_body).to include(success: false)
+      expect(response.parsed_body).not_to have_key(:products)
+    end
+
+    it "refuses to search purchases" do
+      get :search, params: @params
+
+      expect(response).to have_http_status(:forbidden)
+      expect(response.parsed_body).not_to have_key(:purchases)
+    end
+
+    it "refuses to return, archive, unarchive or delete a purchase" do
+      get :purchase_attributes, params: @params.merge(id: @purchase.external_id)
+      expect(response).to have_http_status(:forbidden)
+
+      post :archive, params: @params.merge(id: @purchase.external_id)
+      expect(response).to have_http_status(:forbidden)
+
+      post :unarchive, params: @params.merge(id: @purchase.external_id)
+      expect(response).to have_http_status(:forbidden)
+
+      delete :destroy, params: @params.merge(id: @purchase.external_id)
+      expect(response).to have_http_status(:forbidden)
+
+      expect(@purchase.reload).to have_attributes(is_archived: false, is_deleted_by_buyer: false)
+    end
+
+    it "serves the same purchases once the account is confirmed" do
+      @purchaser.update_column(:confirmed_at, Time.current)
+
+      get :index, params: @params
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body[:products].map { |p| p[:purchase_id] }).to eq([@purchase.external_id])
+    end
+  end
+
+  describe "with a team member's brand token" do
+    before do
+      brand = create(:user)
+      membership = create(:team_membership, user: @purchaser, seller: brand, role: TeamMembership::ROLE_ADMIN)
+      @member_purchase = create(:purchase, purchaser: @purchaser)
+      @brand_purchase = create(:purchase, purchaser: brand)
+      @params[:access_token] = MobileAccountToken.issue!(application: @app, scopes: "mobile_api", expires_in: nil, resource_owner: brand, team_membership: membership).token
+    end
+
+    it "lists, searches and shows the member's own library" do
+      get :index, params: @params
+      expect(response.parsed_body).to include(success: true, user_id: @purchaser.external_id)
+      expect(response.parsed_body[:products].map { |p| p[:purchase_id] }).to eq([@member_purchase.external_id])
+
+      get :search, params: @params
+      expect(response.parsed_body).to include(success: true, user_id: @purchaser.external_id)
+      expect(response.parsed_body[:purchases].map { |p| p[:purchase_id] }).to eq([@member_purchase.external_id])
+
+      get :purchase_attributes, params: @params.merge(id: @member_purchase.external_id)
+      expect(response.parsed_body).to eq({ success: true, product: @member_purchase.json_data_for_mobile }.as_json)
+    end
+
+    it "refuses the brand's own purchases" do
+      get :purchase_attributes, params: @params.merge(id: @brand_purchase.external_id)
+      expect(response).to have_http_status(:not_found)
+
+      post :archive, params: @params.merge(id: @brand_purchase.external_id)
+      expect(response).to have_http_status(:not_found)
+
+      expect(@brand_purchase.reload.is_archived).to eq(false)
+    end
+
+    it "refuses an unconfirmed member even though the brand is confirmed" do
+      @purchaser.update_column(:confirmed_at, nil)
+
+      get :index, params: @params
+
+      expect(response).to have_http_status(:forbidden)
+      expect(response.parsed_body).not_to have_key(:products)
+    end
+  end
+
   describe "GET index" do
     before do
       @mobile_friendly_pdf_product = create(:product, user: @user)
@@ -557,6 +646,100 @@ describe Api::Mobile::PurchasesController do
                                                             ])
     end
 
+    it "builds only the sellers on the returned page, with their counts across the whole result" do
+      seller_1 = create(:named_user)
+      seller_2 = create(:named_user)
+      create(:purchase, purchaser: @purchaser, link: create(:product, user: seller_1), created_at: 3.days.ago)
+      create(:purchase, purchaser: @purchaser, link: create(:product, user: seller_1), created_at: 2.days.ago)
+      create(:purchase, purchaser: @purchaser, link: create(:product, user: seller_2), created_at: 1.day.ago)
+
+      get :search, params: @params.merge(items: 1)
+
+      expect(response.parsed_body[:purchases].size).to eq(1)
+      expect(response.parsed_body[:sellers]).to match_array([{ id: seller_2.external_id, name: seller_2.name, purchases_count: 1 }])
+
+      get :search, params: @params.merge(items: 1, page: 2)
+
+      expect(response.parsed_body[:sellers]).to match_array([{ id: seller_1.external_id, name: seller_1.name, purchases_count: 2 }])
+    end
+
+    it "returns a page that includes a purchase carrying a Sku" do
+      product = create(:product)
+      create(:product_file, link: product)
+      sku = create(:sku, link: product)
+      create(:url_redirect, link: product, purchase: create(:purchase, purchaser: @purchaser, link: product, variant_attributes: [sku]))
+
+      get :search, params: @params
+
+      expect(response).to be_successful
+      expect(response.parsed_body[:purchases].size).to eq(1)
+    end
+
+    it "caps the page size at MAX_SEARCH_RESULTS_SIZE" do
+      stub_const("Api::Mobile::PurchasesController::MAX_SEARCH_RESULTS_SIZE", 2)
+      create_list(:purchase, 3, purchaser: @purchaser)
+
+      get :search, params: @params.merge(items: 1000)
+
+      expect(response.parsed_body[:purchases].size).to eq(2)
+      expect(response.parsed_body[:meta][:pagination][:items]).to eq(2)
+    end
+
+    it "does not run file queries per row" do
+      products = Array.new(2) { create(:product) }
+      products.each { |product| create(:product_file, link: product) }
+      count_file_queries = lambda do
+        queries = []
+        counter = ->(*, payload) { queries << payload[:sql] if payload[:sql].to_s.start_with?("SELECT") && payload[:sql].include?("FROM `product_files`") }
+        ActiveSupport::Notifications.subscribed(counter, "sql.active_record") { get :search, params: @params }
+        queries.size
+      end
+      products.each { |product| create(:url_redirect, link: product, purchase: create(:purchase, purchaser: @purchaser, link: product)) }
+      baseline = count_file_queries.call
+
+      4.times do
+        product = create(:product)
+        create(:product_file, link: product)
+        create(:url_redirect, link: product, purchase: create(:purchase, purchaser: @purchaser, link: product))
+      end
+
+      expect(count_file_queries.call).to eq(baseline)
+      expect(response.parsed_body[:purchases].size).to eq(6)
+      expect(response.parsed_body[:purchases].map { _1[:file_data].size }).to all(eq(1))
+    end
+
+    it "does not run thumbnail Active Storage queries per row" do
+      count_thumbnail_storage_queries = lambda do
+        queries = []
+        counter = lambda do |*, payload|
+          sql = payload[:sql].to_s
+          queries << sql if sql.start_with?("SELECT") && sql.match?(/FROM `active_storage_(attachments|blobs|variant_records)`/)
+        end
+        ActiveSupport::Notifications.subscribed(counter, "sql.active_record") { get :search, params: @params }
+        queries.size
+      end
+
+      products = Array.new(2) { create(:product) }
+      products.each do |product|
+        thumbnail = create(:thumbnail, product:)
+        thumbnail.url # create the variant record once, so the request only reads
+        create(:url_redirect, link: product, purchase: create(:purchase, purchaser: @purchaser, link: product))
+      end
+      baseline = count_thumbnail_storage_queries.call
+      expect(response.parsed_body[:purchases].map { _1[:thumbnail_url] }).to all(be_present)
+
+      4.times do
+        product = create(:product)
+        thumbnail = create(:thumbnail, product:)
+        thumbnail.url
+        create(:url_redirect, link: product, purchase: create(:purchase, purchaser: @purchaser, link: product))
+      end
+
+      expect(count_thumbnail_storage_queries.call).to eq(baseline)
+      expect(response.parsed_body[:purchases].size).to eq(6)
+      expect(response.parsed_body[:purchases].map { _1[:thumbnail_url] }).to all(be_present)
+    end
+
     describe "filter by seller" do
       it "returns purchases for a given user and seller" do
         seller_1 = create(:named_user)
@@ -958,6 +1141,23 @@ describe Api::Mobile::PurchasesController do
         get :search, params: @params
 
         preorder_item = response.parsed_body[:purchases].find { _1[:purchase_id] == authorization_purchase.external_id }
+        expect(preorder_item).to be_present
+        expect(preorder_item).not_to have_key(:product_updates_data)
+      end
+
+      it "is omitted for a preorder whose charge purchase has no url_redirect" do
+        preorder_product = create(:product, user: @user, is_in_preorder_state: true)
+        preorder_link = create(:preorder_link, link: preorder_product, release_at: 2.days.from_now)
+        authorization_purchase = create(:preorder_authorization_purchase, link: preorder_product, purchaser: @purchaser, seller: @user, email: @purchaser.email)
+        preorder = create(:preorder, preorder_link:, seller: @user, purchaser: @purchaser, state: "charge_successful")
+        authorization_purchase.update!(preorder:)
+        charge_purchase = create(:purchase, link: preorder_product, preorder:, purchaser: @purchaser, seller: @user)
+
+        get :search, params: @params
+
+        expect(response).to have_http_status(:ok)
+        expect(response).to match_json_schema("api/mobile/purchases_search")
+        preorder_item = response.parsed_body[:purchases].find { _1[:purchase_id] == charge_purchase.external_id }
         expect(preorder_item).to be_present
         expect(preorder_item).not_to have_key(:product_updates_data)
       end

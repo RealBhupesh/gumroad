@@ -98,13 +98,30 @@ const PRODUCT_VARIANT_FIELDS: FieldDefinition[] = [
 
 const SHARED_PRODUCT_FIELDS: FieldDefinition[] = [
   { name: "custom_permalink", type: "string | null", description: "Custom URL slug for the product" },
-  { name: "custom_receipt", type: "string | null", description: "Custom receipt text" },
+  {
+    name: "custom_receipt",
+    type: "string | null",
+    description:
+      "Deprecated legacy receipt text field. Receipt text saved in the product editor is returned in custom_receipt_text instead",
+  },
+  { name: "custom_receipt_text", type: "string | null", description: "Message shown on the buyer's receipt" },
+  {
+    name: "custom_view_content_button_text",
+    type: "string | null",
+    description: "Text on the receipt's button that opens the product",
+  },
   { name: "custom_summary", type: "string | null", description: "Custom summary shown to buyers" },
   { name: "custom_html", type: "string | null", description: "Custom landing page HTML for the product" },
   {
     name: "custom_fields",
     type: "array",
     description: "Combined list of the seller's global checkout custom fields and the product's own custom fields",
+  },
+  {
+    name: "additional_details",
+    type: "array",
+    description:
+      "Name and value rows shown under Additional details on the product page, in display order; rows with neither a name nor a value are left out",
   },
   { name: "customizable_price", type: "boolean | null", description: "Whether pay-what-you-want pricing is enabled" },
   { name: "description", type: "string | null", description: "Product description" },
@@ -266,6 +283,12 @@ export const PRODUCT_FIELDS: FieldDefinition[] = [
       },
       { name: "filetype", type: "string", description: 'File extension (e.g. "pdf") or "link" for external URLs' },
       { name: "filegroup", type: "string", description: 'Group classification (e.g. "audio", "video", "document")' },
+      {
+        name: "stream_only",
+        type: "boolean",
+        description:
+          "True when downloads are disabled for this file and the buyer opens it in the player or in-browser reader instead",
+      },
     ],
   },
   {
@@ -726,6 +749,12 @@ export const USER_FIELDS: FieldDefinition[] = [
   },
   { name: "url", type: "string", description: "User's Gumroad profile URL" },
   { name: "profile_picture_url", type: "string", description: "URL of the user's profile picture" },
+  {
+    name: "share_image_url",
+    type: "string | null",
+    description:
+      "URL of the seller's storefront share image, shown in link previews of their storefront and its pages. Null when unset, in which case previews use the generated subscribe card or the profile picture. Available with the 'view_profile', 'edit_profile' or 'account' scope.",
+  },
 ];
 
 export const INSTALLMENT_FIELDS: FieldDefinition[] = [
@@ -933,6 +962,31 @@ export const OFFER_CODE_FIELDS: FieldDefinition[] = [
     description: "Minimum order total in cents required for the offer code to apply. null when there is no minimum.",
   },
   { name: "universal", type: "boolean", description: "Whether this code applies to all products" },
+  {
+    name: "currency_type",
+    type: "string | null",
+    description: "Currency for a fixed discount. Percentage discounts have no currency restriction.",
+  },
+  {
+    name: "auto_apply",
+    type: "boolean",
+    description: "Whether this universal code applies automatically during its validity period",
+  },
+  {
+    name: "sale_label",
+    type: "string | null",
+    description: 'Label for the automatic sale. The storefront displays "Sale" when this field is null.',
+  },
+  {
+    name: "valid_at",
+    type: "string | null",
+    description: "Start time as an RFC 3339 timestamp in UTC. null means no start limit.",
+  },
+  {
+    name: "expires_at",
+    type: "string | null",
+    description: "End time as an RFC 3339 timestamp in UTC. null means no end limit.",
+  },
   { name: "times_used", type: "number", description: "Number of times this code has been redeemed" },
 ];
 

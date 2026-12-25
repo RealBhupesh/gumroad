@@ -8,23 +8,20 @@ import { Alert } from "$app/components/ui/Alert";
 
 const DebitCardSection = ({
   isFormDisabled,
-  hasConnectedStripe,
-  feeInfoText,
+  isBlockedByStripeConnect,
   savedCard,
   setDebitCard,
 }: {
   isFormDisabled: boolean;
-  hasConnectedStripe: boolean;
-  feeInfoText: string;
+  isBlockedByStripeConnect: boolean;
   savedCard: SavedCreditCard | null;
   setDebitCard: (debitCard: PayoutDebitCardData) => void;
 }) => (
   <>
-    <div className="whitespace-pre-line">{feeInfoText}</div>
     <section className="grid gap-8">
       <PayoutCreditCard saved_card={savedCard} is_form_disabled={isFormDisabled} setDebitCard={setDebitCard} />
     </section>
-    {hasConnectedStripe ? (
+    {isBlockedByStripeConnect ? (
       <section>
         <Alert variant="warning">
           You cannot change your payout method to card because you have a stripe account connected.

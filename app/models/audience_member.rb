@@ -10,10 +10,18 @@ class AudienceMember < ApplicationRecord
     not_bought_product_ids not_bought_variant_ids
     paid_more_than_cents paid_less_than_cents
     created_after created_before
+    not_purchased_since
     bought_from
     active_customers_only minimum_license_uses
     affiliate_product_ids
+    waitlisted_product_ids
+    exclude_emails include_emails
   ].freeze
+
+  # The two price bounds are mapped as `long` in Elasticsearch, so a non-numeric value
+  # makes the whole range query fail with a 400 (and MySQL silently coerces it to 0, so the
+  # two engines disagree). Only an integer bound is kept; anything else drops the filter.
+  INTEGER_FILTER_KEYS = %i[paid_more_than_cents paid_less_than_cents].freeze
 
   belongs_to :seller, class_name: "User"
   after_initialize :assign_default_details_value
@@ -25,6 +33,11 @@ class AudienceMember < ApplicationRecord
 
   def self.normalize_filter_params(params)
     params = params.slice(*FILTER_PARAM_KEYS)
+    INTEGER_FILTER_KEYS.each do |key|
+      next unless params.key?(key)
+      integer = Integer(params[key].to_s, 10, exception: false)
+      integer.nil? ? params.delete(key) : params[key] = integer
+    end
     if params.key?(:active_customers_only)
       params[:active_customers_only] = ActiveModel::Type::Boolean.new.cast(params[:active_customers_only])
     end
@@ -42,10 +55,22 @@ class AudienceMember < ApplicationRecord
   # resolved member list against the CURRENT filter criteria is cheap even when running
   # the unrestricted filter over the whole audience would be slow. Used by blast retries
   # to revalidate their snapshotted recipient lists.
-  def self.filter(seller_id:, params: {}, with_ids: false, ids: nil)
+  #
+  # as_of: the audience as it stood then. The row and the purchase, follow or affiliation that
+  # qualifies the member must predate it; `refresh!` adds later purchases to an existing row
+  # without touching `created_at`, so the row bound alone is not enough.
+  #
+  # purchase_ids: limits qualifying purchases before selecting the highest matching id,
+  # so a stale projection can be rechecked against live purchase eligibility.
+  def self.filter(seller_id:, params: {}, with_ids: false, ids: nil, as_of: nil, purchase_ids: nil)
     params = normalize_filter_params(params)
     base_scope = where(seller_id:)
     base_scope = base_scope.where(id: ids) if ids
+    base_scope = base_scope.where(created_at: ..as_of) if as_of
+    # Removing members never adds one, so an exclusion can live on the base scope: every
+    # subquery built below inherits it and the engines cannot disagree about who is out.
+    base_scope = base_scope.where.not(email: params[:exclude_emails]) if params[:exclude_emails].present?
+    base_scope = base_scope.where(email: params[:include_emails]) if params[:include_emails].present?
 
     if params[:type]
       types_sql = base_scope.where(params[:type] => true).to_sql
@@ -106,6 +131,14 @@ class AudienceMember < ApplicationRecord
       created_at_sql = created_at_relation.to_sql
     end
 
+    # Keeps never-buyers (NULL max_purchase_created_at). Not part of the per-record JSON_TABLE
+    # filter: it constrains the member's whole purchase history, not a single purchase row.
+    if params[:not_purchased_since]
+      not_purchased_since_sql = base_scope
+        .where("max_purchase_created_at IS NULL OR max_purchase_created_at < ?", params[:not_purchased_since])
+        .to_sql
+    end
+
     if params[:bought_from]
       country_relation = base_scope.where("JSON_CONTAINS(details->'$.purchases[*].country', ?)", %("#{params[:bought_from]}"))
       country_sql = country_relation.to_sql
@@ -117,6 +150,15 @@ class AudienceMember < ApplicationRecord
       affiliates_where_sql = ([json_contains] * params[:affiliate_product_ids].size).join(" OR ")
       affiliates_relation = affiliates_relation.where(affiliates_where_sql, *params[:affiliate_product_ids])
       affiliates_sql = affiliates_relation.to_sql
+    end
+
+    # Reads live `waitlist_entries` rows, which the details JSON does not carry.
+    if params[:waitlisted_product_ids]
+      waitlisted = Follower.active.joins(:waitlist_entries)
+        .where("followers.followed_id = audience_members.seller_id AND followers.email = audience_members.email")
+        .where(waitlist_entries: { product_id: params[:waitlisted_product_ids] })
+      waitlisted = waitlisted.where(confirmed_at: ..as_of, waitlist_entries: { created_at: ..as_of }) if as_of
+      waitlisted_sql = base_scope.where(waitlisted.arel.exists).to_sql
     end
 
     purchase_detail_filter_present = params.values_at(
@@ -134,7 +176,7 @@ class AudienceMember < ApplicationRecord
     filter_purchases_when ||= (params[:paid_more_than_cents] && params[:paid_less_than_cents])
     filter_purchases_when ||= (params[:created_after] && params[:created_before])
     filter_purchases_when ||= params[:active_customers_only] || params[:minimum_license_uses]
-    if filter_purchases_when || with_ids
+    if filter_purchases_when || with_ids || as_of || purchase_ids
       json_filter = base_scope
       json_table = <<~SQL.squish
         JSON_TABLE(details, '$' COLUMNS (
@@ -159,6 +201,7 @@ class AudienceMember < ApplicationRecord
         ))
       SQL
       json_filter = json_filter.joins("INNER JOIN #{json_table} AS jt")
+      json_filter = json_filter.where("jt.purchase_id IN (?)", purchase_ids) if purchase_ids
       # MySQL expands sibling JSON_TABLE paths into disjoint rows. A purchase predicate keeps
       # only purchase rows, and an affiliate-product predicate keeps only affiliate rows; asking
       # one `jt` row to satisfy both made affiliate posts with purchase filters resolve nobody.
@@ -218,6 +261,29 @@ class AudienceMember < ApplicationRecord
         where_conditions = timestamp_columns.map { "jt.#{_1} < :date" }.join(" OR ")
         json_filter = json_filter.where(where_conditions, date: params[:created_before])
       end
+      if as_of
+        # Purchase predicates keep only purchase rows, on which the follower and affiliate
+        # timestamps are NULL, so bound the purchase row only once `jt` is narrowed to purchases.
+        purchase_predicate = params.values_at(
+          :bought_product_ids, :bought_variant_ids, :paid_more_than_cents, :paid_less_than_cents,
+          :bought_from, :active_customers_only, :minimum_license_uses
+        ).any?
+        case params[:type]
+        when "customer"
+          json_filter = json_filter.where("jt.purchase_created_at <= ?", as_of)
+        when "follower"
+          # The details JSON stores the follow date; eligibility begins at confirmation.
+          json_filter = json_filter
+            .joins("INNER JOIN followers ON followers.followed_id = audience_members.seller_id AND followers.email = audience_members.email")
+            .where("followers.confirmed_at <= ?", as_of)
+          json_filter = json_filter.where("jt.purchase_created_at <= ?", as_of) if purchase_predicate
+        when "affiliate"
+          json_filter = json_filter.where("affiliate_jt.affiliate_created_at <= ?", as_of)
+          json_filter = json_filter.where("jt.purchase_created_at <= ?", as_of) if purchase_predicate
+        else
+          json_filter = json_filter.where("COALESCE(jt.purchase_created_at, jt.follower_created_at, jt.affiliate_created_at) <= ?", as_of)
+        end
+      end
       if params[:bought_product_ids] && params[:bought_variant_ids]
         json_filter = json_filter.where("jt.purchase_product_id IN (?) OR jt.purchase_variant_id IN (?)", params[:bought_product_ids], params[:bought_variant_ids])
       else
@@ -273,8 +339,10 @@ class AudienceMember < ApplicationRecord
       not_bought_variants_sql,
       prices_sql,
       created_at_sql,
+      not_purchased_since_sql,
       country_sql,
       affiliates_sql,
+      waitlisted_sql,
       json_filter_sql,
     ].compact
     return base_scope if subqueries.empty?
@@ -355,7 +423,8 @@ class AudienceMember < ApplicationRecord
     end
 
     def compact_details
-      self.details = self.details.compact_blank
+      # GDPR erasure nulls details in SQL, so a persisted row can load with nil.
+      self.details = (details || {}).compact_blank
       self.details.slice("purchases", "affiliates").each { _2.each(&:compact_blank!) }
     end
 

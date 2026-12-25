@@ -17,7 +17,7 @@ class InstantPayoutsService
     return { success: false, error: "You need at least $1 in settled balance to request an instant payout." } if balances.sum(&:holding_amount_cents) < StripePayoutProcessor::MINIMUM_INSTANT_PAYOUT_AMOUNT_CENTS
 
     if balances.any? { |balance| balance.holding_amount_cents > StripePayoutProcessor::MAXIMUM_INSTANT_PAYOUT_AMOUNT_CENTS }
-      return { success: false, error: "Your balance exceeds the maximum instant payout amount. Please contact support for assistance." }
+      return { success: false, error: "One day's earnings are over $9,999, the instant payout limit. We'll send them with your #{seller.standard_payout_frequency} payout." }
     end
 
     balances.each_with_object([[]]) do |balance, batches|
@@ -27,19 +27,23 @@ class InstantPayoutsService
       batches.last << balance
     end.then do |batches|
       results = batches.map do |batch|
-        payment, payment_errors = Payouts.create_payment(
+        payments = Payouts.create_payments(
           batch.last.date,
           PayoutProcessorType::STRIPE,
           seller,
           payout_type: Payouts::PAYOUT_TYPE_INSTANT
         )
 
-        if payment.present? && payment_errors.blank?
+        outcomes = payments.map do |payment, payment_errors|
+          next false unless payment.present? && payment_errors.blank?
+
           StripePayoutProcessor.process_payments([payment])
-          { success: !payment.failed? }
-        else
-          { success: false }
+          !payment.failed?
+        rescue => error
+          ErrorNotifier.notify(error, payment_id: payment.id)
+          false
         end
+        { success: outcomes.present? && outcomes.all? }
       end
 
       if results.all? { |result| result[:success] }

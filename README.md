@@ -24,7 +24,7 @@
 
 We don't run an inbound review queue on this repo. To contribute a change: **fork the repo, open the pull request on your own fork, then email [support@gumroad.com](mailto:support@gumroad.com) with a link to it.** We read every submission and merge the ones we want on our side, keeping your authorship — though we can't promise a reply to each one or a timeline.
 
-Your PR still has to meet the same bar as our own work — visual evidence for anything user-facing, QA steps, test results, and an AI disclosure naming the model. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guidelines and the substitutions that apply when working from a fork.
+Your PR still has to meet the same bar as our own work — visual evidence for anything user-facing, QA steps, test results, and the AI provenance block (model, provider and prompts). See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guidelines and the substitutions that apply when working from a fork.
 
 ## Table of Contents
 
@@ -76,45 +76,36 @@ sudo usermod -aG docker $(whoami)
 
 #### MySQL & Percona Toolkit
 
-Install a local version of MySQL 8.0.x to match the version running in production.
+Install a local version of MySQL 8.4.x to match the version running in production.
 
 The local version of MySQL is a dependency of the Ruby `mysql2` gem. You do not need to start an instance of the MySQL service locally. The app will connect to a MySQL instance running in the Docker container.
 
 - For MacOS:
 
 ```bash
-brew install mysql@8.0 percona-toolkit
-brew link --force mysql@8.0
+brew install mysql@8.4 percona-toolkit
+brew link --force mysql@8.4
 
 # to use Homebrew's `openssl`:
 brew install openssl
 bundle config --global build.mysql2 --with-opt-dir="$(brew --prefix openssl)"
 
 # ensure MySQL is not running as a service
-brew services stop mysql@8.0
+brew services stop mysql@8.4
 ```
 
 - For Linux:
   - MySQL:
-    - https://dev.mysql.com/doc/refman/8.0/en/linux-installation.html
+    - https://dev.mysql.com/doc/refman/8.4/en/linux-installation.html
     - `apt install libmysqlclient-dev`
   - Percona Toolkit: https://www.percona.com/doc/percona-toolkit/LATEST/installation.html
 
-#### Image Processing Libraries
-
-##### ImageMagick
+#### ImageMagick
 
 We use `imagemagick` for preview editing.
 
 - For MacOS: `brew install imagemagick`
 - For Linux: `sudo apt-get install imagemagick`
-
-##### libvips
-
-For newer image formats we use `libvips` for image processing with ActiveStorage.
-
-- For MacOS: `brew install libvips`
-- For Linux: `sudo apt-get install libvips-dev`
 
 #### FFmpeg
 
@@ -295,7 +286,7 @@ bin/rake task_name
 
 We use ESLint for JS, and Rubocop for Ruby. Your editor should support displaying and fixing issues reported by these inline, and CI checks these on every push.
 
-If you'd like, you can run `git config --local core.hooksPath .githooks` to check for these locally when committing.
+Run `git config --local core.hooksPath .githooks` once in your clone. It checks for these locally when committing, and it refuses a commit message without the [AI provenance](CONTRIBUTING.md#ai-provenance) block.
 
 ## Common Issues
 

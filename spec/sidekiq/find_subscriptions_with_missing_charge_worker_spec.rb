@@ -83,6 +83,39 @@ describe FindSubscriptionsWithMissingChargeWorker do
           end
         end
 
+        it "queues a fully refunded subscription only once its period plus 75 minutes has elapsed" do
+          @subscription.original_purchase.update_columns(stripe_refunded: true)
+          subscription_end_time = @initial_purchase_time + @subscription.period
+
+          travel_to @initial_purchase_time + 15.days do
+            described_class.new.perform(@batch_number)
+
+            expect(RecurringChargeWorker.jobs.size).to eq(0)
+          end
+
+          travel_to subscription_end_time + 74.minutes do
+            described_class.new.perform(@batch_number)
+
+            expect(RecurringChargeWorker.jobs.size).to eq(0)
+          end
+
+          travel_to subscription_end_time + 76.minutes do
+            described_class.new.perform(@batch_number)
+
+            expect(RecurringChargeWorker).to have_enqueued_sidekiq_job(@subscription.id, true)
+          end
+        end
+
+        it "does not queue subscriptions with a standing chargeback" do
+          @subscription.original_purchase.update_columns(chargeback_date: @initial_purchase_time + 1.day)
+
+          travel_to @six_months_after_purchase do
+            described_class.new.perform(@batch_number)
+
+            expect(RecurringChargeWorker.jobs.size).to eq(0)
+          end
+        end
+
         it "does not queue free subscriptions" do
           travel_to @six_months_after_purchase do
             @subscription.original_purchase.update_columns(price_cents: 0, displayed_price_cents: 0)
@@ -108,6 +141,37 @@ describe FindSubscriptionsWithMissingChargeWorker do
             described_class.new.perform(@batch_number)
 
             expect(RecurringChargeWorker.jobs.size).to eq(0)
+          end
+        end
+
+        context "when a free trial ended while the bank was still confirming an Indian card mandate" do
+          before do
+            product = create(:membership_product, free_trial_enabled: true, free_trial_duration_amount: 1, free_trial_duration_unit: :week)
+            @trial_subscription = create(:subscription, link: product, id: 2_000)
+            create(:membership_purchase, link: product, subscription: @trial_subscription, purchase_state: "not_charged", is_free_trial_purchase: true, price_cents: 300)
+            @trial_subscription.update!(
+              free_trial_ends_at: @initial_purchase_time + 7.days,
+              renewal_disabled_due_to_indian_card_mandate: true,
+              stripe_mandate_id: "mandate_held"
+            )
+          end
+
+          it "queues a held membership although it has no successful charge" do
+            @trial_subscription.update!(indian_card_mandate_hold_pending: true)
+
+            travel_to @initial_purchase_time + 15.days do
+              described_class.new.perform(@batch_number)
+
+              expect(RecurringChargeWorker.jobs.map { |job| job["args"] }).to eq([[@trial_subscription.id, true]])
+            end
+          end
+
+          it "skips the membership when it is not held" do
+            travel_to @initial_purchase_time + 15.days do
+              described_class.new.perform(@batch_number)
+
+              expect(RecurringChargeWorker.jobs.size).to eq(0)
+            end
           end
         end
 

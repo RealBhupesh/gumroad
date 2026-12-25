@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "inertia_rails/rspec"
 
 describe UsersController, :vcr, type: :controller do
   CUSTOM_HTML_CSP = RendersCustomHtmlPages::CUSTOM_HTML_CSP
@@ -21,6 +22,61 @@ describe UsersController, :vcr, type: :controller do
       expect(response.body).to include(%(property="og:title"))
       expect(response.body).to include(%(src="/landing/embed"))
       expect(response.body).not_to include("<h1>Live profile page</h1>")
+    end
+
+    it "adds no banner when the document carries no flash" do
+      get :show
+      expect(response).to be_successful
+      # The flashed case is driven through the real confirm redirect in
+      # spec/requests/profile_custom_html_spec.rb; a controller test cannot plant
+      # a flash of its own, so this pins the other half: no chrome when empty.
+      expect(response.body).not_to include(%(id="gumroad-flash-banner"))
+    end
+
+    describe "head tags on a custom domain" do
+      before do
+        CustomDomain.create(domain: "pinned-scheme.example.com", user: seller)
+        @request.host = "pinned-scheme.example.com"
+      end
+
+      it "pins the canonical and og:url scheme to the app protocol, not the request's" do
+        # the request arrives over http; only PROTOCOL may decide the emitted scheme
+        stub_const("PROTOCOL", "https")
+
+        get :show
+
+        expect(response.body).to include(%(rel="canonical" href="https://pinned-scheme.example.com/"))
+        expect(response.body).to include(%(property="og:url" content="https://pinned-scheme.example.com/"))
+      end
+
+      it "emits the same description the standard profile head does" do
+        get :show
+
+        expect(response.body).to include(%(<meta name="description" content="Maker of things">))
+        expect(response.body).to include(%(property="og:description" content="Maker of things">))
+      end
+
+      it "uses the seller's SEO title and description over the name and bio" do
+        seller.seller_profile.update!(seo_title: "Jane's studio", seo_description: "Posters & prints.")
+
+        get :show
+
+        expect(response.body).to include("<title>Jane&#39;s studio</title>")
+        expect(response.body).to include(%(property="og:title" content="Jane&#39;s studio"))
+        expect(response.body).to include(%(<meta name="description" content="Posters &amp; prints.">))
+        expect(response.body).to include(%(property="og:description" content="Posters &amp; prints.">))
+        expect(response.body).to include(%(title="Jane Doe"))
+      end
+
+      it "names the creator when the seller has no bio" do
+        seller.update!(bio: nil)
+
+        get :show
+
+        description = "Get the latest products and updates from Jane Doe on Gumroad."
+        expect(response.body).to include(%(<meta name="description" content="#{description}">))
+        expect(response.body).to include(%(property="og:description" content="#{description}">))
+      end
     end
 
     it "sandboxes the iframe without same-origin or top-navigation" do
@@ -82,6 +138,64 @@ describe UsersController, :vcr, type: :controller do
       end
     end
 
+    describe "google-site-verification meta tag" do
+      before do
+        seller.update!(
+          enable_verify_domain_third_party_services: true,
+          google_meta_tag: "<meta name='google-site-verification' content='Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx' />"
+        )
+        CustomDomain.create(domain: "google-verify-wrapper.example.com", user: seller)
+        @request.host = "google-verify-wrapper.example.com"
+      end
+
+      it "renders the tag in the hand-built wrapper head on a custom domain" do
+        get :show
+
+        expect(response.body).to include(%(src="/landing/embed"))
+        expect(response.body).to include(
+          %(<meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx">)
+        )
+      end
+
+      it "does not render the tag when domain verification is disabled" do
+        seller.update!(enable_verify_domain_third_party_services: false)
+
+        get :show
+
+        expect(response.body).to include(%(src="/landing/embed"))
+        expect(response.body).not_to include(%(name="google-site-verification"))
+      end
+
+      # The wrapper builds its own <head> instead of going through set_meta_tag,
+      # so it is NOT behind CustomDomainConfig's GumroadDomainConstraint branch:
+      # a custom-HTML storefront on its {username}.gumroad.com subdomain serves
+      # the tag too. The settings copy and help article 174 said otherwise and
+      # a support reply repeated it to a seller (2026-12-09, gp#5507).
+      it "renders the tag on the subdomain, not only on a custom domain" do
+        @request.host = URI.parse(seller.subdomain_with_protocol).host
+
+        get :show
+
+        expect(response.body).to include(%(src="/landing/embed"))
+        expect(response.body).to include(
+          %(<meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx">)
+        )
+      end
+
+      # The other half of what help article 174 promises: the tag rides the
+      # hand-built wrapper head, so a profile WITHOUT custom HTML gets none of
+      # it on its subdomain, and Search Console cannot verify that address.
+      it "does not render the tag on a standard subdomain profile" do
+        seller.update!(custom_html: "")
+        @request.host = URI.parse(seller.subdomain_with_protocol).host
+
+        get :show
+
+        expect(response.body).not_to include(%(src="/landing/embed"))
+        expect(response.body).not_to include(%(name="google-site-verification"))
+      end
+    end
+
     it "embeds the trusted products-wrapper listener with the landing products endpoint" do
       get :show
       expect(response.body).to include("data-gumroad-products-wrapper")
@@ -91,6 +205,15 @@ describe UsersController, :vcr, type: :controller do
       # engines report the frame URL). Gate on e.source only.
       expect(response.body).not_to include('e.origin !== "null"')
       expect(response.body).to include("e.source !== frame.contentWindow")
+    end
+
+    it "echoes the asking document's token on the products reply" do
+      get :show
+
+      # The page-side bridge discards any reply whose documentToken isn't the
+      # one it minted, so a reply omitting it never resolves the page's promise.
+      reply_body = response.body[/function reply\(payload\) \{(.*?)\n\s*\}/m, 1]
+      expect(reply_body).to include("documentToken")
     end
 
     it "falls back to the default profile page when custom_html is blank" do
@@ -111,6 +234,60 @@ describe UsersController, :vcr, type: :controller do
     end
   end
 
+  describe "GET coffee with a product custom_html" do
+    let(:seller) { create(:user, :eligible_for_service_products, name: "Jane Doe", bio: "Maker of things") }
+
+    let!(:coffee) do
+      create(:product, name: "Buy me a coffee", user: seller, native_type: Link::NATIVE_TYPE_COFFEE,
+                       custom_html: "<section><h1>Live coffee landing page</h1></section>")
+    end
+
+    it "serves the custom landing page at /coffee, the coffee product's canonical URL" do
+      get :coffee
+
+      expect(response).to be_successful
+      expect(response.body).to include(%(id="gumroad-landing-frame"))
+      expect(response.body).to include(%(src="/l/#{coffee.unique_permalink}/landing/embed"))
+      expect(response.body).to include(%(sandbox="#{RendersCustomHtmlPages::CUSTOM_HTML_SANDBOX}"))
+      expect(response.body).not_to include("Live coffee landing page")
+    end
+
+    it "canonicalizes to the coffee URL rather than the short link" do
+      get :coffee
+
+      expect(response.body).to include(%(rel="canonical" href="#{custom_domain_coffee_url(host: seller.subdomain_with_protocol)}"))
+    end
+
+    it "renders the standard coffee page for the custom page's buy button (?wanted=true)", inertia: true do
+      get :coffee, params: { wanted: "true" }
+
+      expect(inertia.component).to eq("Users/Coffee")
+      expect(response.body).not_to include("gumroad-landing-frame")
+    end
+
+    it "renders the standard coffee page for ?native=true", inertia: true do
+      get :coffee, params: { native: "true" }
+
+      expect(inertia.component).to eq("Users/Coffee")
+      expect(response.body).not_to include("gumroad-landing-frame")
+    end
+
+    it "leaves the purchase-confirmation redirect ahead of the custom page" do
+      get :coffee, params: { purchase_email: "buyer@example.com" }
+
+      expect(response).to redirect_to("/coffee")
+    end
+
+    it "renders the standard coffee page when the custom_html_pages feature is off", inertia: true do
+      Feature.deactivate_user(:custom_html_pages, seller)
+
+      get :coffee
+
+      expect(inertia.component).to eq("Users/Coffee")
+      expect(response.body).not_to include("gumroad-landing-frame")
+    end
+  end
+
   describe "GET landing_iframe_content" do
     it "renders the seller's HTML inside a chromeless document" do
       get :landing_iframe_content
@@ -119,21 +296,19 @@ describe UsersController, :vcr, type: :controller do
       expect(response.body).to start_with("<!doctype html>")
     end
 
-    it "sticks to primary before fetching the seller for the landing page HTML" do
-      steps = []
-      allow(ActiveRecord::Base.connection).to receive(:stick_to_primary!).and_wrap_original do |method, *args|
-        steps << :stick_to_primary
-        method.call(*args)
-      end
+    it "fetches the seller for the landing page HTML on the primary" do
+      pinned_during_fetch = nil
       allow(controller).to receive(:set_user_and_custom_domain_config).and_wrap_original do |method, *args|
-        steps << :fetch_user
+        pinned_during_fetch = ApplicationRecord.connected_to_stack.any? do |entry|
+          entry[:role] == :writing && entry[:klasses].include?(ApplicationRecord)
+        end
         method.call(*args)
       end
 
       get :landing_iframe_content
 
       expect(response).to be_successful
-      expect(steps.index(:stick_to_primary)).to be < steps.index(:fetch_user)
+      expect(pinned_during_fetch).to eq(true)
     end
 
     it "applies the strict CSP and iframe-friendly response headers" do
@@ -162,6 +337,32 @@ describe UsersController, :vcr, type: :controller do
       expect(response.body).to include(">#{seller.name_or_username}<")
       expect(response.body).to include(">#{seller.bio}<")
       expect(response.body).not_to include(">placeholder<")
+    end
+
+    it "embeds each option's live price in the gumroad-prices blob" do
+      membership = create(:membership_product_with_preset_tiered_pricing, user: seller)
+      seller.update!(custom_html: %(<div id="app"></div><script>document.getElementById("gumroad-prices")</script>))
+
+      get :landing_iframe_content
+
+      blob = Nokogiri::HTML(response.body).at_css("script#gumroad-prices").text
+      options = JSON.parse(blob).dig(membership.general_permalink, "options")
+      expect(options.map { _1.slice("name", "price") }).to eq([{ "name" => "First Tier", "price" => "$3 a month" },
+                                                               { "name" => "Second Tier", "price" => "$5 a month" }])
+    end
+
+    it "fills an option-scoped price for a product's only option" do
+      membership = create(:membership_product, user: seller, price_cents: 500)
+      membership.tiers.sole.save_recurring_prices!("monthly" => { enabled: true, price: 5 }, "yearly" => { enabled: true, price: 50 })
+      product = create(:product, user: seller, price_cents: 1000)
+      create(:variant, variant_category: create(:variant_category, link: product), name: "Pro", price_difference_cents: 500)
+      seller.update!(custom_html: %(<span data-gumroad-product="#{membership.general_permalink}" data-gumroad-option="#{membership.name}" data-gumroad-field="price">$0</span>) +
+                                  %(<i data-gumroad-product="#{product.general_permalink}" data-gumroad-option="Pro" data-gumroad-field="price">$0</i>))
+
+      get :landing_iframe_content
+
+      expect(response.body).to include(%(data-gumroad-field="price">$5 a month</span>))
+      expect(response.body).to include(%(data-gumroad-field="price">$15</i>))
     end
 
     it "does not embed a checkout bridge in the iframe document" do
@@ -338,21 +539,19 @@ describe UsersController, :vcr, type: :controller do
 
     # A slice served by a lagging replica can disagree with the first page the wrapper just
     # rendered, so this pins to primary before the seller lookup like the embed does.
-    it "sticks to primary before fetching the seller" do
-      steps = []
-      allow(ActiveRecord::Base.connection).to receive(:stick_to_primary!).and_wrap_original do |method, *args|
-        steps << :stick_to_primary
-        method.call(*args)
-      end
+    it "fetches the seller on the primary" do
+      pinned_during_fetch = nil
       allow(controller).to receive(:set_user_and_custom_domain_config).and_wrap_original do |method, *args|
-        steps << :fetch_user
+        pinned_during_fetch = ApplicationRecord.connected_to_stack.any? do |entry|
+          entry[:role] == :writing && entry[:klasses].include?(ApplicationRecord)
+        end
         method.call(*args)
       end
 
       get :landing_products, params: { offset: 0, limit: 1 }
 
       expect(response).to be_successful
-      expect(steps.index(:stick_to_primary)).to be < steps.index(:fetch_user)
+      expect(pinned_during_fetch).to eq(true)
     end
   end
 
@@ -380,6 +579,15 @@ describe UsersController, :vcr, type: :controller do
       html = controller.send(:profile_custom_html_wrapper_document, seller)
 
       expect(html).not_to include("<script>alert(1)</script>")
+    end
+
+    it "paints the wrapper from the store theme before the iframe loads" do
+      seller.seller_profile.update!(background_color: "#0a0d12")
+      controller.instance_variable_set(:@is_user_custom_domain, true)
+
+      html = controller.send(:profile_custom_html_wrapper_document, seller)
+
+      expect(html).to include("html{background:#0a0d12}")
     end
   end
 

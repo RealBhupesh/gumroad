@@ -5,7 +5,7 @@ class Order::CreateService
 
   LISTED_CURRENCY_RATE_EXPIRED_MESSAGE = "The listed-currency price changed or expired. Please refresh the page and try again."
 
-  attr_accessor :params, :buyer, :order
+  attr_accessor :params, :buyer, :order, :manage_cookie_verifier
 
   PARAM_TO_ATTRIBUTE_MAPPINGS = {
     friend: :friend_actions,
@@ -24,15 +24,16 @@ class Order::CreateService
   # giftee purchase that could not be created — rather than only the one the current code paths
   # produce, so that a change elsewhere cannot quietly start destroying carts. See the comment at
   # the cart-cleanup branch in `perform` for which of these are reachable today.
-  def initialize(params:, buyer: nil)
+  def initialize(params:, buyer: nil, manage_cookie_verifier: nil)
     @params = params
     @buyer = buyer
+    @manage_cookie_verifier = manage_cookie_verifier
   end
 
   def perform
     common_params = params.except(:line_items)
     line_items = params.fetch(:line_items, []).map do |line_item|
-      line_item.key?(:quantity) ? line_item : line_item.merge(quantity: 1)
+      line_item[:quantity].present? ? line_item : line_item.merge(quantity: 1)
     end
     line_item_uids = line_items.map { _1[:uid] }
     if line_items.length > Cart::MAX_ALLOWED_CART_PRODUCTS
@@ -55,7 +56,7 @@ class Order::CreateService
     order = Order.new(purchaser: buyer)
     purchase_responses = {}
     failed_purchases = []
-    cart_items = line_items.map { _1.slice(:permalink, :price_cents) }
+    cart_items = line_items.map { _1.slice(:permalink, :price_cents, :variants) }
     spent_once_per_cart_allocations = Set.new
 
     line_items.each_with_index do |line_item_params, line_item_index|
@@ -102,6 +103,9 @@ class Order::CreateService
           end
         end
 
+        pricing_offer_code = if line_item_params[:discount_code].present?
+          product.find_offer_code(code: normalize_discount_code(line_item_params[:discount_code]))
+        end
         purchase_params = build_purchase_params(
           product,
           common_params
@@ -122,7 +126,10 @@ class Order::CreateService
             .merge({ cart_items: })
             .merge(
               offer_code_cart_quantity: line_items
-                .select { _1[:permalink] == product.unique_permalink }
+                .select do |item|
+                  item[:permalink] == product.unique_permalink &&
+                    (pricing_offer_code.nil? || pricing_offer_code.applicable_to_variants?(product, item[:variants]))
+                end
                 .sum { _1[:quantity].to_i }
             )
         ).merge(
@@ -145,7 +152,8 @@ class Order::CreateService
           params: purchase_params.merge(is_part_of_combined_charge: true).merge(card_params).merge(
             buyer_currency_quote: params[:buyer_currency_quote]
           ),
-          buyer:
+          buyer:,
+          manage_cookie_verifier:
         ).perform
 
         if sca_response
@@ -167,7 +175,7 @@ class Order::CreateService
         end
 
         if error
-          purchase_responses[line_item_uid] = error_response(error, purchase:)
+          purchase_responses[line_item_uid] = error_response(error, purchase:, guest: buyer.blank?)
           failed_purchases << purchase if purchase&.persisted?
           recovered_allocations = discount_allocations.values.uniq.select do |candidate|
             candidate.dig(:products_data, line_item_uid, :discount, :once_per_cart)
@@ -175,7 +183,7 @@ class Order::CreateService
           recovered_allocations.each { restore_once_per_cart_coverage(offer_codes, _1, line_items) }
           if submitted_discount_code.present? && !allocated_discount&.[](:once_per_cart)
             offer_codes[submitted_discount_code] ||= {}
-            offer_codes[submitted_discount_code][line_item_uid] = { permalink: product.unique_permalink, quantity: line_item_params[:quantity], discount_code: submitted_discount_code }
+            offer_codes[submitted_discount_code][line_item_uid] = { permalink: product.unique_permalink, quantity: line_item_params[:quantity], discount_code: submitted_discount_code, variant_external_id: line_item_params[:variants]&.first }
           end
         end
 
@@ -237,6 +245,12 @@ class Order::CreateService
       end
     end
 
+    # Removing a refused new-customer code happens at checkout, so the way back is offered only when
+    # the cart survived the decision above; later charge or confirm failures never bring it back.
+    if cart&.alive?
+      purchase_responses.each_value { _1[:cart_retained] = true if _1[:new_customer_offer_code_refused] }
+    end
+
     offer_codes = offer_codes.map do |offer_code, products|
       service = OfferCodeDiscountComputingService.new(
         normalize_discount_code(offer_code),
@@ -285,7 +299,8 @@ class Order::CreateService
           link = links_by_permalink[item[:permalink]]
           product = item.slice(:permalink, :quantity).merge(
             price_cents: submitted_uids.include?(item.fetch(:uid)) ? allocation_capacity_cents(item, link) : 0,
-            tip_cents: 0
+            tip_cents: 0,
+            variant_external_id: item[:variants]&.first
           )
           [item.fetch(:uid), product]
         end
@@ -293,6 +308,7 @@ class Order::CreateService
           normalize_discount_code(items.first[:discount_code]),
           products,
           buyer:,
+          gift: params[:is_gift],
           key_by_input: true,
           offer_code_id: group_type == :offer_code ? group_value : nil
         )
@@ -350,7 +366,7 @@ class Order::CreateService
       upsell = Upsell.available_to_customers.includes(:offer_code).find_by_external_id(accepted_offer_id)
       return unless upsell&.cross_sell? && upsell.product == product
 
-      discount = upsell.offer_code&.evaluate_for_buyer(buyer, product:)
+      discount = upsell.offer_code&.evaluate_for_buyer(params[:is_gift] ? nil : buyer, product:)
       return unless discount
 
       quantity = [Integer(line_item[:quantity], exception: false).to_i, 1].max
@@ -394,6 +410,7 @@ class Order::CreateService
           permalink: retry_line[:permalink],
           quantity: retry_line[:quantity],
           discount_code: submitted_discount_code,
+          variant_external_id: retry_line[:variants]&.first,
         }
       end
     end
@@ -502,19 +519,21 @@ class Order::CreateService
       end
 
       force_new_subscription = purchase_params.delete(:force_new_subscription)
-      gift_params = purchase_params.extract!(:giftee_email, :giftee_id, :gift_note)
+      restart_intent = purchase_params.delete(:restart_intent)
+      gift_params = purchase_params.extract!(:giftee_email, :giftee_id, :gift_note, :hide_gifter)
       # confirmation_token is extracted alongside the other payment-surface hints so it reaches
       # Purchase::CreateService as a service-level param (used to record the client-confirm lane in
       # payment-flow analytics) instead of being treated as a Purchase attribute.
       additional_params = purchase_params.extract!(
         :is_gift, :price_id, :wallet_type, :payment_details_source, :confirmation_token, :perceived_free_trial_duration, :accepted_offer,
         :cart_items, :variants, :bundle_products, :custom_fields, :tip_cents, :call_start_time,
-        :pay_in_installments
+        :pay_in_installments, :withdrawal_consent_version, :immediate_supply_consent, :loss_of_right_acknowledged
       )
       {
         purchase: purchase_params,
         gift: gift_params,
         force_new_subscription:,
+        restart_intent:,
       }.merge(additional_params.to_hash.deep_symbolize_keys)
     end
 

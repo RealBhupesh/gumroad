@@ -23,44 +23,54 @@ class ProductDuplicatorService
   end
 
   def duplicate
-    ApplicationRecord.connection.stick_to_primary!
-    ApplicationRecord.connection.transaction do
-      @duplicated_product = product.dup
-      duplicated_product.unique_permalink = nil
-      duplicated_product.send(:set_unique_permalink)
-      duplicated_product.custom_permalink = nil
-      duplicated_product.name = "#{product.name} (copy)"
-      duplicated_product.price_cents = product.price_cents
-      duplicated_product.rental_price_cents = product.rental_price_cents if product.rental_price_cents.present?
-      duplicated_product.is_collab = false
-      mark_duplicate_product_as_draft
-      duplicated_product.is_duplicating = false
-      enforce_one_coffee_per_user!
-      duplicated_product.save!(validate: false) # Skip validations since the duplicated product may have invalid state (e.g. missing required fields) that will be fixed by subsequent duplication steps
+    ApplicationRecord.connected_to(role: :writing) do
+      ApplicationRecord.connection.transaction do
+        @duplicated_product = product.dup
+        duplicated_product.sales_count_for_inventory_cache = 0
+        duplicated_product.unique_permalink = nil
+        duplicated_product.send(:set_unique_permalink)
+        duplicated_product.custom_permalink = nil
+        duplicated_product.name = "#{product.name} (copy)"
+        duplicated_product.price_cents = product.price_cents
+        duplicated_product.rental_price_cents = product.rental_price_cents if product.rental_price_cents.present?
+        duplicated_product.is_collab = false
+        # `product.dup` copies the whole flags column, but this one describes a row the copy does
+        # not get: no Community is created for the copy, so carrying it left the copy advertising a
+        # chat with no starter, and `Link#toggle_community_chat!` would not repair it on re-save.
+        # `is_unpublished_by_admin` deliberately still rides along: it is what stops a seller
+        # laundering a Gumroad takedown by duplicating the product.
+        duplicated_product.community_chat_enabled = false
+        mark_duplicate_product_as_draft
+        duplicated_product.is_duplicating = false
+        enforce_one_coffee_per_user!
+        duplicated_product.save!(validate: false) # Skip validations since the duplicated product may have invalid state (e.g. missing required fields) that will be fixed by subsequent duplication steps
 
-      duplicate_prices
-      duplicate_asset_previews
-      duplicate_thumbnail
-      duplicate_product_files # Copy product files before copying the variants and skus.
-      duplicate_public_product_files
-      duplicate_rich_content(original_entity: product, duplicate_entity: duplicated_product)
-      duplicate_offer_codes
-      duplicate_product_taggings
-      duplicate_skus # Copy skus before variant categories and variants
-      duplicate_variant_categories_and_variants
-      duplicate_preorder_link
-      duplicate_third_party_analytics
-      duplicate_shipping_destinations
-      duplicate_refund_policy
-      duplicate_profile_sections
+        duplicate_prices
+        duplicate_asset_previews
+        duplicate_thumbnail
+        duplicate_product_files # Copy product files before copying the variants and skus.
+        duplicate_public_product_files
+        duplicate_rich_content(original_entity: product, duplicate_entity: duplicated_product)
+        duplicate_offer_codes
+        duplicate_product_taggings
+        duplicate_skus # Copy skus before variant categories and variants
+        duplicate_variant_categories_and_variants
+        duplicate_preorder_link
+        duplicate_third_party_analytics
+        duplicate_shipping_destinations
+        duplicate_shipping_exclusions
+        duplicate_refund_policy
+        duplicate_profile_sections
+        duplicate_bundle_products
+      end
+
+      # Post process Asset Previews if product was persisted from outside the transaction
+      post_process_attachments
+
+      set_recently_duplicated_product
+
+      duplicated_product.reload
     end
-
-    # Post process Asset Previews if product was persisted from outside the transaction
-    post_process_attachments
-
-    set_recently_duplicated_product
-
-    duplicated_product.reload
   rescue => e
     error_message = e.is_a?(ActiveRecord::RecordInvalid) ? e.record.errors.full_messages.first : e.message
     store_duplication_error(error_message)
@@ -89,6 +99,8 @@ class ProductDuplicatorService
 
     def mark_duplicate_product_as_draft
       duplicated_product.draft = true
+      # The copy has never been live, so it must not inherit the source's first-live date.
+      duplicated_product.first_published_at = nil
       duplicated_product.purchase_disabled_at = Time.current
     end
 
@@ -166,9 +178,16 @@ class ProductDuplicatorService
 
         product_file.transcoded_videos.alive.each do |transcoded_video|
           new_transcoded_video = transcoded_video.dup
+          # Only the original submission counts toward the GRMC stall alert.
+          new_transcoded_video.via_grmc = false
           new_transcoded_video.streamable = new_product_file
           new_transcoded_video.link = duplicated_product
           new_transcoded_video.save!
+
+          # The original file can disappear before its retry runs.
+          if new_transcoded_video.waiting_for_grmc?
+            ActiveRecord.after_all_transactions_commit { TranscodeVideoForStreamingWorker.schedule_grmc_retry(new_transcoded_video) }
+          end
         end
 
         product_file.subtitle_files.each do |subtitle_file|
@@ -233,19 +252,22 @@ class ProductDuplicatorService
     end
 
     def duplicate_variant_categories_and_variants
-      if product.is_tiered_membership
-        tier_category = duplicated_product.variant_categories.alive.first
-        if tier_category
-          tier_category.mark_deleted!
-        end
+      if product.is_tiered_membership || product.native_type == Link::NATIVE_TYPE_CALL
+        default_category = duplicated_product.variant_categories.alive.first
+        default_category&.mark_deleted!
       end
 
+      call_has_durations = product.native_type == Link::NATIVE_TYPE_CALL && product.alive_variants.exists?
       product.variant_categories.each do |variant_category|
         new_variant_category = variant_category.dup
         new_variant_category.link = duplicated_product
+        if call_has_durations && variant_category.alive? && variant_category.alive_variants.empty?
+          new_variant_category.deleted_at = Time.current
+        end
         new_variant_category.save!
         variant_category.variants.each do |variant|
           new_variant = variant.dup
+          new_variant.sales_count_for_inventory_cache = 0
           new_variant.variant_category = new_variant_category
           new_variant.apply_price_changes_to_existing_memberships = false
           new_variant.subscription_price_change_effective_date = nil
@@ -265,6 +287,7 @@ class ProductDuplicatorService
     def duplicate_skus
       product.skus.each do |sku|
         new_sku = sku.dup
+        new_sku.sales_count_for_inventory_cache = 0
         new_sku.link = duplicated_product
         new_sku.apply_price_changes_to_existing_memberships = false
         new_sku.subscription_price_change_effective_date = nil
@@ -311,6 +334,12 @@ class ProductDuplicatorService
       end
     end
 
+    def duplicate_shipping_exclusions
+      product.shipping_exclusions.each do |shipping_exclusion|
+        duplicated_product.shipping_exclusions.create!(country_code: shipping_exclusion.country_code)
+      end
+    end
+
     def duplicate_refund_policy
       return unless product.product_refund_policy.present?
 
@@ -334,6 +363,21 @@ class ProductDuplicatorService
 
       duplicated_product.sections = product.sections.filter_map { |id| section_id_mapping[id] }
       duplicated_product.save!(validate: false)
+    end
+
+    # A bundle's Contents list is BundleProduct rows keyed on the bundle, so nothing about the link's
+    # own attributes carries them over; the members stay shared links. Saving skips validation because
+    # an unversioned member that later gained versions fails `versioned_product_has_variant`.
+    def duplicate_bundle_products
+      product.bundle_products.alive.in_order.each do |bundle_product|
+        new_bundle_product = duplicated_product.bundle_products.build(
+          product: bundle_product.product,
+          variant: bundle_product.variant,
+          quantity: bundle_product.quantity,
+          position: bundle_product.position
+        )
+        new_bundle_product.save!(validate: false)
+      end
     end
 
     def duplicate_rich_content(original_entity:, duplicate_entity:)

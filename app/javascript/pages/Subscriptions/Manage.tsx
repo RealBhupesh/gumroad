@@ -1,26 +1,34 @@
 import { router, useForm, usePage } from "@inertiajs/react";
 import { parseISO } from "date-fns";
 import * as React from "react";
-import typia from "typia";
 
 import { confirmLineItem } from "$app/data/purchase";
 import { updateSubscription } from "$app/data/subscription";
 import {
+  applyPlanChangeSelection,
   initialSubscriptionUnitPrice,
   selectedSubscriptionTotal,
+  planChangeDiscount,
+  subscriptionPriceIncludesDiscount,
   subscriptionPWYWMinimumUnitPrice,
   withOncePerCartMinimum,
 } from "$app/pages/Subscriptions/price";
 import { SavedCreditCard } from "$app/parsers/card";
 import { Discount } from "$app/parsers/checkout";
 import { CustomFieldDescriptor, ProductNativeType } from "$app/parsers/product";
+import { cast } from "$app/utils/cast";
 import {
   CurrencyCode,
   formatPriceCentsWithCurrencySymbol,
   formatUSDCentsWithExpandedCurrencySymbol,
   getMinPriceCents,
 } from "$app/utils/currency";
-import { recurrenceLabels, numberOfMonthsInRecurrence, RecurrenceId } from "$app/utils/recurringPricing";
+import {
+  recurrenceLabels,
+  recurrenceNames,
+  numberOfMonthsInRecurrence,
+  RecurrenceId,
+} from "$app/utils/recurringPricing";
 
 import { Button } from "$app/components/Button";
 import { Creator } from "$app/components/Checkout/cartState";
@@ -28,6 +36,7 @@ import {
   createReducer,
   StateContext,
   Product as PaymentProduct,
+  SubscriptionPlanSelection,
   getTotalPrice,
 } from "$app/components/Checkout/payment";
 import { PaymentForm } from "$app/components/Checkout/PaymentForm";
@@ -36,7 +45,6 @@ import {
   PriceSelection,
   ConfigurationSelector,
   Product as ConfigurationSelectorProduct,
-  applySelection,
 } from "$app/components/Product/ConfigurationSelector";
 import { showAlert } from "$app/components/server-components/Alert";
 import { Alert } from "$app/components/ui/Alert";
@@ -46,12 +54,15 @@ import { useOriginalLocation } from "$app/components/useOriginalLocation";
 
 type Props = {
   product: {
+    id: string;
     permalink: string;
     name: string;
     native_type: ProductNativeType;
     require_shipping: boolean;
     custom_fields: CustomFieldDescriptor[];
     supports_paypal: "native" | "braintree" | null;
+    paypal_card_funding_disabled: boolean;
+    link_disabled: boolean;
     creator: Creator;
     currency_code: CurrencyCode;
     options: Option[];
@@ -64,18 +75,25 @@ type Props = {
     installment_plan: { number_of_installments: number } | null;
     exchange_rate: number;
     shippable_country_codes: string[];
+    ships_nowhere?: boolean;
   };
   subscription: {
     id: string;
     recurrence: RecurrenceId;
     option_id: string | null;
     price: number;
+    next_charge_price?: number;
+    keeps_trial_price: boolean;
+    original_price: number;
+    remaining_discount: { payments: number | null; regular_price: number } | null;
     pre_discount_price: number;
     quantity: number;
     alive: boolean;
     pending_cancellation: boolean;
+    requires_new_payment_method: boolean;
     prorated_discount_price_cents: number;
     discount: Discount | null;
+    option_discounts: Record<string, Discount | null>;
     end_time_of_subscription: string;
     successful_purchases_count: number;
     remaining_charges_count: number | null;
@@ -83,6 +101,7 @@ type Props = {
     is_test: boolean;
     is_overdue_for_charge: boolean;
     payment_method_update_required: boolean;
+    payment_method_confirmation_pending: boolean;
     is_gift: boolean;
     is_installment_plan: boolean;
     current_recurrence_available: boolean;
@@ -100,6 +119,8 @@ type Props = {
   us_states: string[];
   ca_provinces: string[];
   used_card: SavedCreditCard | null;
+  // `usable` is false when the seller can no longer charge this account for the subscription.
+  used_paypal: { visual: string; usable: boolean } | null;
   recaptcha_key: string | null;
   paypal_client_id: string;
   request_apple_pay_merchant_tokens: boolean;
@@ -116,8 +137,9 @@ export default function SubscriptionsManage() {
     us_states,
     ca_provinces,
     used_card,
+    used_paypal,
     request_apple_pay_merchant_tokens,
-  } = typia.assert<Props>(usePage().props);
+  } = cast<Props>(usePage().props);
 
   const url = new URL(useOriginalLocation());
 
@@ -126,6 +148,7 @@ export default function SubscriptionsManage() {
   const isResubscribing =
     !subscription.alive && !subscription.pending_cancellation && !subscription.is_installment_plan;
   const pricingDiscount = subscription.is_installment_plan ? null : subscription.discount;
+  const optionDiscounts = subscription.is_installment_plan ? {} : subscription.option_discounts;
   const initialSelection = {
     recurrence: subscription.recurrence,
     rent: false,
@@ -142,8 +165,15 @@ export default function SubscriptionsManage() {
   const currentOption = product.options.find(({ id }) => id === subscription.option_id);
   const currentSubscriptionUnitPrice = initialSubscriptionUnitPrice(subscription);
   const hasPriceChanged =
+    currentOption != null &&
     Math.round(currentSubscriptionUnitPrice) !==
-    currentOption?.recurrence_price_values?.[subscription.recurrence]?.price_cents;
+      currentOption.recurrence_price_values?.[subscription.recurrence]?.price_cents;
+  // A tiered discount can make today's price free while the next charge is not, so don't promise it will remain.
+  const nextChargePrice = subscription.next_charge_price ?? 0;
+  const currentPriceNote =
+    nextChargePrice > subscription.price
+      ? `Your next charge will be ${formatPriceCentsWithCurrencySymbol(product.currency_code, nextChargePrice, { symbolFormat: "long" })}.`
+      : "This price will remain the same when updating your payment method.";
   const configurationSelectorProduct: ConfigurationSelectorProduct = {
     ...product,
     options: product.options.map((option) =>
@@ -156,7 +186,7 @@ export default function SubscriptionsManage() {
                     product.currency_code,
                     Math.round(currentSubscriptionUnitPrice),
                     { symbolFormat: "long" },
-                  )} ${recurrenceLabels[subscription.recurrence]}, based on previous pricing. This price will remain the same when updating your payment method.`
+                  )} ${recurrenceLabels[subscription.recurrence]}, based on previous pricing. ${currentPriceNote}`
                 : undefined,
           }
         : option,
@@ -171,15 +201,22 @@ export default function SubscriptionsManage() {
     ppp_details: null,
   };
 
-  const { isPWYW, priceCents, discountedPriceCents, discountedTotalCents } = applySelection(
+  const keepsTrialPrice = isResubscribing && subscription.keeps_trial_price && !subscription.is_overdue_for_charge;
+  const optionDiscountsFor = ({ recurrence, quantity }: PriceSelection) =>
+    keepsTrialPrice && currentOption && recurrence === subscription.recurrence && quantity === subscription.quantity
+      ? { ...optionDiscounts, [currentOption.id]: null }
+      : optionDiscounts;
+
+  const { isPWYW, priceCents, discountedPriceCents, discountedTotalCents } = applyPlanChangeSelection(
     configurationSelectorProduct,
+    optionDiscountsFor(selection),
     pricingDiscount,
     selection,
   );
   const isQuantityChanged = selection.quantity !== subscription.quantity;
   const isRecurrenceChanged = selection.recurrence !== subscription.recurrence;
-  const noChangesToNonPriceOptions =
-    selection.optionId === subscription.option_id && !isRecurrenceChanged && !isQuantityChanged && !isResubscribing;
+  const samePlan = selection.optionId === subscription.option_id && !isRecurrenceChanged && !isQuantityChanged;
+  const noChangesToNonPriceOptions = samePlan && !isResubscribing;
 
   const selectedTotalPrice =
     selection.price.value === null
@@ -190,37 +227,44 @@ export default function SubscriptionsManage() {
           discount: pricingDiscount,
           minimumPrice: getMinPriceCents(product.currency_code),
         });
-  const price = withOncePerCartMinimum(
-    isPWYW || noChangesToNonPriceOptions ? selectedTotalPrice : discountedTotalCents,
-    pricingDiscount,
-    getMinPriceCents(product.currency_code),
-  );
-  const requirePayment = price > 0;
-  const noChangesToCurrentPlan = noChangesToNonPriceOptions && (!isPWYW || price === subscription.price);
-  // Overdue charges the full new plan; subtracting stale proration would trip the price guard.
-  let amountDueToday =
-    (subscription.alive || subscription.pending_cancellation) &&
-    !subscription.is_overdue_for_charge &&
-    (price < subscription.price || subscription.is_in_free_trial || noChangesToCurrentPlan)
-      ? 0
-      : subscription.is_overdue_for_charge
-        ? price
-        : Math.max(price - subscription.prorated_discount_price_cents, 0);
-  if (amountDueToday > 0) amountDueToday = Math.max(amountDueToday, getMinPriceCents(product.currency_code));
-
-  // Mirrors `Subscription::UpdaterService#apply_plan_change_immediately?`. Reading this off
-  // `amountDueToday` is not equivalent: the server floors a chargeable change to the product
-  // minimum, so a change whose prorated credit covers the new price still charges and applies
-  // at once while the client computes nothing due. Only a strict price decrease defers.
+  const price =
+    keepsTrialPrice && samePlan
+      ? subscription.price
+      : withOncePerCartMinimum(
+          isPWYW || noChangesToNonPriceOptions ? selectedTotalPrice : discountedTotalCents,
+          pricingDiscount,
+          getMinPriceCents(product.currency_code),
+        );
+  const previousPrice = isResubscribing ? subscription.original_price : subscription.price;
+  const samePlanAndPrice = samePlan && (!isPWYW || price === previousPrice);
+  const noChangesToCurrentPlan = samePlanAndPrice && !isResubscribing;
+  // A tiered discount can be free now and paid at renewal; the card must be addable before then.
+  const coveredRestart = isResubscribing && samePlanAndPrice && !subscription.is_overdue_for_charge;
+  const renewalPrice = coveredRestart
+    ? (subscription.next_charge_price ?? subscription.price)
+    : noChangesToCurrentPlan
+      ? Math.max(price, subscription.next_charge_price ?? 0)
+      : price;
+  const remainingDiscount = isResubscribing && samePlanAndPrice ? subscription.remaining_discount : null;
+  const requirePayment =
+    subscription.requires_new_payment_method || renewalPrice > 0 || (remainingDiscount?.regular_price ?? 0) > 0;
+  // Billing compares the new total with the original purchase, even if a discount has since expired.
+  const downgrade = !samePlanAndPrice && price < subscription.original_price;
   const deferredToRenewal =
-    requirePayment &&
-    !isResubscribing &&
-    !subscription.is_in_free_trial &&
-    !subscription.is_overdue_for_charge &&
-    price < subscription.price;
+    price > 0 && !subscription.is_in_free_trial && !subscription.is_overdue_for_charge && downgrade;
+  const amountDueToday =
+    subscription.is_overdue_for_charge || price === 0
+      ? price
+      : subscription.is_in_free_trial || samePlanAndPrice || downgrade
+        ? 0
+        : Math.max(price - subscription.prorated_discount_price_cents, getMinPriceCents(product.currency_code));
 
   let warning = null;
-  if (selection.optionId === subscription.option_id && (hasPriceChanged || isRecurrenceChanged)) {
+  if (
+    selection.optionId === subscription.option_id &&
+    (hasPriceChanged || isRecurrenceChanged) &&
+    !(keepsTrialPrice && samePlan)
+  ) {
     const price = `${formatPriceCentsWithCurrencySymbol(product.currency_code, discountedPriceCents, { symbolFormat: "long" })} ${recurrenceLabels[selection.recurrence ?? subscription.recurrence]}`;
     // A retired recurrence is only in the dropdown because it is currently this buyer's. Once the
     // plan change applies at renewal it stops being re-added, so they cannot switch back.
@@ -235,7 +279,7 @@ export default function SubscriptionsManage() {
       warning = `Changing the number of seats will update your subscription to the current price of ${price} per seat${deferralNote}.`;
     } else if (isRecurrenceChanged) {
       warning = `Changing the billing frequency will update your subscription to the current price of ${price} per seat${deferralNote}.${oneWayNote}`;
-    } else if (isResubscribing) {
+    } else if (isResubscribing && (!coveredRestart || subscription.is_in_free_trial)) {
       warning = `Restarting will update your subscription to the current price of ${price} per seat.`;
     }
   }
@@ -258,8 +302,17 @@ export default function SubscriptionsManage() {
   // agreement is declared.
   const remainingCharges = subscription.remaining_charges_count;
   const declareRecurring = remainingCharges === null || remainingCharges > 0;
-  const renewalPriceCents = declareRecurring ? Math.round(price / product.exchange_rate) : null;
+  const renewalPriceCents = declareRecurring
+    ? Math.round((remainingDiscount?.regular_price ?? renewalPrice) / product.exchange_rate)
+    : null;
   const recurrence = selection.recurrence ?? subscription.recurrence;
+  const subscriptionPlan: SubscriptionPlanSelection = {
+    variants: selection.optionId ? [selection.optionId] : [],
+    price_id: product.recurrences.find((recurrence) => recurrence.recurrence === selection.recurrence)?.id,
+    quantity: selection.quantity,
+    price_range: isPWYW ? (selection.price.value ?? 0) * selection.quantity : undefined,
+    perceived_price_cents: price,
+  };
   const paymentProduct: PaymentProduct = {
     permalink: product.permalink,
     name: product.name,
@@ -283,11 +336,14 @@ export default function SubscriptionsManage() {
     customFields: [], // Custom fields were already collected during original purchase
     bundleProductCustomFields: [],
     supportsPaypal: product.supports_paypal,
+    paypalCardFundingDisabled: product.paypal_card_funding_disabled,
     testPurchase: subscription.is_test,
     requirePayment,
     subscription_id: subscription.id,
+    subscriptionPlan,
     recommended_by: null,
     shippableCountryCodes: product.shippable_country_codes,
+    shipsNowhere: product.ships_nowhere ?? false,
     hasTippingEnabled: false,
     hasFreeTrial: false,
     isPreorder: false,
@@ -307,6 +363,7 @@ export default function SubscriptionsManage() {
     tipOptions: [],
     defaultTipOption: 0,
     savedCreditCard: used_card,
+    savedPayPal: used_paypal?.usable ? { visual: used_paypal.visual } : null,
     state: contact_info.state,
     products: [paymentProduct],
     payLabel,
@@ -326,6 +383,9 @@ export default function SubscriptionsManage() {
       request_apple_pay_merchant_tokens,
       payment_element_wallets: false,
       flat_payment_methods: false,
+      // This page builds its own card-element config, so the seller's Link opt-out has to come off
+      // the product payload — the checkout page's own config never reaches here.
+      stripe_link_enabled: !product.link_disabled,
       elements_options: null,
     },
   });
@@ -334,12 +394,26 @@ export default function SubscriptionsManage() {
     () => dispatchAction({ type: "update-products", products: [paymentProduct] }),
     // renewalPriceCents and recurrence feed the Apple Pay recurring declaration and can change
     // without changing amountDueToday (e.g. switching plans while today's charge stays $0).
-    [amountDueToday, requirePayment, renewalPriceCents, recurrence],
+    [
+      amountDueToday,
+      requirePayment,
+      renewalPriceCents,
+      recurrence,
+      selection.optionId,
+      selection.quantity,
+      selection.price.value,
+      price,
+    ],
   );
   React.useEffect(() => dispatchAction({ type: "set-value", warning }), [warning]);
   React.useEffect(() => dispatchAction({ type: "set-value", payLabel }), [payLabel]);
-  const totalPrice = getTotalPrice(state) ?? 0;
+  const totalPrice = getTotalPrice(state);
   const vat = state.surcharges.type === "loaded" ? state.surcharges.result.tax_cents : 0;
+
+  // router.reload always preserves component state, so the reducer would keep the payment method
+  // the page opened with after an update replaced it. A same-URL visit remounts with fresh props.
+  const reloadPage = () =>
+    router.visit(window.location.href, { preserveScroll: true, headers: { "Cache-Control": "no-cache" } });
 
   async function pay() {
     if (state.status.type !== "finished") return;
@@ -355,12 +429,8 @@ export default function SubscriptionsManage() {
       recaptchaResponse: state.status.recaptchaResponse ?? null,
       declined: url.searchParams.get("declined") === "true",
       subscription_id: subscription.id,
-      variants: selection.optionId ? [selection.optionId] : [],
-      price_id: product.recurrences.find((recurrence) => recurrence.recurrence === selection.recurrence)?.id,
-      perceived_price_cents: price,
+      ...subscriptionPlan,
       perceived_upgrade_price_cents: amountDueToday,
-      quantity: selection.quantity,
-      price_range: isPWYW ? (selection.price.value ?? 0) * selection.quantity : undefined,
       contact_info: {
         country: state.country,
         email: state.email,
@@ -376,7 +446,7 @@ export default function SubscriptionsManage() {
       if (result.next != null) {
         router.get(result.next);
       } else {
-        router.reload();
+        reloadPage();
       }
     } else if (result.type === "requires_card_action") {
       await confirmLineItem({
@@ -387,7 +457,13 @@ export default function SubscriptionsManage() {
       }).then((itemResult) => {
         if (itemResult.success) {
           showAlert(`Your ${subscriptionEntity} has been updated.`, "success");
-          router.reload();
+          reloadPage();
+        } else {
+          showAlert(
+            itemResult.error_message ??
+              "We couldn't confirm your payment. Refresh this page to check your membership before you try again.",
+            "error",
+          );
         }
       });
     } else if (result.restartAtCheckoutUrl) {
@@ -419,7 +495,7 @@ export default function SubscriptionsManage() {
     });
   };
 
-  const hasSavedCard = state.savedCreditCard != null;
+  const hasSavedPaymentMethod = used_card != null || !!used_paypal?.usable;
   const isPendingFirstGifteePayment = subscription.is_gift && subscription.successful_purchases_count === 1;
   const formattedSubscriptionEndDate = parseISO(subscription.end_time_of_subscription).toLocaleDateString(undefined, {
     day: "numeric",
@@ -427,6 +503,34 @@ export default function SubscriptionsManage() {
     year: "numeric",
   });
   const isFutureEndDate = parseISO(subscription.end_time_of_subscription) > new Date();
+  const formatPlanPrice = (cents: number) =>
+    formatPriceCentsWithCurrencySymbol(product.currency_code, cents, { symbolFormat: "long" });
+  let restartNotice = "You won't pay anything today.";
+  if (declareRecurring && renewalPrice > 0) {
+    const dueDate = coveredRestart && isFutureEndDate ? ` on ${formattedSubscriptionEndDate}` : "";
+    restartNotice += ` Your next payment is ${formatPlanPrice(renewalPrice)}${dueDate}. We bill you ${recurrenceNames[recurrence].toLowerCase()}.`;
+  }
+  if (declareRecurring && remainingDiscount) {
+    const { payments, regular_price } = remainingDiscount;
+    if (payments === null) {
+      if (!subscription.is_overdue_for_charge) restartNotice += " Your next renewal is free.";
+      restartNotice += ` If your discount changes, you may pay up to ${formatPlanPrice(regular_price)} ${recurrenceLabels[recurrence]}.`;
+    } else if (subscription.is_overdue_for_charge) {
+      restartNotice +=
+        payments === 1
+          ? " Your discount covers this billing period."
+          : ` Your discount covers ${payments} billing periods, including this one.`;
+    } else if (renewalPrice === 0) {
+      restartNotice += payments === 1 ? " Your next renewal is free." : ` Your next ${payments} renewals are free.`;
+    } else {
+      restartNotice +=
+        payments === 1
+          ? " Your discount ends after that payment."
+          : ` Your discount ends after ${payments} more payments.`;
+    }
+    if (payments !== null)
+      restartNotice += ` After that, you pay ${formatPlanPrice(regular_price)} ${recurrenceLabels[recurrence]}.`;
+  }
   const paymentNotice =
     isPendingFirstGifteePayment && isFutureEndDate && subscription.alive
       ? `Your first charge will be on ${formattedSubscriptionEndDate}.`
@@ -441,7 +545,7 @@ export default function SubscriptionsManage() {
         </header>
       </CardContent>
 
-      {!hasSavedCard && subscription.is_gift ? (
+      {!hasSavedPaymentMethod && subscription.is_gift ? (
         <CardContent>
           <Alert variant="warning" className="grow">
             Your {subscriptionEntity} is paid up until {formattedSubscriptionEndDate}. Add your own payment method below
@@ -450,7 +554,23 @@ export default function SubscriptionsManage() {
         </CardContent>
       ) : null}
 
-      {subscription.payment_method_update_required ? (
+      {used_paypal && !used_paypal.usable ? (
+        <CardContent>
+          <Alert variant="warning" className="grow">
+            Your saved payment method is PayPal{used_paypal.visual ? ` (${used_paypal.visual})` : ""}. It can't be used
+            for this {subscriptionEntity} anymore, so choose a new payment method below.
+          </Alert>
+        </CardContent>
+      ) : null}
+
+      {subscription.payment_method_confirmation_pending ? (
+        <CardContent>
+          <Alert variant="warning" className="grow">
+            Your bank is still confirming your card for recurring payments. You keep access in the meantime, and
+            automatic renewals resume once your bank confirms.
+          </Alert>
+        </CardContent>
+      ) : subscription.payment_method_update_required ? (
         <CardContent>
           <Alert variant="warning" className="grow">
             Automatic renewals are paused. You keep access in the meantime; update your payment method below to resume.
@@ -466,23 +586,27 @@ export default function SubscriptionsManage() {
             setSelection={setSelection}
             initialSelection={initialSelection}
             discount={pricingDiscount}
+            discountForSelection={(previewSelection) =>
+              planChangeDiscount(optionDiscountsFor(previewSelection), pricingDiscount, previewSelection)
+            }
+            pwywAmountIsAfterDiscount={subscriptionPriceIncludesDiscount(pricingDiscount)}
             pwywMinimumPriceCents={subscriptionPWYWMinimumUnitPrice(priceCents, discountedPriceCents, pricingDiscount)}
           />
         </CardContent>
       ) : null}
 
       <StateContext.Provider value={reducer}>
+        {totalPrice !== null && (totalPrice > 0 || isResubscribing) ? (
+          <CardContent>
+            {totalPrice === 0
+              ? restartNotice
+              : vat > 0
+                ? `You'll be charged ${formatUSDCentsWithExpandedCurrencySymbol(totalPrice)} today, including ${formatUSDCentsWithExpandedCurrencySymbol(vat)} for VAT in ${state.countries[state.country] ?? ""}.`
+                : `You'll be charged ${formatUSDCentsWithExpandedCurrencySymbol(totalPrice)} today.`}
+          </CardContent>
+        ) : null}
         <CardContent>
           <PaymentForm className="w-full" borderless notice={paymentNotice} showCustomFields={false} />
-          {totalPrice > 0 ? (
-            <div>
-              <div className="text-center">
-                {vat > 0
-                  ? `You'll be charged ${formatUSDCentsWithExpandedCurrencySymbol(totalPrice)} today, including ${formatUSDCentsWithExpandedCurrencySymbol(vat)} for VAT in ${state.countries[state.country] ?? ""}.`
-                  : `You'll be charged ${formatUSDCentsWithExpandedCurrencySymbol(totalPrice)} today.`}
-              </div>
-            </div>
-          ) : null}
         </CardContent>
       </StateContext.Provider>
 

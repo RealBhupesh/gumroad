@@ -7,11 +7,45 @@ describe GdprDataErasureService do
   let(:admin) { create(:user, email: "admin@example.com", name: "Admin") }
 
   describe "#perform!" do
+    with_versioning do
+      [false, true].each do |already_deleted|
+        it "audits staff cleanup before erasure with already_deleted=#{already_deleted}" do
+          gumroad = create(:user, email: ApplicationMailer::ADMIN_EMAIL, is_team_member: true)
+          staff = create(:user, is_team_member: true, announcement_notification_enabled: false)
+          membership = create(:team_membership, seller: gumroad, user: staff)
+          gumroad.update_column(:deleted_at, 1.day.ago) if already_deleted
+          staff.update_column(:timezone, "invalid")
+          old_flags = staff.flags
+          allow_any_instance_of(User).to receive(:clear_products_cache).and_wrap_original do |original, *args|
+            raise "member cache unavailable" if original.receiver.id == staff.id
+            original.call(*args)
+          end
+
+          result = described_class.new(gumroad, performed_by: admin).perform!
+
+          expect(result[:success]).to eq(true)
+          expect(gumroad.reload).not_to be_is_team_member
+          expect(gumroad.email).to eq("deleted-#{gumroad.id}@deleted.gumroad.com")
+          expect(staff.reload).not_to be_is_team_member
+          expect(staff.announcement_notification_enabled).to eq(false)
+          expect(staff.versions.last.changeset["flags"]).to eq([old_flags, staff.flags])
+          expect(gumroad.versions.where(event: "update").filter_map { _1.changeset["flags"] }.last).to eq([gumroad.flags | User.flag_mapping["flags"][:is_team_member], gumroad.flags])
+          expect(membership.reload).not_to be_deleted
+        end
+      end
+    end
+
     it "anonymizes user PII" do
+      user.create_ping_signing_setting!(secret: "s3cret")
+      user.create_meta_conversions_setting!(access_token: "token")
+      create(:mcp_event_subscription, user:)
+      other_subscription = create(:mcp_event_subscription)
+
       result = described_class.new(user, performed_by: admin).perform!
 
       expect(result[:success]).to eq(true)
       user.reload
+      expect(McpEventSubscription.all).to eq([other_subscription])
       expect(user.name).to eq("[deleted]")
       expect(user.email).to eq("deleted-#{user.id}@deleted.gumroad.com")
       expect(user.bio).to be_nil
@@ -24,6 +58,51 @@ describe GdprDataErasureService do
       expect(user.last_sign_in_ip).to be_nil
       expect(user.account_created_ip).to be_nil
       expect(user.deleted_at).to be_present
+      expect(PingSigningSetting.where(user_id: user.id)).not_to exist
+      expect(MetaConversionsSetting.where(user_id: user.id)).not_to exist
+    end
+
+    it "closes a piracy report that never went out, and keeps the row" do
+      report = create(:piracy_report, :awaiting_signature, seller: user)
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result[:success]).to eq(true)
+      # `reload` raises if the row is gone: erasure closes the report, it does not delete it.
+      expect(report.reload.state).to eq("cancelled")
+    end
+
+    [false, true].each do |already_deleted|
+      it "revokes the OAuth access tokens of every application with already_deleted=#{already_deleted}" do
+        access_token = create("doorkeeper/access_token", application: create(:oauth_application), resource_owner_id: user.id, scopes: "view_sales")
+        user.update_column(:deleted_at, 1.day.ago) if already_deleted
+
+        described_class.new(user, performed_by: admin).perform!
+
+        expect(access_token.reload).to be_revoked
+      end
+    end
+
+    context "when the erased account is on the Gumroad team" do
+      it "clears the staff flag of the account and of the members it grants the flag to" do
+        gumroad_account = create(:admin_user, email: ApplicationMailer::ADMIN_EMAIL)
+        staff_user = create(:admin_user)
+        create(:team_membership, user: staff_user, seller: gumroad_account)
+
+        described_class.new(gumroad_account, performed_by: admin).perform!
+
+        expect(gumroad_account.reload).not_to be_is_team_member
+        expect(staff_user.reload).not_to be_is_team_member
+      end
+
+      it "clears the flag of an account closed before this cleanup existed" do
+        staff_user = create(:admin_user)
+        staff_user.update!(deleted_at: Time.current)
+
+        described_class.new(staff_user, performed_by: admin).perform!
+
+        expect(staff_user.reload).not_to be_is_team_member
+      end
     end
 
     it "nulls PII columns on all compliance info rows, including previously replaced ones" do
@@ -109,6 +188,46 @@ describe GdprDataErasureService do
         described_class.new(user, performed_by: admin).perform!
 
         expect(Stripe::Account).to have_received(:delete_person).with("acct_erasure_test", "person_erase_me")
+      end
+
+      it "still deletes the guardian's person when a rerun cannot read the pending sent post email recheck" do
+        guardian = create(:guardian, user:, stripe_person_id: "person_erase_me")
+        create(:user_compliance_info, user:, birthday: 15.years.ago.to_date, guardian:)
+        user.update_columns(email: "deleted-#{user.id}@deleted.gumroad.com")
+        user.gdpr_sent_post_emails_recheck_pending = "earlier-run-generation"
+        user.save!(validate: false)
+        allow_any_instance_of(User).to receive(:gdpr_sent_post_emails_recheck_pending)
+          .and_raise(ActiveRecord::ConnectionNotEstablished, "primary unavailable")
+
+        result = described_class.new(User.find(user.id), performed_by: admin).perform!
+
+        expect(result[:success]).to eq(false)
+        expect(result[:error]).to include("could not check whether an earlier run finished rechecking sent post email records")
+        expect(Stripe::Account).to have_received(:delete_person).with("acct_erasure_test", "person_erase_me")
+      end
+
+      it "keeps the recheck pending and still deletes the guardian's person when the marker cannot be cleared" do
+        guardian = create(:guardian, user:, stripe_person_id: "person_erase_me")
+        create(:user_compliance_info, user:, birthday: 15.years.ago.to_date, guardian:)
+        # A deleted follow has no audience member, whose search index bookkeeping would also lock the account.
+        create(:sent_post_email, post: create(:installment, seller: create(:deleted_follower, email: user.email).user), email: user.email)
+        # The clear is the only row lock taken on an account that already holds a marker.
+        allow_any_instance_of(User).to receive(:with_lock).and_wrap_original do |original, *args, &block|
+          raise ActiveRecord::LockWaitTimeout, "Lock wait timeout exceeded" if original.receiver.gdpr_sent_post_emails_recheck_pending.present?
+          original.call(*args, &block)
+        end
+
+        result = described_class.new(user, performed_by: admin).perform!
+
+        expect(result[:success]).to eq(false)
+        expect(result[:error]).to include("were rechecked after the erasure, but its pending recheck marker could not be cleared")
+        expect(result[:error]).to include("Once no other erasure of this account is running")
+        expect(user.reload.gdpr_sent_post_emails_recheck_pending).to be_present
+        expect(SentPostEmail.where(email: "john@example.com")).to be_empty
+        expect(Stripe::Account).to have_received(:delete_person).with("acct_erasure_test", "person_erase_me")
+        expect(user.comments.where(comment_type: Comment::COMMENT_TYPE_PAYOUT_NOTE).last.content)
+          .to include("its pending recheck marker could not be cleared")
+        expect(described_class.new(User.find(user.id), performed_by: admin).perform!).to include(success: false)
       end
 
       # The gap a recorded id alone cannot close: a sync that created the Person but failed before
@@ -668,6 +787,33 @@ describe GdprDataErasureService do
       expect(purchase.browser_guid).to be_nil
     end
 
+    it "clears the card, session and IP columns on retained purchases and the account's events" do
+      purchase = create(
+        :free_purchase,
+        purchaser: user,
+        email: user.email,
+      )
+      purchase.update_columns(
+        ip_country: "US",
+        ip_state: "CA",
+        card_visual: "**** **** **** 3290",
+        stripe_fingerprint: "fp_123",
+        session_id: "session-1",
+        referrer: "https://example.com",
+      )
+      event = Event.create!(purchase_id: purchase.id, email: user.email, ip_address: "127.0.0.1", browser_guid: "guid")
+      account_event = Event.create!(user_id: user.id, ip_address: "127.0.0.2", browser_guid: "guid-2")
+      other_event = Event.create!(user_id: user.id + 1, ip_address: "127.0.0.3")
+
+      described_class.new(user, performed_by: admin).perform!
+
+      purchase.reload
+      expect(purchase.attributes.slice("ip_country", "ip_state", "card_visual", "stripe_fingerprint", "session_id", "referrer").values.compact).to be_empty
+      expect(event.reload.attributes.slice("email", "ip_address", "browser_guid").values.compact).to be_empty
+      expect(account_event.reload.attributes.slice("ip_address", "browser_guid").values.compact).to be_empty
+      expect(other_event.reload.ip_address).to eq("127.0.0.3")
+    end
+
     it "anonymizes guest purchases using the original email address" do
       purchase = create(
         :free_purchase,
@@ -689,10 +835,118 @@ describe GdprDataErasureService do
       expect(purchase.browser_guid).to be_nil
     end
 
+    describe "checkout page views", :elasticsearch_wait_for_refresh do
+      def add_checkout_view(body)
+        EsClient.index(index: CheckoutPageView.index_name, id: SecureRandom.uuid, body: { product_id: 1, seller_id: 2, timestamp: Time.current.iso8601 }.merge(body))
+      end
+
+      def remaining(*guids)
+        EsClient.indices.refresh(index: CheckoutPageView.index_name)
+        EsClient.search(index: CheckoutPageView.index_name, body: { query: { terms: { browser_guid: guids } } })["hits"]["hits"].size
+      end
+
+      it "removes the user's own views and their guest views, and keeps everyone else's" do
+        create(:free_purchase, purchaser: nil, email: user.email, browser_guid: "gdpr-guest-guid")
+        add_checkout_view(user_id: user.id, browser_guid: "gdpr-user-guid")
+        add_checkout_view(browser_guid: "gdpr-guest-guid")
+        add_checkout_view(user_id: create(:user).id, browser_guid: "gdpr-other-guid")
+
+        result = described_class.new(user, performed_by: admin).perform!
+
+        expect(result[:success]).to be(true)
+        expect(remaining("gdpr-user-guid", "gdpr-guest-guid")).to eq(0)
+        expect(remaining("gdpr-other-guid")).to eq(1)
+      end
+
+      it "reports the erasure incomplete when the index cannot be reached" do
+        allow(CheckoutPageView).to receive(:erase!).and_raise(Faraday::ConnectionFailed, "elasticsearch down")
+
+        result = described_class.new(user, performed_by: admin).perform!
+
+        expect(result[:success]).to be(false)
+        expect(result[:error]).to include("checkout page view")
+      end
+
+      it "deletes the guest views on a rerun after the first run could not reach the index" do
+        create(:free_purchase, purchaser: nil, email: user.email, browser_guid: "gdpr-guest-guid")
+        add_checkout_view(user_id: user.id, browser_guid: "gdpr-user-guid")
+        add_checkout_view(browser_guid: "gdpr-guest-guid")
+
+        allow(CheckoutPageView).to receive(:erase!).and_raise(Faraday::ConnectionFailed, "elasticsearch down")
+        expect(described_class.new(user, performed_by: admin).perform![:success]).to be(false)
+        expect(remaining("gdpr-guest-guid")).to eq(1)
+
+        allow(CheckoutPageView).to receive(:erase!).and_call_original
+        result = described_class.new(user.reload, performed_by: admin).perform!
+
+        expect(result[:success]).to be(true)
+        expect(remaining("gdpr-user-guid", "gdpr-guest-guid")).to eq(0)
+        expect(user.reload.gdpr_checkout_page_view_browser_guids).to eq([])
+      end
+    end
+
+    describe "the incomplete-erasure notes" do
+      def live_payout_notes(user)
+        user.comments.with_type_payout_note.alive.order(:id).pluck(:content)
+      end
+
+      it "retracts its own unfinished-step note once a later run reports success" do
+        allow(CheckoutPageView).to receive(:erase!).and_raise(Faraday::ConnectionFailed, "elasticsearch down")
+        expect(described_class.new(user, performed_by: admin).perform![:success]).to be(false)
+        expect(live_payout_notes(user)).to include(a_string_including("checkout page view"))
+
+        allow(CheckoutPageView).to receive(:erase!).and_call_original
+        expect(described_class.new(user.reload, performed_by: admin).perform![:success]).to be(true)
+
+        expect(live_payout_notes(user)).to be_empty
+        # Retracted, not destroyed: the record of what was reported stays readable.
+        expect(user.comments.with_type_payout_note.deleted.pluck(:content)).to include(a_string_including("checkout page view"))
+      end
+
+      it "leaves a payout pipeline note on the account alone" do
+        allow(CheckoutPageView).to receive(:erase!).and_raise(Faraday::ConnectionFailed, "elasticsearch down")
+        described_class.new(user, performed_by: admin).perform!
+        user.add_payout_note(content: "Payout was skipped because the balance was under the minimum.")
+
+        allow(CheckoutPageView).to receive(:erase!).and_call_original
+        described_class.new(user.reload, performed_by: admin).perform!
+
+        expect(live_payout_notes(user)).to eq(["Payout was skipped because the balance was under the minimum."])
+      end
+
+      it "keeps a note another erasure of the same account wrote while this one ran" do
+        concurrent_note = "GDPR: Erasure incomplete: checkout page view records could not be deleted."
+        write_note = lambda do
+          user.reload.add_payout_note(
+            content: concurrent_note,
+            seller_visible: false,
+            json_data: { GdprDataErasureService::INCOMPLETE_ERASURE_NOTE_FLAG => true },
+          )
+        end
+        allow(CheckoutPageView).to receive(:erase!).and_wrap_original { |m, **kw| write_note.call; m.call(**kw) }
+
+        expect(described_class.new(user, performed_by: admin).perform![:success]).to be(true)
+
+        expect(live_payout_notes(user)).to eq([concurrent_note])
+      end
+    end
+
+    it "clears the ip address and browser guid from the user's discover searches and utm visits" do
+      search = DiscoverSearch.create!(user:, query: "art", ip_address: "1.2.3.4", browser_guid: "gdpr-search-guid")
+      other = DiscoverSearch.create!(user: create(:user), query: "art", ip_address: "5.6.7.8", browser_guid: "gdpr-other-guid")
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result[:success]).to be(true)
+      expect(search.reload).to have_attributes(ip_address: nil, browser_guid: nil)
+      expect(other.reload).to have_attributes(ip_address: "5.6.7.8", browser_guid: "gdpr-other-guid")
+    end
+
     it "destroys the user's social connect verifications without touching other users' rows" do
       user.update!(twitter_user_id: "12345", twitter_handle: "johndoe")
       create(:user_youtube_identity, user:, channel_id: "UC123", handle: "johndoe")
       create(:user_instagram_identity, user:, instagram_user_id: "17841400000000000", handle: "johndoe")
+      create(:user_tiktok_identity, user:, tiktok_open_id: "open-123", handle: "johndoe")
       verification = create(:social_connect_verification, user:, platform: "twitter", uid: "12345", handle: "johndoe")
       other_verification = create(:social_connect_verification, platform: "twitter", uid: "12345", handle: "johndoe")
 
@@ -704,6 +958,7 @@ describe GdprDataErasureService do
       expect(user.reload.twitter_user_id).to be_nil
       expect(user.youtube_identity).to be_nil
       expect(user.instagram_identity).to be_nil
+      expect(user.tiktok_identity).to be_nil
     end
 
     it "anonymizes all of the user's carts and credit card records" do
@@ -746,6 +1001,514 @@ describe GdprDataErasureService do
       expect(credit_card.recurring_authorization_max_amount_cents).to be_nil
     end
 
+    it "anonymizes guest carts under the account's address or on a device only it used, and leaves shared devices alone" do
+      create(:cart, user:, browser_guid: "own-device")
+      own_device_guest_cart = create(:cart, :guest, email: nil, browser_guid: "own-device", ip_address: "10.0.0.1")
+      address_guest_cart = create(:cart, :guest, email: "JOHN@example.com", browser_guid: "shared-device", ip_address: "10.0.0.2", deleted_at: 1.day.ago)
+      other_account_cart = create(:cart, browser_guid: "shared-device")
+      shared_device_guest_cart = create(:cart, :guest, email: nil, browser_guid: "shared-device", ip_address: "10.0.0.3")
+      create(:free_purchase, purchaser: user, email: user.email, browser_guid: "family-device")
+      relative_guest_cart = create(:cart, :guest, email: "relative@example.com", browser_guid: "family-device", deleted_at: 1.day.ago)
+      family_device_guest_cart = create(:cart, :guest, email: nil, browser_guid: "family-device", ip_address: "10.0.0.4")
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(address_guest_cart.reload).to have_attributes(email: "deleted-#{user.id}@deleted.gumroad.com", ip_address: nil, browser_guid: nil)
+      expect(own_device_guest_cart.reload).to have_attributes(email: nil, ip_address: nil, browser_guid: nil)
+      expect(shared_device_guest_cart.reload).to have_attributes(ip_address: "10.0.0.3", browser_guid: "shared-device")
+      expect(family_device_guest_cart.reload).to have_attributes(ip_address: "10.0.0.4", browser_guid: "family-device")
+      expect(relative_guest_cart.reload).to have_attributes(email: "relative@example.com", browser_guid: "family-device")
+      expect(other_account_cart.reload.browser_guid).to eq("shared-device")
+      expect(result[:summary][:carts_anonymized]).to eq(3)
+    end
+
+    it "redacts the account's earlier PII from its own and its purchases' version history", :versioning do
+      user.update!(name: "John Q Doe", bio: "Newer bio", username: "johnqdoe")
+      purchase = create(:purchase, purchaser: user, email: user.email, full_name: "John Doe")
+      purchase.update!(full_name: "John Q Doe")
+      other_user = create(:user, email: "other@example.com", name: "Other name")
+      other_user.update!(name: "Other newer name")
+      history = ->(record) { record.versions.reload.flat_map { [_1.object, _1.object_changes] }.compact.join }
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result[:success]).to eq(true)
+      [user, purchase].each do |record|
+        expect(history.(record)).not_to include("john@example.com", "John Doe", "My bio", "123 Main St", "johnqdoe")
+      end
+      expect(history.(other_user)).to include("other@example.com", "Other name")
+      expect(result[:summary][:versions_redacted]).to be >= 4
+    end
+
+    it "deletes the address's sent post email rows on the posts of every seller it bought from or follows, and keeps everyone else's" do
+      first_post = create(:installment, seller: create(:purchase, email: user.email).seller)
+      second_post = create(:installment, seller: create(:active_follower, email: user.email).user, deleted_at: Time.current)
+      create(:sent_post_email, post: first_post, email: user.email)
+      create(:sent_post_email, post: second_post, email: user.email)
+      other_recipient_row = create(:sent_post_email, post: first_post, email: "someone@example.com")
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(SentPostEmail.where(email: "john@example.com")).to be_empty
+      expect(SentPostEmail.pluck(:id)).to eq([other_recipient_row.id])
+      expect(result[:summary][:sent_post_emails_deleted]).to eq(2)
+    end
+
+    it "deletes a sent post email row a send inserts after the first lookup, then clears the pending recheck" do
+      post = create(:installment, seller: create(:active_follower, email: user.email).user)
+      lookups = 0
+      pending_during_recheck = nil
+      allow(SentPostEmail).to receive(:ids_for_email).and_wrap_original do |original, email, **options|
+        pending_during_recheck = User.find(user.id).gdpr_sent_post_emails_recheck_pending if lookups == 1
+        original.call(email, **options).tap do
+          lookups += 1
+          create(:sent_post_email, post:, email:) if lookups == 1
+        end
+      end
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result[:success]).to eq(true)
+      expect(SentPostEmail.where(email: "john@example.com")).to be_empty
+      expect(result[:summary][:sent_post_emails_deleted]).to eq(1)
+      expect(pending_during_recheck).to be_present
+      expect(user.reload.gdpr_sent_post_emails_recheck_pending).to be_nil
+    end
+
+    it "keeps the erasure incomplete across reruns until someone clears the pending sent post email recheck" do
+      lookups = 0
+      allow(SentPostEmail).to receive(:ids_for_email).and_wrap_original do |original, email, **options|
+        lookups += 1
+        raise ActiveRecord::StatementTimeout, "timed out" if lookups == 2
+        original.call(email, **options)
+      end
+      notes = -> { user.comments.where(comment_type: Comment::COMMENT_TYPE_PAYOUT_NOTE).order(:id).pluck(:content) }
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result[:success]).to eq(false)
+      expect(result[:error]).to include("sent post email records for the original address could not be rechecked")
+      expect(user.reload.email).to eq("deleted-#{user.id}@deleted.gumroad.com")
+      pending_generation = user.gdpr_sent_post_emails_recheck_pending
+      expect(pending_generation).to be_present
+      expect(notes.call.last).to include("sent post email records for the original address could not be rechecked")
+
+      rerun = described_class.new(User.find(user.id), performed_by: admin).perform!
+
+      expect(rerun[:success]).to eq(false)
+      expect(rerun[:error]).to include("an earlier run did not finish rechecking sent post email records")
+      expect(rerun[:error]).to include("Once no other erasure of this account is running, note the account's gdpr_sent_post_emails_recheck_pending value")
+      expect(rerun[:error]).to include("clear that field only if it still holds the value you noted")
+      expect(notes.call.last).to include("an earlier run did not finish rechecking sent post email records")
+      expect(user.reload.gdpr_sent_post_emails_recheck_pending).to eq(pending_generation)
+      expect(lookups).to eq(2)
+
+      user.gdpr_sent_post_emails_recheck_pending = nil
+      user.save!(validate: false)
+
+      expect(described_class.new(User.find(user.id), performed_by: admin).perform!).to include(success: true)
+    end
+
+    it "does not let a run's finished recheck clear the pending recheck of a run that committed after it" do
+      allow(SentPostEmail).to receive(:ids_for_email).and_wrap_original do |original, email, **options|
+        if User.find(user.id).gdpr_sent_post_emails_recheck_pending.present?
+          # Another run read the address before this one committed, then committed its own generation.
+          later_run = User.find(user.id)
+          later_run.gdpr_sent_post_emails_recheck_pending = "later-run-generation"
+          later_run.save!(validate: false)
+        end
+        original.call(email, **options)
+      end
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result[:success]).to eq(false)
+      expect(result[:error]).to include("a later run of this erasure has not finished rechecking sent post email records")
+      expect(user.reload.gdpr_sent_post_emails_recheck_pending).to eq("later-run-generation")
+      expect(described_class.new(User.find(user.id), performed_by: admin).perform!).to include(success: false)
+    end
+
+    it "leaves no pending sent post email recheck when the erasure rolls back" do
+      create(:sent_post_email, post: create(:installment, seller: create(:active_follower, email: user.email).user), email: user.email)
+      allow_any_instance_of(described_class).to receive(:log_erasure!).and_raise(StandardError, "failed late")
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result).to include(success: false, error: "failed late")
+      expect(user.reload.email).to eq("john@example.com")
+      expect(user.gdpr_sent_post_emails_recheck_pending).to be_nil
+      expect(SentPostEmail.where(email: "john@example.com").count).to eq(1)
+    end
+
+    it "anonymizes the address on other sellers' audience, follower and imported customer rows and in their search documents" do
+      seller = create(:user)
+      follower = create(:active_follower, user: seller, email: user.email)
+      imported_customer = create(:imported_customer, email: user.email)
+      other_follower = create(:active_follower, user: seller, email: "someone@example.com")
+      anonymized_email = "deleted-#{user.id}@deleted.gumroad.com"
+      conflicting_seller = create(:user)
+      conflicting_member_id = create(:active_follower, user: conflicting_seller, email: user.email).then { AudienceMember.find_by!(seller: conflicting_seller, email: _1.email).id }
+      create(:audience_member, seller: conflicting_seller, email: anonymized_email)
+      member_id = AudienceMember.find_by!(seller:, email: user.email).id
+      other_member_id = AudienceMember.find_by!(seller:, email: "someone@example.com").id
+      recreate_model_index(AudienceMember)
+      index_model_records(AudienceMember)
+      indexed_email = ->(id) { EsClient.get(index: AudienceMember.index_name, id:, ignore: 404)["_source"]&.fetch("email") }
+      expect([member_id, conflicting_member_id, other_member_id].map(&indexed_email)).to eq(["john@example.com", "john@example.com", "someone@example.com"])
+      ElasticsearchIndexerWorker.jobs.clear
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(indexed_email.(member_id)).to eq(anonymized_email)
+      expect(EsClient.exists?(index: AudienceMember.index_name, id: conflicting_member_id)).to be(false)
+      expect(indexed_email.(other_member_id)).to eq("someone@example.com")
+      expect(ElasticsearchIndexerWorker.jobs.select { _1["args"][1]["class_name"] == "AudienceMember" }).to be_empty
+      expect(user.reload).to have_attributes(gdpr_audience_reindex_member_ids: [], gdpr_audience_unindex_member_ids: [])
+      expect(follower.reload.email).to eq(anonymized_email)
+      expect(imported_customer.reload.email).to eq(anonymized_email)
+      expect(AudienceMember.find_by(seller:, email: anonymized_email)).to have_attributes(follower: false, details: nil)
+      expect(AudienceMember.where(email: "john@example.com")).to be_empty
+      expect(other_follower.reload.email).to eq("someone@example.com")
+      expect(AudienceMember.find_by(seller:, email: "someone@example.com")).to be_follower
+      expect(result[:summary]).to include(audience_members_anonymized: 1, followers_anonymized: 2, imported_customers_anonymized: 1)
+    end
+
+    it "removes the Google and Apple sign-in ids, leaving other accounts' sign-ins alone" do
+      user.update!(google_uid: "google-subject-1")
+      create(:user, google_uid: "google-subject-2")
+      create(:user_external_authentication, user:, provider: "apple", uid: "apple-subject-1")
+      other_apple_sign_in = create(:user_external_authentication, user: create(:user), provider: "apple", uid: "apple-subject-2")
+
+      described_class.new(user, performed_by: admin).perform!
+
+      expect(user.reload.google_uid).to be_nil
+      expect(User.where.not(google_uid: nil).pluck(:google_uid)).to eq(["google-subject-2"])
+      expect(UserExternalAuthentication.pluck(:id)).to eq([other_apple_sign_in.id])
+    end
+
+    it "keeps the rows a previous run anonymized when the erasure is run again" do
+      follower = create(:active_follower, email: user.email)
+      create(:sent_post_email, post: create(:installment, seller: follower.user), email: user.email)
+      guest_cart = create(:cart, :guest, email: user.email)
+      described_class.new(user, performed_by: admin).perform!
+
+      anonymized_email = "deleted-#{user.id}@deleted.gumroad.com"
+
+      result = described_class.new(user.reload, performed_by: admin).perform!
+
+      expect(result[:success]).to eq(true)
+      expect(Follower.where(id: follower.id).pluck(:email)).to eq([anonymized_email])
+      expect(AudienceMember.where(email: anonymized_email).count).to eq(1)
+      expect(guest_cart.reload.email).to eq(anonymized_email)
+      expect(result[:summary]).to include(carts_anonymized: 0, sent_post_emails_deleted: 0, audience_members_anonymized: 0, followers_anonymized: 0)
+    end
+
+    it "anonymizes follows linked to the account under an earlier address, drops their audience follower details, and leaves other people's rows under it" do
+      old_email = "john.old@example.com"
+      anonymized_email = "deleted-#{user.id}@deleted.gumroad.com"
+      seller, both_addresses_seller, two_old_addresses_seller, unrelated_seller = create_list(:user, 4)
+      linked = create(:active_follower, user: seller, email: old_email, follower_user_id: user.id)
+      shared_member = AudienceMember.find_by!(seller:, email: old_email)
+      shared_member.details["purchases"] = [{ "id" => 1, "product_id" => 1, "price_cents" => 100, "created_at" => 7.days.ago.iso8601, "country" => "United States" }]
+      shared_member.save!
+      current = create(:active_follower, user: both_addresses_seller, email: user.email, follower_user_id: user.id)
+      create(:active_follower, user: both_addresses_seller, email: old_email, follower_user_id: user.id)
+      create(:deleted_follower, user: two_old_addresses_seller, email: "john.older@example.com", follower_user_id: user.id)
+      alive_old = create(:active_follower, user: two_old_addresses_seller, email: old_email, follower_user_id: user.id)
+      unlinked = create(:active_follower, user: unrelated_seller, email: old_email)
+      other_account = create(:active_follower, user: create(:user), email: old_email, follower_user_id: create(:user).id)
+      stranger = create(:active_follower, user: seller, email: "john.older@example.com")
+      linked_member_ids = AudienceMember.where(seller: [both_addresses_seller, two_old_addresses_seller], email: old_email).ids
+      unrelated_member_id = AudienceMember.find_by!(seller: unrelated_seller, email: old_email).id
+      recreate_model_index(AudienceMember)
+      index_model_records(AudienceMember)
+      indexed = ->(id) { EsClient.get(index: AudienceMember.index_name, id:, ignore: 404)["_source"]&.slice("email", "follower", "customer") }
+      expect(linked_member_ids.size).to eq(2)
+      expect(indexed.(shared_member.id)).to eq("email" => old_email, "follower" => true, "customer" => true)
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result[:success]).to eq(true)
+      expect(linked.reload.email).to eq(anonymized_email)
+      expect(Follower.where(followed_id: both_addresses_seller.id).pluck(:id, :email)).to eq([[current.id, anonymized_email]])
+      expect(Follower.where(followed_id: two_old_addresses_seller.id).pluck(:id, :email)).to eq([[alive_old.id, anonymized_email]])
+      expect([unlinked, other_account, stranger].map { _1.reload.email }).to eq([old_email, old_email, "john.older@example.com"])
+      expect(AudienceMember.find_by(seller:, email: "john.older@example.com")).to be_follower
+      expect(AudienceMember.where(seller: [both_addresses_seller, two_old_addresses_seller], email: [old_email, "john.older@example.com"])).to be_empty
+      expect(linked_member_ids.map { EsClient.exists?(index: AudienceMember.index_name, id: _1) }).to eq([false, false])
+      expect(shared_member.reload).to have_attributes(follower: false, customer: true)
+      expect(shared_member.details["purchases"].pluck("id")).to eq([1])
+      expect(indexed.(shared_member.id)).to eq("email" => old_email, "follower" => false, "customer" => true)
+      expect(AudienceMember.find(unrelated_member_id)).to be_follower
+      expect(indexed.(unrelated_member_id)).to include("email" => old_email, "follower" => true)
+      expect(result[:summary]).to include(followers_anonymized: 3)
+    end
+
+    it "anonymizes linked follows a previous run left under an earlier address when the erasure is run again" do
+      seller, other_seller = create_list(:user, 2)
+      anonymized_email = "deleted-#{user.id}@deleted.gumroad.com"
+      erased = create(:active_follower, user: seller, email: user.email, follower_user_id: user.id)
+      described_class.new(user, performed_by: admin).perform!
+      create(:active_follower, user: seller, email: "john.old@example.com", follower_user_id: user.id)
+      left_behind = create(:active_follower, user: other_seller, email: "john.old@example.com", follower_user_id: user.id)
+
+      rerun = described_class.new(user.reload, performed_by: admin).perform!
+      again = described_class.new(user.reload, performed_by: admin).perform!
+
+      expect([rerun[:success], again[:success]]).to eq([true, true])
+      expect(Follower.where(followed_id: seller.id).pluck(:id, :email)).to eq([[erased.id, anonymized_email]])
+      expect(left_behind.reload.email).to eq(anonymized_email)
+      expect(AudienceMember.where(email: "john.old@example.com")).to be_empty
+      expect([rerun, again].map { _1[:summary][:followers_anonymized] }).to eq([1, 0])
+    end
+
+    it "removes the account's own purchases from audience members under an earlier address and keeps other buyers' purchases there" do
+      old_email = "john.old@example.com"
+      anonymized_email = "deleted-#{user.id}@deleted.gumroad.com"
+      shared_seller, solo_seller = create_list(:user, 2)
+      own_shared = create(:free_purchase, link: create(:product, user: shared_seller), purchaser: user, email: old_email)
+      other_account = create(:free_purchase, link: create(:product, user: shared_seller), purchaser: create(:user), email: old_email)
+      guest = create(:free_purchase, link: create(:product, user: shared_seller), purchaser: nil, email: old_email)
+      own_solo = create(:free_purchase, link: create(:product, user: solo_seller), purchaser: user, email: old_email)
+      shared_member = AudienceMember.find_by!(seller: shared_seller, email: old_email)
+      solo_member_id = AudienceMember.find_by!(seller: solo_seller, email: old_email).id
+      expect(shared_member.details["purchases"].pluck("id")).to contain_exactly(own_shared.id, other_account.id, guest.id)
+      recreate_model_index(AudienceMember)
+      index_model_records(AudienceMember)
+      indexed_purchase_ids = ->(id) { EsClient.get(index: AudienceMember.index_name, id:, ignore: 404)["_source"]&.fetch("purchases")&.pluck("id") }
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result[:success]).to eq(true)
+      expect(shared_member.reload.details["purchases"].pluck("id")).to contain_exactly(other_account.id, guest.id)
+      expect(shared_member).to have_attributes(email: old_email, customer: true)
+      expect(indexed_purchase_ids.(shared_member.id)).to contain_exactly(other_account.id, guest.id)
+      expect(AudienceMember.exists?(solo_member_id)).to be(false)
+      expect(EsClient.exists?(index: AudienceMember.index_name, id: solo_member_id)).to be(false)
+      expect([own_shared, own_solo].map { _1.reload.email }).to eq([anonymized_email, anonymized_email])
+      expect([other_account, guest].map { _1.reload.email }).to eq([old_email, old_email])
+    end
+
+    it "erases an account whose linked follow an earlier erasure of its old address already anonymized" do
+      seller = create(:user)
+      follower = create(:active_follower, user: seller, email: "john.old@example.com", follower_user_id: user.id)
+      earlier_erasure = GdprAudienceRecordsAnonymizer.new(email: "john.old@example.com", anonymized_email: "buyer-1@deleted.gumroad.com")
+      earlier_erasure.anonymize_audience_members!
+      earlier_erasure.anonymize_followers!
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result[:success]).to eq(true)
+      expect(follower.reload.email).to eq("deleted-#{user.id}@deleted.gumroad.com")
+      expect(AudienceMember.find_by!(seller:, email: "buyer-1@deleted.gumroad.com")).to have_attributes(details: nil, follower: false)
+    end
+
+    it "keeps a purchase added to a linked follow's audience member after the erasure first read it" do
+      seller = create(:user)
+      create(:active_follower, user: seller, email: "john.old@example.com", follower_user_id: user.id)
+      member = AudienceMember.find_by!(seller:, email: "john.old@example.com")
+      purchase = { "id" => 1, "product_id" => 1, "price_cents" => 100, "created_at" => 7.days.ago.iso8601, "country" => "United States" }
+      allow(AudienceMember).to receive(:lock).and_wrap_original do |original, *args|
+        AudienceMember.find(member.id).then { _1.update_columns(details: _1.details.merge("purchases" => [purchase])) }
+        original.call(*args)
+      end
+
+      expect(described_class.new(user, performed_by: admin).perform![:success]).to eq(true)
+
+      expect(member.reload).to have_attributes(follower: false, customer: true)
+      expect(member.details.keys).to eq(["purchases"])
+    end
+
+    it "rolls back the residual cleanup with the rest of the erasure when a step fails" do
+      guest_cart = create(:cart, :guest, email: user.email)
+      follower = create(:active_follower, email: user.email)
+      sent_post_email = create(:sent_post_email, post: create(:installment, seller: follower.user), email: user.email)
+      create(:audience_member, seller: follower.user, email: "deleted-#{user.id}@deleted.gumroad.com")
+      allow_any_instance_of(GdprAudienceRecordsAnonymizer).to receive(:anonymize_imported_customers!).and_raise(StandardError, "boom")
+      allow(EsClient).to receive(:index).and_call_original
+      allow(EsClient).to receive(:delete).and_call_original
+      ElasticsearchIndexerWorker.jobs.clear
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result).to eq(success: false, error: "boom")
+      expect(user.reload.email).to eq("john@example.com")
+      expect(guest_cart.reload.email).to eq("john@example.com")
+      expect(SentPostEmail.exists?(sent_post_email.id)).to eq(true)
+      expect(AudienceMember.where(email: "john@example.com").count).to eq(1)
+      expect(EsClient).not_to have_received(:index)
+      expect(EsClient).not_to have_received(:delete)
+      expect(ElasticsearchIndexerWorker.jobs.select { _1["args"][1]["class_name"] == "AudienceMember" }).to be_empty
+    end
+
+    it "finishes the erasure when the same service is retried after a late failure" do
+      guest_cart = create(:cart, :guest, email: user.email)
+      follower = create(:active_follower, email: user.email)
+      create(:sent_post_email, post: create(:installment, seller: follower.user), email: user.email)
+      create(:product, user:)
+      service = described_class.new(user, performed_by: admin)
+      log_attempts = 0
+      allow(service).to receive(:log_erasure!).and_wrap_original do |original|
+        log_attempts += 1
+        raise "transient failure" if log_attempts == 1
+        original.call
+      end
+      allow(EsClient).to receive(:index).and_call_original
+      expect(service.perform![:success]).to eq(false)
+      expect(EsClient).not_to have_received(:index)
+
+      result = service.perform!
+
+      anonymized_email = "deleted-#{user.id}@deleted.gumroad.com"
+      expect(result[:success]).to eq(true)
+      expect(User.find(user.id)).to have_attributes(email: anonymized_email, deleted?: true)
+      expect(guest_cart.reload.email).to eq(anonymized_email)
+      expect(SentPostEmail.where(email: "john@example.com")).to be_empty
+      expect(follower.reload.email).to eq(anonymized_email)
+      expect(EsClient).to have_received(:index).with(hash_including(id: AudienceMember.find_by!(email: anonymized_email).id))
+      expect(result[:summary]).to include(products_deleted: 1, carts_anonymized: 1, sent_post_emails_deleted: 1, audience_members_anonymized: 1, followers_anonymized: 1)
+    end
+
+    it "keeps the members whose search documents it could not write on the account until a rerun writes them" do
+      user.update!(gumroad_day_timezone: "Pacific Time (US & Canada)")
+      anonymized_email = "deleted-#{user.id}@deleted.gumroad.com"
+      seller = create(:user)
+      member_id = create(:active_follower, user: seller, email: user.email).then { AudienceMember.find_by!(seller:, email: _1.email).id }
+      departed_seller = create(:user)
+      departed_member_id = create(:active_follower, user: departed_seller, email: user.email).then { AudienceMember.find_by!(seller: departed_seller, email: _1.email).id }
+      conflicting_seller = create(:user)
+      conflicting_member_id = create(:active_follower, user: conflicting_seller, email: user.email).then { AudienceMember.find_by!(seller: conflicting_seller, email: _1.email).id }
+      create(:audience_member, seller: conflicting_seller, email: anonymized_email)
+      recreate_model_index(AudienceMember)
+      index_model_records(AudienceMember)
+      elasticsearch_down_for = [:index, :delete]
+      [:index, :delete].each do |operation|
+        allow(EsClient).to receive(operation).and_wrap_original do |original, *args|
+          raise Faraday::ConnectionFailed, "elasticsearch down" if operation.in?(elasticsearch_down_for) && args.first[:index] == AudienceMember.index_name
+          original.call(*args)
+        end
+      end
+      allow(ErrorNotifier).to receive(:notify)
+      indexed_email = ->(id) { EsClient.get(index: AudienceMember.index_name, id:, ignore: 404)["_source"]&.fetch("email") }
+      payout_notes = -> { user.reload.comments.where(comment_type: Comment::COMMENT_TYPE_PAYOUT_NOTE).pluck(:content) }
+
+      first = described_class.new(user, performed_by: admin).perform!
+
+      expect(first[:success]).to eq(false)
+      expect(first[:error]).to include(member_id.to_s, departed_member_id.to_s, conflicting_member_id.to_s)
+      expect(payout_notes.call).to contain_exactly(a_string_including("GDPR: Erasure incomplete", conflicting_member_id.to_s))
+      expect([member_id, conflicting_member_id].map(&indexed_email)).to eq(["john@example.com", "john@example.com"])
+      expect(user.reload).to have_attributes(
+        gdpr_audience_reindex_member_ids: contain_exactly(member_id, departed_member_id),
+        gdpr_audience_unindex_member_ids: [conflicting_member_id],
+      )
+
+      elasticsearch_down_for = [:delete]
+      still_down = described_class.new(User.find(user.id), performed_by: admin).perform!
+
+      expect(still_down[:success]).to eq(false)
+      expect(still_down[:error]).to include(member_id.to_s, conflicting_member_id.to_s)
+      expect(payout_notes.call.size).to eq(2)
+      expect(indexed_email.(member_id)).to eq(anonymized_email)
+      expect(indexed_email.(conflicting_member_id)).to eq("john@example.com")
+      expect(user.reload).to have_attributes(
+        gdpr_audience_reindex_member_ids: contain_exactly(member_id, departed_member_id),
+        gdpr_audience_unindex_member_ids: [conflicting_member_id],
+      )
+
+      elasticsearch_down_for = []
+      AudienceMember.where(id: departed_member_id).delete_all
+      restored = described_class.new(User.find(user.id), performed_by: admin).perform!
+
+      expect(restored[:success]).to eq(true)
+      expect(indexed_email.(member_id)).to eq(anonymized_email)
+      expect([departed_member_id, conflicting_member_id].map { EsClient.exists?(index: AudienceMember.index_name, id: _1) }).to eq([false, false])
+      expect(user.reload).to have_attributes(gdpr_audience_reindex_member_ids: [], gdpr_audience_unindex_member_ids: [], gumroad_day_timezone: "Pacific Time (US & Canada)")
+    end
+
+    it "keeps the member ids another run records while this one is writing them" do
+      user.update!(gdpr_audience_unindex_member_ids: [999_001])
+      create(:active_follower, email: user.email)
+      recreate_model_index(AudienceMember)
+      written_once = false
+      allow(EsClient).to receive(:index).and_wrap_original do |original, *args|
+        unless written_once
+          written_once = true
+          concurrent_run = User.find(user.id)
+          concurrent_run.with_lock do
+            concurrent_run.gdpr_audience_unindex_member_ids = concurrent_run.gdpr_audience_unindex_member_ids | [999_002]
+            concurrent_run.save!(validate: false)
+          end
+        end
+        original.call(*args)
+      end
+      allow(EsClient).to receive(:delete).and_call_original
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      member = AudienceMember.find_by!(email: "deleted-#{user.id}@deleted.gumroad.com")
+      expect(result[:success]).to eq(true)
+      expect(EsClient.get(index: AudienceMember.index_name, id: member.id)["_source"]["email"]).to eq(member.email)
+      expect(EsClient).to have_received(:delete).with(hash_including(index: AudienceMember.index_name, id: 999_001))
+      expect(user.reload).to have_attributes(gdpr_audience_reindex_member_ids: [], gdpr_audience_unindex_member_ids: [999_002])
+    end
+
+    it "writes nothing to the audience search index when a transaction around the erasure rolls back" do
+      follower = create(:active_follower, email: user.email)
+      conflicting_seller = create(:user)
+      create(:active_follower, user: conflicting_seller, email: user.email)
+      create(:audience_member, seller: conflicting_seller, email: "deleted-#{user.id}@deleted.gumroad.com")
+      member_ids = AudienceMember.where(email: user.email).ids
+      recreate_model_index(AudienceMember)
+      index_model_records(AudienceMember)
+      indexed_emails = -> { member_ids.map { EsClient.get(index: AudienceMember.index_name, id: _1, ignore: 404)["_source"]&.fetch("email") } }
+      allow(EsClient).to receive(:index).and_call_original
+      allow(EsClient).to receive(:delete).and_call_original
+
+      ActiveRecord::Base.transaction do
+        expect(described_class.new(user, performed_by: admin).perform![:success]).to eq(true)
+        expect(indexed_emails.call).to eq(["john@example.com", "john@example.com"])
+        raise ActiveRecord::Rollback
+      end
+
+      expect(EsClient).not_to have_received(:index)
+      expect(EsClient).not_to have_received(:delete)
+      expect(indexed_emails.call).to eq(["john@example.com", "john@example.com"])
+      expect(User.find(user.id)).to have_attributes(email: "john@example.com", gdpr_audience_reindex_member_ids: [], gdpr_audience_unindex_member_ids: [])
+      expect(follower.reload.email).to eq("john@example.com")
+    end
+
+    it "scrubs guest carts under the address and a former affiliate's sent post emails, and leaves carts on a device another account shares" do
+      original_email = user.email
+      user.update_columns(google_uid: "google-subject")
+      guest_cart = create(:cart, :guest, email: original_email, ip_address: "127.0.0.3", browser_guid: "guest-guid")
+      relative_cart = create(:cart, :guest, email: "relative@example.com", ip_address: "127.0.0.5", browser_guid: "own-guid", deleted_at: 1.day.ago)
+      shared_device_cart = create(:cart, :guest, email: nil, ip_address: "127.0.0.4", browser_guid: "own-guid")
+      other_cart = create(:cart, :guest, email: "other@example.com", browser_guid: "other-guid")
+      create(:cart, user:, email: original_email, browser_guid: "own-guid")
+      other_user_cart = create(:cart, user: create(:user), email: "shared@example.com", browser_guid: "own-guid")
+      affiliate_seller = create(:user)
+      create(:direct_affiliate, seller: affiliate_seller, affiliate_user: user, deleted_at: Time.current)
+      affiliate_sent = create(:sent_post_email, post: create(:installment, seller: affiliate_seller), email: original_email)
+      seller = create(:user)
+      post = create(:installment, seller:)
+      create(:purchase, link: create(:product, user: seller), email: original_email)
+      sent = create(:sent_post_email, post:, email: original_email)
+      other_sent = create(:sent_post_email, post:, email: "other@example.com")
+
+      described_class.new(user, performed_by: admin).perform!
+
+      expect(guest_cart.reload).to have_attributes(email: "deleted-#{user.id}@deleted.gumroad.com", ip_address: nil, browser_guid: nil)
+      # own-guid is also on another account's cart, so it does not tie this address-less cart to the user.
+      expect(shared_device_cart.reload).to have_attributes(ip_address: "127.0.0.4", browser_guid: "own-guid")
+      expect(relative_cart.reload).to have_attributes(email: "relative@example.com", ip_address: "127.0.0.5", browser_guid: "own-guid")
+      expect(other_cart.reload.email).to eq("other@example.com")
+      expect(other_user_cart.reload).to have_attributes(email: "shared@example.com", browser_guid: "own-guid")
+      expect(SentPostEmail.where(id: [affiliate_sent.id, sent.id])).to be_empty
+      expect(SentPostEmail.exists?(other_sent.id)).to be(true)
+      expect(user.reload.google_uid).to be_nil
+    end
+
     it "deletes the user's device records" do
       ios_device = create(:device, user:, token: "ios-device-token")
       android_device = create(:android_device, user:, token: "android-device-token")
@@ -772,6 +1535,20 @@ describe GdprDataErasureService do
       user.reload
       expect(user.deleted?).to eq(true)
       expect(product.reload.deleted?).to eq(true)
+    end
+
+    it "erases an account holding a record that no longer validates" do
+      # Erasure shares the closure's cleanup (User#soft_delete_owned_records!), which skips
+      # validations: a legacy row that fails one must not abort a legally mandated erasure.
+      installment = create(:installment, seller: user)
+      installment.update_columns(message: "<p><br></p>", published_at: nil)
+      expect(installment.reload).to be_invalid
+
+      result = described_class.new(user, performed_by: admin).perform!
+
+      expect(result[:success]).to eq(true)
+      expect(user.reload.deleted?).to eq(true)
+      expect(installment.reload.deleted?).to eq(true)
     end
 
     it "deletes the user's public media files and purges their blobs from public storage" do

@@ -9,7 +9,7 @@ describe Exports::TaxSummary::Annual, :vcr do
     let!(:year) { 2019 }
     before do
       date_in_year = Date.new(year)
-      @user = create(:user)
+      @user = create(:user, timezone: "UTC")
       @compliance_info = create(:user_compliance_info, user: @user)
       @merchant_account_stripe = create(:merchant_account_stripe, user: @user)
       create(:tos_agreement, user: @user)
@@ -105,7 +105,7 @@ describe Exports::TaxSummary::Annual, :vcr do
       URI.open(csv_url) do |f|
         parsed_csv = CSV.parse f.read
         row = parsed_csv[1]
-        expect(row[15]).to eq(@compliance_info.individual_tax_id.decrypt(GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD")))
+        expect(row[15]).to eq(@compliance_info.individual_tax_id)
       end
     end
 
@@ -117,7 +117,28 @@ describe Exports::TaxSummary::Annual, :vcr do
       URI.open(csv_url) do |f|
         parsed_csv = CSV.parse f.read
         row = parsed_csv[1]
-        expect(row[16]).to eq(@compliance_info.business_tax_id.decrypt(GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD")))
+        expect(row[16]).to eq(@compliance_info.business_tax_id)
+      end
+    end
+  end
+
+  describe "Business Type column" do
+    let(:year) { 2019 }
+    let(:user) { create(:user) }
+
+    before do
+      create_payment_with_purchase(user, Date.new(year, 6, 1))
+      stub_const("User::Taxation::MIN_SALE_AMOUNT_FOR_1099_K_FEDERAL_FILING", 10)
+      stub_const("User::Taxation::MIN_SALE_COUNT_FOR_1099_K_FEDERAL_FILING", 1)
+    end
+
+    it "writes the generic LLC type for a member-count LLC" do
+      create(:user_compliance_info_business, user:, business_type: UserComplianceInfo::BusinessTypes::SINGLE_MEMBER_LLC)
+
+      URI.open(described_class.new(year:).perform) do |f|
+        parsed_csv = CSV.parse f.read
+        expect(parsed_csv[0][14]).to eq("Business Type")
+        expect(parsed_csv[1][14]).to eq("LLC_PARTNER")
       end
     end
   end

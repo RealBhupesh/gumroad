@@ -1,23 +1,29 @@
-import { Archive, DotsHorizontalRounded, FileCode, Search, Trash } from "@boxicons/react";
+import { Archive, DotsHorizontalRounded, FileCode, Image as ImageIcon, Search, Trash } from "@boxicons/react";
 import { router, usePage } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
 
 import { deletePurchasedProduct, setPurchaseArchived } from "$app/data/library";
-import { ProductNativeType } from "$app/parsers/product";
+import { bundleArchiveFailedMessage, getFolderArchiveDownloadUrl } from "$app/data/products";
+import { AssetPreview, ProductNativeType } from "$app/parsers/product";
 import { assertDefined } from "$app/utils/assert";
+import { cast } from "$app/utils/cast";
 import { classNames } from "$app/utils/classNames";
 import { asyncVoid } from "$app/utils/promise";
+import { purchaseConfirmationMessage } from "$app/utils/purchaseConfirmation";
 import { assertResponseError } from "$app/utils/request";
 import { SellerAnalyticsProps, trackSellerPurchaseEvent } from "$app/utils/user_analytics";
 
 import { Button } from "$app/components/Button";
 import { useDiscoverUrl } from "$app/components/DomainSettings";
+import { startZipDownload, ZipDownloadTray } from "$app/components/Download/ZipDownloads";
+import { HeaderNavContext } from "$app/components/HeaderNavContext";
 import { Layout } from "$app/components/Library/Layout";
 import { Modal } from "$app/components/Modal";
+import { useRegisterPageSearch } from "$app/components/PageSearch";
 import { Pagination } from "$app/components/Pagination";
 import { Popover, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { AuthorByline } from "$app/components/Product/AuthorByline";
+import { Covers } from "$app/components/Product/Covers";
 import { Thumbnail } from "$app/components/Product/Thumbnail";
 import { Select } from "$app/components/Select";
 import { showAlert } from "$app/components/server-components/Alert";
@@ -47,6 +53,7 @@ export type Result = {
     name: string;
     creator: { name: string; profile_url: string; avatar_url: string | null } | null;
     thumbnail_url: string | null;
+    preview_images: AssetPreview[];
     native_type: ProductNativeType;
   };
   purchase: {
@@ -54,7 +61,51 @@ export type Result = {
     is_archived: boolean;
     download_url: string | null;
     variants: string | null;
+    subscription?: { status_label: string; manage_label: string; manage_url: string | null };
   };
+};
+
+const PreviewGallery = ({ name, images }: { name: string; images: AssetPreview[] }) => {
+  const [open, setOpen] = React.useState(false);
+  const [activeId, setActiveId] = React.useState<string | null>(null);
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
+
+  return (
+    <>
+      <Button
+        ref={triggerRef}
+        size="sm"
+        color="filled"
+        className="absolute right-2 bottom-2 z-10"
+        aria-label={`View ${images.length} ${images.length === 1 ? "image" : "images"} for ${name}`}
+        onClick={() => setOpen(true)}
+      >
+        <ImageIcon className="size-4" />
+        {images.length}
+      </Button>
+      <Modal
+        open={open}
+        onClose={() => setOpen(false)}
+        // Modal has no Dialog.Trigger, so Radix would drop focus to the body on close.
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          triggerRef.current?.focus();
+        }}
+        title={name}
+        className="w-full max-w-4xl"
+      >
+        <Covers
+          covers={images}
+          activeCoverId={activeId}
+          setActiveCoverId={setActiveId}
+          productName={name}
+          // The dialog is a flex column and the figure is overflow-hidden, so without shrink-0 it shrinks to the
+          // dialog's max height and crops the cover instead of letting the dialog scroll.
+          className="shrink-0 rounded"
+        />
+      </Modal>
+    </>
+  );
 };
 
 export const Card = ({
@@ -86,8 +137,9 @@ export const Card = ({
 
   return (
     <ProductCard>
-      <ProductCardFigure>
+      <ProductCardFigure className="relative">
         <Thumbnail url={product.thumbnail_url} nativeType={product.native_type} />
+        {product.preview_images.length > 0 ? <PreviewGallery name={name} images={product.preview_images} /> : null}
       </ProductCardFigure>
       <ProductCardHeader>
         {purchase.download_url ? (
@@ -97,6 +149,25 @@ export const Card = ({
         ) : (
           <h3 itemProp="name">{name}</h3>
         )}
+        {purchase.subscription ? (
+          // Archive and Remove only tidy the Library; this card stays here while it bills, so the
+          // useful action is managing the subscription itself, when it can still be managed. It
+          // sits under the status it acts on, which leaves the footer to the creator byline.
+          <div className="flex flex-col gap-1 text-sm">
+            <p className="text-muted">{purchase.subscription.status_label}</p>
+            {purchase.subscription.manage_url ? (
+              // The rest of the card is the download link, so the padding/negative-margin pair makes this
+              // target 24px tall without moving its text.
+              <a
+                href={purchase.subscription.manage_url}
+                className="relative -my-0.5 self-start py-0.5"
+                aria-label={`${purchase.subscription.manage_label} for ${name}`}
+              >
+                {purchase.subscription.manage_label}
+              </a>
+            ) : null}
+          </div>
+        ) : null}
       </ProductCardHeader>
       <ProductCardFooter>
         <div className="flex-1 p-4">
@@ -108,25 +179,27 @@ export const Card = ({
             />
           ) : null}
         </div>
-        <div className="p-4">
-          <Popover open={isPopoverOpen} onOpenChange={setIsPopoverOpen}>
-            <PopoverTrigger aria-label="Open product action menu" className="relative">
-              <DotsHorizontalRounded className="size-5" />
-            </PopoverTrigger>
-            <PopoverContent className="border-0 p-0 shadow-none" usePortal>
-              <Menu>
-                <MenuItem onClick={toggleArchived}>
-                  <Archive className="size-5" />
-                  {purchase.is_archived ? "Unarchive" : "Archive"}
-                </MenuItem>
-                <MenuItem variant="danger" onClick={() => onDelete()}>
-                  <Trash className="size-5" />
-                  Remove from library
-                </MenuItem>
-              </Menu>
-            </PopoverContent>
-          </Popover>
-        </div>
+        {purchase.subscription ? null : (
+          <div className="p-4">
+            <Popover open={isPopoverOpen} onOpenChange={setIsPopoverOpen}>
+              <PopoverTrigger aria-label="Open product action menu" className="relative">
+                <DotsHorizontalRounded className="size-5" />
+              </PopoverTrigger>
+              <PopoverContent className="border-0 p-0 shadow-none" usePortal>
+                <Menu>
+                  <MenuItem onClick={toggleArchived}>
+                    <Archive className="size-5" />
+                    {purchase.is_archived ? "Unarchive" : "Archive"}
+                  </MenuItem>
+                  <MenuItem variant="danger" onClick={() => onDelete()}>
+                    <Trash className="size-5" />
+                    Remove from library
+                  </MenuItem>
+                </Menu>
+              </PopoverContent>
+            </Popover>
+          </div>
+        )}
       </ProductCardFooter>
     </ProductCard>
   );
@@ -181,6 +254,7 @@ export type SearchParams = {
   creators: string[];
   bundles: string[];
   show_archived_only: boolean;
+  subscriptions_only: boolean;
 };
 
 type Props = {
@@ -188,12 +262,28 @@ type Props = {
   pagination: { page: number; pages: number; from: number; to: number; count: number };
   creators: { id: string; name: string; count: number }[];
   bundles: { id: string; label: string }[];
-  bundle_downloads: { id: string; label: string; download_url: string | null }[];
+  bundle_downloads: {
+    id: string;
+    label: string;
+    download_url: string | null;
+    // Set when the ZIP is not ready but can be built: clicking starts the build and polls this.
+    zip_status_url: string | null;
+    zip_unavailable_reason: "too_large" | "failed" | null;
+    omits_granted_files: boolean;
+  }[];
   archived_count: number;
   unarchived_count: number;
   search: SearchParams;
   purchase_analytics: Record<string, SellerAnalyticsProps>;
-  receipt_purchases: { id: string; email: string; permalink: string; has_third_party_analytics: boolean }[];
+  receipt_purchases: {
+    id: string;
+    email: string;
+    free: boolean;
+    seller_id: string;
+    seller_name: string;
+    permalink: string;
+    has_third_party_analytics: boolean;
+  }[];
 };
 
 export default function LibraryPage() {
@@ -208,7 +298,7 @@ export default function LibraryPage() {
     search,
     purchase_analytics,
     receipt_purchases,
-  } = typia.assert<Props>(usePage().props);
+  } = cast<Props>(usePage().props);
 
   const discoverUrl = useDiscoverUrl();
   const [enteredQuery, setEnteredQuery] = React.useState(search.query);
@@ -241,6 +331,7 @@ export default function LibraryPage() {
     if (next.creators.length > 0) data.creators = next.creators.join(",");
     if (next.bundles.length > 0) data.bundles = next.bundles.join(",");
     if (next.show_archived_only) data.show_archived_only = "true";
+    if (next.subscriptions_only) data.subscriptions_only = "true";
     if (page !== undefined && page > 1) data.page = page.toString();
     inFlightNavigations.current += 1;
     router.get(Routes.library_path(), data, {
@@ -268,6 +359,7 @@ export default function LibraryPage() {
   const isDesktop = useIsAboveBreakpoint("lg");
   const [mobileFiltersExpanded, setMobileFiltersExpanded] = React.useState(false);
   const [showingAllCreators, setShowingAllCreators] = React.useState(false);
+  // On the Subscriptions tab the server counts every ongoing subscription as unarchived.
   const isLibraryEmpty = archivedCount + unarchivedCount === 0;
   const showArchivedNotice = !isLibraryEmpty && !search.show_archived_only && unarchivedCount === 0;
   const hasParams =
@@ -312,8 +404,19 @@ export default function LibraryPage() {
     url.searchParams.delete("purchase_id");
     router.replace({ url: url.pathname + url.search, preserveState: true, preserveScroll: true });
 
-    const email = receipt_purchases.find((purchase) => purchase.id === purchaseIds[0])?.email;
-    if (email) showAlert(`Your purchase was successful! We sent a receipt to ${email}.`, "success");
+    const firstPurchase = receipt_purchases.find((purchase) => purchase.id === purchaseIds[0]);
+    if (firstPurchase?.email) {
+      const purchases = receipt_purchases.filter((purchase) => purchaseIds.includes(purchase.id));
+      const sellerIds = new Set(purchases.map((purchase) => purchase.seller_id));
+      showAlert(
+        purchaseConfirmationMessage({
+          free: purchases.every((purchase) => purchase.free),
+          sellerName: sellerIds.size === 1 ? firstPurchase.seller_name : null,
+          email: firstPurchase.email,
+        }),
+        "success",
+      );
+    }
 
     for (const purchaseId of purchaseIds) {
       const analytics = purchase_analytics[purchaseId];
@@ -334,26 +437,42 @@ export default function LibraryPage() {
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return; // IME composition
     if (e.key === "Enter") commitQuery();
   };
+
+  // Under the header nav the dashboard's search bar searches the library too.
+  const searchInBar = React.useContext(HeaderNavContext);
+  useRegisterPageSearch(
+    { label: "Search library", value: activeSearch.query, onSearch: (query) => navigate({ query }) },
+    searchInBar,
+  );
 
   const shouldShowFilter =
     !showArchivedNotice && (hasParams || archivedCount > 0 || archivedCount + unarchivedCount > 9);
 
   return (
-    <Layout selectedTab="purchases">
+    <Layout selectedTab={activeSearch.subscriptions_only ? "subscriptions" : "purchases"}>
       <section className="space-y-4 p-4 md:p-8">
         {isLibraryEmpty || showArchivedNotice ? (
           <Placeholder>
             {isLibraryEmpty ? (
-              <>
-                <PlaceholderImage src={placeholder} />
-                <h2 className="library-header">You haven't bought anything... yet!</h2>
-                Once you do, it'll show up here so you can download, watch, read, or listen to all your purchases.
-                <Button asChild color="accent">
-                  <a href={discoverUrl}>Discover products</a>
-                </Button>
-              </>
+              search.subscriptions_only ? (
+                <>
+                  <PlaceholderImage src={placeholder} />
+                  <h2 className="library-header">You don't have any active subscriptions.</h2>
+                  Subscriptions you buy will show up here.
+                </>
+              ) : (
+                <>
+                  <PlaceholderImage src={placeholder} />
+                  <h2 className="library-header">You haven't bought anything... yet!</h2>
+                  Once you do, it'll show up here so you can download, watch, read, or listen to all your purchases.
+                  <Button asChild color="accent">
+                    <a href={discoverUrl}>Discover products</a>
+                  </Button>
+                </>
+              )
             ) : (
               <>
                 <h2 className="library-header">You've archived all your products.</h2>
@@ -379,7 +498,26 @@ export default function LibraryPage() {
         {bundleDownloads.map((bundleDownload) => (
           <Alert key={bundleDownload.id} role="status" variant="info" className="mb-5 flex items-center gap-4">
             <div className="grow">
-              Download everything included in <strong>{bundleDownload.label}</strong> as one ZIP file.
+              {bundleDownload.zip_unavailable_reason === "too_large" ? (
+                <>
+                  <strong>{bundleDownload.label}</strong> is too large to download as one ZIP file. Download the
+                  products below individually.
+                </>
+              ) : bundleDownload.zip_unavailable_reason === "failed" ? (
+                <>
+                  We could not prepare a ZIP file for <strong>{bundleDownload.label}</strong>. Download the products
+                  below individually.
+                </>
+              ) : bundleDownload.omits_granted_files ? (
+                <>
+                  Download <strong>{bundleDownload.label}</strong> as one ZIP file. Some files are only available from
+                  the products below.
+                </>
+              ) : (
+                <>
+                  Download everything included in <strong>{bundleDownload.label}</strong> as one ZIP file.
+                </>
+              )}
             </div>
             {bundleDownload.download_url ? (
               <Button asChild color="accent">
@@ -388,12 +526,25 @@ export default function LibraryPage() {
                   Download all
                 </a>
               </Button>
-            ) : (
-              <Button disabled>
+            ) : bundleDownload.zip_status_url ? (
+              <Button
+                color="accent"
+                onClick={(event) => {
+                  const statusUrl = bundleDownload.zip_status_url;
+                  if (!statusUrl) return;
+                  startZipDownload({
+                    id: `bundle-${bundleDownload.id}`,
+                    name: bundleDownload.label,
+                    fetchStatus: (signal) => getFolderArchiveDownloadUrl(statusUrl, signal),
+                    returnFocusTo: event.currentTarget,
+                    failedMessage: bundleArchiveFailedMessage,
+                  });
+                }}
+              >
                 <FileCode pack="filled" className="size-5" />
-                Preparing ZIP
+                Download all
               </Button>
-            )}
+            ) : null}
           </Alert>
         ))}
         <div
@@ -403,7 +554,10 @@ export default function LibraryPage() {
           )}
         >
           {shouldShowFilter ? (
-            <UICard className="overflow-y-auto lg:sticky lg:inset-y-4 lg:max-h-[calc(100vh-2rem)]" aria-label="Filters">
+            <UICard
+              className="overflow-y-auto lg:sticky lg:inset-y-4 lg:max-h-[calc(100vh-2rem-var(--dashboard-header-height,0px))]"
+              aria-label="Filters"
+            >
               <CardContent asChild>
                 <header>
                   <div className="grow">
@@ -418,7 +572,7 @@ export default function LibraryPage() {
               </CardContent>
               {isDesktop || mobileFiltersExpanded ? (
                 <>
-                  <CardContent>
+                  <CardContent className={searchInBar ? "hidden" : undefined}>
                     <InputGroup className="grow">
                       <Search className="size-5 text-muted" />
                       <Input
@@ -551,6 +705,7 @@ export default function LibraryPage() {
           }}
         />
       </section>
+      <ZipDownloadTray floating={isDesktop} />
     </Layout>
   );
 }

@@ -18,7 +18,8 @@ class ReceiptPresenter::ItemInfo
   # the buyer's currency would sit under a USD total. Left undecided by the mails that
   # render a single item section with no receipt around it (the upcoming-call reminder),
   # which then decide from this purchase alone.
-  def initialize(purchase, presentment_currency: BuyerPresentmentDisplay::PRESENTMENT_CURRENCY_UNDECIDED)
+  def initialize(purchase, presentment_currency: BuyerPresentmentDisplay::PRESENTMENT_CURRENCY_UNDECIDED, screen_seller_text: true)
+    @screen_seller_text = screen_seller_text
     @product = purchase.link
     @purchase = purchase
     @seller = purchase.link.user
@@ -39,6 +40,15 @@ class ReceiptPresenter::ItemInfo
     }
   end
 
+  # Also read by the seller's sale notification to decide whether to link the buyer's receipt.
+  def show_download_button
+    !purchase.is_gift_sender_purchase &&
+    !purchase.is_preorder_authorization &&
+    (purchase.url_redirect.present? || purchase.is_commission_completion_purchase?) &&
+    purchase.link.native_type != Link::NATIVE_TYPE_COFFEE &&
+    !empty_member_bundle_without_content?
+  end
+
   private
     attr_reader :seller, :subscription
 
@@ -51,7 +61,7 @@ class ReceiptPresenter::ItemInfo
       return @_show_buyer_presentment_amounts if defined?(@_show_buyer_presentment_amounts)
 
       @_show_buyer_presentment_amounts =
-        presentment_currency_or_decide([purchase]).present? && purchase.buyer_presentment?
+        presentment_currency_or_decide([purchase]).present? && purchase.document_presentment.present?
     end
 
     def product_props
@@ -63,12 +73,26 @@ class ReceiptPresenter::ItemInfo
         free_trial_purchase_note,
         physical_product_note,
         rental_product_note,
-        preorder_note
+        preorder_note,
+        withdrawal_consent_note
       ].compact
     end
 
+    # The confirmation of both statements on a durable medium, without which the right is not lost.
+    def withdrawal_consent_note
+      consented_purchase = purchase.is_bundle_product_purchase? ? purchase.bundle_purchase : purchase
+      statements = Product::WithdrawalConsent::WITHDRAWAL_CONSENT_STATEMENTS[consented_purchase&.withdrawal_consent_version]
+      return if statements.blank?
+
+      date = Time.zone.parse(consented_purchase.withdrawal_consent_at).to_fs(:formatted_date_abbrev_month)
+      "You confirmed these two statements at checkout on #{date}: “#{statements[:immediate_supply]}” “#{statements[:loss_of_right]}”"
+    end
+
     def custom_receipt_note
-      product.custom_receipt_text.presence
+      text = product.custom_receipt_text.presence
+      return text unless @screen_seller_text
+
+      ContentModeration::SellerMailTextGuard.screen(text, seller:, source: "receipt custom text on product ##{product.id}")
     end
 
     def free_trial_purchase_note
@@ -106,11 +130,19 @@ class ReceiptPresenter::ItemInfo
         )}."
     end
 
-    def show_download_button
-      !purchase.is_gift_sender_purchase &&
-      !purchase.is_preorder_authorization &&
-      (purchase.url_redirect.present? || purchase.is_commission_completion_purchase?) &&
-      purchase.link.native_type != Link::NATIVE_TYPE_COFFEE
+    # Empty-member bundles still render on the receipt (see Chargeable#unbundled_purchases).
+    # Hide View content when there are no live members and the parent has no files/rich
+    # content of its own. Do not call Purchase.product_installments here: that path is too
+    # expensive for receipt render. Posts-only download pages stay reachable from the
+    # library row for signed-in buyers.
+    def empty_member_bundle_without_content?
+      return false unless purchase.is_bundle_purchase?
+      return false if purchase.product_purchases.exists?
+
+      redirect = purchase.url_redirect
+      return true if redirect.blank?
+
+      redirect.alive_product_files.none? && redirect.rich_content_json.blank?
     end
 
     def license_key
@@ -181,7 +213,7 @@ class ReceiptPresenter::ItemInfo
 
       {
         label: purchase.link.native_type === Link::NATIVE_TYPE_COFFEE ? "Donation" : "Product price",
-        value: show_buyer_presentment_amounts? ? purchase.formatted_buyer_presentment_price_per_unit : purchase.formatted_total_display_price_per_unit
+        value: show_buyer_presentment_amounts? ? purchase.formatted_document_price_per_unit : purchase.formatted_total_display_price_per_unit
       }
     end
 
@@ -190,7 +222,7 @@ class ReceiptPresenter::ItemInfo
 
       {
         label: "Tip",
-        value: show_buyer_presentment_amounts? ? purchase.formatted_buyer_presentment_tip : format_just_price_in_cents(purchase.tip.value_cents, purchase.displayed_price_currency_type),
+        value: show_buyer_presentment_amounts? ? purchase.formatted_document_tip : format_just_price_in_cents(purchase.tip.value_cents, purchase.displayed_price_currency_type),
       }
     end
 
@@ -288,9 +320,18 @@ class ReceiptPresenter::ItemInfo
       return if purchase.is_gift_receiver_purchase && subscription.credit_card_id.blank?
       return gift_subscription_renewal_note if subscription.gift? && subscription.credit_card_id.blank?
       return single_charge_membership_note if subscription.single_charge? && !purchase.is_free_trial_purchase?
+      return free_membership_note if purchase.free_membership_purchase?
 
       <<~HTML.squish.html_safe
         You will be charged once #{recurrence_long_indicator(subscription.recurrence)}.
+        If you would like to manage your membership you can visit
+        #{link_to("subscription settings", manage_subscription_href, target: "_blank")}.
+      HTML
+    end
+
+    def free_membership_note
+      <<~HTML.squish.html_safe
+        Your free membership renews once #{recurrence_long_indicator(subscription.recurrence)}.
         If you would like to manage your membership you can visit
         #{link_to("subscription settings", manage_subscription_href, target: "_blank")}.
       HTML
@@ -310,22 +351,15 @@ class ReceiptPresenter::ItemInfo
     end
 
     def manage_installment_plan_note
-      timezone = subscription.user&.timezone
-      started_at = subscription.created_at.in_time_zone(timezone)
-      expected_completion_time = subscription.expected_completion_time
-
-      # The expected completion time is nil when the subscription has no
-      # successful, non-refunded charge to anchor the projection on (for
-      # example, when the only installment charge was refunded). Skip the
-      # final-charge sentence rather than crashing the receipt.
+      # Dates stay in UTC like the order date and upcoming-payment lines on the same receipt.
+      final_charge_at = subscription.expected_final_charge_time
       final_charge_sentence =
-        if expected_completion_time.present?
-          expected_ends_at = expected_completion_time.in_time_zone(timezone)
-          "Your final charge will be on #{expected_ends_at.to_fs(:formatted_date_abbrev_month)}."
+        if final_charge_at.present?
+          "Your final charge will be on #{final_charge_at.to_fs(:formatted_date_abbrev_month)}."
         end
 
       <<~HTML.squish.html_safe
-        Installment plan initiated on #{started_at.to_fs(:formatted_date_abbrev_month)}.
+        Installment plan initiated on #{subscription.created_at.to_fs(:formatted_date_abbrev_month)}.
         #{final_charge_sentence}
         You can manage your payment settings #{link_to("here", manage_subscription_href, target: "_blank")}.
       HTML

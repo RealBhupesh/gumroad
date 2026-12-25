@@ -224,6 +224,20 @@ describe CustomerPresenter do
       )
     end
 
+    context "when a digital product requires shipping" do
+      let(:digital_product) { create(:product, user: seller, require_shipping: true) }
+      let(:digital_purchase) do
+        create(:purchase, link: digital_product, seller:, full_name: "Jane Buyer", street_address: "123 Main St", city: "San Francisco", state: "CA", zip_code: "94105", country: "United States")
+      end
+
+      it "exposes the address but not the mark-as-shipped clerk" do
+        props = described_class.new(purchase: digital_purchase).customer(pundit_user:)
+
+        expect(props[:shipping][:address]).to eq(digital_purchase.shipping_information)
+        expect(props[:shipping][:tracking]).to be_nil
+      end
+    end
+
     context "when a shipment has a legacy invalid tracking_url" do
       it "does not expose the raw tracking_url" do
         shipment = create(:shipment, purchase: purchase1, shipped_at: Time.current)
@@ -271,6 +285,49 @@ describe CustomerPresenter do
             end_time: call.end_time.iso8601,
           }
         )
+      end
+    end
+
+    context "when a custom field was renamed after the buyer answered it" do
+      let(:product) { create(:product, user: seller) }
+      let(:purchase) { create(:purchase, link: product, seller:) }
+      let(:custom_field) { create(:custom_field, seller:, name: "Your birthplace (city and country)") }
+
+      before do
+        purchase.purchase_custom_fields << PurchaseCustomField.build_from_custom_field(custom_field:, value: "Berlin")
+        custom_field.update!(name: "Paid order ID (for eligibility)")
+      end
+
+      it "labels the answer with the field's current name" do
+        expect(described_class.new(purchase:).customer(pundit_user:)[:custom_fields]).to eq(
+          [{ type: "text", attribute: "Paid order ID (for eligibility)", value: "Berlin" }]
+        )
+      end
+
+      it "keeps the label the buyer answered under once the field no longer exists" do
+        custom_field.destroy!
+
+        expect(described_class.new(purchase: purchase.reload).customer(pundit_user:)[:custom_fields]).to eq(
+          [{ type: "text", attribute: "Your birthplace (city and country)", value: "Berlin" }]
+        )
+      end
+
+      it "loads the current labels in one query however many answers there are" do
+        custom_field_queries = lambda do
+          queries = []
+          callback = ->(*, payload) { queries << payload[:sql] if payload[:sql].include?("`custom_fields`") }
+          ActiveSupport::Notifications.subscribed(callback, "sql.active_record") do
+            described_class.new(purchase: Purchase.find(purchase.id)).customer(pundit_user:)
+          end
+          queries
+        end
+
+        2.times do |i|
+          field = create(:custom_field, seller:, name: "Extra #{i}")
+          purchase.purchase_custom_fields << PurchaseCustomField.build_from_custom_field(custom_field: field, value: "v#{i}")
+        end
+
+        expect(custom_field_queries.call.size).to eq(1)
       end
     end
 
@@ -343,6 +400,91 @@ describe CustomerPresenter do
 
         expect(props[:commission][:status]).to eq("in_progress")
         expect(props[:commission][:files_are_editable]).to be false
+      end
+    end
+
+    context "commission list price" do
+      let(:commission_product) { create(:commission_product) }
+      let(:deposit) do
+        create(
+          :purchase,
+          link: commission_product,
+          seller: commission_product.user,
+          is_commission_deposit_purchase: true,
+          price_cents: 500,
+          displayed_price_cents: 500
+        )
+      end
+      let!(:commission) { create(:commission, deposit_purchase: deposit) }
+
+      it "uses the deposit amount while the commission has no completion charge" do
+        expect(described_class.new(purchase: deposit).customer(pundit_user:)[:price][:cents]).to eq(500)
+      end
+
+      it "includes the charged completion amount on the deposit row" do
+        completion = create(
+          :purchase,
+          link: commission_product,
+          seller: commission_product.user,
+          is_commission_completion_purchase: true,
+          price_cents: 500,
+          displayed_price_cents: 500
+        )
+        create(:tip, purchase: deposit, value_cents: 50)
+        create(:tip, purchase: completion, value_cents: 50)
+        commission.update!(completion_purchase: completion)
+
+        props = described_class.new(purchase: deposit.reload).customer(pundit_user:)
+
+        expect(props[:price][:cents]).to eq(1000)
+        expect(props[:price][:cents_before_offer_code]).to eq(1000)
+        expect(props[:price][:tip_cents]).to eq(100)
+      end
+
+      it "does not include a failed completion charge" do
+        completion = create(
+          :failed_purchase,
+          link: commission_product,
+          seller: commission_product.user,
+          is_commission_completion_purchase: true,
+          price_cents: 500,
+          displayed_price_cents: 500
+        )
+        commission.update!(completion_purchase: completion)
+
+        expect(described_class.new(purchase: deposit.reload).customer(pundit_user:)[:price][:cents]).to eq(500)
+      end
+
+      it "does not include an uncharged in-progress completion" do
+        completion = create(
+          :purchase_in_progress,
+          link: commission_product,
+          seller: commission_product.user,
+          is_commission_completion_purchase: true,
+          price_cents: 500,
+          displayed_price_cents: 500
+        )
+        commission.update!(completion_purchase: completion)
+
+        expect(completion).not_to be_pending_buyer_presentment_settlement
+        expect(described_class.new(purchase: deposit.reload).customer(pundit_user:)[:price][:cents]).to eq(500)
+      end
+
+      it "includes a completion still settling in the buyer's presentment currency" do
+        completion = create(
+          :purchase_in_progress,
+          link: commission_product,
+          seller: commission_product.user,
+          is_commission_completion_purchase: true,
+          price_cents: 500,
+          displayed_price_cents: 500,
+          flow_of_funds: nil,
+          merchant_account: nil
+        )
+        commission.update!(completion_purchase: completion)
+
+        expect(completion).to be_pending_buyer_presentment_settlement
+        expect(described_class.new(purchase: deposit.reload).customer(pundit_user:)[:price][:cents]).to eq(1000)
       end
     end
 
@@ -430,6 +572,19 @@ describe CustomerPresenter do
           ProductReviewVideoPresenter.new(alive_approved_video).props(pundit_user:),
           ProductReviewVideoPresenter.new(alive_pending_video).props(pundit_user:),
         )
+      end
+    end
+
+    context "when the purchase's review was soft-deleted by a full refund" do
+      let(:purchase) { create(:purchase) }
+      let!(:product_review) { create(:product_review, purchase:) }
+
+      it "omits the review" do
+        purchase.update!(stripe_refunded: true)
+        expect(product_review.reload).to be_deleted
+
+        props = described_class.new(purchase: purchase.reload).customer(pundit_user:)
+        expect(props[:review]).to be_nil
       end
     end
 

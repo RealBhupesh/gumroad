@@ -4,6 +4,13 @@ class Cart < ApplicationRecord
   include SecureExternalId
   include Deletable
 
+  # A cart save must respect this choice without carrying it into a later visit.
+  attr_writer :new_subscription_cart_product_ids
+
+  def new_subscription?(cart_product)
+    @new_subscription_cart_product_ids&.include?(cart_product.id) || false
+  end
+
   DISCOUNT_CODES_SCHEMA = {
     "$schema": "http://json-schema.org/draft-06/schema#",
     type: "array",
@@ -24,11 +31,10 @@ class Cart < ApplicationRecord
   ABANDONED_IF_UPDATED_BEFORE_AGO = 24.hours
   MAX_ALLOWED_CART_PRODUCTS = 50
 
-  # Bound on SQL IN-list length, matching ScheduleAbandonedCartEmailsJob: past roughly 10k ids
-  # MySQL's range optimizer exhausts range_optimizer_max_mem_size and silently falls back to a
-  # full table scan. A 500-cart batch can hold 25k distinct products (MAX_ALLOWED_CART_PRODUCTS
-  # each), which is well over that cliff.
-  PURCHASE_LOOKUP_IN_LIST_BATCH_SIZE = 5_000
+  # Bound on SQL IN-list length. At 50 product ids the optimizer stops using the email/purchaser
+  # index for a buyer with a large history and the statement runs past PURCHASE_LOOKUP_TIME_BUDGET;
+  # 49 ids runs in ~50ms. Stay well under that cliff (a full cart is MAX_ALLOWED_CART_PRODUCTS).
+  PURCHASE_LOOKUP_IN_LIST_BATCH_SIZE = 25
 
   # Statement budget for the ownership lookup, sized for the single cart the mailer asks about.
   # A bulk-sized budget is what let one statement run long enough to kill a run
@@ -74,15 +80,19 @@ class Cart < ApplicationRecord
   # unfinished order to someone who already paid, and they write in asking whether they were
   # charged twice (gumroad-private#1626 — 26% of a live 2,000-send sample).
   def purchased_product_ids
-    self.class.purchased_product_ids_by_cart_id([self])[id] || []
+    purchased_cart_products.map(&:product_id).uniq
   end
 
-  # { cart_id => [owned product ids] } for the given carts, in a bounded number of queries.
+  def purchased_cart_products
+    self.class.purchased_cart_products_by_cart_id([self])[id] || []
+  end
+
+  # { cart_id => [owned alive cart products] } for the given carts, in a bounded number of queries.
   #
-  # Production passes exactly one (see #purchased_product_ids). Do not reintroduce a bulk caller:
+  # Production passes exactly one (see #purchased_cart_products). Do not reintroduce a bulk caller:
   # batching widens the statement to the union of every buyer's history, so one heavy buyer blows
   # the budget for the whole batch (gumroad-private#2343).
-  def self.purchased_product_ids_by_cart_id(carts)
+  def self.purchased_cart_products_by_cart_id(carts)
     product_ids = carts.flat_map { _1.alive_cart_products.map(&:product_id) }.uniq
     return {} if product_ids.empty?
 
@@ -95,16 +105,14 @@ class Cart < ApplicationRecord
       owned = recipient_emails_for(cart).filter_map { owned_by_email[_1] }
       owned << owned_by_purchaser[cart.user_id] if cart.user_id.present? && owned_by_purchaser.key?(cart.user_id)
 
-      result[cart.id] = cart.alive_cart_products.filter_map do |cart_product|
+      result[cart.id] = cart.alive_cart_products.select do |cart_product|
         owned_variant_ids = owned.filter_map { _1[cart_product.product_id] }
-        next if owned_variant_ids.empty?
+        next false if owned_variant_ids.empty?
         # A carted variant is only owned when a purchase carries that same variant — owning
         # tier A is not owning tier B, and the job's workflow matching is variant-aware for
         # the same reason. A purchase with no variant recorded suppresses nothing here.
-        next if cart_product.option_id.present? && owned_variant_ids.none? { _1.include?(cart_product.option_id) }
-
-        cart_product.product_id
-      end.uniq
+        cart_product.option_id.blank? || owned_variant_ids.any? { _1.include?(cart_product.option_id) }
+      end
     end
   end
 

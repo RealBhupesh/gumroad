@@ -21,9 +21,10 @@ import {
 import { Content, createDocument, Editor, getSchema, isList, JSONContent } from "@tiptap/core";
 import Placeholder from "@tiptap/extension-placeholder";
 import Underline from "@tiptap/extension-underline";
+import { GapCursor } from "@tiptap/pm/gapcursor";
 import { redoDepth, undoDepth } from "@tiptap/pm/history";
-import { DOMSerializer, Schema } from "@tiptap/pm/model";
-import { EditorState, Selection } from "@tiptap/pm/state";
+import { DOMSerializer, Node as ProseMirrorNode, Schema } from "@tiptap/pm/model";
+import { EditorState, NodeSelection, Selection, TextSelection } from "@tiptap/pm/state";
 import { EditorView } from "@tiptap/pm/view";
 import { EditorContent, Extensions, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
@@ -55,6 +56,30 @@ export const getInsertAtFromSelection = ({ $head, anchor, empty, from }: Selecti
   // content before the caret to avoid an empty row before the inserted content
   if (anchor > 0 && ((empty && $head.parent.content.size === 0) || $head.parentOffset === 0)) insertAt -= 1;
   return insertAt;
+};
+
+// Where the selection goes after inserting a node at `afterInserted`: a caret at the start of
+// the next text block, else the next node, else a gap cursor at the end of the document. Leaving
+// the selection ON the inserted node (the default for an atom node) makes the next insert land at
+// the same position, so consecutive picks stack in reverse order.
+export const selectionAfterInsertedNode = (doc: ProseMirrorNode, afterInserted: number): Selection => {
+  const next = doc.nodeAt(afterInserted);
+  if (next?.isTextblock) return TextSelection.create(doc, afterInserted + 1);
+  if (next) return NodeSelection.create(doc, afterInserted);
+  return new GapCursor(doc.resolve(afterInserted));
+};
+
+// Where the node carrying `uid` ends. A block inserted into the middle of a text block splits it,
+// so the position the block was inserted at is not the position it landed at, and neither is the
+// transaction mapping.
+export const endOfNodeWithUid = (doc: ProseMirrorNode, uid: string): number | null => {
+  let end: number | null = null;
+  doc.descendants((node, pos) => {
+    if (end !== null) return false;
+    if (node.attrs.uid === uid) end = pos + node.nodeSize;
+    return end === null;
+  });
+  return end;
 };
 
 export type ImageUploadSettings = {
@@ -168,6 +193,12 @@ declare module "@tiptap/core" {
   /* eslint-enable */
 }
 
+// An Insert item that opens a dialog or focuses the editor has already moved focus. Returning it to
+// the Insert button would pull it out of the dialog's field, so the closing menu leaves it there.
+const keepMovedFocus = (event: Event) => {
+  if (document.activeElement !== document.body) event.preventDefault();
+};
+
 // Schemes we refuse to store in a link or button href. These can execute script or reach local
 // resources in the visitor's browser, and content pages are rendered on Gumroad-owned domains, so
 // a seller must never be able to emit them. Every other scheme is allowed, which is what makes
@@ -267,6 +298,7 @@ export const useRichTextEditor = ({
   id,
   className,
   editable = true,
+  immediatelyRender = false,
   extensions = [],
   allowUpsells = true,
   onChange,
@@ -279,6 +311,9 @@ export const useRichTextEditor = ({
   placeholder?: string | undefined;
   initialValue: Content;
   editable?: boolean | undefined;
+  // Creates the editor during the first render instead of after it, so the first paint already
+  // shows the content.
+  immediatelyRender?: boolean | undefined;
   extensions?: Extensions | undefined;
   // First-class Pages publish as static HTML with no client JS, and Page#content
   // sanitization drops <upsell-card>. Keep the insert off that surface.
@@ -365,7 +400,7 @@ export const useRichTextEditor = ({
 
   const editor = useEditor({
     ...baseEditorOptions(dedupedExtensions),
-    immediatelyRender: false,
+    immediatelyRender,
     editable,
     editorProps: {
       attributes: {
@@ -556,7 +591,7 @@ export const RichTextEditorToolbar = ({
       <div
         role="toolbar"
         className={classNames(
-          "sticky top-0 z-1 flex flex-wrap gap-1 px-2 py-1 text-foreground",
+          "sticky z-1 flex flex-wrap gap-1 px-2 py-1 text-foreground",
           // In light mode the toolbar is an inverted (black) bar. Inverting in dark mode would
           // make it near-white — a glaring light strip on a dark page — so there it uses the
           // page background instead, which sits slightly lighter than the black text field
@@ -564,8 +599,11 @@ export const RichTextEditorToolbar = ({
           color === "ghost" ? "bg-background" : "bg-primary text-primary-foreground dark:bg-body dark:text-foreground",
           className,
         )}
-        style={
-          color === "primary"
+        style={{
+          // Clears a sticky page header instead of sticking underneath it (usePageHeaderOffset
+          // publishes the height). Falls back to the top of the scroll region on pages with none.
+          top: "var(--page-header-height, 0px)",
+          ...(color === "primary"
             ? {
                 // Fix muted to work with the toolbar's own background. This is necessary because muted is
                 // currently semitransparent, but when we're fully in Tailwind we can remove the --gray-3
@@ -573,8 +611,8 @@ export const RichTextEditorToolbar = ({
                 // text color in both schemes (inverted in light mode, regular foreground in dark mode).
                 "--color-muted": "color-mix(in srgb, currentColor calc(var(--gray-3) * 100%), transparent)",
               }
-            : {}
-        }
+            : {}),
+        }}
         onMouseLeave={() => setShowTooltip(false)}
       >
         <Popover>
@@ -672,7 +710,7 @@ export const RichTextEditorToolbar = ({
                   <PopoverTrigger className="rounded px-2 py-1 all-unset hover:bg-active-bg">
                     Insert <ChevronDown className="size-5" />
                   </PopoverTrigger>
-                  <PopoverContent sideOffset={4} className="border-0 p-0 shadow-none">
+                  <PopoverContent sideOffset={4} className="border-0 p-0 shadow-none" onCloseAutoFocus={keepMovedFocus}>
                     <MenuContainer>
                       {insertMenuItems.map((item, i) => (
                         <React.Fragment key={i}>

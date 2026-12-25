@@ -36,9 +36,10 @@ class Checkout::StripePaymentPresenter
   # other client-confirm checkouts start in USD and remount after the quote.
   CLIENT_CONFIRM_CURRENCY = "usd"
 
-  attr_reader :cart, :add_products, :clear_cart, :saved_credit_card, :ip
+  attr_reader :cart, :add_products, :clear_cart, :saved_credit_card, :ip, :buyer
 
-  def initialize(cart:, add_products:, clear_cart:, saved_credit_card:, ip: nil)
+  def initialize(cart:, add_products:, clear_cart:, saved_credit_card:, ip: nil, buyer: nil)
+    @buyer = buyer
     @cart = cart
     @add_products = add_products
     @clear_cart = clear_cart
@@ -72,6 +73,17 @@ class Checkout::StripePaymentPresenter
     if client_confirm_eligible?
       quoted = buyer_currency_presentment_element_shape?(checkout_items)
       return client_confirm_props unless quoted && !client_confirm_quote_remount?
+    end
+
+    # A membership listed in the buyer's own currency has no FX quote to mount from, and a
+    # recurring cart never reaches client-confirm. Mount this server-confirm element in the
+    # listed currency so the charge and the price the buyer was shown are the same amount.
+    if direct_listed_membership_shape?(checkout_items)
+      return payment_element_props(
+        STRIPE_ELEMENTS_MODE_FOR_PAYMENT_INTENT,
+        direct_listed_membership: true,
+        disable_wallets: true
+      )
     end
 
     if buyer_currency_presentment_element_shape?(checkout_items)
@@ -115,11 +127,16 @@ class Checkout::StripePaymentPresenter
         # And with no Payment Element there is no accordion to act as the payment-method
         # selector, so the CardElement lane always renders the legacy nested radio-row list.
         flat_payment_methods: false,
+        # CardElement renders Link's own inline signup under the card fields unless the seller
+        # switched Link off in checkout settings.
+        stripe_link_enabled: !link_disabled_for_cart?,
         elements_options: nil,
       }
     end
 
-    def payment_element_props(stripe_elements_mode, buyer_currency_presentment: false, disable_wallets: false)
+    def payment_element_props(stripe_elements_mode, buyer_currency_presentment: false, disable_wallets: false, direct_listed_membership: false)
+      listed_currency = direct_listed_membership ? items.first[:product_currency].to_s.downcase : nil
+      listed_rate = direct_listed_membership ? listed_lane_rate(items) : nil
       {
         integration: STRIPE_PAYMENT_ELEMENT_INTEGRATION,
         fallback_reason: nil,
@@ -134,7 +151,7 @@ class Checkout::StripePaymentPresenter
         flat_payment_methods: flat_payment_methods?(disable_wallets),
         elements_options: {
           stripe_elements_mode:,
-          currency: "usd",
+          currency: listed_currency || "usd",
           # True only for the buyer-currency presentment element shape. The browser owns the
           # effective mount currency/amount for that shape because both come from the FX quote
           # in the surcharge response — the same quote whose signed token the charge path later
@@ -154,8 +171,30 @@ class Checkout::StripePaymentPresenter
           # exception mirrors the client-confirm PPP method matrix: Link's funding country can't be
           # verified pre-charge, so on a PPP-verified checkout it would only fail the card-country
           # check at purchase (Purchase#validate_purchasing_power_parity). Gate it out up front.
-          stripe_link_enabled: !ppp_verification_applies?,
+          # A seller can also switch the whole thing off from checkout settings.
+          stripe_link_enabled: !link_disabled_for_cart? && !ppp_verification_applies?,
+          **(direct_listed_membership ? direct_listed_membership_options(listed_currency, listed_rate) : {}),
         },
+      }
+    end
+
+    # The listed-currency fields of a same-currency membership element. The signed token carries
+    # the page rate, which is the only rate the charge may convert tax at; the browser returns it
+    # with the surcharge request and the order, and the order refuses a mount without it.
+    def direct_listed_membership_options(currency, rate)
+      {
+        direct_listed_membership: true,
+        presentment_amount_cents: listed_element_amount_cents,
+        listed_currency_display: { currency:, subunit_to_unit: subunit_to_unit(currency) },
+        direct_listed_currency_rate: rate,
+        payment_method_list_token: Checkout::PaymentMethodListToken.issue(
+          payment_method_types: ["card"],
+          sellers:,
+          quoted_payment_method_types: [],
+          inr_payment_method_types: nil,
+          direct_listed_currency: currency,
+          direct_listed_currency_rate: rate,
+        ),
       }
     end
 
@@ -196,6 +235,7 @@ class Checkout::StripePaymentPresenter
         cart_total_usd_cents: items.all? { _1[:product_currency] == Currency::USD } ? items.sum { _1[:price_cents].to_i * (_1[:quantity] || 1).to_i } : nil,
         # Only the narrow registration shape may use the recurring client-confirm lane.
         recurring_upi_registration: recurring_upi_registration_shape?(items),
+        limited_inventory: items.any? { _1[:limited_inventory] },
       )
     end
 
@@ -222,6 +262,13 @@ class Checkout::StripePaymentPresenter
     # enabling wallets-in-the-element for one seller must never change another seller's checkout.
     def payment_element_wallets?
       sellers.present? && sellers.all? { _1.present? && Feature.active?(PAYMENT_ELEMENT_WALLETS_FEATURE_NAME, _1) }
+    end
+
+    # Seller-complete for the same reason: one seller switching Link off in checkout settings must
+    # not remove it from another seller's checkout. Shared with the resolver so the element's Link
+    # and the client-confirm method list can never disagree.
+    def link_disabled_for_cart?
+      Checkout::PaymentMethodResolver.link_disabled_for?(sellers)
     end
 
     # Same seller-complete keying as payment_element_wallets?; charge path uses
@@ -277,9 +324,14 @@ class Checkout::StripePaymentPresenter
         forced_currency = Checkout::BuyerCurrencyEligibility.forced_currency_for(payment_method_type)
         forced_currency.present? && forced_currency != element_currency
       end
-      # Listed-currency Elements stay wallet-free until their sheet can be guaranteed to carry
-      # the same final tax/tip/shipping total as the deferred intent.
-      disable_wallets = listed_currency || items.any? { buyer_currency_presentment_candidate?(_1) } || inr_local_method_types.any? || quote_remount
+      # Quote remounts and direct-listed card Elements mount on a signed total (the quote's
+      # charge total, or the listed allocations) and prepare charges a wallet exactly that total
+      # or refuses it. Both rely on the buyer-currency wallet flags. Method-forced Elements stay
+      # wallet-free (direct_listed_card already excludes them; a quote remount is USD-listed).
+      signed_total_wallets = (quote_remount || direct_listed_card) &&
+        inr_local_method_types.empty? && buyer_currency_wallets?
+      disable_wallets = !signed_total_wallets &&
+        (listed_currency || quote_remount || inr_local_method_types.any? || items.any? { buyer_currency_presentment_candidate?(_1) })
       if listed_currency
         # The ConfirmationToken inherits this currency and method set. Keep only methods the
         # matching non-USD intent can accept; prepare applies the same restrictions.
@@ -299,6 +351,19 @@ class Checkout::StripePaymentPresenter
         } : nil,
         payment_method_types:,
         inr_local_methods: inr_local_method_types,
+        # In the method's currency minor units; the browser drops a method whose cap the amount
+        # exceeds or whose floor it falls under, matching prepare's final-amount Klarna strip.
+        payment_method_max_amount_cents: {
+          Checkout::PaymentMethodResolver::UPI_PAYMENT_METHOD_TYPE => Checkout::PaymentMethodResolver::UPI_MAX_INR_CENTS,
+          Checkout::PaymentMethodResolver::KLARNA_PAYMENT_METHOD_TYPE => Checkout::PaymentMethodResolver::KLARNA_MAX_USD_CHARGE_CENTS,
+          Checkout::PaymentMethodResolver::MULTIBANCO_PAYMENT_METHOD_TYPE => Checkout::PaymentMethodResolver::MULTIBANCO_MAX_EUR_CHARGE_CENTS,
+          Checkout::PaymentMethodResolver::MB_WAY_PAYMENT_METHOD_TYPE => Checkout::PaymentMethodResolver::MB_WAY_MAX_EUR_CHARGE_CENTS,
+        },
+        payment_method_min_amount_cents: {
+          Checkout::PaymentMethodResolver::KLARNA_PAYMENT_METHOD_TYPE => Checkout::PaymentMethodResolver::KLARNA_MIN_USD_CHARGE_CENTS,
+          Checkout::PaymentMethodResolver::MULTIBANCO_PAYMENT_METHOD_TYPE => Checkout::PaymentMethodResolver::MULTIBANCO_MIN_EUR_CHARGE_CENTS,
+          Checkout::PaymentMethodResolver::MB_WAY_PAYMENT_METHOD_TYPE => Checkout::PaymentMethodResolver::MB_WAY_MIN_EUR_CHARGE_CENTS,
+        },
         payment_method_list_token: issued_payment_method_list_token(
           payment_method_types,
           inr_local_method_types:,
@@ -456,8 +521,7 @@ class Checkout::StripePaymentPresenter
       ).resolve
     end
 
-    # Client-confirm remounts the element in the quoted buyer currency. Wallets stay off
-    # because their sheet cannot carry that locked total.
+    # Client-confirm remounts the element in the quoted buyer currency.
     def client_confirm_quote_remount?
       return false unless sellers.one? && sellers.all? { Checkout::BuyerCurrencyEligibility.seller_enabled?(_1) }
 
@@ -512,9 +576,27 @@ class Checkout::StripePaymentPresenter
       buyer_currency = buyer_currency_for_ip(ip).to_s.downcase
       return false if buyer_currency.blank? || buyer_currency == Currency::USD
       return false unless StripeChargeProcessor.charge_minor_units_compatible?(buyer_currency)
+      return false unless StripeChargeProcessor.listed_amount_matches_charge_units?(buyer_currency)
 
       items.all? { _1[:product_currency] == buyer_currency } &&
         listed_lane_rates_uniform?(items)
+    end
+
+    # A membership (or a cart with one) priced in the currency the buyer's IP resolves to, in the
+    # subscription ramp. Same lane gates as the direct-listed card shape, plus what the charge-time
+    # decision refuses for a listed signup: a free trial, installments, a preorder, a commission,
+    # shipping. Those carts never get here (fallback_reason_for) or keep the USD element.
+    def direct_listed_membership_shape?(items)
+      return false unless items.any? { _1[:recurrence].present? }
+      return false unless direct_listed_card_shape?(items)
+      return false unless items.all? { Checkout::BuyerCurrencyEligibility.subscriptions_enabled?(_1[:seller]) }
+      return false if items.any? do |item|
+        item[:pay_in_installments] || item[:offers_installment_plan] ||
+          item[:is_preorder] || item[:has_free_trial] || item[:is_physical] ||
+          item[:native_type] == Link::NATIVE_TYPE_COMMISSION || item[:ppp_discounted]
+      end
+
+      true
     end
 
     # A zero rate would render every converted row as 0. Uniformity is not implied by the
@@ -581,8 +663,12 @@ class Checkout::StripePaymentPresenter
     def cart_items
       return [] if cart.blank?
 
-      cart.alive_cart_products.joins(:product).merge(Link.not_archived).includes(:option, product: [:user, :installment_plan]).map do |cart_product|
+      # initialCheckout replaces every saved tier of a membership with the incoming line.
+      replaced_ids = add_products.filter_map { _1.dig(:product, :id) if _1[:recurrence] }.to_set
+      cart.alive_cart_products.joins(:product).merge(Link.not_archived).includes(:option, product: [:user, :installment_plan]).filter_map do |cart_product|
         product = cart_product.product
+        next if replaced_ids.include?(product.external_id)
+
         item(
           seller: product.user,
           price_cents: cart_product.price,
@@ -591,7 +677,7 @@ class Checkout::StripePaymentPresenter
           pay_in_installments: cart_product.pay_in_installments,
           offers_installment_plan: product.installment_plan.present?,
           is_preorder: product.is_in_preorder_state,
-          has_free_trial: product.free_trial_enabled,
+          has_free_trial: product.free_trial_enabled && (cart.new_subscription?(cart_product) || !Subscription.restarts_at_checkout_for_buyer?(product:, buyer:)),
           is_physical: product.is_physical || product.require_shipping?,
           native_type: product.native_type,
           buyer_currency_display: buyer_currency_display_props(product:, price_cents: cart_product.price, ip:),
@@ -599,13 +685,15 @@ class Checkout::StripePaymentPresenter
           exchange_rate: listed_exchange_rate_for(product.price_currency_type),
           ppp_discounted: product.ppp_details(ip).present?,
           has_customizable_price: cart_line_buyer_can_name_price?(cart_product)
-        )
+        ).merge(limited_inventory: product.inventory_limited?)
       end
     end
 
     def add_product_items
       seller_ids = add_products.filter_map { _1.dig(:product, :creator, :id) }.uniq
       sellers_by_external_id = User.where(external_id: seller_ids).index_by(&:external_id)
+
+      products_by_external_id = Link.by_external_ids(add_products.filter_map { _1.dig(:product, :id) }).index_by(&:external_id)
 
       add_products.map do |checkout_product|
         product = checkout_product[:product]
@@ -617,7 +705,7 @@ class Checkout::StripePaymentPresenter
           pay_in_installments: checkout_product[:pay_in_installments],
           offers_installment_plan: product[:installment_plan].present?,
           is_preorder: product[:is_preorder],
-          has_free_trial: product[:free_trial].present?,
+          has_free_trial: product[:free_trial].present? && (!product[:restarts_lapsed_membership] || checkout_product[:force_new_subscription]),
           is_physical: product[:require_shipping],
           native_type: product[:native_type],
           buyer_currency_display: product[:buyer_currency_display],
@@ -627,7 +715,7 @@ class Checkout::StripePaymentPresenter
           exchange_rate: product[:exchange_rate],
           ppp_discounted: product[:ppp_details].present?,
           has_customizable_price: buyer_can_name_price?(checkout_product)
-        )
+        ).merge(limited_inventory: products_by_external_id[product[:id]]&.inventory_limited? != false)
       end
     end
 

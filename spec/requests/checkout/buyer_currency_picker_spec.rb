@@ -83,4 +83,41 @@ describe "Buyer-currency checkout currency picker", type: :system, js: true do
     expect(page).to have_select("Currency", selected: "€ (Euro) — detected")
     expect(page).to have_text("Total €8", normalize_ws: true)
   end
+
+  it "offers the new buyer currencies in the checkout currency menu" do
+    allow(StripeFxQuote).to receive(:create) { quote("1.25") }
+
+    visit "/l/#{@product.unique_permalink}"
+    add_to_cart(@product)
+
+    expect(page).to have_select(
+      "Currency",
+      with_options: [
+        "kr (Swedish Krona)",
+        "kr (Norwegian Krone)",
+        "kr (Danish Krone)",
+        "MX$ (Mexican Peso)",
+        "SAR (Saudi Riyal)",
+        "AED (UAE Dirham)",
+        "₺ (Turkish Lira)",
+        "COL$ (Colombian Peso)",
+        "lei (Romanian Leu)",
+        "฿ (Thai Baht)",
+        "RM (Malaysian Ringgit)",
+        "Rp (Indonesian Rupiah)",
+        "₩ (Korean Won)",
+        "NT$ (Taiwanese Dollars)",
+        "₫ (Vietnamese Dong)",
+      ]
+    )
+
+    allow(StripeFxQuote).to receive(:create) { quote("0.27") }
+    select "SAR (Saudi Riyal)", from: "Currency"
+    expect(page).to have_select("Currency", selected: "SAR (Saudi Riyal)")
+
+    allow(StripeFxQuote).to receive(:create) { quote("0.00004") }
+    select "₫ (Vietnamese Dong)", from: "Currency"
+    expect(page).to have_select("Currency", selected: "₫ (Vietnamese Dong)")
+    expect(page).to have_text("Total ₫250,000", normalize_ws: true)
+  end
 end

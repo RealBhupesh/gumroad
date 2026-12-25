@@ -8,12 +8,8 @@ describe UserComplianceInfo do
       let(:user_compliance_info) { create(:user_compliance_info, individual_tax_id: "123456789") }
 
       it "is encrypted" do
-        expect(user_compliance_info.individual_tax_id).to be_a(Strongbox::Lock)
-        expect(user_compliance_info.individual_tax_id.decrypt("1234")).to eq("123456789")
-      end
-
-      it "outputs '*encrypted*' if no password given to decrypt" do
-        expect(user_compliance_info.individual_tax_id.decrypt(nil)).to eq("*encrypted*")
+        expect(user_compliance_info.reload.ciphertext_for(:individual_tax_id)).not_to include("123456789")
+        expect(user_compliance_info.individual_tax_id).to eq("123456789")
       end
     end
   end
@@ -380,9 +376,25 @@ describe UserComplianceInfo do
     end
 
     describe "llc" do
-      let(:user_compliance_info) { create(:user_compliance_info_business) }
+      let(:user_compliance_info) { create(:user_compliance_info_business, business_type: UserComplianceInfo::BusinessTypes::LLC) }
 
       it "returns LLC_PARTNER type" do
+        expect(user_compliance_info.legal_entity_payable_business_type).to eq("LLC_PARTNER")
+      end
+    end
+
+    describe "single_member_llc" do
+      let(:user_compliance_info) { create(:user_compliance_info_business, business_type: UserComplianceInfo::BusinessTypes::SINGLE_MEMBER_LLC) }
+
+      it "returns the same LLC_PARTNER type as the generic llc" do
+        expect(user_compliance_info.legal_entity_payable_business_type).to eq("LLC_PARTNER")
+      end
+    end
+
+    describe "multi_member_llc" do
+      let(:user_compliance_info) { create(:user_compliance_info_business, business_type: UserComplianceInfo::BusinessTypes::MULTI_MEMBER_LLC) }
+
+      it "returns the same LLC_PARTNER type as the generic llc" do
         expect(user_compliance_info.legal_entity_payable_business_type).to eq("LLC_PARTNER")
       end
     end
@@ -661,6 +673,38 @@ describe UserComplianceInfo do
         uci = build(:user_compliance_info_business, country: "United States", business_name: "カ）サクラショウテン")
         uci.valid?
         expect(uci.errors[:base]).not_to include(a_string_matching(/romaji/))
+      end
+    end
+  end
+
+  describe "enqueues after create" do
+    let(:user) { create(:user) }
+
+    it "enqueues the Stripe sync and the country drift check" do
+      uci = create(:user_compliance_info, user:)
+
+      expect(HandleNewUserComplianceInfoWorker).to have_enqueued_sidekiq_job(uci.id)
+      expect(DetectLegalEntityCountryDriftJob).to have_enqueued_sidekiq_job(uci.id)
+    end
+
+    [
+      [HandleNewUserComplianceInfoWorker, :perform_in, RedisClient::CannotConnectError],
+      [DetectLegalEntityCountryDriftJob, :perform_async, Redis::CannotConnectError],
+    ].each do |job, method, redis_error|
+      context "when #{job}.#{method} cannot reach Redis" do
+        it "reports and still saves the record" do
+          allow(job).to receive(method).and_raise(redis_error)
+          allow(ErrorNotifier).to receive(:notify)
+          expect(ErrorNotifier).to receive(:notify).with(an_instance_of(redis_error), user_compliance_info_id: kind_of(Integer))
+
+          expect { create(:user_compliance_info, user:) }.to change { user.user_compliance_infos.count }.by(1)
+        end
+
+        it "still raises an unrelated error" do
+          allow(job).to receive(method).and_raise(NoMethodError)
+
+          expect { create(:user_compliance_info, user:) }.to raise_error(NoMethodError)
+        end
       end
     end
   end

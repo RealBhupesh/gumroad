@@ -3,7 +3,7 @@
 class Api::V2::LinksController < Api::V2::BaseController
   BASE_PRODUCT_ASSOCIATIONS = [
     :preorder_link, :tags, :taxonomy,
-    { display_asset_previews: [:file_attachment, :file_blob] },
+    { display_asset_previews: { file_attachment: { blob: { variant_records: { image_attachment: :blob } } } } },
     { bundle_products: [:product, :variant] },
   ].freeze
 
@@ -37,13 +37,14 @@ class Api::V2::LinksController < Api::V2::BaseController
 
   COMPS_EXAMPLES_COUNT = 5
   COMPS_PRICE_PERCENTS = [25, 50, 75].freeze
+  UPLOADED_FILE_CHECK_CONCURRENCY = 8
 
   before_action(only: [:show, :index, :custom_html, :comps]) { doorkeeper_authorize!(*Doorkeeper.configuration.public_api_read_scopes.concat([:view_public])) }
-  before_action(only: [:create, :update, :disable, :enable, :destroy, :preview_custom_html, :edit_custom_html]) { doorkeeper_authorize! :edit_products }
+  before_action(only: [:create, :update, :disable, :enable, :destroy, :preview_custom_html, :edit_custom_html, :update_sections]) { doorkeeper_authorize! :edit_products }
   before_action :reject_unsupported_upload_fields, only: [:update, :create]
   before_action :resolve_category_param, only: [:update, :create]
-  before_action :set_link_id_to_id, only: [:show, :update, :disable, :enable, :destroy, :preview_custom_html, :custom_html, :edit_custom_html]
-  before_action :fetch_product, only: [:show, :update, :disable, :enable, :destroy, :preview_custom_html, :custom_html, :edit_custom_html]
+  before_action :set_link_id_to_id, only: [:show, :update, :disable, :enable, :destroy, :preview_custom_html, :custom_html, :edit_custom_html, :update_sections]
+  before_action :fetch_product, only: [:show, :update, :disable, :enable, :destroy, :preview_custom_html, :custom_html, :edit_custom_html, :update_sections]
   before_action :ensure_custom_html_pages_enabled, only: [:custom_html, :edit_custom_html]
 
   def index
@@ -110,6 +111,10 @@ class Api::V2::LinksController < Api::V2::BaseController
       end
     end
 
+    if (additional_details_error = additional_details_param_error)
+      return render_response(false, message: additional_details_error)
+    end
+
     if (refund_policy_error = validate_product_refund_policy_params)
       return render_response(false, message: refund_policy_error)
     end
@@ -144,6 +149,8 @@ class Api::V2::LinksController < Api::V2::BaseController
       end
       error = validate_file_urls(params[:files])
       return render_response(false, message: error) if error
+      storage_status = uploaded_file_storage_status(params[:files])
+      return render_uploaded_file_error(storage_status) if storage_status
     end
 
     is_recurring_billing = native_type == Link::NATIVE_TYPE_MEMBERSHIP
@@ -169,11 +176,18 @@ class Api::V2::LinksController < Api::V2::BaseController
       @product.json_data["custom_summary"] = params[:custom_summary]
     end
 
+    if params.key?(:additional_details)
+      @product.json_data["custom_attributes"] = normalized_additional_details(additional_details_rows)
+    end
+
     @product.created_via_cli = true if request_from_cli?
 
     ActiveRecord::Base.transaction do
       @product.save!
-      @product.set_template_properties_if_needed
+      # additional_details replaces the whole list, so the template's seeded rows must not run
+      # over it: an ebook created through the API keeps the rows the caller sent, and an explicit
+      # empty list stays empty.
+      @product.set_template_properties_if_needed(skip_default_attributes: params.key?(:additional_details))
 
       if params.key?(:description)
         @product.description = SaveContentUpsellsService.new(seller: @product.user, content: @product.description, old_content: nil).from_html
@@ -194,17 +208,18 @@ class Api::V2::LinksController < Api::V2::BaseController
       if params.key?(:rich_content)
         permitted_rich_content = params[:rich_content].map do |p|
           page = { id: p[:id], title: p[:title] }
+          page[:layout] = p[:layout] if p.key?(:layout)
           page[:description] = p[:description] if p[:description].respond_to?(:key?) || p[:description].is_a?(Array)
           page.with_indifferent_access
         end
         process_rich_content(@product, permitted_rich_content)
         Product::SavePostPurchaseCustomFieldsService.new(@product).perform
-        @product.is_licensed = @product.has_embedded_license_key?
+        @product.recompute_is_licensed!
         @product.is_multiseat_license = false if !@product.is_licensed
         @product.save!
       end
 
-      @product.generate_product_files_archives! if params.key?(:files)
+      @product.invalidate_stale_product_files_archives! if params.key?(:files)
     end
 
     additional_info = {}
@@ -342,6 +357,10 @@ class Api::V2::LinksController < Api::V2::BaseController
       end
     end
 
+    if (additional_details_error = additional_details_param_error)
+      return render_response(false, message: additional_details_error)
+    end
+
     if params.key?(:rich_content)
       if !params[:rich_content].is_a?(Array) || params[:rich_content].any? { |p| !p.respond_to?(:key?) }
         return render_response(false, message: "rich_content must be an array of content page objects.")
@@ -397,6 +416,16 @@ class Api::V2::LinksController < Api::V2::BaseController
       end
       error = validate_file_urls(new_files)
       return render_response(false, message: error) if error
+      storage_status = uploaded_file_storage_status(new_files)
+      return render_uploaded_file_error(storage_status) if storage_status
+
+      # `create` permits files[] keys; update hands them to ProductFile#update!, where an unknown
+      # key raises UnknownAttributeError — a NoMethodError, so the RecordInvalid rescue in
+      # WithProductFiles#save_files! misses it and the whole update 500s. Reject it instead.
+      unknown_key = params[:files].flat_map { |f| f.keys.map(&:to_s) }.uniq.find { |key| !product_file_param?(key) }
+      if unknown_key
+        return render_response(false, message: "'#{unknown_key}' is not an accepted parameter on files[]; it is not a writable ProductFile attribute.")
+      end
     end
 
     if params.key?(:cover_ids)
@@ -416,9 +445,27 @@ class Api::V2::LinksController < Api::V2::BaseController
       return render_response(false, message: "rich_content must be an array of content page objects.")
     end
 
+    # Normalization turns a numeric-keyed hash — an empty {} included — into an Array, so a
+    # description node sent as {"0" => {...}} or a file embed's attrs: {} arrives here as an Array
+    # where the save path expects a JSON object. Reject it before anything walks or saves it.
+    if @normalized_rich_content.present?
+      if (rich_content_error = rich_content_validation_error(@normalized_rich_content))
+        return render_response(false, message: rich_content_error)
+      end
+    end
+
     previous_custom_html = nil
     sanitization_report = nil
     file_id_mappings = {}
+    previous_receipt = [@product.custom_receipt.presence, @product.custom_receipt_text.presence]
+    # MySQL rolls the whole transaction back when it picks it as a deadlock victim, so the update
+    # is replayed once from a clean start. The save writes many rows (product, prices, files, pages,
+    # tags, rich content) whose lock order varies with the payload, and two overlapping saves can
+    # still deadlock. SaveFilesService and the rich-content savers mutate the normalized inputs, so
+    # each attempt works on its own copy.
+    deadlock_retried = false
+    normalized_files_input = @normalized_files.deep_dup
+    normalized_rich_content_input = @normalized_rich_content.deep_dup
     begin
       ActiveRecord::Base.transaction do
         # Lock the product row so concurrent custom_html PUTs serialize their
@@ -430,7 +477,11 @@ class Api::V2::LinksController < Api::V2::BaseController
         # A currency change is also a read-copy-write: it reads the current buy and
         # rental amounts and re-writes them under the new currency, so an overlapping
         # price PUT would otherwise be copied over by a stale read.
-        @product.lock! if params.key?(:custom_html) || params.key?(:price_currency_type)
+        # A permalink claim takes the seller row before the product row and before any file rows, so a claim
+        # locks here too.
+        if params.key?(:custom_html) || params.key?(:price_currency_type) || params.key?(:custom_permalink)
+          @product.lock_for_permalink_claim!(params[:custom_permalink])
+        end
 
         attrs = {}
         attrs[:name] = params[:name] if params.key?(:name)
@@ -474,6 +525,19 @@ class Api::V2::LinksController < Api::V2::BaseController
 
         if params.key?(:custom_summary)
           @product.json_data["custom_summary"] = params[:custom_summary]
+        end
+
+        if params.key?(:additional_details)
+          @product.json_data["custom_attributes"] = normalized_additional_details(additional_details_rows)
+        end
+
+        # The receipt render reads these two off the product, so a non-string (a JSON array or
+        # object) is dropped here rather than persisted and raised on when the mailer renders it.
+        if params.key?(:custom_receipt_text) && params[:custom_receipt_text].is_a?(String)
+          @product.json_data["custom_receipt_text"] = params[:custom_receipt_text]
+        end
+        if params.key?(:custom_view_content_button_text) && params[:custom_view_content_button_text].is_a?(String)
+          @product.json_data["custom_view_content_button_text"] = params[:custom_view_content_button_text]
         end
 
         apply_product_refund_policy! if params.key?(:refund_period) || params.key?(:refund_fine_print)
@@ -538,13 +602,25 @@ class Api::V2::LinksController < Api::V2::BaseController
 
         if rich_content_or_flag_changed
           Product::SavePostPurchaseCustomFieldsService.new(@product).perform
-          @product.is_licensed = @product.has_embedded_license_key?
+          @product.recompute_is_licensed!
           @product.is_multiseat_license = false if !@product.is_licensed
           @product.save!
         end
 
-        @product.generate_product_files_archives! if !@normalized_files.nil? || rich_content_or_flag_changed
+        @product.invalidate_stale_product_files_archives! if !@normalized_files.nil? || rich_content_or_flag_changed
       end
+    rescue ActiveRecord::Deadlocked
+      raise if deadlock_retried || performed?
+
+      deadlock_retried = true
+      # reload drops the attributes the rolled-back attempt assigned; lock! refuses a dirty record.
+      @product.reload
+      @normalized_files = normalized_files_input.deep_dup
+      @normalized_rich_content = normalized_rich_content_input.deep_dup
+      previous_custom_html = nil
+      sanitization_report = nil
+      file_id_mappings = {}
+      retry
     rescue Link::LinkInvalid => e
       return if performed?
       return render_response(false, message: e.message)
@@ -558,7 +634,12 @@ class Api::V2::LinksController < Api::V2::BaseController
       end
     rescue ActiveModel::RangeError
       return render_response(false, message: "One or more numeric values are out of range.")
+    rescue Link::PermalinkChangedDuringLock
+      return render_response(false, message: "This product's custom_permalink changed while the update was waiting. Nothing was saved; retry the request.")
     end
+
+    alert_seller_of_api_change(custom_page_change_kind(previous_custom_html, @product.custom_html), @product.name) if params.key?(:custom_html) && previous_custom_html.presence != @product.custom_html.presence
+    alert_seller_of_api_change("receipt", @product.name) if previous_receipt != [@product.custom_receipt.presence, @product.custom_receipt_text.presence]
 
     additional_info = params.key?(:custom_html) ? { previous_custom_html: previous_custom_html, sanitization_report: sanitization_report } : {}
     additional_info[:file_id_mappings] = file_id_mappings if file_id_mappings.present?
@@ -595,6 +676,24 @@ class Api::V2::LinksController < Api::V2::BaseController
 
   def destroy
     success_with_product if @product.delete!
+  end
+
+  # Mirrors the dashboard's section editor: `sections` is the COMPLETE ordered layout of the
+  # product's own sections, so a section the list leaves out is destroyed. An entry is either a
+  # section id (keep it as it is) or an object that changes one section's contents (its `id`) or
+  # creates a new one (its `type`). Sections listed before main_section_index render above the
+  # product.
+  def update_sections
+    options = {}
+    options[:known_section_ids] = params[:known_section_ids] if params.key?(:known_section_ids)
+    options[:main_section_index] = params[:main_section_index] if params.key?(:main_section_index)
+
+    result = Api::V2::ProductSectionsWriter.new(@product).write!(sections: raw_sections_param, **options)
+    if result.error
+      return render_response(false, result.stale ? { message: result.error, reason: "stale_known_sections" } : { message: result.error })
+    end
+
+    success_with_product(@product.reload)
   end
 
   # Dry-run sanitize: returns what `custom_html` would look like after the
@@ -658,13 +757,16 @@ class Api::V2::LinksController < Api::V2::BaseController
     end
 
     begin
-      result = Pages::CustomHtmlWriter.edit!(@product, find:, replace:)
+      result = Pages::CustomHtmlWriter.edit!(@product, find:, replace:,
+                                                       expected_custom_html_sha256: params[:expected_custom_html_sha256],
+                                                       result_custom_html_sha256: params[:result_custom_html_sha256])
     rescue ActiveRecord::RecordInvalid => e
       object = e.record
       return (object == @product || object.nil?) ? error_with_product(@product) : render_response(false, message: object.errors.full_messages.to_sentence)
     end
 
     return render_response(false, message: result.error) unless result.success?
+    alert_seller_of_api_change(custom_page_change_kind(result.previous_custom_html, result.custom_html), @product.name) if result.custom_html != result.previous_custom_html
 
     additional_info = { custom_html: result.custom_html, previous_custom_html: result.previous_custom_html, sanitization_report: result.sanitization_report, landing_url: @product.long_url }
     # An edit that empties the page unpublishes it and the native page (with its own buy button)
@@ -676,6 +778,17 @@ class Api::V2::LinksController < Api::V2::BaseController
   end
 
   private
+    # Rails deep-munge drops nils from JSON arrays, so `[null]` reaches `params` as `[]` and would
+    # clear every section. Read `sections` from the raw JSON body, where the nil is still visible.
+    def raw_sections_param
+      return params[:sections] unless request.media_type == "application/json"
+
+      body = JSON.parse(request.raw_post)
+      body.is_a?(Hash) ? body["sections"] : nil
+    rescue JSON::ParserError
+      nil
+    end
+
     def success_with_product(product = nil)
       success_with_object(:product, product)
     end
@@ -699,7 +812,7 @@ class Api::V2::LinksController < Api::V2::BaseController
       if @product.reload.published?
         "Published, but a post-publish step failed and has been reported."
       else
-        "Saved as a draft: publishing failed. Retry with POST /v2/products/#{@product.external_id}/enable."
+        "Saved as a draft: publishing failed. Retry with PUT /v2/products/#{@product.external_id}/enable."
       end
     end
 
@@ -713,6 +826,43 @@ class Api::V2::LinksController < Api::V2::BaseController
       return if Feature.active?(:custom_html_pages, current_resource_owner)
 
       render_response(false, message: "You do not have access to custom HTML pages.")
+    end
+
+    # A JSON client sends the rows as an array; a form client sends Rails' collection encoding,
+    # additional_details[0][name], which Rack reads back as a hash keyed by that index.
+    def additional_details_rows
+      rows = params[:additional_details]
+      return rows if rows.is_a?(Array)
+      return nil unless rows.respond_to?(:keys)
+
+      rows.keys.sort_by { |index| index.to_i }.map { |index| rows[index] }
+    end
+
+    # Mirrors the MCP connector's rule for the same rows (Mcp::Server#normalized_additional_details):
+    # the param replaces the whole list, a row is text name and value, and a value with no name is
+    # refused because the editor keeps a row by its name.
+    def additional_details_param_error
+      return nil unless params.key?(:additional_details)
+
+      rows = additional_details_rows
+      return "additional_details must be an array of {name, value} objects." if rows.nil?
+      return "additional_details must be an array of {name, value} objects." if rows.any? { |row| !row.respond_to?(:key?) }
+
+      rows.each do |row|
+        return "additional detail name must be a string." unless row[:name].nil? || row[:name].is_a?(String)
+        return "additional detail value must be a string." unless row[:value].nil? || row[:value].is_a?(String)
+        return "each additional detail needs a name; a value on its own is not saved." if row[:name].to_s.blank? && row[:value].to_s.present?
+      end
+
+      nil
+    end
+
+    def normalized_additional_details(rows)
+      rows.filter_map do |row|
+        name = row[:name].to_s
+        value = row[:value].to_s
+        { "name" => name, "value" => value } if name.present? || value.present?
+      end
     end
 
     # Validates the product-level refund policy params shared by create and
@@ -773,11 +923,33 @@ class Api::V2::LinksController < Api::V2::BaseController
 
     def custom_html_buy_affordance_warning(html)
       return unless Pages::BuyAffordance.missing?(html)
+      return if @product.accepts_waitlist_signups? && Pages::WaitlistForm.found_in?(html)
 
       MISSING_BUY_AFFORDANCE_WARNING
     end
 
     UNSUPPORTED_UPLOAD_FIELDS = %i[file preview thumbnail].freeze
+
+    # files[] keys the update path consumes itself rather than assigning to ProductFile: the
+    # aliases SaveFilesService rewrites, the ProductFile#as_json echoes it drops, and the
+    # entries WithProductFiles#save_files! deletes before the write.
+    DERIVED_FILE_PARAMS = (SaveFilesService::UNWRITABLE_SERIALIZED_FILE_KEYS + %i[
+      id external_id modified name file_name file_size subtitles subtitle_files
+      thumbnail thumbnail_signed_id
+    ]).map(&:to_s).freeze
+
+    # Publicly writable ProductFile fields. Keep this explicit: attribute_names also contains
+    # ownership and lifecycle fields such as link_id, installment_id, deleted_at, and flags. Letting
+    # a new database column into the API automatically would turn this guard into mass assignment.
+    WRITABLE_PRODUCT_FILE_ATTRIBUTES = %w[
+      url display_name description folder_id size position isbn pagelength duration width height
+      stream_only pdf_stamp_enabled hide_kindle_and_read_buttons epub_section_info
+    ].freeze
+
+    def product_file_param?(key)
+      key = key.to_s
+      DERIVED_FILE_PARAMS.include?(key) || WRITABLE_PRODUCT_FILE_ATTRIBUTES.include?(key)
+    end
 
     def reject_unsupported_upload_fields
       rejected_field = UNSUPPORTED_UPLOAD_FIELDS.find { |key| legacy_upload_present?(params[key]) }
@@ -837,6 +1009,46 @@ class Api::V2::LinksController < Api::V2::BaseController
         return "File URLs must reference your own uploaded files. Use the presigned upload endpoint to upload files first."
       end
       nil
+    end
+
+    # Resolve reloadable references on the request thread: joining executor-wrapped workers
+    # can deadlock a pending code reload. ProductFile#analyze re-points Unicode variants.
+    def uploaded_file_storage_status(files)
+      s3_keys = Queue.new
+      files.each { |f| s3_keys << f[:url].delete_prefix(S3_BASE_URL) }
+      s3_keys.close
+      bucket_name = S3_BUCKET
+      existing_variant = S3KeyUnicodeNormalization.method(:existing_variant)
+      failure = nil
+      failure_lock = Mutex.new
+      workers = Array.new([files.size, UPLOADED_FILE_CHECK_CONCURRENCY].min) do
+        Thread.new do
+          Thread.current.report_on_exception = false
+          bucket = Aws::S3::Resource.new.bucket(bucket_name)
+          while failure.nil? && (s3_key = s3_keys.pop)
+            next if bucket.object(s3_key).exists? || existing_variant.call(s3_key)
+            failure_lock.synchronize { failure ||= :missing }
+          end
+        rescue Aws::S3::Errors::ServiceError, Seahorse::Client::NetworkingError
+          failure_lock.synchronize { failure ||= :unavailable }
+        rescue => e
+          failure_lock.synchronize { failure ||= e }
+        end
+      end
+      workers.each(&:join)
+      raise failure if failure.is_a?(Exception)
+      failure
+    end
+
+    def render_uploaded_file_error(status)
+      if status == :unavailable
+        render json: { success: false, message: "File storage is temporarily unavailable. Retry attaching your uploaded files." }, status: :service_unavailable
+      else
+        render json: {
+          success: false,
+          message: "One or more file URLs do not point to an uploaded file. Finish each upload with POST /v2/files/complete and attach the file_url it returns."
+        }, status: :bad_request
+      end
     end
 
     def resolve_category_param
@@ -911,6 +1123,7 @@ class Api::V2::LinksController < Api::V2::BaseController
           old_content: rich_content.description || []
         ).from_rich_content
         rich_content.assign_attributes(title: page[:title].presence, description: description.presence || [], position: index)
+        rich_content.layout = page[:layout] if page.key?(:layout)
         rich_content.remove_stale_dead_cross_product_file_embeds
         rich_content.save!
         rich_contents_to_keep << rich_content
@@ -956,9 +1169,11 @@ class Api::V2::LinksController < Api::V2::BaseController
 
     def extract_file_ids_from_nodes(nodes)
       nodes.flat_map do |node|
+        next [] unless node.respond_to?(:key?)
         ids = []
         if node[:type] == RichContent::FILE_EMBED_NODE_TYPE
-          id = node.dig(:attrs, :id)
+          attrs = node[:attrs]
+          id = attrs.dig(:id) if attrs.respond_to?(:dig)
           ids << id if id.present?
         end
         child_content = node[:content]
@@ -986,6 +1201,8 @@ class Api::V2::LinksController < Api::V2::BaseController
         record = existing_rich_contents.find { |c| c.external_id == page_id } || @product.alive_rich_contents.build
         description_content = SaveContentUpsellsService.new(seller: @product.user, content: description_content, old_content: record.description || []).from_rich_content
         record.assign_attributes(title: page_title.presence, description: description_content.presence || [], position: index)
+        # An absent key keeps the page's stored layout, as the dashboard's save does.
+        record.layout = page[:layout] if page.key?(:layout)
         record.remove_stale_dead_cross_product_file_embeds
         record.save!
         rich_contents_to_keep << record
@@ -1023,7 +1240,7 @@ class Api::V2::LinksController < Api::V2::BaseController
       if @product.alive_rich_contents.empty? && variants_with_content.any?
         source_variant = variants_with_content.first
         source_variant.alive_rich_contents.sort_by(&:position).each_with_index do |rc, index|
-          @product.alive_rich_contents.create!(title: rc.title, description: rc.description_without_stale_dead_cross_product_file_embeds, position: index)
+          @product.alive_rich_contents.create!(title: rc.title, description: rc.description_without_stale_dead_cross_product_file_embeds, position: index, layout: rc.layout)
         end
       end
 
@@ -1067,7 +1284,7 @@ class Api::V2::LinksController < Api::V2::BaseController
       end
 
       created = product_pages.each_with_index.map do |rc, index|
-        destination_variant.alive_rich_contents.create!(title: rc.title, description: rc.description_without_stale_dead_cross_product_file_embeds, position: index)
+        destination_variant.alive_rich_contents.create!(title: rc.title, description: rc.description_without_stale_dead_cross_product_file_embeds, position: index, layout: rc.layout)
       end
       file_ids = created.flat_map { _1.embedded_product_file_ids_in_order }.uniq
       destination_variant.product_files = file_ids.any? ? @product.product_files.alive.where(id: file_ids) : []
@@ -1077,7 +1294,7 @@ class Api::V2::LinksController < Api::V2::BaseController
 
     def canonicalize_rich_contents(entity)
       entity.alive_rich_contents.sort_by(&:position).map do |rc|
-        [rc.title, strip_upsell_ids(rc.description_without_stale_dead_cross_product_file_embeds)]
+        [rc.title, rc.layout, strip_upsell_ids(rc.description_without_stale_dead_cross_product_file_embeds)]
       end
     end
 

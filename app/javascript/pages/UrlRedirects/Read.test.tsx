@@ -4,25 +4,42 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import * as React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import Read, { canResumePdfFromLocation, downloadEpubArchive } from "./Read";
+import Read, {
+  isEpubLocation,
+  isStoredMediaLocation,
+  canResumePdfFromLocation,
+  downloadEpubArchive,
+  ensureDefiniteReaderHeight,
+  leaveReader,
+  syncPinnedReaderHeight,
+} from "./Read";
 
-const mocks = vi.hoisted(() => ({
-  createEpub: vi.fn(),
-  trackMediaLocationChanged: vi.fn(),
-  usePage: vi.fn(),
-  getDocument: vi.fn(),
-  // Shared pdfjs harness state. The module mocks below are hoisted above any test, so the
-  // constructors have to read these lazily rather than close over a per-test object.
-  on: vi.fn<(type: string, listener: () => void) => void>(),
-  off: vi.fn<(type: string, listener: () => void) => void>(),
-  viewer: {
-    cleanup: vi.fn(),
-    setDocument: vi.fn(),
-    currentScaleValue: "",
-    currentScale: 1,
-    pdfDocument: { numPages: 3 },
-  },
-}));
+const mocks = vi.hoisted(() => {
+  const linkServiceOptions: Record<string, unknown>[] = [];
+
+  return {
+    createEpub: vi.fn(),
+    trackMediaLocationChanged: vi.fn(),
+    usePage: vi.fn(),
+    getDocument: vi.fn(),
+    // Shared pdfjs harness state. The module mocks below are hoisted above any test, so the
+    // constructors have to read these lazily rather than close over a per-test object.
+    on: vi.fn<(type: string, listener: (event: { pageNumber: number }) => void) => void>(),
+    off: vi.fn<(type: string, listener: (event: { pageNumber: number }) => void) => void>(),
+    navigatePdf: vi.fn<(pageNumber: number) => void>(),
+    emitPdf: vi.fn<(type: string, event?: { pageNumber: number }) => void>(),
+    viewer: {
+      cleanup: vi.fn(),
+      setDocument: vi.fn(),
+      currentScaleValue: "",
+      currentScale: 1,
+      pdfDocument: { numPages: 3 },
+    },
+    // Copy of pdf.js's LinkTarget, which the module mock replaces.
+    LinkTarget: { NONE: 0, SELF: 1, BLANK: 2, PARENT: 3, TOP: 4 },
+    linkServiceOptions,
+  };
+});
 
 vi.mock("@inertiajs/react", () => ({ usePage: mocks.usePage }));
 vi.mock("$app/data/media_location", () => ({ trackMediaLocationChanged: mocks.trackMediaLocationChanged }));
@@ -38,19 +55,57 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
 vi.mock("pdfjs-dist/legacy/build/pdf.worker.mjs?url", () => ({ default: "worker.js" }));
 vi.mock("pdfjs-dist/legacy/web/pdf_viewer.mjs", () => ({
   EventBus: class {
-    on = mocks.on;
-    off = mocks.off;
+    listeners = new Map<string, Set<(event: { pageNumber: number }) => void>>();
+    constructor() {
+      mocks.emitPdf.mockImplementation((type, event = { pageNumber: 1 }) => this.dispatch(type, event));
+    }
+    on(type: string, listener: (event: { pageNumber: number }) => void) {
+      mocks.on(type, listener);
+      const listeners = this.listeners.get(type) ?? new Set();
+      listeners.add(listener);
+      this.listeners.set(type, listeners);
+    }
+    off(type: string, listener: (event: { pageNumber: number }) => void) {
+      mocks.off(type, listener);
+      this.listeners.get(type)?.delete(listener);
+    }
+    dispatch(type: string, event: { pageNumber: number }) {
+      this.listeners.get(type)?.forEach((listener) => listener(event));
+    }
   },
+  LinkTarget: mocks.LinkTarget,
   PDFLinkService: class {
+    constructor(options: Record<string, unknown>) {
+      mocks.linkServiceOptions.push(options);
+    }
     setViewer = vi.fn();
     setDocument = vi.fn();
   },
   PDFSinglePageViewer: class {
+    eventBus: { dispatch: (type: string, event: { pageNumber: number }) => void };
+    pageNumber = 1;
+    constructor({ eventBus }: { eventBus: { dispatch: (type: string, event: { pageNumber: number }) => void } }) {
+      this.eventBus = eventBus;
+      mocks.navigatePdf.mockImplementation((pageNumber) => {
+        this.currentPageNumber = pageNumber;
+      });
+    }
     cleanup = mocks.viewer.cleanup;
-    setDocument = mocks.viewer.setDocument;
+    setDocument(document: { numPages: number } | null) {
+      mocks.viewer.setDocument(document);
+      this.pdfDocument = document;
+    }
     currentScaleValue = "";
     currentScale = 1;
-    pdfDocument = { numPages: 3 };
+    pdfDocument: { numPages: number } | null = null;
+    get currentPageNumber() {
+      return this.pageNumber;
+    }
+    set currentPageNumber(pageNumber: number) {
+      if (!this.pdfDocument || pageNumber === this.pageNumber) return;
+      this.pageNumber = pageNumber;
+      this.eventBus.dispatch("pagechanging", { pageNumber });
+    }
   },
 }));
 
@@ -182,30 +237,34 @@ describe("PDF reader teardown", () => {
 
     expect(mocks.off).toHaveBeenCalledWith("pagesinit", expect.any(Function));
     expect(mocks.off).toHaveBeenCalledWith("pagerender", expect.any(Function));
+    expect(mocks.off).toHaveBeenCalledWith("pagechanging", expect.any(Function));
     expect(mocks.viewer.cleanup).toHaveBeenCalled();
   });
 
-  it("removes each handler by the same reference it registered", async () => {
-    // eventBus.off is a no-op against a different function object, so anonymous handlers could
-    // never actually be removed.
-    render(<Read />);
+  it.each(["pagesinit", "pagerender", "pagechanging"])(
+    "removes the %s handler by the same reference it registered",
+    async (eventName) => {
+      // eventBus.off is a no-op against a different function object, so anonymous handlers could
+      // never actually be removed.
+      render(<Read />);
 
-    await waitFor(() => expect(mocks.on).toHaveBeenCalledWith("pagesinit", expect.any(Function)));
-    const registered = new Set<unknown>();
-    for (const [type, listener] of mocks.on.mock.calls) {
-      if (type === "pagesinit") registered.add(listener);
-    }
+      await waitFor(() => expect(mocks.on).toHaveBeenCalledWith(eventName, expect.any(Function)));
+      const registered = new Set<unknown>();
+      for (const [type, listener] of mocks.on.mock.calls) {
+        if (type === eventName) registered.add(listener);
+      }
 
-    cleanup();
+      cleanup();
 
-    // Every removed handler must be one of the exact function objects that was registered.
-    const removed: unknown[] = [];
-    for (const [type, listener] of mocks.off.mock.calls) {
-      if (type === "pagesinit") removed.push(listener);
-    }
-    expect(removed).toHaveLength(1);
-    expect(registered.has(removed[0])).toBe(true);
-  });
+      // Every removed handler must be one of the exact function objects that was registered.
+      const removed: unknown[] = [];
+      for (const [type, listener] of mocks.off.mock.calls) {
+        if (type === eventName) removed.push(listener);
+      }
+      expect(removed).toHaveLength(1);
+      expect(registered.has(removed[0])).toBe(true);
+    },
+  );
 
   it("destroys a document that finishes loading after the reader closed", async () => {
     // getDocument resolves after unmount: without the cancellation flag the parsed PDF would be
@@ -238,6 +297,231 @@ describe("PDF reader teardown", () => {
     unmount();
 
     expect(pdf.destroy).toHaveBeenCalled();
+  });
+
+  it("opens a link inside the PDF in a new tab instead of replacing the reader", async () => {
+    // The hoisted mock collects constructor options across tests.
+    mocks.linkServiceOptions.length = 0;
+
+    render(<Read />);
+
+    await waitFor(() => expect(mocks.linkServiceOptions).toHaveLength(1));
+    expect(mocks.linkServiceOptions.map((options) => options.externalLinkTarget)).toEqual([mocks.LinkTarget.BLANK]);
+  });
+
+  it("synchronizes navigation and saves progress after an internal PDF destination changes the page", async () => {
+    render(<Read />);
+    await waitFor(() => expect(mocks.getDocument).toHaveBeenCalled());
+    await act(async () => {
+      pdf.resolve();
+      await Promise.resolve();
+    });
+    act(() => mocks.emitPdf("pagesinit"));
+    expect(screen.getByText("1 of 3")).toBeDefined();
+    mocks.trackMediaLocationChanged.mockClear();
+
+    act(() => mocks.navigatePdf(3));
+
+    expect(document.querySelector(".pagination")?.textContent).toBe("3 of 3");
+    expect(mocks.trackMediaLocationChanged).toHaveBeenLastCalledWith(expect.objectContaining({ location: 3 }));
+    expect(screen.getByRole("button", { name: "Next" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Previous" }).hasAttribute("disabled")).toBe(false);
+    expect(mocks.trackMediaLocationChanged).toHaveBeenCalledTimes(1);
+    const slider = screen.getByRole("slider");
+    expect(slider instanceof HTMLInputElement && slider.value).toBe("3");
+    fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+    expect(document.querySelector(".pagination")?.textContent).toBe("2 of 3");
+    expect(mocks.trackMediaLocationChanged).toHaveBeenCalledTimes(2);
+    expect(mocks.trackMediaLocationChanged).toHaveBeenLastCalledWith(expect.objectContaining({ location: 2 }));
+  });
+
+  it.each([null, 2, 3])("initializes and saves server resume page %s once", async (location) => {
+    mocks.usePage.mockReturnValue({
+      props: readerProps({
+        file_type: "pdf",
+        latest_media_location: location === null ? null : { location, timestamp: new Date().toISOString() },
+      }),
+    });
+    render(<Read />);
+    await waitFor(() => expect(mocks.getDocument).toHaveBeenCalled());
+    await act(async () => {
+      pdf.resolve();
+      await Promise.resolve();
+    });
+
+    act(() => mocks.emitPdf("pagesinit"));
+
+    const expected = location === 2 ? 2 : 1;
+    expect(document.querySelector(".pagination")?.textContent).toBe(`${expected} of 3`);
+    expect(mocks.trackMediaLocationChanged).toHaveBeenCalledTimes(1);
+    expect(mocks.trackMediaLocationChanged).toHaveBeenLastCalledWith(expect.objectContaining({ location: expected }));
+  });
+
+  it("reads the viewer's current page for rapid navigation and slider changes", async () => {
+    render(<Read />);
+    await waitFor(() => expect(mocks.getDocument).toHaveBeenCalled());
+    await act(async () => {
+      pdf.resolve();
+      await Promise.resolve();
+    });
+    act(() => mocks.emitPdf("pagesinit"));
+    mocks.trackMediaLocationChanged.mockClear();
+
+    act(() => {
+      fireEvent.keyDown(window, { key: "ArrowRight" });
+      fireEvent.keyDown(window, { key: "ArrowRight" });
+    });
+
+    expect(document.querySelector(".pagination")?.textContent).toBe("3 of 3");
+    expect(mocks.trackMediaLocationChanged).toHaveBeenCalledTimes(2);
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "1" } });
+    expect(document.querySelector(".pagination")?.textContent).toBe("1 of 3");
+    expect(mocks.trackMediaLocationChanged).toHaveBeenCalledTimes(3);
+    expect(mocks.trackMediaLocationChanged).toHaveBeenLastCalledWith(expect.objectContaining({ location: 1 }));
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    expect(mocks.trackMediaLocationChanged).toHaveBeenCalledTimes(3);
+  });
+
+  it("resumes a guest from the cookie saved by an internal destination without sending purchase progress", async () => {
+    const readId = `read-${crypto.randomUUID()}`;
+    mocks.usePage.mockReturnValue({
+      props: readerProps({ file_type: "pdf", purchase_id: null, latest_media_location: null, read_id: readId }),
+    });
+    const view = render(<Read />);
+    await waitFor(() => expect(mocks.getDocument).toHaveBeenCalled());
+    await act(async () => {
+      pdf.resolve();
+      await Promise.resolve();
+    });
+    act(() => mocks.emitPdf("pagesinit"));
+    act(() => mocks.navigatePdf(2));
+    expect(document.querySelector(".pagination")?.textContent).toBe("2 of 3");
+    expect(mocks.trackMediaLocationChanged).not.toHaveBeenCalled();
+    view.unmount();
+    mocks.getDocument.mockClear();
+
+    render(<Read />);
+    await waitFor(() => expect(mocks.getDocument).toHaveBeenCalled());
+    await act(async () => {
+      pdf.resolve();
+      await Promise.resolve();
+    });
+    act(() => mocks.emitPdf("pagesinit"));
+
+    expect(document.querySelector(".pagination")?.textContent).toBe("2 of 3");
+    expect(mocks.trackMediaLocationChanged).not.toHaveBeenCalled();
+  });
+});
+
+describe("PDF reader failure state", () => {
+  const buildPdfDocument = () => {
+    const destroy = vi.fn(() => Promise.resolve());
+    let resolveDocument: ((value: { numPages: number; destroy: typeof destroy }) => void) | undefined;
+    let rejectDocument: ((reason: Error) => void) | undefined;
+    const promise = new Promise<{ numPages: number; destroy: typeof destroy }>((resolve, reject) => {
+      resolveDocument = resolve;
+      rejectDocument = reject;
+    });
+    return {
+      destroy,
+      getDocument: vi.fn(() => ({ promise })),
+      reject: (reason: Error) => rejectDocument?.(reason),
+      resolve: () => resolveDocument?.({ numPages: 3, destroy }),
+    };
+  };
+
+  // The lazy pdf.js imports resolve over several microtask ticks, which fake timers do not advance.
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  };
+
+  let pdf: ReturnType<typeof buildPdfDocument>;
+
+  beforeEach(() => {
+    pdf = buildPdfDocument();
+    mocks.getDocument.mockImplementation(pdf.getDocument);
+    mocks.usePage.mockReturnValue({ props: readerProps({ file_type: "pdf", latest_media_location: null }) });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("shows the recovery error when the document cannot be loaded", async () => {
+    // A rejected signed URL, a failed worker fetch or an unparseable file all reject here, and
+    // without a handler the loading overlay covered the reader for the page's lifetime.
+    render(<Read />);
+    await waitFor(() => expect(mocks.getDocument).toHaveBeenCalled());
+
+    await act(async () => {
+      pdf.reject(new Error("Unexpected server response (403)"));
+      await Promise.resolve();
+    });
+
+    expect((await screen.findByRole("alert")).textContent).toContain("We couldn't open this PDF");
+    expect(screen.queryByText("One moment while we prepare your reading experience")).toBeNull();
+    expect(mocks.viewer.cleanup).toHaveBeenCalled();
+  });
+
+  it("releases a loaded document the viewer cannot use and shows the recovery error", async () => {
+    mocks.viewer.setDocument.mockImplementationOnce(() => {
+      throw new Error("PDF page container is detached");
+    });
+    render(<Read />);
+    await waitFor(() => expect(mocks.getDocument).toHaveBeenCalled());
+    await act(async () => {
+      pdf.resolve();
+      await Promise.resolve();
+    });
+
+    expect((await screen.findByRole("alert")).textContent).toContain("We couldn't open this PDF");
+    expect(pdf.destroy).toHaveBeenCalled();
+  });
+
+  it("surfaces the failure when the document never arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      render(<Read />);
+      await act(async () => {
+        await flushMicrotasks();
+      });
+      expect(screen.queryByText("We couldn't open this PDF")).toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+
+      expect(screen.getByText("We couldn't open this PDF")).toBeTruthy();
+      expect(screen.queryByText("One moment while we prepare your reading experience")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the deadline message when a slow document does arrive", async () => {
+    vi.useFakeTimers();
+    try {
+      render(<Read />);
+      await act(async () => {
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(screen.getByText("We couldn't open this PDF")).toBeTruthy();
+
+      await act(async () => {
+        pdf.resolve();
+        await flushMicrotasks();
+      });
+      act(() => mocks.emitPdf("pagesinit"));
+
+      expect(screen.queryByText("We couldn't open this PDF")).toBeNull();
+      expect(screen.queryByText("One moment while we prepare your reading experience")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -465,6 +749,21 @@ describe("EPUB reader lifecycle", () => {
     expect(harness.rendition.themes.select).toHaveBeenLastCalledWith("dark");
   });
 
+  it("moves the background choice with the arrow keys from a single tab stop", async () => {
+    render(<Read />);
+    await waitFor(() => expect(harness.rendition.display).toHaveBeenCalled());
+    fireEvent.click(screen.getByLabelText("Appearance"));
+    const light = await screen.findByRole("radio", { name: "Light" });
+
+    expect(screen.getAllByRole("radio").map((radio) => radio.tabIndex)).toEqual([0, -1, -1]);
+
+    fireEvent.keyDown(light, { key: "ArrowDown" });
+
+    expect(document.activeElement).toBe(screen.getByRole("radio", { name: "Sepia" }));
+    expect(harness.rendition.themes.select).toHaveBeenLastCalledWith("sepia");
+    expect(harness.rendition.next).not.toHaveBeenCalled();
+  });
+
   it("does not turn pages when a reader control handles an arrow key", async () => {
     render(<Read />);
     await waitFor(() => expect(harness.rendition.display).toHaveBeenCalled());
@@ -557,5 +856,144 @@ describe("EPUB reader lifecycle", () => {
     expect(harness.book.destroy).not.toHaveBeenCalled();
     unmount();
     expect(harness.book.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("renders the book into a container with a definite pixel height", async () => {
+    // The container is pinned before epub.js measures it, and the pin has to survive the re-render
+    // that hides the loading overlay. happy-dom has no layout, so the reading area measures zero and
+    // the pin falls back to the viewport here; real pagination needs the local reader capture.
+    render(<Read />);
+    await waitFor(() => expect(harness.rendition.display).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByText("One moment while we prepare your reading experience")).toBeNull());
+
+    const container = document.querySelector('[role="document"] > div');
+    if (!(container instanceof HTMLElement)) throw new Error("reader container is not an element");
+    expect(container.style.height).toBe(`${window.innerHeight}px`);
+  });
+
+  it("lays the reader out in a definite-height flex column", async () => {
+    render(<Read />);
+    await waitFor(() => expect(harness.book.renderTo).toHaveBeenCalled());
+
+    expect(document.querySelector('[role="application"]')?.className).toContain("h-dvh");
+    expect(document.querySelector(".main")?.className).toContain("min-h-0");
+  });
+});
+
+describe("reader height chain", () => {
+  it("pins the reading area's height when the container measures zero", () => {
+    const readingArea = document.createElement("div");
+    readingArea.setAttribute("role", "document");
+    Object.defineProperty(readingArea, "clientHeight", { value: 640, configurable: true });
+    const container = document.createElement("div");
+    readingArea.appendChild(container);
+
+    expect(ensureDefiniteReaderHeight(container)).toBe(640);
+    expect(container.style.height).toBe("640px");
+  });
+
+  it("falls back to the viewport when the reading area also measures zero", () => {
+    const container = document.createElement("div");
+
+    expect(ensureDefiniteReaderHeight(container)).toBe(window.innerHeight);
+    expect(container.style.height).toBe(`${window.innerHeight}px`);
+  });
+
+  it("keeps a measurable container's height untouched", () => {
+    const container = document.createElement("div");
+    Object.defineProperty(container, "clientHeight", { value: 540 });
+
+    expect(ensureDefiniteReaderHeight(container)).toBe(540);
+    expect(container.style.height).toBe("");
+  });
+
+  it("moves a pinned height with the reading area on resize", () => {
+    const readingArea = document.createElement("div");
+    readingArea.setAttribute("role", "document");
+    Object.defineProperty(readingArea, "clientHeight", { value: 720, configurable: true });
+    const container = document.createElement("div");
+    container.style.height = "720px";
+    readingArea.appendChild(container);
+    const release = syncPinnedReaderHeight(container);
+
+    Object.defineProperty(readingArea, "clientHeight", { value: 640, configurable: true });
+    window.dispatchEvent(new Event("resize"));
+    expect(container.style.height).toBe("640px");
+
+    release();
+    Object.defineProperty(readingArea, "clientHeight", { value: 500, configurable: true });
+    window.dispatchEvent(new Event("resize"));
+    expect(container.style.height).toBe("640px");
+  });
+
+  it("leaves an unpinned container alone on resize", () => {
+    const container = document.createElement("div");
+    const release = syncPinnedReaderHeight(container);
+
+    window.dispatchEvent(new Event("resize"));
+    expect(container.style.height).toBe("");
+
+    release();
+  });
+});
+
+describe("stored and live reading positions", () => {
+  const displayed = {
+    index: 2,
+    href: "ch2.xhtml",
+    cfi: "epubcfi(/6/4)",
+    location: 3,
+    percentage: 0.25,
+    displayed: { page: 1, total: 9 },
+  };
+
+  it("accepts a complete epub.js location", () => {
+    expect(isEpubLocation({ start: displayed, end: displayed, atStart: false, atEnd: false })).toBe(true);
+  });
+
+  it("rejects an epub.js location before the first relocation or with a missing field", () => {
+    expect(isEpubLocation(undefined)).toBe(false);
+    expect(isEpubLocation({ start: displayed, end: displayed, atStart: false })).toBe(false);
+    expect(isEpubLocation({ start: { ...displayed, cfi: 4 }, end: displayed, atStart: false, atEnd: false })).toBe(
+      false,
+    );
+  });
+
+  it("accepts stored positions with null or missing fields", () => {
+    expect(isStoredMediaLocation({})).toBe(true);
+    expect(isStoredMediaLocation({ location: 12, unit: "page_number", timestamp: null, cfi: null })).toBe(true);
+  });
+
+  it("rejects stored positions with a wrong field type or an unknown unit", () => {
+    expect(isStoredMediaLocation({ location: "12" })).toBe(false);
+    expect(isStoredMediaLocation({ unit: "chapters" })).toBe(false);
+    expect(isStoredMediaLocation({ unit: null })).toBe(false);
+    expect(isStoredMediaLocation([])).toBe(false);
+  });
+});
+
+describe("leaving the reader", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("goes back when the tab has a page to go back to", () => {
+    vi.spyOn(window.history, "length", "get").mockReturnValue(2);
+    const back = vi.spyOn(window.history, "back").mockImplementation(() => {});
+    const close = vi.spyOn(window, "close").mockImplementation(() => {});
+
+    leaveReader();
+
+    expect(back).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("closes a tab that was opened on the reader, where there is nothing to go back to", () => {
+    vi.spyOn(window.history, "length", "get").mockReturnValue(1);
+    const back = vi.spyOn(window.history, "back").mockImplementation(() => {});
+    const close = vi.spyOn(window, "close").mockImplementation(() => {});
+
+    leaveReader();
+
+    expect(close).toHaveBeenCalledOnce();
+    expect(back).not.toHaveBeenCalled();
   });
 });

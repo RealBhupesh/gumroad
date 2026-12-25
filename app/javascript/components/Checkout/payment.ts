@@ -5,8 +5,8 @@ import * as React from "react";
 import { getSurcharges, SurchargesResponse } from "$app/data/customer_surcharge";
 import { paymentElementRequiresBillingName } from "$app/data/payment_element_methods";
 import { PurchasePaymentMethod } from "$app/data/purchase";
-import { SavedCreditCard } from "$app/parsers/card";
-import { CustomFieldDescriptor, ProductNativeType } from "$app/parsers/product";
+import { SavedCreditCard, SavedPayPal } from "$app/parsers/card";
+import { COMMISSION_DEPOSIT_PROPORTION, CustomFieldDescriptor, ProductNativeType } from "$app/parsers/product";
 import { assert } from "$app/utils/assert";
 import { readBuyerCurrencyPreference, writeBuyerCurrencyPreference } from "$app/utils/buyerCurrencyPreference";
 import { GST_ONLY_FALLBACK_PROVINCE, provinceForCanadianPostalCode } from "$app/utils/canadianPostalCodes";
@@ -23,6 +23,7 @@ import {
   isRecurringUpiPaymentConfig,
 } from "$app/components/Checkout/buyerCurrencyDisplay";
 import { Creator } from "$app/components/Checkout/cartState";
+import { getWithdrawalConsent, type WithdrawalConsentTerms } from "$app/components/Checkout/withdrawalConsent";
 import { showAlert } from "$app/components/server-components/Alert";
 import { useDebouncedCallback } from "$app/components/useDebouncedCallback";
 import { useOriginalLocation } from "$app/components/useOriginalLocation";
@@ -46,7 +47,17 @@ const STRIPE_PAYMENT_ELEMENT_MINIMUM_USD_CHARGE_CENTS = 50;
 
 export type PaymentElementConfig = {
   stripe_elements_mode: StripeElementsModeForCheckout;
-  currency: "usd";
+  // "usd" everywhere except a same-currency membership (direct_listed_membership), which mounts in
+  // the listed currency so the sheet shows the price the buyer was shown.
+  currency: string;
+  // Server-confirm same-currency membership lane. The Element mounts in the listed currency and
+  // reports it with the signed rate token, so the order charges the listed amount. Absent on
+  // every other cart. The browser falls back to USD when the buyer leaves the card lane.
+  direct_listed_membership?: boolean;
+  presentment_amount_cents?: number | null;
+  listed_currency_display?: ListedCurrencyDisplayConfig | null;
+  direct_listed_currency_rate?: number | null;
+  payment_method_list_token?: string | null;
   // True when the server chose the buyer-currency presentment lane (a cart of USD-priced
   // one-time items from a single seller in the buyer-currency rollout, for a buyer seeing
   // local-currency prices). The element then mounts in the currency of the FX quote from the surcharge
@@ -75,9 +86,8 @@ export type PaymentElementClientConfirmConfig = {
   currency: string;
   // True only when the server proved this client-confirm cart can honor a displayed FX quote at
   // /orders/prepare. Optional because a cart save during a rolling deploy can return a response
-  // from a server that predates the field — typia re-validates that response, so requiring it
-  // would strand the checkout with a stale configuration. Absent is a legacy server response and
-  // must not remount into a quote whose method list that server never signed.
+  // from a server that predates the field. Absent is a legacy server response and must not
+  // remount into a quote whose method list that server never signed.
   buyer_currency_presentment?: boolean;
   presentment_amount_cents: number | null;
   listed_currency_display: ListedCurrencyDisplayConfig | null;
@@ -91,6 +101,11 @@ export type PaymentElementClientConfirmConfig = {
   // Methods the browser may add only after remounting in INR. Listing UPI on a USD
   // element makes Stripe reject the whole session, card included.
   inr_local_methods?: string[];
+  // Server-owned per-method caps in the method's forced-currency minor units. Stripe rejects the
+  // whole session, card included, when a listed method's cap is below the element amount.
+  payment_method_max_amount_cents?: Record<string, number>;
+  // Floor counterpart of the cap above; the deferred intent drops the method under it too.
+  payment_method_min_amount_cents?: Record<string, number>;
   // Signed server copy of payment_method_types above, echoed back at /orders/prepare so the
   // deferred intent is built from the list this page actually mounted rather than a second
   // server-side resolution (gumroad-private#1528). Opaque to the browser.
@@ -109,13 +124,19 @@ const FORCED_CURRENCY_PAYMENT_METHODS: Record<string, string> = {
   bancontact: "eur",
   upi: "inr",
   pix: "brl",
+  blik: "pln",
+  multibanco: "eur",
+  mb_way: "eur",
 };
 
 export function paymentMethodTypesForMountCurrency(
   elementsOptions: Pick<PaymentElementConfig | PaymentElementClientConfirmConfig, "payment_method_types"> & {
     inr_local_methods?: string[];
+    payment_method_max_amount_cents?: Record<string, number>;
+    payment_method_min_amount_cents?: Record<string, number>;
   },
   currency: string,
+  amount: number | null,
 ): string[] {
   const mount = currency.toLowerCase();
   let types = [...elementsOptions.payment_method_types];
@@ -131,7 +152,14 @@ export function paymentMethodTypesForMountCurrency(
       if (!types.includes(method)) types.push(method);
     }
   }
-  return types;
+  const maxAmounts = elementsOptions.payment_method_max_amount_cents ?? {};
+  const minAmounts = elementsOptions.payment_method_min_amount_cents ?? {};
+  return types.filter((method) => {
+    if (amount === null) return true;
+    const max = maxAmounts[method];
+    const min = minAmounts[method];
+    return (max === undefined || amount <= max) && (min === undefined || amount >= min);
+  });
 }
 // request_apple_pay_merchant_tokens: subscription carts ask Apple for an MPAN (survives a
 // device wipe) instead of a device token. payment_element_wallets: PE renders wallets
@@ -147,6 +175,9 @@ export type CheckoutPaymentConfig =
       india_card_mandate_reliability?: boolean;
       payment_element_wallets: boolean;
       flat_payment_methods: boolean;
+      // CardElement renders Link's inline "save my information" signup under the card fields
+      // unless the seller switched Link off in checkout settings.
+      stripe_link_enabled: boolean;
       elements_options: null;
     }
   | {
@@ -184,6 +215,8 @@ export type Product = {
   listedPriceCents?: number;
   // The post-discount amount the listed-currency charge will collect for this line today.
   listedChargePriceCents?: number;
+  // The code whose discount this line got, as the order submits it.
+  discountCode?: string | null;
   // What one renewal of a membership will charge, when it differs from `price` (e.g. a discount
   // limited to the first billing cycle, or a payment-method update on the subscription manage
   // page where `price` is today's charge — often zero — rather than the plan price). For
@@ -205,6 +238,9 @@ export type Product = {
   customFields: CustomFieldDescriptor[];
   bundleProductCustomFields: { product: { id: string; name: string }; customFields: CustomFieldDescriptor[] }[];
   supportsPaypal: "native" | "braintree" | null;
+  // The seller switched PayPal's own debit-or-credit-card funding button off. The button set is
+  // page-level, so the page hides it only when every product in the cart asks for it.
+  paypalCardFundingDisabled: boolean;
   testPurchase: boolean;
   requirePayment: boolean;
   hasFreeTrial: boolean;
@@ -212,16 +248,35 @@ export type Product = {
   isPreorder: boolean;
   canGift: boolean;
   nativeType: ProductNativeType;
+  withdrawalConsent?: WithdrawalConsentTerms | null;
   recurrence: RecurrenceId | null;
   subscription_id?: string;
+  subscriptionPlan?: SubscriptionPlanSelection;
   forceNewSubscription?: boolean;
   recommended_by?: string | null;
+  // The affiliate whose link this line came from. Affiliate credit changes the fee the purchase
+  // records, so a checkout that has one cannot approve an order priced at the direct-sale rate.
+  affiliateId?: string | null;
+  // The currency the product is listed in. PayPal orders here settle in USD, so a listing in any
+  // other currency keeps the billing-agreement flow it has always used.
+  listedCurrency?: string | null;
+  paypalOrderMerchantId?: string | null;
   shippableCountryCodes: string[];
+  // Set by the server for a physical product whose seller excluded every country it covers.
+  shipsNowhere?: boolean;
+};
+
+export type SubscriptionPlanSelection = {
+  variants: string[];
+  price_id: string | undefined;
+  quantity: number;
+  price_range: number | undefined;
+  perceived_price_cents: number;
 };
 
 export type Gift =
-  | { type: "normal"; email: string; note: string }
-  | { type: "anonymous"; id: string; name: string; note: string };
+  | { type: "normal"; email: string; note: string; hideGifter?: boolean }
+  | { type: "anonymous"; id: string; name: string; note: string; hideGifter?: boolean };
 
 export type Tip =
   | { type: "percentage"; percentage: number }
@@ -282,6 +337,13 @@ type PayPalBillingAddressTaxLocation = {
   state?: string | null | undefined;
 };
 
+// PayPal answers a mainland-China payer with "C2" rather than the ISO code "CN". Every other
+// place we read a PayPal country already maps it (Order::ResponseHelpers and
+// MerchantAccount#paypal_account_details), and the checkout country list has no C2 in it, so
+// an unmapped code left the country select with no matching option and the browser showed the
+// first country in the list instead of the buyer's.
+export const normalizePayPalCountryCode = (countryCode: string) => (countryCode === "C2" ? "CN" : countryCode);
+
 const paypalBillingStateForCheckout = (
   billingAddress: PayPalBillingAddressTaxLocation,
   checkout: CheckoutTaxLocation,
@@ -295,11 +357,15 @@ const paypalBillingStateForCheckout = (
 export const paypalBillingAddressForCheckout = (
   billingAddress: PayPalBillingAddressTaxLocation,
   checkout: CheckoutTaxLocation,
-) => ({
-  country: billingAddress.country,
-  zipCode: billingAddress.zipCode || (billingAddress.country === checkout.country ? checkout.zipCode : ""),
-  state: paypalBillingStateForCheckout(billingAddress, checkout),
-});
+) => {
+  const country = normalizePayPalCountryCode(billingAddress.country);
+  const normalized = { ...billingAddress, country };
+  return {
+    country,
+    zipCode: normalized.zipCode || (country === checkout.country ? checkout.zipCode : ""),
+    state: paypalBillingStateForCheckout(normalized, checkout),
+  };
+};
 
 export const paypalBillingAddressChangesTaxLocation = (
   billingAddress: PayPalBillingAddressTaxLocation,
@@ -340,10 +406,16 @@ export type State = {
     // total change the snapshot exists to prevent. Display only; pay and disable gates keep
     // reading live `usingSavedCard`.
     previousUsingSavedCard?: boolean;
+    // Listed-amount token refresh, not an FX pick. Those responses have no
+    // buyer_currency_quote even when the required currency is kept.
+    listedTokenRefresh?: boolean;
   } | null;
   // A currency the buyer chose that the server then came back without. The summary names it, so a
   // total that reverts to another currency says why instead of changing under the buyer.
   unavailableBuyerCurrency: string | null;
+  // The buyer's country, set aside because the physical items can't ship there. The country is
+  // left blank until the buyer picks one, and comes back only if the cart can ship there again.
+  unshippableCountry?: string | null;
   countries: Record<string, string>;
   usStates: string[];
   caProvinces: string[];
@@ -390,6 +462,8 @@ export type State = {
   // display/charge mismatch we are fixing (gumroad-private#1371).
   usingSavedCard: boolean;
   savedCreditCard: SavedCreditCard | null;
+  // The PayPal account a managed subscription renews on. Checkout never sets it.
+  savedPayPal?: SavedPayPal | null;
   checkoutPayment: CheckoutPaymentConfig;
   // True while the cart has been edited but the server has not yet returned the payment
   // configuration for the edited cart. The configuration decides which element is mounted and in
@@ -408,6 +482,10 @@ export type State = {
   // on the status type alone never see it — PaymentForm keys its scroll-to-first-error effect
   // on this counter instead (gumroad-private#1703).
   validationFailedCount: number;
+  // True while a confirmation the submit itself raised is what the buyer owes — the large-tip and
+  // duplicate-purchase modals. Those hold the status at `finished` so their retry can resubmit, and
+  // nothing is in flight meanwhile, so Pay must not keep reading as a charge in progress.
+  awaitingBuyerConfirmation: boolean;
   status:
     | { type: "input"; errors: Set<string> }
     | { type: "offering" }
@@ -506,6 +584,14 @@ type PublicAction =
   // The recomputed payment configuration for the edited cart, from a partial reload of the
   // checkout page's props.
   | { type: "update-checkout-payment"; checkoutPayment: CheckoutPaymentConfig }
+  | { type: "refresh-expired-buyer-currency-quote"; beforeSubmit?: boolean }
+  | { type: "set-awaiting-buyer-confirmation"; awaiting: boolean }
+  // The buyer confirmed the duplicate purchase, so the order has to be submitted again. A reCAPTCHA
+  // token is single-use and the submit that raised the confirmation already spent the one it
+  // carried, so resubmitting that same `finished` status re-sends a spent token and the server
+  // refuses the retry with the CAPTCHA banner — on every attempt, however healthy the browser is.
+  // Go back through the CAPTCHA step so the retry carries a token minted for it.
+  | { type: "remint-recaptcha-for-duplicate-retry" }
   | { type: "cancel" };
 
 type Action =
@@ -517,14 +603,34 @@ type Action =
   | { type: "surcharges-fetch-succeeded"; requestId: number; result: SurchargesResponse }
   | { type: "surcharges-fetch-failed"; requestId: number };
 
+// Display-ready recap of what the buyer is about to pay, supplied by the checkout summary (which owns
+// currency formatting). A null `amount` means no amount is settled yet, so the button keeps its plain label;
+// a null line `price` is pending for the same reason.
+export type PayRecap = { amount: string | null; paidLines: { name: string; price: string | null }[] };
+export const PayRecapContext = React.createContext<PayRecap | null>(null);
+
+export function getPayLabel(state: State, recap: PayRecap | null = null) {
+  // A confirmation the buyer owes keeps the submit in `finished` so its retry can resubmit, but no
+  // charge is in flight while they decide — "Processing..." there reads as a hung payment.
+  if (isProcessing(state) && !state.awaitingBuyerConfirmation) return "Processing...";
+  if (state.payLabel) return state.payLabel;
+  if (!requiresPayment(state)) return "Get";
+  return recap?.amount ? `Pay ${recap.amount}` : "Pay";
+}
+
 export function usePayLabel() {
   const [state] = useState();
-  return isProcessing(state) ? "Processing..." : (state.payLabel ?? (requiresPayment(state) ? "Pay" : "Get"));
+  return getPayLabel(state, React.useContext(PayRecapContext));
 }
 
 export function requiresPayment(state: State) {
   return getTotalPrice(state) !== 0 || state.products.some((item) => item.requirePayment);
 }
+
+// A cart with nothing priced or shipped can only quote zero (tipping is off on a zero total), so its
+// free layout is known before the quote lands. Layout only: paying still waits for the quote.
+export const quoteWillBeFree = (state: State) =>
+  getTotalPriceFromProducts(state) === 0 && !hasShipping(state) && !state.products.some((item) => item.requirePayment);
 
 function hasMultipleSellers(state: State) {
   return new Set(state.products.map((product) => product.creator.id)).size > 1;
@@ -561,6 +667,44 @@ export function requiresReusablePaymentMethodForCardCollection(state: State, use
   )
     return false;
   return requiresPaymentElementReusablePaymentMethod(state);
+}
+
+// Whether this cart can approve a plain PayPal order instead of PayPal's saved payment agreement.
+//
+// A one-time purchase needs no saved instrument, so it does not need an agreement — and PayPal
+// will not open an agreement against a balance with no card behind it, which is what tells a
+// balance-only buyer to add a card before they can pay. The order the buyer approves is built
+// server-side (Checkout::PaypalOneTimeOrder) from the product and the buyer's location, so this
+// predicate must leave out every cart whose total those inputs alone cannot reproduce: the order
+// has to charge exactly what this screen shows. Anything it cannot vouch for keeps the agreement
+// flow, which is today's behaviour.
+export function canUsePaypalOneTimeOrder(state: State): boolean {
+  if (state.products.length !== 1) return false;
+  const product = state.products[0];
+  if (!product) return false;
+  if (product.supportsPaypal !== "native" || !product.paypalOrderMerchantId) return false;
+  // PayPal orders here are built in USD. A listing in another currency is something this screen
+  // can see, so it keeps the agreement flow rather than being refused after the buyer clicks.
+  if (product.listedCurrency?.toLowerCase() !== "usd") return false;
+  if (product.quantity !== 1) return false;
+  if (product.requireShipping) return false;
+  if (product.recurrence || product.subscription_id || product.payInInstallments) return false;
+  if (product.nativeType === "commission" || product.isPreorder || product.hasFreeTrial) return false;
+  if (product.discountCode) return false;
+  // An affiliate credit and a Discover recommendation each change the fee the purchase records,
+  // so neither can ride an order whose fee is the plain direct-sale rate.
+  if (product.affiliateId) return false;
+  if (product.recommended_by) return false;
+  if (state.gift !== null) return false;
+  if (computeTip(state) !== 0) return false;
+  if (state.vatId) return false;
+  if (state.surcharges.type !== "loaded") return false;
+  // The order charges the product's price and nothing else. Sales tax is split between Gumroad
+  // and the seller by the purchase, so a taxed sale keeps the agreement flow.
+  if (state.surcharges.result.tax_cents > 0) return false;
+  const total = getChargeTodayPrice(state);
+  // A free cart has nothing to charge and keeps the flow it has today.
+  return total !== null && total > 0 && total === product.price;
 }
 
 export function canUseStripePaymentElement(state: State): state is StateWithPaymentElementCheckout {
@@ -667,6 +811,8 @@ export function getStripePaymentElementAmount(state: State) {
       (getSelectableDirectListedCurrency(state) !== null && state.buyerCurrency?.toLowerCase() !== "usd"))
   )
     return getDirectListedPaymentElementAmount(state);
+  if (state.checkoutPayment.integration === "payment_element" && getServerConfirmDirectListedCurrency(state) !== null)
+    return getDirectListedPaymentElementAmount(state);
   // Partial-payment carts mount with the amount the server will charge now, not the agreement total.
   return getChargeTodayPrice(state);
 }
@@ -694,6 +840,19 @@ export function canDisplayBuyerCurrencyQuote(state: State): boolean {
   return true;
 }
 
+// Whether the save-card box may take the buyer-currency display away. It may only on the lanes
+// whose charge actually changes when a card is kept: the server-confirm Payment Element and
+// CardElement paths route a saved card through the canonical USD charge. The client-confirm lane
+// does not: its purchase payload never carries `save_card` (see buildStartCartPurchasePayload),
+// and prepare builds its buyer-currency decision with setup_future_charges: false, so the box
+// saves nothing and changes nothing about the amount charged. Suppressing the quote there
+// mispriced nothing but mounted the Element in USD, and a USD mount cannot carry a forced-currency
+// local method, so every logged-in Indian buyer (whose box starts checked) lost UPI.
+export function saveCardSuppressesBuyerCurrencyQuote(state: Pick<State, "checkoutPayment" | "willSaveCard">): boolean {
+  if (state.checkoutPayment.integration === "payment_element_client_confirm") return false;
+  return state.willSaveCard;
+}
+
 export function getStripePaymentElementPresentment(state: State): { currency: string; amountCents: number } | null {
   if (state.surcharges.type !== "loaded") return null;
 
@@ -703,7 +862,7 @@ export function getStripePaymentElementPresentment(state: State): { currency: st
   // presentment, or the mount currency flips and the remount wipes the selection.
   const display = getCheckoutBuyerCurrencyDisplay(state.surcharges.result, {
     cartPermalinks: state.products.map((product) => product.permalink),
-    willSaveCard: state.willSaveCard,
+    willSaveCard: saveCardSuppressesBuyerCurrencyQuote(state),
     paymentMethod: state.paymentMethod,
   });
   if (!display) return null;
@@ -721,8 +880,19 @@ export function getStripePaymentElementPresentment(state: State): { currency: st
   return null;
 }
 
+// Non-USD wallets on client-confirm: the server enables them only on a quote remount or a
+// direct-listed card Element with the buyer-currency wallet flags on. The sheet then shows the
+// signed quote total or the listed allocations, which is what prepare charges.
+export function clientConfirmSignedTotalWalletsAllowed(state: State) {
+  if (state.checkoutPayment.integration !== "payment_element_client_confirm") return false;
+  if (!state.checkoutPayment.payment_element_wallets || state.checkoutPayment.disable_wallets) return false;
+  const options = state.checkoutPayment.elements_options;
+  return options.buyer_currency_presentment === true || getConfiguredDirectListedCurrency(state) !== null;
+}
+
 export function shouldSuppressClientConfirmWallets(state: State) {
   if (!clientConfirmBuyerCurrencyPresentmentEnabled(state) || state.willSaveCard) return false;
+  if (clientConfirmSignedTotalWalletsAllowed(state)) return false;
   if (state.buyerCurrency !== null && state.buyerCurrency.toLowerCase() !== "usd") return true;
   if (state.surcharges.type !== "loaded") return false;
 
@@ -753,9 +923,49 @@ export function getStripePaymentElementMountCurrency(state: State): string | nul
   }
   if (state.checkoutPayment.integration !== "payment_element") return null;
   const elementsOptions = state.checkoutPayment.elements_options;
+  if (elementsOptions.direct_listed_membership) {
+    // Active: the listed currency. Otherwise (saved card, shipping, wallet, or the buyer picked
+    // USD) the canonical USD element, which charges USD exactly as it displays.
+    return getServerConfirmDirectListedCurrency(state) ?? "usd";
+  }
   if (!elementsOptions.buyer_currency_presentment) return elementsOptions.currency;
   if (state.surcharges.type !== "loaded") return null;
   return getStripePaymentElementPresentment(state)?.currency ?? elementsOptions.currency;
+}
+
+// The listed currency a server-confirm same-currency membership element mounts and charges in, or
+// null when the buyer has left that lane. A null buyerCurrency means no picker choice yet and
+// counts as the listed currency; USD or any other pick takes the canonical USD element.
+export function getServerConfirmDirectListedCurrency(state: State): string | null {
+  if (state.checkoutPayment.integration !== "payment_element") return null;
+  const currency = getSelectableDirectListedCurrency(state);
+  if (!currency) return null;
+  const picked = state.buyerCurrency?.toLowerCase();
+  if (picked != null && picked !== currency) return null;
+  return currency;
+}
+
+// True when the surface this buyer will actually pay through charges the listed currency: the
+// client-confirm element (a method-forced one-time cart) or the server-confirm same-currency
+// membership element. Both gate on their own dynamic eligibility, so a cart edit that drops either
+// one off its lane turns this false and the summary falls back to canonical USD with it.
+//
+// This is what the summary and the order's tip basis key off — NOT
+// `canUseStripePaymentElementClientConfirm`, which a membership can never satisfy (the resolver
+// reports `recurring_charge`), and which is why the rows above a listed-currency membership sheet
+// used to print converted USD (gp#2502).
+//
+// `usingSavedCard` is the surface the caller is rendering as of, for the same reason the summary
+// takes `getDisplayedUsingSavedCard`: a surface switch must not flip the held amounts before the
+// replacement quote lands.
+export function paySurfaceChargesListedCurrency(
+  state: State,
+  { usingSavedCard = state.usingSavedCard }: { usingSavedCard?: boolean } = {},
+): boolean {
+  return (
+    canUseStripePaymentElementClientConfirm(state) ||
+    getSelectableDirectListedCurrency(state, { usingSavedCard }) !== null
+  );
 }
 
 function clientConfirmBuyerCurrencyPresentmentEnabled(state: State) {
@@ -768,6 +978,19 @@ function clientConfirmBuyerCurrencyPresentmentEnabled(state: State) {
 }
 
 export function getConfiguredDirectListedCurrency(state: Pick<State, "checkoutPayment">): string | null {
+  if (state.checkoutPayment.integration === "payment_element") {
+    const serverOptions = state.checkoutPayment.elements_options;
+    const serverCurrency = serverOptions.currency.toLowerCase();
+    if (
+      !serverOptions.direct_listed_membership ||
+      serverCurrency === "usd" ||
+      !serverOptions.presentment_amount_cents ||
+      serverOptions.presentment_amount_cents <= 0 ||
+      serverOptions.listed_currency_display?.currency.toLowerCase() !== serverCurrency
+    )
+      return null;
+    return serverCurrency;
+  }
   if (state.checkoutPayment.integration !== "payment_element_client_confirm") return null;
 
   const options = state.checkoutPayment.elements_options;
@@ -787,8 +1010,10 @@ export function getSelectableDirectListedCurrency(
   { usingSavedCard = state.usingSavedCard }: { usingSavedCard?: boolean } = {},
 ): string | null {
   const currency = getConfiguredDirectListedCurrency(state);
-  if (!currency || !directListedCardActive(state, usingSavedCard) || !canUseStripePaymentElementClientConfirm(state))
-    return null;
+  if (!currency || !directListedCardActive(state, usingSavedCard)) return null;
+  if (state.checkoutPayment.integration === "payment_element")
+    return canUseStripePaymentElement(state) ? currency : null;
+  if (!canUseStripePaymentElementClientConfirm(state)) return null;
 
   return currency;
 }
@@ -801,6 +1026,7 @@ export function getDisplayedUsingSavedCard(state: Pick<State, "usingSavedCard" |
 }
 
 function getDesiredStripePaymentElementMountCurrency(state: State): string | null {
+  if (state.checkoutPayment.integration === "payment_element") return getServerConfirmDirectListedCurrency(state);
   if (state.checkoutPayment.integration !== "payment_element_client_confirm") return null;
   if (isRecurringUpiPaymentConfig(state.checkoutPayment)) return state.checkoutPayment.elements_options.currency;
 
@@ -847,6 +1073,7 @@ function getMethodForcedDirectListedCurrency(state: State): string | null {
 // Currency of a client-confirm Element that will be mounted from per-line listed allocations:
 // selectable listed CARD, or method-forced listed (iDEAL/Bancontact/UPI/Pix).
 export function getDirectListedAllocationCurrency(state: State): string | null {
+  if (state.checkoutPayment.integration === "payment_element") return getServerConfirmDirectListedCurrency(state);
   return getSelectableDirectListedCurrency(state) ?? getMethodForcedDirectListedCurrency(state);
 }
 
@@ -864,7 +1091,8 @@ export function getLoadedDirectListedAmountToken(state: State): string | null {
 // cart rows carry no listed price: the server rendered the Element from that same amount.
 function getListedLinePrices(state: State) {
   const baseAmount =
-    state.checkoutPayment.integration === "payment_element_client_confirm"
+    state.checkoutPayment.integration === "payment_element_client_confirm" ||
+    state.checkoutPayment.integration === "payment_element"
       ? (state.checkoutPayment.elements_options.presentment_amount_cents ?? 0)
       : 0;
   return state.products.map((product) => ({
@@ -877,7 +1105,11 @@ function getListedLinePrices(state: State) {
 }
 
 function getDirectListedPaymentElementAmount(state: State) {
-  if (state.checkoutPayment.integration !== "payment_element_client_confirm") return getChargeTodayPrice(state);
+  if (
+    state.checkoutPayment.integration !== "payment_element_client_confirm" &&
+    state.checkoutPayment.integration !== "payment_element"
+  )
+    return getChargeTodayPrice(state);
   if (state.surcharges.type !== "loaded") return null;
 
   const directListedAllocations = getMatchingDirectListedAllocations(
@@ -910,10 +1142,19 @@ export function isProcessing(state: State) {
 
 export function isSubmitDisabled(state: State) {
   const emailTypoBlocking = state.requireEmailTypoAcknowledgment && state.emailTypoSuggestion !== null;
+  // After a failed quote, Pay stays enabled because the refused submit is what requests a new one
+  // (see "offer"). A failed currency quote has its own "Retry price update" button instead.
+  const canRetryQuote = state.surcharges.type === "error" && !state.buyerCurrencyRemint;
   // checkoutPaymentStale: a cart edit is still waiting on the server's answer for which element
   // this cart should be paying through. Same reasoning as an unloaded surcharge response — the
   // buyer must not be able to pay on a configuration computed for the previous cart.
-  return isProcessing(state) || state.surcharges.type !== "loaded" || state.checkoutPaymentStale || emailTypoBlocking;
+  return (
+    isProcessing(state) ||
+    (state.surcharges.type !== "loaded" && !canRetryQuote) ||
+    state.checkoutPaymentStale ||
+    emailTypoBlocking ||
+    getUnshippableProducts(state).length > 0
+  );
 }
 
 export function isCardReadyToPay({
@@ -1086,6 +1327,34 @@ export function getChargeTodayPrice(state: State) {
   return total - getFutureInstallmentsTotal(state);
 }
 
+// Both rows come from the server: today's charge already carries only the tax on today, and the
+// commission balance carries the tax its own charge will collect.
+export function getPaymentSplit({
+  total,
+  serverChargeTotal,
+  serverCommissionCompletionTotal,
+  commissionCompletionTotal,
+  futureInstallmentsTotal,
+  hasPreorder,
+}: {
+  total: number;
+  serverChargeTotal: number | null | undefined;
+  serverCommissionCompletionTotal: number | null | undefined;
+  commissionCompletionTotal: number;
+  futureInstallmentsTotal: number;
+  hasPreorder: boolean;
+}) {
+  if (
+    serverChargeTotal != null &&
+    serverCommissionCompletionTotal != null &&
+    commissionCompletionTotal > 0 &&
+    futureInstallmentsTotal === 0 &&
+    !hasPreorder
+  )
+    return { today: serverChargeTotal, completion: serverCommissionCompletionTotal };
+  return { today: total - commissionCompletionTotal - futureInstallmentsTotal, completion: commissionCompletionTotal };
+}
+
 export function getCustomFieldKey(
   field: CustomFieldDescriptor,
   product: { permalink: string; bundleProductId?: string | null },
@@ -1094,6 +1363,40 @@ export function getCustomFieldKey(
 }
 
 export const hasShipping = (state: State) => state.products.some((item) => item.requireShipping);
+
+// Empty when nothing in the cart restricts the country, which is also the case for digital
+// products that collect an address.
+export const getShippingCountryCodes = (state: State) =>
+  new Set(state.products.filter((item) => item.requireShipping).flatMap((item) => item.shippableCountryCodes));
+
+// Never substitutes another country: a quote or charge for a country the buyer didn't choose would
+// ship to the wrong place without saying so.
+function reconcileShippingCountry(state: State) {
+  const codes = getShippingCountryCodes(state);
+  let country: string;
+  if (state.country === "") {
+    const previous = state.unshippableCountry;
+    if (!previous || (codes.size > 0 && !codes.has(previous))) return;
+    country = previous;
+    state.unshippableCountry = null;
+  } else if (codes.size > 0 && !codes.has(state.country)) {
+    state.unshippableCountry = state.country;
+    country = "";
+  } else {
+    if (state.unshippableCountry) state.unshippableCountry = null;
+    return;
+  }
+  state.country = country;
+  // Same invalidation as a country edit in "set-value".
+  if (state.surcharges.type === "loading") state.surcharges.abort();
+  state.surcharges = { type: "pending" };
+  if (state.status.type !== "input" && state.status.type !== "finished" && state.paymentMethod === "card")
+    state.status = { type: "input", errors: new Set() };
+}
+
+// Not requireShipping plus an empty list: a digital product can require a shipping address and
+// sends an empty list too, meaning any country.
+export const getUnshippableProducts = (state: State) => state.products.filter((item) => item.shipsNowhere === true);
 
 // UPI on digital carts: the Payment Element collects full billing details. Duplicated from
 // paymentElementBillingDetailsCollection to avoid a cycle with card_payment_method_data.ts.
@@ -1120,7 +1423,8 @@ export const loadSurcharges = (state: State, abortSignal?: AbortSignal) => {
   const isGift = state.gift !== null;
   const paymentDetailsSource = state.usingSavedCard
     ? "saved_payment_method"
-    : state.paymentMethod === "card" && canUseStripePaymentElementClientConfirm(state)
+    : state.paymentMethod === "card" &&
+        (canUseStripePaymentElementClientConfirm(state) || getServerConfirmDirectListedCurrency(state) !== null)
       ? "payment_element"
       : undefined;
   const paymentElementMountCurrency =
@@ -1135,6 +1439,19 @@ export const loadSurcharges = (state: State, abortSignal?: AbortSignal) => {
     state.products.map((item) => ({ price: item.price, permalink: item.permalink })),
   );
   const listedLinePrices = getListedLinePrices(state);
+  // The order tips a commission on the deposit it charges today (lineItems in Show.tsx), and the
+  // completion repeats that tip, so the server needs that share rather than the full-price one.
+  const depositLineTips = state.products.some((item) => item.nativeType === "commission")
+    ? computeTipsForLines(
+        state,
+        listedLinePrices.map((line, index) =>
+          state.products[index]?.nativeType === "commission"
+            ? { ...line, price: line.price * COMMISSION_DEPOSIT_PROPORTION }
+            : line,
+        ),
+        { basis: paymentElementDirectListedCurrency ? "listed" : "canonical" },
+      )
+    : [];
   const listedLineTips = paymentElementDirectListedCurrency
     ? computeTipsForLines(state, listedLinePrices, { basis: "listed" })
     : [];
@@ -1170,6 +1487,13 @@ export const loadSurcharges = (state: State, abortSignal?: AbortSignal) => {
             ? { listed_tip_cents: listedLineTips[index] }
             : {}),
           ...(presentmentLineTips[index] != null ? { presentment_tip_cents: presentmentLineTips[index] } : {}),
+          ...(item.nativeType === "commission"
+            ? {
+                listed_price_cents: listedPriceCents,
+                deposit_tip_cents: depositLineTips[index] ?? 0,
+                ...(item.discountCode ? { discount_code: item.discountCode } : {}),
+              }
+            : {}),
           pay_in_installments: item.payInInstallments,
           subscription_id: item.subscription_id,
           recommended_by: item.recommended_by,
@@ -1185,7 +1509,8 @@ export const loadSurcharges = (state: State, abortSignal?: AbortSignal) => {
       ...(paymentElementDirectListedCurrency
         ? { payment_element_direct_listed_currency: paymentElementDirectListedCurrency }
         : {}),
-      ...(state.checkoutPayment.integration === "payment_element_client_confirm" &&
+      ...((state.checkoutPayment.integration === "payment_element_client_confirm" ||
+        (state.checkoutPayment.integration === "payment_element" && paymentElementDirectListedCurrency !== null)) &&
       state.checkoutPayment.elements_options.payment_method_list_token
         ? { payment_method_list_token: state.checkoutPayment.elements_options.payment_method_list_token }
         : {}),
@@ -1208,6 +1533,9 @@ function validatePaymentMethodIndependentFields(state: State) {
   for (const field of customFields) {
     if ((field.type === "terms" || field.required) && !state.customFieldValues[field.key])
       errors.add(`customFields.${field.key}`);
+  }
+  for (const key of Object.values(getWithdrawalConsent(state)?.keys ?? {})) {
+    if (state.customFieldValues[key] !== "true") errors.add(`customFields.${key}`);
   }
   if (isTippingEnabled(state) && state.tip.type === "fixed" && state.tip.amount === null) errors.add("tip");
   if (
@@ -1237,6 +1565,10 @@ function validatePaymentMethodIndependentFields(state: State) {
   )
     errors.add("fullName");
   if (state.gift?.type === "normal" && !isValidEmail(state.gift.email)) errors.add("gift");
+  // Every submit path (Pay, PayPal, wallets, the offer pipeline) passes through here, so this is
+  // what stops a charge from starting; the disabled button alone does not cover PayPal's own button.
+  if (getUnshippableProducts(state).length > 0) errors.add("shippingUnavailable");
+  if (hasShipping(state) && !state.country) errors.add("country");
   return errors;
 }
 
@@ -1263,6 +1595,7 @@ function resumeRefusedSubmitIfReady(state: State) {
   // pipeline already moved on under its own steam and does not need restarting.
   if (state.status.type !== "input") return;
 
+  if (refreshExpiredLocalCurrencyToken(state)) return;
   state.resumeSubmitAfterCheckoutPayment = false;
   // A resumed submit is not a free pass: it re-runs the same field validation a fresh submit does,
   // so an incomplete form lands back on "input" with the offending fields flagged.
@@ -1271,9 +1604,107 @@ function resumeRefusedSubmitIfReady(state: State) {
   state.status = resumeErrors.size ? { type: "input", errors: resumeErrors } : { type: "validating" };
 }
 
+export const BUYER_CURRENCY_QUOTE_REFRESH_MESSAGE =
+  "The local-currency price changed or expired. Please review the updated total and try again.";
+
+export function hasExpiredBuyerCurrencyQuote(state: State) {
+  // Subscriptions/Manage uses CardElement with fallback_reason "not_checkout" and never submits
+  // the FX token. Intercepting Pay there would only refetch and overwrite the subscription-change
+  // warning. Ordinary CardElement checkouts can still receive and submit FX quotes, so they keep
+  // the pre-submit / tab-return refresh.
+  if (
+    (state.checkoutPayment.integration === "card_element" &&
+      state.checkoutPayment.fallback_reason === "not_checkout") ||
+    state.surcharges.type !== "loaded" ||
+    getConfiguredDirectListedCurrency(state) ||
+    isRecurringUpiPaymentConfig(state.checkoutPayment) ||
+    !canDisplayBuyerCurrencyQuote(state)
+  )
+    return false;
+  const display = getCheckoutBuyerCurrencyDisplay(state.surcharges.result, {
+    cartPermalinks: state.products.map((product) => product.permalink),
+    willSaveCard: saveCardSuppressesBuyerCurrencyQuote(state),
+    paymentMethod: state.paymentMethod,
+  });
+  const quote = state.surcharges.result.buyer_currency_quote;
+  const expiresAt = quote?.client_expires_at ?? Date.parse(quote?.expires_at ?? "");
+  return display !== null && !(expiresAt > Date.now());
+}
+
+export function hasExpiredDirectListedAmountToken(state: State) {
+  // Only the checkout that would submit this token. Server-confirm FX never sends it.
+  if (!getLoadedDirectListedAmountToken(state) || state.surcharges.type !== "loaded") return false;
+  const result = state.surcharges.result;
+  const expiresAt =
+    result.direct_listed_amount_token_client_expires_at ??
+    (result.direct_listed_amount_token_expires_at == null
+      ? Number.MAX_SAFE_INTEGER
+      : Date.parse(result.direct_listed_amount_token_expires_at));
+  return !(expiresAt > Date.now());
+}
+
+function refreshExpiredBuyerCurrencyQuote(state: State) {
+  return refreshExpiredLocalCurrencyToken(state);
+}
+
+function refreshExpiredLocalCurrencyToken(state: State) {
+  if (
+    state.surcharges.type !== "loaded" ||
+    (!hasExpiredBuyerCurrencyQuote(state) && !hasExpiredDirectListedAmountToken(state))
+  )
+    return false;
+  // Keep the reviewed currency visible while the existing fenced surcharge request replaces it.
+  // Never resume this attempt: even an unchanged total needs a fresh buyer submit.
+  state.buyerCurrencyRemint = {
+    surcharges: state.surcharges.result,
+    previousCurrency: loadedBuyerCurrency(state),
+    listedTokenRefresh: hasExpiredDirectListedAmountToken(state),
+  };
+  state.surcharges = { type: "pending" };
+  state.resumeSubmitAfterCheckoutPayment = false;
+  // Preserve on-screen validation highlights the way neighboring stale-total refusals do.
+  state.status = {
+    type: "input",
+    errors: state.status.type === "input" ? state.status.errors : new Set(),
+  };
+  state.warning = BUYER_CURRENCY_QUOTE_REFRESH_MESSAGE;
+  return true;
+}
+
 // Exported so checkout state transitions can be unit-tested without rendering the checkout.
 export const reduceCheckoutState = produce((state: State, action: Action) => {
+  applyCheckoutAction(state, action);
+  // After every action, because products and country both change from several places
+  // (cart edits, wallet sheets, PayPal), not only from the Country field.
+  reconcileShippingCountry(state);
+});
+
+function applyCheckoutAction(state: State, action: Action) {
+  if (
+    state.status.type !== "finished" &&
+    ["offer", "validate", "start-payment", "set-payment-method", "set-recaptcha-response"].includes(action.type) &&
+    refreshExpiredBuyerCurrencyQuote(state)
+  )
+    return;
   switch (action.type) {
+    case "refresh-expired-buyer-currency-quote": {
+      if (state.status.type !== "input" && !action.beforeSubmit) return;
+      const inputErrors = state.status.type === "input" ? state.status.errors : new Set<string>();
+      if (state.surcharges.type === "error" && state.buyerCurrencyRemint) {
+        state.surcharges = { type: "pending" };
+        state.resumeSubmitAfterCheckoutPayment = false;
+        // beforeSubmit aborts pay() without submitting; always release the Pay spinner.
+        if (action.beforeSubmit) state.status = { type: "input", errors: inputErrors };
+        return;
+      }
+      if (!refreshExpiredBuyerCurrencyQuote(state) && action.beforeSubmit) {
+        // Quote may no longer be loaded-and-expired (e.g. mid-analytics remint). pay() already
+        // returned; force input so isProcessing cannot strand the buyer on a dead spinner.
+        state.status = { type: "input", errors: inputErrors };
+        state.resumeSubmitAfterCheckoutPayment = false;
+      }
+      return;
+    }
     case "set-value":
       if (
         ("country" in action && action.country !== state.country) ||
@@ -1282,7 +1713,10 @@ export const reduceCheckoutState = produce((state: State, action: Action) => {
         // submits the current zip — so even a partial edit (or clearing the field) leaves the
         // loaded quote stale relative to what will be charged. The 300ms refetch debounce
         // already absorbs individual keystrokes.
-        ("zipCode" in action && action.zipCode !== state.zipCode && state.country === "US") ||
+        // Spain: a Canary Islands / Ceuta / Melilla postal code removes VAT, so the quote is stale too.
+        ("zipCode" in action &&
+          action.zipCode !== state.zipCode &&
+          (state.country === "US" || state.country === "ES")) ||
         ("state" in action && action.state !== state.state && state.country === "CA") ||
         ("vatId" in action && action.vatId !== state.vatId) ||
         ("gift" in action && action.gift?.type !== state.gift?.type) ||
@@ -1346,6 +1780,7 @@ export const reduceCheckoutState = produce((state: State, action: Action) => {
           // The refusal was about the cart being replaced here, so it no longer describes
           // anything. The next response says whether the new cart can be quoted in that currency.
           state.unavailableBuyerCurrency = null;
+          if (state.warning === BUYER_CURRENCY_QUOTE_REFRESH_MESSAGE) state.warning = null;
         }
         if (state.surcharges.type === "loading") state.surcharges.abort();
         state.surcharges = { type: "pending" };
@@ -1450,13 +1885,14 @@ export const reduceCheckoutState = produce((state: State, action: Action) => {
     case "offer": {
       // Never start a payment on a stale total: while surcharges are pending/loading (or
       // errored), the on-screen totals and the buyer-currency quote token aren't the ones the
-      // charge would use. The submit button is disabled in this window, but other dispatch
-      // paths (wallets, offer pipeline, keyboard) must be refused here too.
+      // charge would use. The submit button is disabled while a quote is on its way, but after a
+      // failed one it is the retry, and other dispatch paths (wallets, offer pipeline, keyboard)
+      // must be refused here too.
       if (state.surcharges.type !== "loaded") {
         // A failed fetch would otherwise be terminal: the refetch effect only fires on
         // "pending", so nothing retries an errored fetch and every submit path stays refused —
-        // the native PayPal button in particular remains clickable and would silently do
-        // nothing forever. Resetting to "pending" queues a refetch, turning the buyer's retry
+        // Pay and the native PayPal button remain clickable and would silently do nothing
+        // forever. Resetting to "pending" queues a refetch, turning the buyer's retry
         // click into an actual retry.
         if (state.surcharges.type === "error") state.surcharges = { type: "pending" };
         // Keep any validation errors already on screen — the refusal isn't a revalidation, so
@@ -1468,6 +1904,9 @@ export const reduceCheckoutState = produce((state: State, action: Action) => {
       const errors = validatePaymentMethodIndependentFields(state);
       if (errors.size) state.validationFailedCount += 1;
       state.status = errors.size ? { type: "input", errors } : { type: "offering" };
+      // Buyer reviewed the refreshed total and is paying again — drop the FX review banner.
+      if (state.status.type === "offering" && state.warning === BUYER_CURRENCY_QUOTE_REFRESH_MESSAGE)
+        state.warning = null;
       break;
     }
     case "validate": {
@@ -1516,6 +1955,8 @@ export const reduceCheckoutState = produce((state: State, action: Action) => {
       const errors = validatePaymentMethodIndependentFields(state);
       if (errors.size) state.validationFailedCount += 1;
       state.status = errors.size ? { type: "input", errors } : { type: "validating" };
+      if (state.status.type === "validating" && state.warning === BUYER_CURRENCY_QUOTE_REFRESH_MESSAGE)
+        state.warning = null;
       break;
     }
     case "start-payment":
@@ -1541,10 +1982,14 @@ export const reduceCheckoutState = produce((state: State, action: Action) => {
       state.acknowledgedEmails.add(action.email);
       state.emailTypoSuggestion = null;
       break;
+    case "set-awaiting-buyer-confirmation":
+      state.awaitingBuyerConfirmation = action.awaiting;
+      break;
     case "cancel":
       // Cancelling clears a pending resume too: the buyer (or an error path) has backed out of the
       // submit, so a configuration refresh landing later must not restart it behind their back.
       state.resumeSubmitAfterCheckoutPayment = false;
+      state.awaitingBuyerConfirmation = false;
       if (state.status.type === "input") return;
       state.status = { type: "input", errors: new Set() };
       break;
@@ -1560,6 +2005,15 @@ export const reduceCheckoutState = produce((state: State, action: Action) => {
       // the server withholds the offer there too.
       if (state.status.type !== "finished" || state.status.challengeFallback) return;
       state.status = { type: "captcha", paymentMethod: state.status.paymentMethod, challengeFallback: true };
+      break;
+    case "remint-recaptcha-for-duplicate-retry":
+      // Only from the refused duplicate's `finished` status — the one holding the token the
+      // refused submit already spent. The retry goes through the CAPTCHA step exactly like a first
+      // attempt, against the buyer's normal key: a challenge-fallback pass has spent its one offer
+      // server-side, and the score refusal it answers cannot recur without the server issuing a new
+      // offer, so the fallback flag is deliberately not carried over.
+      if (state.status.type !== "finished") return;
+      state.status = { type: "captcha", paymentMethod: state.status.paymentMethod };
       break;
     case "set-payment-method": {
       if (state.status.type !== "starting") return;
@@ -1578,6 +2032,7 @@ export const reduceCheckoutState = produce((state: State, action: Action) => {
       state.products = action.products;
       state.buyerCurrencyRemint = null;
       state.unavailableBuyerCurrency = null;
+      if (state.warning === BUYER_CURRENCY_QUOTE_REFRESH_MESSAGE) state.warning = null;
       if (state.surcharges.type === "loading") state.surcharges.abort();
       state.surcharges = action.surcharges ? { type: "loaded", result: action.surcharges } : { type: "pending" };
       // Accepting a cross-sell updates the products mid-pipeline on purpose, and it always
@@ -1656,6 +2111,7 @@ export const reduceCheckoutState = produce((state: State, action: Action) => {
         if (
           remint &&
           !remint.surfaceSwitch &&
+          !remint.listedTokenRefresh &&
           state.buyerCurrency != null &&
           !honorsBuyerCurrency(state, action.result, state.buyerCurrency)
         ) {
@@ -1725,9 +2181,11 @@ export const reduceCheckoutState = produce((state: State, action: Action) => {
         state.buyerCurrency = state.buyerCurrencyRemint.previousCurrency;
       }
       state.surcharges = { type: "error" };
+      // The buyer is asked to try again, so the retry must not also resume an earlier submit.
+      state.resumeSubmitAfterCheckoutPayment = false;
       break;
   }
-});
+}
 
 export function createReducer(initial: {
   countries: Record<string, string>;
@@ -1740,6 +2198,7 @@ export function createReducer(initial: {
   state: string | null;
   address: { street: string | null; city: string | null; zip: string | null } | null;
   savedCreditCard: SavedCreditCard | null;
+  savedPayPal?: SavedPayPal | null;
   products: Product[];
   fullName?: string;
   payLabel?: string;
@@ -1762,7 +2221,7 @@ export function createReducer(initial: {
         }
       }
     }
-    return {
+    const initialState: State = {
       fullName: "",
       ...initial,
       recaptchaScoreBased: initial.recaptchaScoreBased ?? false,
@@ -1788,11 +2247,13 @@ export function createReducer(initial: {
         request_apple_pay_merchant_tokens: false,
         payment_element_wallets: false,
         flat_payment_methods: false,
+        stripe_link_enabled: true,
         elements_options: null,
       },
-      paymentMethod: "card",
+      paymentMethod: initial.savedPayPal ? "paypal" : "card",
       paymentElementType: "card",
       checkoutPaymentStale: false,
+      awaitingBuyerConfirmation: false,
       resumeSubmitAfterCheckoutPayment: false,
       validationFailedCount: 0,
       willSaveCard: false,
@@ -1808,6 +2269,8 @@ export function createReducer(initial: {
       acknowledgedEmails: loadAcknowledgedEmails(),
       requireEmailTypoAcknowledgment: initial.requireEmailTypoAcknowledgment,
     };
+    reconcileShippingCountry(initialState);
+    return initialState;
   });
   const [state, dispatch] = reducer;
   useRunOnce(() => {
@@ -1832,6 +2295,8 @@ export function createReducer(initial: {
   const updateSurcharges = useDebouncedCallback(
     asyncVoid(async () => {
       if (!state.products.length) return;
+      // A shipping quote needs the country the buyer still has to choose.
+      if (hasShipping(state) && !state.country) return;
       const requestId = ++surchargesRequestId.current;
       const abort = new AbortController();
       dispatch({
@@ -1854,8 +2319,28 @@ export function createReducer(initial: {
     // The reducer flips surcharges to "error" only when the current fetch fails (stale
     // failures are dropped there), so surfacing the alert on that transition can't fire for
     // a request that was already superseded.
-    if (state.surcharges.type === "error") showAlert("Sorry, something went wrong. Please try again.", "error");
-  }, [state.surcharges]);
+    // Failed FX quote refresh already shows the yellow review warning + Retry; a generic toast
+    // would cover mobile totals and linger to contradict CA$ totals / enabled Pay after retry.
+    const failedFxQuoteRefresh =
+      state.buyerCurrencyRemint != null && state.warning === BUYER_CURRENCY_QUOTE_REFRESH_MESSAGE;
+    if (state.surcharges.type === "error" && !failedFxQuoteRefresh) {
+      showAlert("Sorry, something went wrong. Please try again.", "error");
+    }
+    // FX failures have an inline warning, so recovery must leave unrelated global alerts alone.
+  }, [state.surcharges, state.buyerCurrencyRemint]);
+
+  React.useEffect(() => {
+    const refreshOnReturn = () => {
+      if (document.visibilityState === "visible" && state.status.type === "input")
+        dispatch({ type: "refresh-expired-buyer-currency-quote" });
+    };
+    document.addEventListener("visibilitychange", refreshOnReturn);
+    window.addEventListener("focus", refreshOnReturn);
+    return () => {
+      document.removeEventListener("visibilitychange", refreshOnReturn);
+      window.removeEventListener("focus", refreshOnReturn);
+    };
+  }, [state.status.type]);
 
   return reducer;
 }

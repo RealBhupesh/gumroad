@@ -43,6 +43,7 @@ describe "User favicons", type: :system, js: true do
     def upload_profile_photo
       visit profile_path
       within_fieldset "Avatar" do
+        click_on "Edit"
         click_on "Remove"
         attach_file("Upload", file_fixture("test.png"), visible: false)
       end
@@ -51,6 +52,7 @@ describe "User favicons", type: :system, js: true do
       end
       click_on "Update profile"
       expect(page).to have_alert(text: "Changes saved!")
+      GenerateAvatarVariantJob.drain
       expect(@user.reload.avatar_url).to match("#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/#{@user.avatar_variant.key}")
     end
 end

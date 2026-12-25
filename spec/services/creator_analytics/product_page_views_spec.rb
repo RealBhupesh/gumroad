@@ -19,6 +19,7 @@ describe CreatorAnalytics::ProductPageViews do
     before do
       add_page_view(@products[0], Time.utc(2021, 1, 1))
       add_page_view(@products[0], Time.utc(2021, 1, 1, 1))
+      add_page_view(@products[0], Time.utc(2021, 1, 1, 1), browser_fingerprint: ProductPageView::BYTESPIDER_FINGERPRINT)
       add_page_view(@products[1], Time.utc(2021, 1, 1, 2))
       add_page_view(@products[0], Time.utc(2021, 1, 3, 23, 30))
       add_page_view(@products[0], Time.utc(2021, 1, 4))
@@ -181,6 +182,35 @@ describe CreatorAnalytics::ProductPageViews do
       expect(ProductPageView).to receive(:search).exactly(2).times.and_call_original
       result = @service.by_product_and_referrer_and_date
       expect(result).to eq(expected_result)
+    end
+
+    it "raises instead of walking once the request budget is spent" do
+      expect(ProductPageView).not_to receive(:search)
+
+      CreatorAnalytics::Pagination.within_budget do
+        Current.analytics_pagination_deadline = CreatorAnalytics::Pagination.monotonic_now - 1
+        expect { @service.by_product_and_referrer_and_date }
+          .to raise_error(CreatorAnalytics::Pagination::BudgetExceeded)
+      end
+    end
+
+    it "raises rather than returning a truncated walk at the page cap" do
+      stub_const("#{described_class}::ES_MAX_BUCKET_SIZE", 4)
+      stub_const("CreatorAnalytics::Pagination::MAX_PAGES", 1)
+      expect(ProductPageView).to receive(:search).once.and_call_original
+
+      CreatorAnalytics::Pagination.within_budget do
+        expect { @service.by_product_and_referrer_and_date }
+          .to raise_error(CreatorAnalytics::Pagination::BudgetExceeded)
+      end
+    end
+
+    it "walks past the page cap when no request budget is open" do
+      stub_const("#{described_class}::ES_MAX_BUCKET_SIZE", 4)
+      stub_const("CreatorAnalytics::Pagination::MAX_PAGES", 1)
+      expect(ProductPageView).to receive(:search).at_least(:twice).and_call_original
+
+      expect { @service.by_product_and_referrer_and_date }.not_to raise_error
     end
 
     context "when user time zone is Pacific Time" do

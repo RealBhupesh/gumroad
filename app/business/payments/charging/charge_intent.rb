@@ -18,13 +18,17 @@ class ChargeIntent
     true
   end
 
+  def processing?
+    false
+  end
+
   def canceled?
     false
   end
 
   # True when the buyer still has an outstanding way to complete this payment away from our
-  # checkout — today only Pix, where Stripe issued a QR code / copy-paste key the buyer pays in
-  # their banking app. Non-Stripe processors charge immediately, so they never wait on the buyer.
+  # checkout — a QR code or voucher the buyer pays in their banking app or at an ATM.
+  # Non-Stripe processors charge immediately, so they never wait on the buyer.
   def awaiting_customer_initiated_payment?
     false
   end

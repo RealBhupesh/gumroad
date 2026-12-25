@@ -4,11 +4,19 @@ import { InfiniteScroll, router, useForm, usePage } from "@inertiajs/react";
 import cx from "classnames";
 import { debounce } from "lodash-es";
 import * as React from "react";
-import typia from "typia";
 
 import cable from "$app/channels/consumer";
-import { Community, CommunityChatMessage, Seller, NotificationSettings } from "$app/data/communities";
+import {
+  Community,
+  CommunityChatMessage,
+  isIncomingCommunityChannelMessage,
+  isIncomingUserChannelMessage,
+  Seller,
+  NotificationSettings,
+} from "$app/data/communities";
 import { assertDefined } from "$app/utils/assert";
+import { cast } from "$app/utils/cast";
+import { selectAdjacentRadio } from "$app/utils/radioGroupKeyboard";
 
 import { Button, NavigationButton } from "$app/components/Button";
 import { ChatMessageInput } from "$app/components/Communities/ChatMessageInput";
@@ -37,11 +45,6 @@ const USER_CHANNEL_NAME = "UserChannel";
 export const MIN_MESSAGE_LENGTH = 1;
 export const MAX_MESSAGE_LENGTH = 20_000;
 
-type IncomingCommunityChannelMessage =
-  | { type: "create_chat_message"; message: CommunityChatMessage }
-  | { type: "update_chat_message"; message: CommunityChatMessage }
-  | { type: "delete_chat_message"; message: CommunityChatMessage };
-type IncomingUserChannelMessage = { type: "latest_community_info"; data: Community };
 type OutgoingUserChannelMessage = { type: "latest_community_info"; community_id: string };
 
 export const CommunityViewContext = React.createContext<{
@@ -115,7 +118,7 @@ function CommunitiesIndex() {
   const [localMessages, setLocalMessages] = React.useState<Record<string, CommunityChatMessage[]>>({});
   const [deletedMessageIds, setDeletedMessageIds] = React.useState<Set<string>>(new Set());
 
-  const pageProps = typia.assert<PageProps>(usePage().props);
+  const pageProps = cast<PageProps>(usePage().props);
   const pageMessages = pageProps.messages ?? [];
   const localMsgs = localMessages[selectedCommunity?.id ?? ""] ?? [];
 
@@ -353,7 +356,7 @@ function CommunitiesIndex() {
     userChannelRef.current = channel;
 
     channel.on("message", (msg) => {
-      if (typia.is<IncomingUserChannelMessage>(msg)) {
+      if (isIncomingUserChannelMessage(msg)) {
         updateCommunity(msg.data.id, {
           unread_count: msg.data.unread_count,
           last_read_community_chat_message_created_at: msg.data.last_read_community_chat_message_created_at,
@@ -384,7 +387,7 @@ function CommunitiesIndex() {
       const channel = cable.subscribeTo(COMMUNITY_CHANNEL_NAME, { community_id: community.id });
       communityChannelsRef.current[community.id] = channel;
       channel.on("message", (msg) => {
-        if (typia.is<IncomingCommunityChannelMessage>(msg)) {
+        if (isIncomingCommunityChannelMessage(msg)) {
           if (msg.type === "create_chat_message") {
             if (msg.message.community_id === community.id) {
               insertOrUpdateMessage(msg.message);
@@ -725,10 +728,16 @@ const NotificationsSettingsModal = ({
         value={form.data.recap_frequency !== null}
         onChange={(newValue) => form.setData("recap_frequency", newValue ? "weekly" : null)}
         dropdown={
-          <div className="radio-buttons flex! flex-col! gap-2" role="radiogroup">
+          <div
+            className="radio-buttons flex! flex-col! gap-2"
+            role="radiogroup"
+            aria-label="Recap frequency"
+            onKeyDown={selectAdjacentRadio}
+          >
             <Button
               role="radio"
               aria-checked={form.data.recap_frequency === "daily"}
+              tabIndex={form.data.recap_frequency === "daily" ? 0 : -1}
               onClick={() => form.setData("recap_frequency", "daily")}
             >
               <div>
@@ -739,6 +748,7 @@ const NotificationsSettingsModal = ({
             <Button
               role="radio"
               aria-checked={form.data.recap_frequency === "weekly"}
+              tabIndex={form.data.recap_frequency === "weekly" ? 0 : -1}
               onClick={() => form.setData("recap_frequency", "weekly")}
             >
               <div>

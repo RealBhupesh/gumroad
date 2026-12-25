@@ -4,7 +4,9 @@ import { createRoot } from "react-dom/client";
 
 import AppWrapper from "../inertia/app_wrapper.tsx";
 import Layout, { PublicLayout, LoggedInUserLayout } from "../inertia/layout.tsx";
+import { initialPageForAddressBar } from "../utils/inertia_initial_page";
 import { isUnredirectedDownloadPagePollResponse, warnAboutDroppedPollResponse } from "../utils/inertia_partial_reload";
+import { installPopstateClaims, markVisitStarted } from "../utils/popstateClaims";
 import { installFileDropNavigationGuard } from "../utils/preventFileDropNavigation";
 import { defaults as requestDefaults } from "../utils/request";
 
@@ -39,6 +41,7 @@ if (typeof Node !== "undefined") {
 
 router.on("start", (event) => {
   if (event.detail.visit.prefetch) return;
+  markVisitStarted();
   window.__activeRequests = (window.__activeRequests || 0) + 1;
 });
 
@@ -137,8 +140,9 @@ function assignLayout(page) {
   return page;
 }
 
-const pages = import.meta.glob("../pages/**/*.tsx");
-const jsxPages = import.meta.glob("../pages/**/*.jsx");
+// `**/*.tsx` matches colocated tests; a glob entry is a real module, not a tree-shakeable hint.
+const pages = import.meta.glob(["../pages/**/*.tsx", "!../pages/**/*.test.tsx"]);
+const jsxPages = import.meta.glob(["../pages/**/*.jsx", "!../pages/**/*.test.jsx"]);
 
 async function resolvePageComponent(name) {
   const tsxPath = `../pages/${name}.tsx`;
@@ -157,7 +161,13 @@ async function resolvePageComponent(name) {
   throw new Error(`Page component not found: ${name}`);
 }
 
+// Before createInertiaApp, so pages can claim a Back or Forward ahead of Inertia's own listener.
+installPopstateClaims();
+
 createInertiaApp({
+  // The analytics tag may have removed a secret from the address bar already. Hand Inertia a
+  // page.url that matches it, or its first page set pushes the secret URL back (gumroad#9319).
+  page: initialPageForAddressBar(),
   // Show Inertia's top-of-page progress bar on client-side navigations. This used to be `false`,
   // which meant a tap on a link produced no feedback whatsoever until the next page finished
   // rendering. Some of our page chunks are large (the product editor is a few hundred kilobytes),

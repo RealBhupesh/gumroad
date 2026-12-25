@@ -1,0 +1,98 @@
+.email {
+  // Under the product row of a purchased item: its notes, key, button and details.
+  .item-details {
+    margin: $gap-block 0 0;
+  }
+
+  // The order's id, date and total, under the items: reference rows, kept quieter than the purchase.
+  // Also the rows under "Payment info", so a receipt has one style of reference row.
+  // 13px, and a narrower gutter: a 26-character order id then stays on one line in a 360px
+  // client that drops the phone styles (Gmail on Android with an account that is not Google's).
+  table.order-meta {
+    th,
+    td {
+      font-size: 13px;
+      line-height: 20px;
+    }
+
+    th {
+      padding-right: 12px;
+    }
+
+    td {
+      color: $color-muted;
+    }
+
+    td strong {
+      color: $color-heading;
+    }
+  }
+
+  .license-key {
+    margin: 0 0 $gap-block;
+
+    // A licence key is 35 characters; at the default size it wraps mid-group on a phone.
+    .code {
+      font-size: 16px;
+      letter-spacing: 0;
+      line-height: 24px;
+    }
+  }
+
+  // Recommended products, two cards per row.
+  table.product-grid {
+    margin: 0 0 12px;
+    // Holds each card to its half whatever the length of the words in it.
+    table-layout: fixed;
+
+    > tbody > tr > td,
+    > tr > td {
+      width: 50%;
+      vertical-align: top;
+    }
+
+    > tbody > tr > td:first-child,
+    > tr > td:first-child {
+      padding-right: 6px;
+    }
+
+    > tbody > tr > td:last-child,
+    > tr > td:last-child {
+      padding-left: 6px;
+    }
+  }
+
+  table.product-grid:last-child {
+    margin-bottom: 0;
+  }
+
+  .product-card {
+    padding: 12px;
+
+    img {
+      display: block;
+      width: 100%;
+      border-radius: $radius-control;
+    }
+
+    .product-name {
+      margin: 12px 0 0;
+    }
+
+    .avatar {
+      width: 20px;
+      height: 20px;
+    }
+
+    .rating {
+      color: $color-muted;
+      font-weight: 400;
+    }
+  }
+
+  .product-card-price {
+    margin: 8px 0 0;
+    font-size: 14px;
+    line-height: 20px;
+  }
+}

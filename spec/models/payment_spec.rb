@@ -478,6 +478,40 @@ describe Payment do
 
         expect(payment.humanized_failure_reason).to eq(nil)
       end
+
+      it "returns the reason alone when it has no PAYPAL_MASS_PAY description" do
+        payment = create(:payment_failed, processor: "PAYPAL",
+                                          failure_reason: Payment::FailureReason::TRANSACTION_NOT_FOUND)
+
+        expect(payment.humanized_failure_reason).to eq(Payment::FailureReason::TRANSACTION_NOT_FOUND)
+      end
+    end
+  end
+
+  describe "#displayed_amount" do
+    it "formats a USD payout in cents" do
+      payment = build(:payment, amount_cents: 16_613, currency: Currency::USD)
+
+      expect(payment.displayed_amount(no_cents_if_whole: false)).to eq("$166.13")
+    end
+
+    it "formats an MGA payout from the whole ariary Stripe pays out, not the Money gem's 1/5 subunit" do
+      payment = build(:payment, processor: PayoutProcessorType::STRIPE, amount_cents: 500_001, currency: Currency::MGA)
+
+      expect(payment.displayed_amount(no_cents_if_whole: false)).to include("500,001")
+      expect(payment.amount_money.fractional).to eq(500_001 * 5)
+    end
+
+    it "keeps KRW payouts, stored as 1/100 won, at their stored scale" do
+      payment = build(:payment, processor: PayoutProcessorType::STRIPE, amount_cents: 15_000_000, currency: Currency::KRW)
+
+      expect(payment.displayed_amount).to include("150,000")
+    end
+
+    it "keeps other zero-decimal payouts as stored" do
+      payment = build(:payment, processor: PayoutProcessorType::STRIPE, amount_cents: 20_000, currency: Currency::JPY)
+
+      expect(payment.displayed_amount).to include("20,000")
     end
   end
 
@@ -638,7 +672,8 @@ describe Payment do
         expect(payment.errors[:base]).to include("Connection refused")
         expect(payment.user.reload.payouts_paused_internally?).to be(true)
         expect(payment.user.payouts_paused_by).to eq(User::PAYOUT_PAUSE_SOURCE_SYSTEM)
-        expect(ErrorNotifier).to have_received(:notify)
+        expect(ErrorNotifier).to have_received(:notify).once
+        expect(payment.instance_variable_get(:@payout_reversal_failure_notified)).to be(true)
       end
 
       it "still pauses payouts end to end when the failure email's real save raises" do
@@ -799,7 +834,32 @@ describe Payment do
           expect do
             payment.send(:sync_with_paypal)
           end.to change { payment.reload.state }.from("processing").to("failed")
-        end.to change { payment.reload.failure_reason }.from(nil).to("Transaction not found")
+        end.to change { payment.reload.failure_reason }.from(nil).to(Payment::FailureReason::TRANSACTION_NOT_FOUND)
+      end
+
+      it "marks a never-dispatched PayPal payout failed even when correlation_id is blank" do
+        payment = create(:payment, processor_fee_cents: 10, txn_id: nil, correlation_id: nil)
+
+        expect(PaypalPayoutProcessor).to(
+          receive(:search_payment_on_paypal).with(amount_cents: payment.amount_cents, transaction_id: payment.txn_id,
+                                                  payment_address: payment.payment_address,
+                                                  start_date: payment.created_at.beginning_of_day - 1.day,
+                                                  end_date: payment.created_at.end_of_day + 1.day).and_return(nil))
+
+        expect do
+          payment.send(:sync_with_paypal)
+        end.to change { payment.reload.state }.from("processing").to("failed")
+        expect(payment.failure_reason).to eq(Payment::FailureReason::TRANSACTION_NOT_FOUND)
+        expect(payment.correlation_id).to be_nil
+      end
+
+      it "still requires correlation_id when failing a PayPal payout for any other reason" do
+        payment = create(:payment, correlation_id: nil)
+
+        expect do
+          payment.mark_failed!(Payment::FailureReason::CANNOT_PAY)
+        end.to raise_error(StateMachines::InvalidTransition, /Correlation can't be blank/)
+        expect(payment.reload.state).to eq("processing")
       end
 
       it "does not change the payment if multiple txns are found on PayPal" do
@@ -814,6 +874,18 @@ describe Payment do
         expect do
           payment.send(:sync_with_paypal)
         end.not_to change { payment.reload.state }
+      end
+
+      it "does not mark the payment failed when TransactionSearch raises (failed ACK)" do
+        payment = create(:payment, processor_fee_cents: 10, txn_id: nil, correlation_id: nil)
+
+        expect(PaypalPayoutProcessor).to(
+          receive(:search_payment_on_paypal).and_raise(RuntimeError, 'PayPal TransactionSearch failed (ACK="Failure")'))
+
+        expect do
+          payment.send(:sync_with_paypal)
+        end.not_to change { payment.reload.state }
+        expect(payment.errors.full_messages.join).to include("PayPal TransactionSearch failed")
       end
     end
 
@@ -1235,6 +1307,17 @@ describe Payment do
       expect(user.comments.with_type_on_probation).to be_empty
     end
 
+    it "does not count a PayPal payout that sync marked Transaction not found" do
+      (Payment::MAX_CONSECUTIVE_FAILED_PAYOUTS - 1).times { failed_paypal_payout }
+
+      payment = create(:payment, user:, processor: PayoutProcessorType::PAYPAL, payment_address: "seller@example.com",
+                                 state: "processing", correlation_id: nil)
+      payment.mark_failed!(Payment::FailureReason::TRANSACTION_NOT_FOUND)
+
+      expect(user.reload.payouts_paused?).to be(false)
+      expect(user.comments.with_type_on_probation).to be_empty
+    end
+
     it "does not count a payout we refused because our own destination ledger was negative" do
       # The seller's bank account is fine and they can change nothing, so pausing them would point
       # support at the wrong component and hold a seller who did nothing wrong.
@@ -1244,6 +1327,76 @@ describe Payment do
 
       expect(user.reload.payouts_paused?).to be(false)
       expect(user.comments.with_type_on_probation).to be_empty
+    end
+
+    it "does not count a payout we refused because its destination account was retired" do
+      (Payment::MAX_CONSECUTIVE_FAILED_PAYOUTS - 1).times { failed_payout }
+
+      failed_payout_with_reason(Payment::FailureReason::DESTINATION_ACCOUNT_RETIRED)
+
+      expect(user.reload.payouts_paused?).to be(false)
+      expect(user.comments.with_type_on_probation).to be_empty
+    end
+
+    context "when a payout is a drain of a retired Gumroad-managed account" do
+      let(:retired_account_id) { "acct_retired_hold" }
+
+      def drain_payout(state:, reason: nil)
+        payment = create(:payment, user:, bank_account:, processor: PayoutProcessorType::STRIPE, state: "processing",
+                                   stripe_connect_account_id: retired_account_id, retired_account_drain: true)
+        if state == :completed
+          payment.update!(stripe_transfer_id: "po_drain", processor_fee_cents: 0)
+          payment.mark_completed!
+        else
+          payment.mark_failed!(reason)
+        end
+        payment
+      end
+
+      it "does not pause the seller after repeated failed drains" do
+        (Payment::MAX_CONSECUTIVE_FAILED_PAYOUTS + 1).times { drain_payout(state: :failed, reason: Payment::FailureReason::BANK_ACCOUNT_NOT_FOUND_AT_STRIPE) }
+
+        expect(user.reload.payouts_paused?).to be(false)
+        expect(user.comments.with_type_on_probation).to be_empty
+      end
+
+      it "keeps a completed drain on a shared bank row from resetting the live failure count" do
+        (Payment::MAX_CONSECUTIVE_FAILED_PAYOUTS - 1).times { failed_payout }
+        drain_payout(state: :completed)
+        expect(user.reload.payouts_paused?).to be(false)
+
+        failed_payout
+
+        expect(user.reload.payouts_paused_internally).to be(true)
+      end
+
+      it "keeps failed drains from counting toward the live failure count, however the account is classified later" do
+        (Payment::MAX_CONSECUTIVE_FAILED_PAYOUTS - 1).times { failed_payout }
+        create(:merchant_account, user:, charge_processor_merchant_id: retired_account_id).tap(&:delete_charge_processor_account!)
+        drain_payout(state: :failed, reason: Payment::FailureReason::BANK_ACCOUNT_NOT_FOUND_AT_STRIPE)
+        expect(user.reload.payouts_paused?).to be(false)
+
+        failed_payout
+
+        expect(user.reload.payouts_paused_internally).to be(true)
+        expect(user.comments.with_type_on_probation.last.content).to include("after #{Payment::MAX_CONSECUTIVE_FAILED_PAYOUTS} consecutive failed payouts")
+      end
+
+      it "still counts a live payout that names the same Stripe account id as a drain" do
+        Payment::MAX_CONSECUTIVE_FAILED_PAYOUTS.times do
+          create(:payment, user:, bank_account:, processor: PayoutProcessorType::STRIPE, state: "processing",
+                           stripe_connect_account_id: retired_account_id).mark_failed!
+        end
+
+        expect(user.reload.payouts_paused_internally).to be(true)
+      end
+
+      it "leaves drains out of the failures counted toward the hold" do
+        Payment::MAX_CONSECUTIVE_FAILED_PAYOUTS.times { drain_payout(state: :failed, reason: Payment::FailureReason::BANK_ACCOUNT_NOT_FOUND_AT_STRIPE) }
+        live = failed_payout
+
+        expect(live.failed_payouts_counted_toward_hold.last).to contain_exactly(live)
+      end
     end
 
     it "still pauses when the threshold is reached by non-transient failures alone" do

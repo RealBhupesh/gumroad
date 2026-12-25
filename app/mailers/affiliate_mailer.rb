@@ -15,6 +15,7 @@ class AffiliateMailer < ApplicationMailer
     # early aborts delivery (ActionMailer produces a NullMail).
     @direct_affiliate = DirectAffiliate.find_by(id: affiliate_id)
     return if @direct_affiliate.nil?
+    return if @direct_affiliate.reassignment_blocked?
 
     @seller = @direct_affiliate.seller
     @seller_name = @direct_affiliate.seller.name_or_username
@@ -41,18 +42,37 @@ class AffiliateMailer < ApplicationMailer
     mail params
   end
 
-  def notify_affiliate_of_sale(purchase_id)
-    @purchase = Purchase.find(purchase_id)
-    @affiliate = @purchase.affiliate
+  # `direct_affiliate` is true for the email to the direct affiliate of a collab purchase that credits
+  # both a collaborator and a direct affiliate; `affiliate` is then the collaborator, who gets the
+  # default email.
+  def notify_affiliate_of_sale(purchase_id, direct_affiliate = false)
+    # A worker's replica read can see the purchase but not the credit created with it, and the render
+    # dereferences nil, so the credit has to come back with the purchase from the primary.
+    @purchase = ApplicationRecord.connected_to(role: :writing) do
+      Purchase.includes(:affiliate_credit, :direct_affiliate_credit).find(purchase_id)
+    end
+    if direct_affiliate
+      return unless @purchase.credits_direct_affiliate?
+      @affiliate = @purchase.direct_affiliate
+      affiliate_amount_cents = @purchase.direct_affiliate_credit_cents.to_i
+    else
+      @affiliate = @purchase.affiliate
+      affiliate_amount_cents = @purchase.own_affiliate_credit_cents
+    end
 
     if @affiliate.collaborator?
       notify_collaborator_of_sale
     else
       @affiliate_percentage_text = "#{@affiliate.basis_points(product_id: @purchase.link_id) / 100}%"
       @purchase_price_formatted = MoneyFormatter.format(@purchase.price_cents, :usd, no_cents_if_whole: true, symbol: true)
-      @affiliate_amount_formatted = MoneyFormatter.format(@purchase.affiliate_credit_cents, :usd, no_cents_if_whole: true, symbol: true)
-      @free_trial_end_date = @purchase.link.is_tiered_membership? ? @purchase.subscription.free_trial_end_date_formatted : nil
-      @recurring_commission_text = @purchase.is_original_subscription_purchase? ? "You'll continue to receive a commission once #{recurrence_long_indicator(@purchase.subscription.recurrence)} as long as the subscription is active." : nil
+      @affiliate_amount_formatted = MoneyFormatter.format(affiliate_amount_cents, :usd, no_cents_if_whole: true, symbol: true)
+      # Not every membership purchase has its subscription attached yet when this job runs, so both
+      # the trial date and the recurrence have to come off the association.
+      subscription = @purchase.subscription
+      @free_trial_end_date = subscription&.free_trial_end_date_formatted
+      @recurring_commission_text = if subscription && @purchase.is_original_subscription_purchase?
+        "You'll continue to receive a commission once #{recurrence_long_indicator(subscription.recurrence)} as long as the subscription is active."
+      end
 
       if @affiliate.global?
         notify_global_affiliate_of_sale
@@ -64,6 +84,8 @@ class AffiliateMailer < ApplicationMailer
 
   def notify_direct_affiliate_of_updated_products(affiliate_id)
     @direct_affiliate = DirectAffiliate.find(affiliate_id)
+    return if @direct_affiliate.reassignment_blocked?
+
     @products = @direct_affiliate.enabled_products
                                  .sort_by { -_1[:fee_percent] }
     seller_name = @direct_affiliate.seller.name_or_username
@@ -75,6 +97,8 @@ class AffiliateMailer < ApplicationMailer
 
   def notify_direct_affiliate_of_new_product(affiliate_id, product_id)
     @direct_affiliate = DirectAffiliate.find(affiliate_id)
+    return if @direct_affiliate.reassignment_blocked?
+
     @seller_name = @direct_affiliate.seller.name_or_username
     product = Link.find(product_id)
     @product_name = product.name
@@ -228,7 +252,23 @@ class AffiliateMailer < ApplicationMailer
       @quantity = @purchase.quantity
       @variants = @purchase.variants_list
       @variants_count = @purchase.variant_names&.count || 0
-      @cut = MoneyFormatter.format(@purchase.affiliate_credit_cents + @purchase.affiliate_credit.fee_cents, :usd, no_cents_if_whole: true, symbol: true)
+      @buyer_email = @purchase.email.presence || @purchase.purchaser&.email
+      # The balance credits the cut MINUS the collaborator's share of the Gumroad fee, so show that
+      # deduction; a bare "Your cut" overstates what actually lands in the balance.
+      # A free trial is not charged, so its credit is only posted when the trial converts.
+      @fee_share_cents = @purchase.is_free_trial_purchase? ? 0 : @purchase.affiliate_credit.fee_cents
+      @free_trial_end_date = @purchase.subscription&.free_trial_end_date_formatted
+      credited_cents = @purchase.own_affiliate_credit_cents
+      @cut = MoneyFormatter.format(credited_cents + @fee_share_cents, :usd, no_cents_if_whole: true, symbol: true)
+      @fee_share_formatted = MoneyFormatter.format(@fee_share_cents, :usd, no_cents_if_whole: true, symbol: true)
+      @credited_formatted = MoneyFormatter.format(credited_cents, :usd, no_cents_if_whole: true, symbol: true)
+      # A direct affiliate's commission came off the top before the collaborator's cut was taken, so
+      # show it; otherwise "Your cut" reads as a share of the full price.
+      if @purchase.credits_direct_affiliate? && @purchase.direct_affiliate_credit.present?
+        direct_credit = @purchase.direct_affiliate_credit
+        @direct_affiliate_commission_formatted = MoneyFormatter.format(direct_credit.amount_cents + direct_credit.fee_cents, :usd, no_cents_if_whole: true, symbol: true)
+        @direct_affiliate_percentage_text = "#{direct_credit.basis_points / 100}%"
+      end
 
       @subject = "You made a sale!"
       set_notify_of_sale_headers(is_preorder: @is_preorder)

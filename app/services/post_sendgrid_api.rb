@@ -15,37 +15,48 @@ class PostSendgridApi
   # `recipients` keys:
   # required => :email (string)
   # optional => :purchase, :subscription, :follower, :affiliate, :url_redirect (records)
-  def initialize(post:, recipients:, cache: {}, blast: nil, preview: false, after_provider_delivery: nil)
+  def initialize(post:, recipients:, cache: {}, blast: nil, preview: false, after_provider_delivery: nil, handoff_admission: nil, on_withheld: nil)
     @post = post
     @recipients = recipients
     @cache = cache
     @blast = blast
     @preview = preview
     @after_provider_delivery = after_provider_delivery
+    @handoff_admission = handoff_admission
+    @on_withheld = on_withheld
 
     @cache[@post] ||= {}
   end
 
   def send_emails
-    mail_json = build_mail
+    built_mail_json = build_mail
+    # build_mail adds one personalization per recipient, in order.
+    personalization_by_recipient = {}.compare_by_identity
+    @recipients.each_with_index { personalization_by_recipient[_1] = built_mail_json["personalizations"][_2] }
 
-    if Rails.application.config.action_mailer.perform_deliveries != false && !Rails.env.test?
-      sendgrid = SendGrid::API.new(api_key: GlobalConfig.get("SENDGRID_GR_CREATORS_API_KEY"))
-      result = nil
-      duration = Benchmark.realtime do
-        result = TransientDeliveryRetry.call(context: "PostSendgridApi post_id=#{@post.id}") do
-          sendgrid.client.mail._("send").post(request_body: mail_json)
+    # Only the provider call runs inside the handoff; the records below commit apart from it and count only
+    # the recipients it handed over.
+    @recipients = PostFollowerHandoff.hold(post: @post, recipients: @recipients, admission: @handoff_admission, on_withheld: @on_withheld) do |recipients|
+      mail_json = built_mail_json.merge("personalizations" => recipients.map { personalization_by_recipient.fetch(_1) })
+      if Rails.application.config.action_mailer.perform_deliveries != false && !Rails.env.test?
+        sendgrid = SendGrid::API.new(api_key: GlobalConfig.get("SENDGRID_GR_CREATORS_API_KEY"))
+        result = nil
+        duration = Benchmark.realtime do
+          result = TransientDeliveryRetry.call(context: "PostSendgridApi post_id=#{@post.id}") do
+            sendgrid.client.mail._("send").post(request_body: mail_json)
+          end
         end
+        Rails.logger.info(
+          "[#{self.class.name}] Sent post #{@post.id} to #{recipients.size} recipients" \
+          " (duration: #{duration.round(3)}s, status: #{result.status_code})")
+        raise SendGridApiResponseError.new(result.body) unless (200..299).include?(result.status_code.to_i)
+      else
+        Rails.logger.info(
+          "[#{self.class.name}] Would have sent post #{@post.id} to #{recipients.size} recipients" \
+          " (perform_deliveries = false)")
       end
-      Rails.logger.info(
-        "[#{self.class.name}] Sent post #{@post.id} to #{@recipients.size} recipients" \
-        " (duration: #{duration.round(3)}s, status: #{result.status_code})")
-      raise SendGridApiResponseError.new(result.body) unless (200..299).include?(result.status_code.to_i)
-    else
-      Rails.logger.info(
-        "[#{self.class.name}] Would have sent post #{@post.id} to #{@recipients.size} recipients" \
-        " (perform_deliveries = false)")
     end
+    return true if @recipients.empty?
 
     @after_provider_delivery&.call
 
@@ -101,7 +112,6 @@ class PostSendgridApi
         has_post_url: @post.shown_on_profile?,
         has_download_button: @cache[@post][:has_files?],
         has_comment_button: @post.shown_on_profile? && @post.allow_comments?,
-        has_seller_update_reason: @post.seller_or_product_or_variant_type?,
         gumroad_url: root_url,
       }
       @cache[@post][:template] ||= begin
@@ -139,30 +149,10 @@ class PostSendgridApi
         personalization.add_substitution SendGrid::Substitution.new(key: "{{t_post_a_comment}}", value: "Reply with a comment")
       end
 
-      if assigns[:has_seller_update_reason]
-        # Recipients who got the product for free ($0 purchase, free download, PWYW at $0)
-        # never "purchased" anything, so the footer uses "got"/"downloaded" wording for them.
-        free_purchase = recipient[:purchase]&.free_purchase?
-        if @post.seller_type?
-          seller_name = @post.seller.name.presence || @post.seller.email || "Gumroad"
-          seller_update_reason = free_purchase ?
-                                   "You've received this post because you got a product from #{seller_name}." :
-                                   "You've received this post because you've purchased a product from #{seller_name}."
-        elsif @post.product_or_variant_type?
-          product_name = recipient[:product_name] || @cache[@post][:sanitized_product_name]
-          download_url_or_product_url = recipient[:url_redirect]&.download_page_url || @post.link.long_url
-          seller_update_reason = if @post.member_cancellation_trigger?
-            "You've received this email because you cancelled your membership to <a href=\"#{download_url_or_product_url}\">#{product_name}</a>."
-          elsif @post.link.is_recurring_billing
-            "You've received this email because you subscribed to <a href=\"#{download_url_or_product_url}\">#{product_name}</a>."
-          elsif free_purchase
-            "You've received this email because you downloaded <a href=\"#{download_url_or_product_url}\">#{product_name}</a>."
-          else
-            "You've received this email because you've purchased <a href=\"#{download_url_or_product_url}\">#{product_name}</a>."
-          end
-        end
-        personalization.add_substitution SendGrid::Substitution.new(key: "{{seller_update_reason}}", value: seller_update_reason)
-      end
+      # An empty reason (a preview carries no recipient record) still has to replace the token,
+      # or SendGrid leaves the literal placeholder in the email.
+      reason = PostEmailFooterReason.build(post: @post, recipient:, cache: @cache)
+      personalization.add_substitution SendGrid::Substitution.new(key: "{{seller_update_reason}}", value: reason.to_s)
 
       personalization.add_substitution SendGrid::Substitution.new(key: "{{t_powered_by}}", value: "Powered by")
       personalization.add_substitution SendGrid::Substitution.new(key: "{{t_unsubscribe}}", value: "Unsubscribe")
@@ -241,7 +231,10 @@ class PostSendgridApi
         state: "sent",
         sent_at: Time.current,
       }
-      EmailInfo.create_with(base_attributes).insert_all!(attributes)
+      # Rails 7.2's insert_all! drops the STI column from the create_with scope
+      # (InsertAll#initialize: `scope_for_create.except(inheritance_column)`), so `type`
+      # would come through NULL. Merge the shared columns into each row instead.
+      EmailInfo.insert_all!(attributes.map { |row| base_attributes.merge(row) })
     end
 
     def validate_recipients

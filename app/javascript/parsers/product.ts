@@ -1,4 +1,5 @@
 import { CurrencyCode } from "$app/utils/currency";
+import { isOneOf } from "$app/utils/guards";
 import { RecurrenceId } from "$app/utils/recurringPricing";
 
 export type AssetPreview = {
@@ -14,19 +15,24 @@ export type AssetPreview = {
   native_height: number | null;
 };
 
-export type ProductNativeType =
-  | "digital"
-  | "course"
-  | "ebook"
-  | "newsletter"
-  | "membership"
-  | "podcast"
-  | "audiobook"
-  | "physical"
-  | "bundle"
-  | ProductServiceType;
+const productServiceTypes = ["commission", "call", "coffee"] as const;
+export type ProductServiceType = (typeof productServiceTypes)[number];
 
-export type ProductServiceType = "commission" | "call" | "coffee";
+const productNativeTypes = [
+  "digital",
+  "course",
+  "ebook",
+  "newsletter",
+  "membership",
+  "podcast",
+  "audiobook",
+  "physical",
+  "bundle",
+  ...productServiceTypes,
+] as const;
+export type ProductNativeType = (typeof productNativeTypes)[number];
+
+export const isProductNativeType = (value: unknown): value is ProductNativeType => isOneOf(value, productNativeTypes);
 
 export type Ratings = { count: number; average: number };
 
@@ -49,6 +55,7 @@ export type CardProduct = {
   ratings: Ratings | null;
   price_cents: number;
   original_price_cents?: number;
+  sale_label?: string;
   currency_code: CurrencyCode;
   buyer_currency?: string;
   buyer_local_currency_rate?: number;
@@ -65,6 +72,7 @@ export type CardProduct = {
   duration_in_months: number | null;
   recurrence: RecurrenceId | null;
   description?: string;
+  co_purchase?: boolean;
 };
 
 export type AnalyticsData = {

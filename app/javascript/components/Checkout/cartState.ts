@@ -8,9 +8,10 @@ import {
   ProductNativeType,
 } from "$app/parsers/product";
 import { CurrencyCode, getMinPriceCents } from "$app/utils/currency";
-import { applyOfferCodeToCents } from "$app/utils/offer-code";
+import { applyOfferCodeToCents, discountAppliesToOption } from "$app/utils/offer-code";
 import { RecurrenceId } from "$app/utils/recurringPricing";
 
+import type { WithdrawalConsentTerms } from "$app/components/Checkout/withdrawalConsent";
 import {
   Rental,
   Option,
@@ -40,20 +41,29 @@ export type Product = {
   is_multiseat_license: boolean;
   is_quantity_enabled: boolean;
   free_trial: FreeTrial | null;
+  // Set by the server when this line restarts the signed-in buyer's lapsed membership, which is
+  // charged at once with no free trial.
+  restarts_lapsed_membership?: boolean;
+  restart_url?: string;
   // Either an SKU or a variant from the user's first alive variant_category
   options: (Option & { upsell_offered_variant_id: string | null })[];
   recurrences: Recurrences | null;
   duration_in_months: number | null;
   native_type: ProductNativeType;
+  // Null when the product needs no consent; see Product::WithdrawalConsent on the server.
+  withdrawal_consent?: WithdrawalConsentTerms | null;
   custom_fields: CustomFieldDescriptor[];
   require_shipping: boolean;
+  paypal_order_merchant_id?: string | null;
   supports_paypal: "native" | "braintree" | null;
+  paypal_card_funding_disabled: boolean;
   has_offer_codes: boolean;
   has_tipping_enabled: boolean;
   analytics: AnalyticsData;
   exchange_rate: number;
   rental: Rental | null;
   shippable_country_codes: string[];
+  ships_nowhere?: boolean;
   ppp_details: PurchasingPowerParityDetails | null;
   upsell: Upsell | null;
   cross_sells: CrossSell[];
@@ -77,7 +87,13 @@ export type Upsell = {
   description: string;
 };
 
-export type DiscountCode = { code: string; products: Record<string, Discount>; fromUrl: boolean };
+export type DiscountCode = {
+  code: string;
+  products: Record<string, Discount>;
+  fromUrl: boolean;
+  // A seller's default the server weighs on every save, so removing it would only bring it back.
+  automatic?: boolean;
+};
 
 export type CartItem = {
   product: Product;
@@ -100,6 +116,9 @@ export type CartItem = {
   call_start_time: string | null;
   pay_in_installments: boolean;
   force_new_subscription: boolean;
+  // Server-signed proof the buyer just asked for this cancelled membership to be restarted. Only
+  // present on a product added in this page load; saved cart lines never carry one.
+  restart_intent?: string | null;
 };
 
 export type CrossSell = {
@@ -125,9 +144,13 @@ export type ProductToAdd = {
   accepted_offer: { id: string } | null;
   pay_in_installments: boolean;
   force_new_subscription: boolean;
+  // Server-signed proof the buyer just asked for this cancelled membership to be restarted. Only
+  // present on a product added in this page load; saved cart lines never carry one.
+  restart_intent?: string | null;
 };
 
 export type CartState = {
+  isGift?: boolean;
   items: CartItem[];
   discountCodes: DiscountCode[];
   returnUrl?: string;
@@ -163,10 +186,31 @@ export const withRefreshedExchangeRates = (cart: CartState, refreshedRates: Read
   });
   return items.some((item, index) => item !== cart.items[index]) ? { ...cart, items } : cart;
 };
-export const hasFreeTrial = (item: CartItem, isGift: boolean) => item.product.free_trial && !isGift;
+export const usesFreeTrial = (item: CartItem) =>
+  !!item.product.free_trial && (!item.product.restarts_lapsed_membership || item.force_new_subscription);
+
+export const hasFreeTrial = (item: CartItem, isGift: boolean) => usesFreeTrial(item) && !isGift;
 
 export const findCartItem = (cart: CartState, permalink: string, optionId: string | null) =>
   cart.items.find((item) => item.product.permalink === permalink && item.option_id === optionId);
+
+export const ACCEPTED_OFFER_UNAVAILABLE_ERROR_CODE = "accepted_offer_unavailable";
+
+// Refused lines go back into the cart for the buyer to retry. The server's refreshed product never carries
+// the accepted offer, so keep it from the cart item: dropping it charges list price after a reload. Only the
+// server knows whether the offer still applies, so drop it once a refusal says it doesn't.
+export const cartItemsForRetry = (lines: { item: CartItem; result: LineItemResult | undefined }[]): CartItem[] =>
+  lines.flatMap(({ item, result }) => {
+    if (!result || result.success) return [];
+    const updated = result.updated_product;
+    const offerRefused = "error_code" in result && result.error_code === ACCEPTED_OFFER_UNAVAILABLE_ERROR_CODE;
+    return {
+      ...item,
+      ...updated,
+      quantity: updated?.quantity || item.quantity,
+      accepted_offer: offerRefused ? null : (item.accepted_offer ?? null),
+    };
+  });
 
 type DiscountedPrice = {
   discount:
@@ -181,24 +225,43 @@ const hasMetCartDiscountConditions = (cart: CartState, item: CartItem, discount:
   hasMetDiscountConditions(
     discount,
     cart.items
-      .filter(({ product }) => product.permalink === item.product.permalink)
+      .filter(
+        (cartItem) =>
+          cartItem.product.permalink === item.product.permalink &&
+          discountAppliesToOption(discount, cartItem.product, cartItem.option_id),
+      )
       .reduce((total, cartItem) => total + cartItem.quantity, 0),
   ) &&
   (!discount.minimum_amount_cents ||
     cart.items
       .filter(
-        ({ product }) =>
-          (!discount.product_ids || discount.product_ids.includes(product.id)) &&
-          !discount.excluded_product_ids?.includes(product.id),
+        ({ product, option_id }) =>
+          // A null product_ids means the code is universal, so it scopes to its owner's catalogue:
+          // another creator's lines in a multi-seller cart must not count toward this code's minimum
+          // (the server refuses the code in that case, so showing the discount would be a lie).
+          (discount.product_ids
+            ? discount.product_ids.includes(product.id)
+            : product.creator.id === item.product.creator.id) &&
+          !discount.excluded_product_ids?.includes(product.id) &&
+          discountAppliesToOption(discount, product, option_id),
       )
       .reduce((total, cartItem) => total + cartItem.price * cartItem.quantity, 0) >= discount.minimum_amount_cents);
 
+export const checkoutDiscount = (discount: Discount | null | undefined, isGift = false) => {
+  if (!isGift || !discount) return discount;
+  if (discount.existing_customers_only) return null;
+  if (discount.type === "percent" && discount.gift_percents != null)
+    return { ...discount, percents: discount.gift_percents };
+  return discount;
+};
+
 const getNonCodeDiscountedPrice = (cart: CartState, item: CartItem): DiscountedPrice => {
   let applicable: DiscountedPrice = { discount: null, price: item.price * item.quantity };
-  if (item.accepted_offer?.discount) {
-    const discounted = applyOfferCodeToCents(item.accepted_offer.discount, item.price) * item.quantity;
+  const offer = checkoutDiscount(item.accepted_offer?.discount, cart.isGift);
+  if (offer) {
+    const discounted = applyOfferCodeToCents(offer, item.price) * item.quantity;
     if (discounted < applicable.price)
-      applicable = { discount: { type: "cross-sell", value: item.accepted_offer.discount }, price: discounted };
+      applicable = { discount: { type: "cross-sell", value: offer }, price: discounted };
     return applicable;
   }
   if (item.product.ppp_details && !cart.rejectPppDiscount) {
@@ -217,8 +280,9 @@ const getDiscountedPriceForItem = (
   let applicable = getNonCodeDiscountedPrice(cart, item);
   let winningOncePerCartAllocation: { key: string; cents: number; remaining: number } | null = null;
   for (const [discountCodeIndex, discountCode] of cart.discountCodes.entries()) {
-    const discount = discountCode.products[item.product.permalink];
+    const discount = checkoutDiscount(discountCode.products[item.product.permalink], cart.isGift);
     if (!discount) continue;
+    if (!discountAppliesToOption(discount, item.product, item.option_id)) continue;
     if (!hasMetCartDiscountConditions(cart, item, discount)) continue;
     const oncePerCart = discount.type === "fixed" && discount.once_per_cart;
     const allocationKey = oncePerCart

@@ -1,15 +1,17 @@
 // @vitest-environment happy-dom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import * as React from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DomainSettingsProvider } from "$app/components/DomainSettings";
 import { LoggedInUserProvider } from "$app/components/LoggedInUser";
+import { showAlert } from "$app/components/server-components/Alert";
 import { UserAgentProvider } from "$app/components/UserAgent";
 
 import LibraryPage, { Result, SearchParams } from "./Index";
 
 const mocks = vi.hoisted(() => ({
+  getArchiveStatus: vi.fn(),
   routerGet: vi.fn(),
   routerReload: vi.fn(),
   routerReplace: vi.fn(),
@@ -23,6 +25,10 @@ vi.mock("@inertiajs/react", () => ({
 }));
 vi.mock("$app/components/server-components/Alert", () => ({ showAlert: vi.fn() }));
 vi.mock("$app/data/library", () => ({ deletePurchasedProduct: vi.fn(), setPurchaseArchived: vi.fn() }));
+vi.mock("$app/data/products", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("$app/data/products")>()),
+  getFolderArchiveDownloadUrl: mocks.getArchiveStatus,
+}));
 // Filters live behind a breakpoint check that reads CSS variables happy-dom doesn't have.
 vi.mock("$app/components/useIsAboveBreakpoint", () => ({ useIsAboveBreakpoint: () => true }));
 
@@ -44,6 +50,7 @@ const result = (id: string, name: string): Result => ({
     name,
     creator: { name: `${name} creator`, profile_url: `https://example.com/${id}`, avatar_url: null },
     thumbnail_url: null,
+    preview_images: [],
     native_type: "digital",
   },
   purchase: { id, is_archived: false, download_url: `https://example.com/d/${id}`, variants: null },
@@ -55,6 +62,7 @@ const defaultSearch = (): SearchParams => ({
   creators: [],
   bundles: [],
   show_archived_only: false,
+  subscriptions_only: false,
 });
 
 const defaultProps = (): {
@@ -62,12 +70,27 @@ const defaultProps = (): {
   pagination: { page: number; pages: number; from: number; to: number; count: number };
   creators: { id: string; name: string; count: number }[];
   bundles: { id: string; label: string }[];
-  bundle_downloads: { id: string; label: string; download_url: string | null }[];
+  bundle_downloads: {
+    id: string;
+    label: string;
+    download_url: string | null;
+    zip_status_url: string | null;
+    zip_unavailable_reason: "too_large" | "failed" | null;
+    omits_granted_files: boolean;
+  }[];
   archived_count: number;
   unarchived_count: number;
   search: SearchParams;
   purchase_analytics: Record<string, unknown>;
-  receipt_purchases: { id: string; email: string; permalink: string; has_third_party_analytics: boolean }[];
+  receipt_purchases: {
+    id: string;
+    email: string;
+    free: boolean;
+    seller_id: string;
+    seller_name: string;
+    permalink: string;
+    has_third_party_analytics: boolean;
+  }[];
 } => ({
   results: [result("p1", "Alpha"), result("p2", "Beta")],
   pagination: { page: 1, pages: 3, from: 1, to: 2, count: 6 },
@@ -141,7 +164,57 @@ const lastGetParams = (): Record<string, string> => {
   return Object.fromEntries(Object.entries(params).map(([key, value]) => [key, String(value)]));
 };
 
+const previewImage = (id: string) => ({
+  type: "image" as const,
+  filetype: "png",
+  id,
+  url: `https://example.com/${id}.png`,
+  original_url: `https://example.com/${id}-original.png`,
+  thumbnail: null,
+  width: 800,
+  height: 600,
+  native_width: 800,
+  native_height: 600,
+});
+
 describe("LibraryPage", () => {
+  it("opens a full-size gallery of a purchase's preview images and keeps the purchase link", () => {
+    const props = defaultProps();
+    props.results = props.results.map((r, i) =>
+      i === 0 ? { ...r, product: { ...r.product, preview_images: [previewImage("a"), previewImage("b")] } } : r,
+    );
+    renderPage(props);
+
+    expect(screen.queryByRole("button", { name: /images? for Beta$/u })).toBeNull();
+    const trigger = screen.getByRole("button", { name: "View 2 images for Alpha" });
+    expect(screen.getByRole("link", { name: "Alpha" }).getAttribute("href")).toBe("https://example.com/d/p1");
+
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.querySelectorAll('[role="tabpanel"]')).toHaveLength(2);
+    fireEvent.click(screen.getByRole("tab", { name: "Show cover 2" }));
+    expect(screen.getByRole("tab", { name: "Show cover 2" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("returns keyboard focus to the card's gallery button when the gallery closes", async () => {
+    const props = defaultProps();
+    props.results = props.results.map((r, i) =>
+      i === 0 ? { ...r, product: { ...r.product, preview_images: [previewImage("a"), previewImage("b")] } } : r,
+    );
+    renderPage(props);
+
+    const trigger = screen.getByRole("button", { name: "View 2 images for Alpha" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
+
   it("renders the server-supplied page verbatim, without re-slicing", () => {
     const props = defaultProps();
     // A page-2-shaped payload: the counts say there are 6 products, but only these two were
@@ -241,7 +314,7 @@ describe("LibraryPage", () => {
   it("hides the archived-purchases banner as soon as the archived filter is clicked", () => {
     renderPage();
 
-    expect(screen.getByRole("status").textContent).toContain("You have 2 archived purchases");
+    expect(screen.getByText(/You have 2 archived purchases/u).closest("[role=status]")).not.toBeNull();
 
     const archivedLabel = screen.getByText("Show archived only").closest("label");
     if (!archivedLabel) throw new Error("expected the archived filter label");
@@ -249,7 +322,7 @@ describe("LibraryPage", () => {
 
     // The banner invites you into the archive, so it must not survive alongside a ticked
     // "Show archived only" while the request is in flight.
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText(/You have 2 archived purchases/u)).toBeNull();
   });
 
   it("keeps the newer click's params when a superseded visit settles", () => {
@@ -280,6 +353,16 @@ describe("LibraryPage", () => {
     expect(lastGetParams()).toEqual({ sort: "recently_updated", bundles: "b1", show_archived_only: "true" });
   });
 
+  it("carries the subscriptions filter through a later filter change", () => {
+    const props = defaultProps();
+    props.search.subscriptions_only = true;
+    renderPage(props);
+
+    fireEvent.change(screen.getByLabelText("Sort by"), { target: { value: "purchase_date" } });
+
+    expect(lastGetParams()).toEqual({ sort: "purchase_date", subscriptions_only: "true" });
+  });
+
   it("emits the page param on pagination and resets it when filters change", () => {
     renderPage();
 
@@ -298,7 +381,16 @@ describe("LibraryPage", () => {
 
   it("renders a bundle Download all link when the selected bundle archive is ready", () => {
     const props = defaultProps();
-    props.bundle_downloads = [{ id: "b1", label: "Bundle One", download_url: "/d/bundle-token/download_archive" }];
+    props.bundle_downloads = [
+      {
+        id: "b1",
+        label: "Bundle One",
+        download_url: "/d/bundle-token/download_archive",
+        zip_status_url: null,
+        zip_unavailable_reason: null,
+        omits_granted_files: false,
+      },
+    ];
     renderPage(props);
 
     expect(screen.getByText(/Download everything included in/u).textContent).toContain(
@@ -308,14 +400,193 @@ describe("LibraryPage", () => {
     expect(link.getAttribute("href")).toBe("/d/bundle-token/download_archive");
   });
 
-  it("shows the bundle ZIP preparation state while the archive is being generated", () => {
+  it("builds the bundle ZIP on click and shows it in the download tray, promising an email for a large one", async () => {
+    mocks.getArchiveStatus.mockResolvedValue({ url: null, status: "preparing", progress: 0.4, email: true });
     const props = defaultProps();
-    props.bundle_downloads = [{ id: "b1", label: "Bundle One", download_url: null }];
+    props.bundle_downloads = [
+      {
+        id: "b1",
+        label: "Bundle One",
+        download_url: null,
+        zip_status_url: "/zip/bundle-token.json",
+        zip_unavailable_reason: null,
+        omits_granted_files: false,
+      },
+    ];
     renderPage(props);
 
-    const button = screen.getByRole("button", { name: /Preparing ZIP/u });
-    if (!(button instanceof HTMLButtonElement)) throw new Error("expected a button");
-    expect(button.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /Download all/u }));
+
+    const card = await screen.findByRole("group", { name: "Bundle One.zip" });
+    await waitFor(() => expect(card.textContent).toContain("40%"));
+    expect(card.textContent).toContain("We'll also email you a link when it's ready.");
+    expect(mocks.getArchiveStatus).toHaveBeenCalledWith("/zip/bundle-token.json", expect.any(AbortSignal));
+  });
+
+  it("explains a ZIP that is too large instead of dropping the block or promising a ZIP", () => {
+    const props = defaultProps();
+    props.bundle_downloads = [
+      {
+        id: "b1",
+        label: "Bundle One",
+        download_url: null,
+        zip_status_url: null,
+        zip_unavailable_reason: "too_large",
+        omits_granted_files: false,
+      },
+    ];
+    renderPage(props);
+
+    expect(screen.getByText(/too large to download as one ZIP file/u)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Download all/u })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Download all/u })).toBeNull();
+  });
+
+  it("explains a ZIP that could not be prepared", () => {
+    const props = defaultProps();
+    props.bundle_downloads = [
+      {
+        id: "b1",
+        label: "Bundle One",
+        download_url: null,
+        zip_status_url: null,
+        zip_unavailable_reason: "failed",
+        omits_granted_files: false,
+      },
+    ];
+    renderPage(props);
+
+    expect(screen.getByText(/We could not prepare a ZIP file for/u)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Download all/u })).toBeNull();
+  });
+
+  it("keeps the Download all link and says some files are only on the products", () => {
+    const props = defaultProps();
+    props.bundle_downloads = [
+      {
+        id: "b1",
+        label: "Bundle One",
+        download_url: "/d/bundle-token/download_archive",
+        zip_status_url: null,
+        zip_unavailable_reason: null,
+        omits_granted_files: true,
+      },
+    ];
+    renderPage(props);
+
+    expect(screen.getByText(/Some files are only available from the products below/u)).toBeTruthy();
+    expect(screen.queryByText(/Download everything included in/u)).toBeNull();
+    expect(screen.getByRole("link", { name: /Download all/u }).getAttribute("href")).toBe(
+      "/d/bundle-token/download_archive",
+    );
+  });
+});
+
+describe("Subscriptions tab", () => {
+  const subscriptionsProps = () => {
+    const props = defaultProps();
+    props.search.subscriptions_only = true;
+    props.bundles = [];
+    return props;
+  };
+
+  const emptyPagination = { page: 1, pages: 1, from: 0, to: 0, count: 0 };
+
+  it("shows a single subscriptions empty state when the buyer has no active subscriptions", () => {
+    const props = subscriptionsProps();
+    props.results = [];
+    props.pagination = emptyPagination;
+    props.archived_count = 0;
+    props.unarchived_count = 0;
+    renderPage(props);
+
+    expect(screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent)).toEqual([
+      "You don't have any active subscriptions.",
+    ]);
+    expect(screen.queryByText(/haven't bought anything/u)).toBeNull();
+    expect(screen.queryByText(/renew/iu)).toBeNull();
+  });
+
+  it("keeps a search with no matches distinct from having no subscriptions", () => {
+    const props = subscriptionsProps();
+    props.results = [];
+    props.pagination = emptyPagination;
+    props.archived_count = 0;
+    props.unarchived_count = 3;
+    props.search.query = "nothing matches";
+    renderPage(props);
+
+    expect(screen.getByText("No products found")).toBeTruthy();
+    expect(screen.queryByText(/active (subscriptions|memberships)/u)).toBeNull();
+    expect(screen.queryAllByRole("heading", { level: 2 })).toEqual([]);
+  });
+
+  const subscriptionResult = (id: string, name: string, status_label: string): Result => {
+    const card = result(id, name);
+    card.purchase.subscription = {
+      status_label,
+      manage_label: "Manage membership",
+      manage_url: `/subscriptions/${id}/manage`,
+    };
+    return card;
+  };
+
+  it("shows each subscription's status and a Manage link instead of the Library archive and remove menu", () => {
+    const props = subscriptionsProps();
+    props.results = [
+      subscriptionResult("p1", "Alpha", "Renews on Nov 20, 2026"),
+      subscriptionResult("p2", "Beta", "Installment plan · 1 of 3 paid · Next payment on Nov 20, 2026"),
+    ];
+    renderPage(props);
+
+    expect(screen.getByText("Renews on Nov 20, 2026")).toBeTruthy();
+    expect(screen.getByText("Installment plan · 1 of 3 paid · Next payment on Nov 20, 2026")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Manage membership for Alpha" }).getAttribute("href")).toBe(
+      "/subscriptions/p1/manage",
+    );
+    expect(screen.getByRole("link", { name: "Manage membership for Beta" }).getAttribute("href")).toBe(
+      "/subscriptions/p2/manage",
+    );
+    expect(screen.queryByRole("button", { name: "Open product action menu" })).toBeNull();
+  });
+
+  it("keeps Manage reachable for a subscription card without a download page", () => {
+    const props = subscriptionsProps();
+    const card = subscriptionResult("p1", "Alpha", "Cancelled · Access until Nov 20, 2026");
+    card.purchase.download_url = null;
+    props.results = [card];
+    renderPage(props);
+
+    expect(screen.queryByRole("link", { name: "Alpha" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Manage membership for Alpha" }).getAttribute("href")).toBe(
+      "/subscriptions/p1/manage",
+    );
+  });
+
+  it("offers no Manage link or Library menu for a subscription that can no longer be managed", () => {
+    const props = subscriptionsProps();
+    const card = subscriptionResult("p1", "Alpha", "Installment plan · Paid in full");
+    card.purchase.subscription = {
+      status_label: "Installment plan · Paid in full",
+      manage_label: "Manage installment plan",
+      manage_url: null,
+    };
+    props.results = [card];
+    renderPage(props);
+
+    expect(screen.getByText("Installment plan · Paid in full")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Alpha" }).getAttribute("href")).toBe("https://example.com/d/p1");
+    expect(screen.queryByText(/^Manage /u)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open product action menu" })).toBeNull();
+    // No empty, bordered action cell beside the creator byline.
+    expect(screen.getByText("Alpha creator").closest("footer")?.children).toHaveLength(1);
+  });
+
+  it("keeps the archive and remove menu on Purchases cards", () => {
+    renderPage();
+
+    expect(screen.getAllByRole("button", { name: "Open product action menu" })).toHaveLength(2);
+    expect(screen.queryByRole("link", { name: /^Manage (membership|installment plan) for /u })).toBeNull();
   });
 });
 
@@ -335,5 +606,41 @@ describe("removal copy", () => {
     // (gumroad-private#1762).
     expect(screen.queryByText(/permanently/iu)).toBeNull();
     expect(screen.queryByText(/cannot be undone/iu)).toBeNull();
+  });
+});
+
+describe("receipt alert", () => {
+  const receiptPurchase = (id: string, free: boolean) => ({
+    id,
+    email: "buyer@example.com",
+    free,
+    seller_id: "seller-1",
+    seller_name: "Ana",
+    permalink: id,
+    has_third_party_analytics: false,
+  });
+
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/library?purchase_id[]=r1&purchase_id[]=r2");
+    vi.mocked(showAlert).mockClear();
+  });
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  it("says the buyer signed up with the seller for free when every purchase is free", () => {
+    renderPage({ ...defaultProps(), receipt_purchases: [receiptPurchase("r1", true), receiptPurchase("r2", true)] });
+
+    expect(showAlert).toHaveBeenCalledWith(
+      "You signed up with Ana for free. We emailed the details to buyer@example.com.",
+      "success",
+    );
+  });
+
+  it("keeps the receipt sentence when any purchase is paid", () => {
+    renderPage({ ...defaultProps(), receipt_purchases: [receiptPurchase("r1", true), receiptPurchase("r2", false)] });
+
+    expect(showAlert).toHaveBeenCalledWith(
+      "Your purchase was successful! We sent a receipt to buyer@example.com.",
+      "success",
+    );
   });
 });

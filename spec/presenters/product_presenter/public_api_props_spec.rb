@@ -96,6 +96,73 @@ describe ProductPresenter::PublicApiProps do
       end
     end
 
+    describe "reviews respect the display_product_reviews toggle" do
+      let(:reviews) do
+        [
+          create(:product_review, link: product, purchase: create(:purchase, link: product), rating: 5, message: "Best purchase of the year"),
+          create(:product_review, link: product, purchase: create(:purchase, link: product), rating: 2, message: "Not for me"),
+        ]
+      end
+
+      before { reviews }
+
+      it "is nil when the seller hides reviews" do
+        product.update!(display_product_reviews: false)
+        expect(props[:reviews]).to be_nil
+      end
+
+      it "exposes the review text, rating, rater and date when reviews are shown" do
+        product.update!(display_product_reviews: true)
+
+        expect(props[:reviews].size).to eq(2)
+        expect(props[:reviews].first).to include(rating: 5, message: "Best purchase of the year")
+        expect(props[:reviews].first[:rater]).to include(:name, :avatar_url)
+        expect(props[:reviews].first[:created_at]).to be_present
+        expect(props[:reviews].map { |review| review[:rating] }).to eq([5, 2])
+      end
+
+      it "never exposes purchase identifiers" do
+        product.update!(display_product_reviews: true)
+
+        props[:reviews].each do |review|
+          expect(review).not_to have_key(:purchase_id)
+          expect(review[:rater]).not_to have_key(:email)
+        end
+      end
+
+      it "keeps a buyer who chose Anonymous anonymous" do
+        product.update!(display_product_reviews: true)
+        reviews.first.update!(anonymous: true)
+
+        expect(props[:reviews].first[:rater][:name]).to eq("Anonymous")
+      end
+
+      it "caps the list and keeps it in product-page order" do
+        product.update!(display_product_reviews: true)
+        4.times { create(:product_review, link: product, purchase: create(:purchase, link: product), rating: 4, message: "Solid") }
+
+        expect(props[:reviews].size).to eq(described_class::PUBLIC_REVIEW_LIMIT)
+        expect(props[:reviews].first[:rating]).to eq(5)
+      end
+
+      it "omits message-less reviews the product page does not show" do
+        product.update!(display_product_reviews: true)
+        reviews.first.update!(message: nil, has_message: false)
+
+        expect(props[:reviews].map { |review| review[:message] }).not_to include(nil)
+      end
+
+      it "loads the reviews without a query per review" do
+        product.update!(display_product_reviews: true)
+        two_reviews = count_queries { described_class.new(product: Link.find(product.id)).props }
+
+        3.times { create(:product_review, link: product, purchase: create(:purchase, link: product), rating: 4, message: "Solid") }
+        five_reviews = count_queries { described_class.new(product: Link.find(product.id)).props }
+
+        expect(five_reviews).to eq(two_reviews)
+      end
+    end
+
     context "pay-what-you-want product" do
       let(:product) { create(:product, user: seller, customizable_price: true, price_cents: 500, suggested_price_cents: 800) }
 
@@ -173,6 +240,61 @@ describe ProductPresenter::PublicApiProps do
         )
         expect(props[:refund_policy][:fine_print]).to include("<p>", "<br />")
       end
+    end
+  end
+
+  describe "display_price" do
+    let(:seller) { create(:user, disable_buyer_local_currency: false) }
+    let(:french_ip) { "2.2.2.2" }
+
+    before do
+      allow(Feature).to receive(:active?).and_call_original
+      allow(Feature).to receive(:active?).with(:buyer_local_currency, seller).and_return(true)
+      allow(Feature).to receive(:active?).with(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, seller).and_return(false)
+      allow(Feature).to receive(:active?).with(Checkout::BuyerCurrencyEligibility::SUBSCRIPTION_FEATURE_NAME, seller).and_return(false)
+      allow(GeoIp).to receive(:lookup).with(french_ip).and_return(
+        GeoIp::Result.new(country_name: "FR", country_code: "FR", region_name: nil, city_name: nil, postal_code: nil, latitude: nil, longitude: nil)
+      )
+      allow_any_instance_of(Pages::ProductPrices).to receive(:buyer_local_currency_rate).and_return(BigDecimal("0.8"))
+    end
+
+    def display_price(**kwargs)
+      described_class.new(product:, **kwargs).props[:display_price]
+    end
+
+    it "is null when no visitor is given" do
+      expect(display_price).to be_nil
+    end
+
+    it "converts into the visitor's currency and leaves the existing price fields untouched" do
+      product.update!(price_cents: 1400)
+      props = described_class.new(product:, ip: french_ip).props
+
+      expect(props[:display_price]).to eq(price: "€11.20", price_cents: 1120, currency_code: "eur", localized: true)
+      expect(props.slice(:price_cents, :currency_code, :price_formatted)).to eq(price_cents: 1400, currency_code: "usd", price_formatted: "$14")
+    end
+
+    it "honours an explicit currency over the IP" do
+      allow(GeoIp).to receive(:lookup).with("8.8.8.8").and_return(nil)
+      expect(display_price(ip: "8.8.8.8", preferred_currency: "eur")).to include(currency_code: "eur", localized: true)
+    end
+
+    it "falls back to the product's own currency when the visitor's cannot be used" do
+      expect(display_price(ip: "8.8.8.8")).to include(currency_code: "usd", localized: false)
+    end
+
+    it "applies the default discount and reports the original price" do
+      product.update!(price_cents: 1000)
+      product.update!(default_offer_code: create(:offer_code, user: seller, products: [product], amount_cents: 200))
+
+      expect(display_price(ip: french_ip)).to include(price_cents: 640, original_price_cents: 800, localized: true)
+    end
+
+    it "keeps the recurrence wording on a membership" do
+      membership = create(:membership_product, user: seller, price_cents: 500)
+      props = described_class.new(product: membership, ip: french_ip).props
+
+      expect(props[:display_price][:price]).to eq("€4 a month")
     end
   end
 end

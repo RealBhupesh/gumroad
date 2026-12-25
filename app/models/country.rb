@@ -512,9 +512,21 @@ class Country
     end
   end
 
+  # The local-cents table above is stored in hundredths of the local currency for every row,
+  # including zero-decimal currencies, so convert directly instead of via get_usd_cents (which
+  # rescales single-unit currencies by 100).
   def min_cross_border_payout_amount_usd_cents
     return 0 unless payout_currency.present?
 
-    get_usd_cents(payout_currency, min_cross_border_payout_amount_local_cents.to_i)
+    (BigDecimal(min_cross_border_payout_amount_local_cents.to_i) / get_rate(payout_currency).to_f).round
+  end
+
+  def payout_minimum(bank_account: false)
+    Country::PayoutMinimum.for(self, bank_account:)
+  end
+
+  # Stripe's own minimum is applied unrounded, because Stripe refuses anything under it.
+  def minimum_payout_usd_cents(payout_minimum)
+    [payout_minimum&.usd_cents || Payouts::MIN_AMOUNT_CENTS, min_cross_border_payout_amount_usd_cents].max
   end
 end

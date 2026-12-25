@@ -9,6 +9,56 @@ describe SellerMobileAnalyticsService do
   end
 
   describe "#process" do
+    it "serializes historical currencies in all-time sales without converting the displayed amount" do
+      purchase = create(:purchase, link: @product, price_cents: 200, created_at: 2.years.ago)
+      purchase.update_columns(displayed_price_currency_type: "pen", displayed_price_cents: 1250)
+      index_model_records(Purchase)
+
+      result = described_class.new(@user, range: "all", fields: [:purchases, :sales_count]).process
+
+      expect(result[:sales_count]).to eq 1
+      expect(result[:revenue]).to eq 200
+      expect(result[:purchases].sole[:price]).to eq "S/12.50"
+      expect(purchase.reload.formatted_display_price).to eq "S/12.50"
+      expect(purchase.as_json[:currency_symbol]).to eq "S/"
+      expect(purchase.displayed_price_cents).to eq 1250
+      expect(purchase.price_cents).to eq 200
+    end
+
+    it "serializes VND prices in whole dong without changing canonical revenue" do
+      purchase = create(:purchase, link: @product, price_cents: 200, created_at: 2.years.ago)
+      purchase.update_columns(displayed_price_currency_type: "vnd", displayed_price_cents: 25_618)
+      index_model_records(Purchase)
+
+      result = described_class.new(@user, range: "all", fields: [:purchases, :sales_count]).process
+
+      expect(result[:sales_count]).to eq 1
+      expect(result[:revenue]).to eq 200
+      expect(result[:purchases].sole[:price]).to eq "25,618 ₫"
+      expect(purchase.reload.formatted_display_price).to eq "25,618 ₫"
+      expect(purchase.as_json[:currency_symbol]).to eq "₫"
+      expect(purchase.displayed_price_cents).to eq 25_618
+      expect(purchase.price_cents).to eq 200
+    end
+
+    it "soft-fails unknown purchase currencies in all-time sales instead of 500ing the list" do
+      purchase = create(:purchase, link: @product, price_cents: 200, created_at: 2.years.ago)
+      purchase.update_columns(displayed_price_currency_type: "xyz", displayed_price_cents: 1250)
+      index_model_records(Purchase)
+
+      expect(Rails.logger).to receive(:warn).with(/unknown currency/).at_least(:once)
+      result = described_class.new(@user, range: "all", fields: [:purchases, :sales_count]).process
+
+      expect(result[:sales_count]).to eq 1
+      expect(result[:revenue]).to eq 200
+      expect(result[:purchases].sole[:price]).to eq "12.50 XYZ"
+      expect(purchase.reload.formatted_display_price).to eq "12.50 XYZ"
+      json = purchase.as_json
+      expect(json[:currency_symbol]).to eq "XYZ"
+      expect(json[:amount_refundable_in_currency]).to eq purchase.amount_refundable_in_currency
+      expect(json[:amount_refundable_in_currency]).not_to include("$")
+    end
+
     it "returns the proper purchase data for all time" do
       valid_purchases = []
       travel_to(1.year.ago) do
@@ -245,6 +295,35 @@ describe SellerMobileAnalyticsService do
       it "raises an error" do
         expect { described_class.new(@user, range: "1d").process }.to raise_error(/Invalid range 1d/)
       end
+    end
+  end
+end
+
+describe SellerMobileAnalyticsService, "refund and chargeback revenue" do
+  [
+    ["ordinary sale", 0, false, false, 10_00],
+    ["partially refunded sale", 3_00, false, false, 7_00],
+    ["fully refunded sale", 10_00, false, false, 0],
+    ["charged-back sale", 0, true, false, 0],
+    ["partially refunded charged-back sale", 3_00, true, false, 0],
+    ["reversed chargeback", 0, true, true, 10_00],
+    ["partially refunded reversed chargeback", 3_00, true, true, 7_00],
+  ].each do |name, refund_cents, charged_back, chargeback_reversed, expected_cents|
+    it "reports the remaining revenue for #{name}" do
+      create(:merchant_account, user: nil) unless MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id)
+      seller = create(:user, timezone: "UTC", email: "seller@example.com", created_at: Time.utc(2025, 1, 1))
+      product = create(:product, user: seller, price_cents: 10_00)
+      purchase = create(:purchase, link: product, email: "buyer@example.com", created_at: Time.utc(2026, 1, 1, 12), ip_country: "Japan", referrer: "https://example.com")
+      if refund_cents.positive?
+        expect(purchase.refund_purchase!(FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -refund_cents), seller.id)).to eq(true)
+      end
+      purchase.update!(chargeback_date: Time.utc(2026, 1, 3), chargeback_reversed:) if charged_back
+      index_model_records(Purchase)
+
+      result = described_class.new(seller, range: "all", fields: [:sales_count]).process
+
+      expect(result[:sales_count]).to eq(1)
+      expect(result[:revenue]).to eq(expected_cents)
     end
   end
 end

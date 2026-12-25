@@ -2,9 +2,9 @@ import { Link } from "@boxicons/react";
 import { usePage } from "@inertiajs/react";
 import React from "react";
 import ReactDOMServer from "react-dom/server";
-import typia from "typia";
 
 import { usePersistentExternalScript } from "$app/hooks/usePersistentExternalScript";
+import { cast } from "$app/utils/cast";
 import { classNames } from "$app/utils/classNames";
 import { buildAnalyticsCodeToCopy, buildOverlayCodeToCopy, buildEmbedCodeToCopy } from "$app/utils/widgetCodeToCopyBuilders";
 
@@ -22,6 +22,7 @@ import { Fieldset, FieldsetTitle } from "$app/components/ui/Fieldset";
 import { FormSection } from "$app/components/ui/FormSection";
 import { Input } from "$app/components/ui/Input";
 import { Label } from "$app/components/ui/Label";
+import { LinkButton } from "$app/components/ui/LinkButton";
 import { Switch } from "$app/components/ui/Switch";
 import { Textarea } from "$app/components/ui/Textarea";
 
@@ -33,7 +34,7 @@ type WidgetsPageProps = {
 };
 
 export default function PublicWidgets() {
-  const props = typia.assert<WidgetsPageProps>(usePage().props);
+  const props = cast<WidgetsPageProps>(usePage().props);
 
   usePersistentExternalScript("/js/gumroad.js");
   usePersistentExternalScript("/js/gumroad-embed.js");
@@ -123,9 +124,7 @@ export default function PublicWidgets() {
               <FieldsetTitle>
                 <Label htmlFor={followFormEmbedUID}>Subscribe form embed code</Label>
                 <CopyToClipboard text={followFormEmbedHTML} copyTooltip="Copy to Clipboard" tooltipPosition="top">
-                  <button type="button" className="font-normal underline">
-                    Copy embed code
-                  </button>
+                  <LinkButton className="font-normal">Copy embed code</LinkButton>
                 </CopyToClipboard>
               </FieldsetTitle>
               <Textarea id={followFormEmbedUID} value={followFormEmbedHTML} readOnly />

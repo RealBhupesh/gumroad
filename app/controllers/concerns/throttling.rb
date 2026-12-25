@@ -3,6 +3,14 @@
 module Throttling
   extend ActiveSupport::Concern
 
+  # Opens a counter and its window in one command. A Redis failure cannot split them, and a counter
+  # left without an expiry never resets — it would refuse that caller from then on.
+  OPEN_WINDOW_SCRIPT = <<~LUA
+    local count = redis.call("INCR", KEYS[1])
+    if count == 1 then redis.call("EXPIRE", KEYS[1], ARGV[1]) end
+    return count
+  LUA
+
   private
     # Counts one request against `key` and renders a 429 once `limit` is exceeded within `period`,
     # returning false so the caller's before_action halts.
@@ -14,8 +22,7 @@ module Throttling
     # header and in the JSON body, because a client reading the body via fetch() can't always get
     # at the header (CORS-exposed headers) and needs the number to show a countdown.
     def throttle!(key:, limit:, period:, redis: $redis, message: nil)
-      count = redis.incr(key)
-      redis.expire(key, period.to_i) if count == 1
+      count = redis.eval(OPEN_WINDOW_SCRIPT, keys: [key], argv: [period.to_i]).to_i
 
       if count > limit
         retry_after = ttl_to_retry_after(redis:, key:, period:)
@@ -39,10 +46,10 @@ module Throttling
     #       window is already over: the next request creates a fresh key and is allowed straight
     #       through, so the wait is zero. Reporting a full period here would tell a seller to come
     #       back in an hour when they could retry immediately.
-    #   -1  the key exists with no expiry, which should never happen (the INCR that created it also
-    #       set one) but would mean the counter never resets and the seller is locked out forever.
-    #       Set the missing expiry so the window really does end, and report the full period, which
-    #       is now accurate because we just started the clock.
+    #   -1  the key exists with no expiry, which should never happen (the counter and its window are
+    #       opened together) but would mean the counter never resets and the seller is locked out
+    #       forever. Set the missing expiry so the window really does end, and report the full
+    #       period, which is now accurate because we just started the clock.
     def ttl_to_retry_after(redis:, key:, period:)
       ttl = redis.ttl(key)
       return ttl if ttl.present? && ttl.positive?

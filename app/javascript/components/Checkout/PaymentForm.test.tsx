@@ -1,36 +1,52 @@
 // @vitest-environment happy-dom
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import type { Stripe, StripeElements } from "@stripe/stripe-js";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import * as React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  PayRecapContext,
+  type PayRecap,
   reduceCheckoutState,
   StateContext,
   type CheckoutPaymentConfig,
   type State,
 } from "$app/components/Checkout/payment";
+import type { PaymentElementController } from "$app/components/Checkout/PaymentElementInput";
 import { PaymentForm } from "$app/components/Checkout/PaymentForm";
 import { LoggedInUserProvider } from "$app/components/LoggedInUser";
+import { showAlert } from "$app/components/server-components/Alert";
 
 vi.stubGlobal("Routes", new Proxy({}, { get: () => () => "#" }));
 vi.stubGlobal("SSR", false);
 
 const paymentElementInputRender = vi.hoisted<{
+  controller: PaymentElementController | null;
   setupFutureUsage: "off_session" | undefined;
   walletsEnabled: boolean | undefined;
+  onChange: ((evt: { value: { type: string } }) => void) | undefined;
 }>(() => ({
+  controller: null,
   setupFutureUsage: undefined,
   walletsEnabled: undefined,
+  onChange: undefined,
 }));
 
+// Both PayPal flows run through this config: a saved-payment agreement carries a billing token,
+// a one-time purchase approves an order the server created.
+type PayPalOrderActions = { order?: { get: () => Promise<unknown> } };
 type PayPalButtonsConfig = {
-  onApprove: (data: { billingToken: string }) => Promise<void>;
+  createOrder?: () => Promise<string>;
+  onApprove: (data: { billingToken?: string; orderID?: string }, actions?: PayPalOrderActions) => Promise<void>;
   onClick?: (data: Record<string, never>, actions: { resolve: () => void; reject: () => void }) => unknown;
 };
+
+const cardElementInputRender = vi.hoisted<{ enableLink: boolean | undefined }>(() => ({ enableLink: undefined }));
 
 const paypalMock = vi.hoisted<{
   buttonsConfig: null | PayPalButtonsConfig;
   createBillingAgreement: ReturnType<typeof vi.fn>;
+  createOneTimeOrder: ReturnType<typeof vi.fn>;
   getPaymentMethodResult: ReturnType<typeof vi.fn>;
   getReusablePaymentMethodResult: ReturnType<typeof vi.fn>;
   loadScript: ReturnType<typeof vi.fn>;
@@ -38,6 +54,7 @@ const paypalMock = vi.hoisted<{
 }>(() => ({
   buttonsConfig: null,
   createBillingAgreement: vi.fn(),
+  createOneTimeOrder: vi.fn(),
   getPaymentMethodResult: vi.fn(),
   getReusablePaymentMethodResult: vi.fn(),
   loadScript: vi.fn(),
@@ -46,11 +63,13 @@ const paypalMock = vi.hoisted<{
 
 // Keeps the render free of network and third-party scripts. The recurring UPI case captures the
 // Payment Element props, while the other scenarios are free purchases whose payment subtrees do not mount.
-vi.mock("@stripe/react-stripe-js", () => ({ useStripe: () => null }));
+const stripeMock = vi.hoisted<{ current: null | { paymentRequest: () => unknown } }>(() => ({ current: null }));
+vi.mock("@stripe/react-stripe-js", () => ({ useStripe: () => stripeMock.current }));
 vi.mock("@paypal/paypal-js", () => ({ loadScript: paypalMock.loadScript }));
 vi.mock("$app/data/paypal", () => ({
   createBillingAgreement: paypalMock.createBillingAgreement,
   createBillingAgreementToken: vi.fn(),
+  createOneTimeOrder: paypalMock.createOneTimeOrder,
 }));
 vi.mock("$app/data/payment_method_result", () => ({
   getPaymentMethodResult: paypalMock.getPaymentMethodResult,
@@ -61,33 +80,47 @@ vi.mock("$app/data/payment_method_result", () => ({
 vi.mock("$app/data/braintree_client_token_data", () => ({ useBraintreeToken: () => ({ type: "not-available" }) }));
 vi.mock("$app/utils/stripe_loader", () => ({ getCheckoutStripeInstance: vi.fn(), getStripeInstance: vi.fn() }));
 vi.mock("$app/components/Checkout/CreditCardInput", () => ({
-  CreditCardInput: () => null,
+  CreditCardInput: ({ enableLink }: { enableLink?: boolean }) => {
+    cardElementInputRender.enableLink = enableLink;
+    return null;
+  },
   StripeElementsProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
 vi.mock("$app/components/Checkout/PaymentElementInput", () => ({
   PaymentElementInput: ({
     setupFutureUsage,
     walletsEnabled,
+    onReady,
+    onChange,
   }: {
     setupFutureUsage?: "off_session" | undefined;
     walletsEnabled: boolean;
+    onReady: (controller: PaymentElementController | null) => void;
+    onChange?: (evt: { value: { type: string } }) => void;
   }) => {
+    React.useEffect(() => {
+      if (paymentElementInputRender.controller) onReady(paymentElementInputRender.controller);
+    }, [onReady]);
     paymentElementInputRender.setupFutureUsage = setupFutureUsage;
     paymentElementInputRender.walletsEnabled = walletsEnabled;
+    paymentElementInputRender.onChange = onChange;
     return null;
   },
 }));
+const executeRecaptcha = vi.hoisted(() => vi.fn());
 vi.mock("$app/components/useRecaptcha", () => ({
-  useRecaptcha: () => ({ execute: vi.fn(), container: null }),
+  useRecaptcha: () => ({ execute: executeRecaptcha, container: null }),
   RecaptchaDisclosure: () => null,
   RECAPTCHA_UNAVAILABLE_MESSAGE: "unavailable",
+  RECAPTCHA_CANCELLED_MESSAGE: "cancelled",
   RecaptchaUnavailableError: class extends Error {},
   RecaptchaCancelledError: class extends Error {},
 }));
-vi.mock("$app/components/server-components/Alert", () => ({ showAlert: vi.fn() }));
+vi.mock("$app/components/server-components/Alert", () => ({ showAlert: vi.fn(), dismissAlert: vi.fn() }));
 
 const cardElementConfig: CheckoutPaymentConfig = {
   integration: "card_element",
+  stripe_link_enabled: true,
   fallback_reason: "not_checkout",
   disable_wallets: false,
   request_apple_pay_merchant_tokens: false,
@@ -109,6 +142,9 @@ const state = (overrides: Partial<State> = {}): State => ({
       customFields: [{ id: "field-1", type: "text", name: "Nickname", required: true, collect_per_product: false }],
       bundleProductCustomFields: [],
       supportsPaypal: null,
+      listedCurrency: "usd",
+      paypalOrderMerchantId: "SELLER",
+      paypalCardFundingDisabled: false,
       testPurchase: false,
       requirePayment: false,
       hasFreeTrial: false,
@@ -160,6 +196,7 @@ const state = (overrides: Partial<State> = {}): State => ({
   checkoutPaymentStale: false,
   resumeSubmitAfterCheckoutPayment: false,
   validationFailedCount: 0,
+  awaitingBuyerConfirmation: false,
   status: { type: "input", errors: new Set() },
   recaptchaKey: null,
   recaptchaScoreBased: false,
@@ -216,10 +253,16 @@ describe("PaymentForm validation-failure feedback", () => {
 
   beforeEach(() => {
     scrollIntoView.mockClear();
+    vi.mocked(showAlert).mockClear();
+    paymentElementInputRender.controller = null;
     paymentElementInputRender.setupFutureUsage = undefined;
     paymentElementInputRender.walletsEnabled = undefined;
+    paymentElementInputRender.onChange = undefined;
     paypalMock.buttonsConfig = null;
+    cardElementInputRender.enableLink = undefined;
+    stripeMock.current = null;
     paypalMock.createBillingAgreement.mockReset();
+    paypalMock.createOneTimeOrder.mockReset();
     paypalMock.getPaymentMethodResult.mockReset();
     paypalMock.getReusablePaymentMethodResult.mockReset();
     paypalMock.loadScript.mockReset();
@@ -246,6 +289,112 @@ describe("PaymentForm validation-failure feedback", () => {
     Element.prototype.scrollIntoView = scrollIntoView;
   });
   afterEach(cleanup);
+
+  it("shows an error and resets checkout when the post-wallet security check rejects unexpectedly", async () => {
+    executeRecaptcha.mockRejectedValueOnce(new Error("provider failure"));
+    const dispatch = vi.fn();
+    const initial = state({
+      recaptchaKey: "test-key",
+      paymentMethod: "stripePaymentRequest",
+      status: { type: "captcha", paymentMethod: { type: "not-applicable" } },
+    });
+    render(
+      <LoggedInUserProvider value={null}>
+        <StateContext.Provider value={[initial, dispatch]}>
+          <PaymentForm />
+        </StateContext.Provider>
+      </LoggedInUserProvider>,
+    );
+
+    await waitFor(() => expect(dispatch).toHaveBeenCalledWith({ type: "cancel" }));
+    expect(showAlert).toHaveBeenCalledWith(
+      "We couldn't complete the security check. Please try again to finish your purchase.",
+      "error",
+    );
+    expect(dispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "set-recaptcha-response" }));
+  });
+
+  it("tells the buyer they were not charged when they close the security challenge", async () => {
+    const { RecaptchaCancelledError } = await import("$app/components/useRecaptcha");
+    executeRecaptcha.mockRejectedValueOnce(new RecaptchaCancelledError());
+    const dispatch = vi.fn();
+    const initial = state({
+      recaptchaKey: "test-key",
+      status: { type: "captcha", paymentMethod: { type: "saved" } },
+    });
+    render(
+      <LoggedInUserProvider value={null}>
+        <StateContext.Provider value={[initial, dispatch]}>
+          <PaymentForm />
+        </StateContext.Provider>
+      </LoggedInUserProvider>,
+    );
+
+    await waitFor(() => expect(dispatch).toHaveBeenCalledWith({ type: "cancel" }));
+    expect(showAlert).toHaveBeenCalledWith("cancelled", "warning");
+    expect(dispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "set-recaptcha-response" }));
+  });
+
+  it("offers a working retry after price refresh fails without enabling payment", () => {
+    const s = state();
+    if (s.surcharges.type !== "loaded") throw new Error("Expected loaded surcharges");
+    const initial = {
+      ...s,
+      surcharges: { type: "error" } as const,
+      buyerCurrencyRemint: { previousCurrency: "cad", surcharges: s.surcharges.result },
+      warning: "Please review the updated total and try again.",
+    };
+    const harness: CheckoutHarness = { dispatch: vi.fn(), actions: [] };
+    render(<StatefulPaymentForm initial={initial} harness={harness} />);
+    fireEvent.click(screen.getByRole("button", { name: "Retry price update" }));
+    expect(harness.actions).toContainEqual({ type: "refresh-expired-buyer-currency-quote" });
+    expect(screen.queryByRole("button", { name: "Retry price update" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Pay" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("still offers Retry price update when remint is held without a warning string", () => {
+    const s = state();
+    if (s.surcharges.type !== "loaded") throw new Error("Expected loaded surcharges");
+    render(
+      <StatefulPaymentForm
+        initial={{
+          ...s,
+          surcharges: { type: "error" },
+          buyerCurrencyRemint: { previousCurrency: "cad", surcharges: s.surcharges.result },
+          warning: null,
+        }}
+        harness={{ dispatch: vi.fn(), actions: [] }}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Retry price update" })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain("review the updated total");
+    expect(screen.getByRole("button", { name: "Pay" })).toHaveProperty("disabled", true);
+  });
+
+  it("keeps the full FX warning sentence above Retry price update", () => {
+    const s = state();
+    if (s.surcharges.type !== "loaded") throw new Error("Expected loaded surcharges");
+    const warning = "The local-currency price changed or expired. Please review the updated total and try again.";
+    render(
+      <StatefulPaymentForm
+        initial={{
+          ...s,
+          surcharges: { type: "error" },
+          buyerCurrencyRemint: { previousCurrency: "cad", surcharges: s.surcharges.result },
+          warning,
+        }}
+        harness={{ dispatch: vi.fn(), actions: [] }}
+      />,
+    );
+    const status = screen.getByRole("status");
+    const retry = screen.getByRole("button", { name: "Retry price update" });
+    const statusText = String(status.textContent);
+    expect(statusText).toContain(warning);
+    // Sentence completes before the retry control (own line / flex-col), matching mobile.
+    expect(statusText.indexOf(warning)).toBeLessThan(statusText.indexOf("Retry price update"));
+    expect(retry.compareDocumentPosition(status) & Node.DOCUMENT_POSITION_CONTAINS).toBeTruthy();
+    expect(String(retry.parentElement?.className ?? "")).toContain("flex-col");
+  });
 
   const failedState = (validationFailedCount: number) =>
     state({
@@ -276,9 +425,398 @@ describe("PaymentForm validation-failure feedback", () => {
     expect(scrollIntoView).toHaveBeenCalledTimes(2);
   });
 
+  it("refuses to pay until the buyer ticks both withdrawal consent boxes", () => {
+    const base = state();
+    const harness: CheckoutHarness = { dispatch: () => {}, actions: [] };
+    render(
+      <StatefulPaymentForm
+        initial={state({
+          country: "GB",
+          countries: { GB: "United Kingdom", US: "United States" },
+          fullName: "Buyer",
+          products: base.products.map((product) => ({
+            ...product,
+            price: 10_00,
+            customFields: [],
+            withdrawalConsent: {
+              version: "v1",
+              country_codes: ["GB"],
+              statements: { immediate_supply: "Start delivery now.", loss_of_right: "I lose my right to cancel." },
+            },
+          })),
+        })}
+        harness={harness}
+      />,
+    );
+    const supply = screen.getByRole<HTMLInputElement>("checkbox", { name: "Start delivery now." });
+    const lossOfRight = screen.getByRole<HTMLInputElement>("checkbox", { name: "I lose my right to cancel." });
+    expect(supply.checked).toBe(false);
+    expect(lossOfRight.checked).toBe(false);
+
+    act(() => harness.dispatch({ type: "validate" }));
+    expect(screen.getAllByText("Confirm this to continue.")).toHaveLength(2);
+
+    fireEvent.click(supply);
+    expect(lossOfRight.checked).toBe(false);
+    act(() => harness.dispatch({ type: "validate" }));
+    expect(screen.getAllByText("Confirm this to continue.")).toHaveLength(1);
+
+    fireEvent.click(lossOfRight);
+    act(() => harness.dispatch({ type: "validate" }));
+    expect(screen.queryByText("Confirm this to continue.")).toBeNull();
+  });
+
+  describe("when Apple Pay or Google Pay returns a UK address", () => {
+    const payWithWallet = async (initial: Partial<State>, requireShipping = false) => {
+      const handlers: Record<string, (event: unknown) => void> = {};
+      const abort = vi.fn();
+      stripeMock.current = {
+        paymentRequest: () => ({
+          canMakePayment: () => Promise.resolve({ applePay: true }),
+          on: (name: string, handler: (event: unknown) => void) => (handlers[name] = handler),
+          show: vi.fn(),
+          update: vi.fn(),
+          // Browsers may show the sheet again after complete("fail").
+          isShowing: () => true,
+          abort,
+        }),
+      };
+      const [digital] = state().products;
+      if (!digital) throw new Error("Expected a product");
+      const guide = {
+        ...digital,
+        price: 10_00,
+        requirePayment: true,
+        customFields: [],
+        withdrawalConsent: {
+          version: "v1",
+          country_codes: ["GB"],
+          statements: { immediate_supply: "Start delivery now.", loss_of_right: "I lose my right to cancel." },
+        },
+      };
+      const print = { ...digital, permalink: "print", price: 5_00, customFields: [], requireShipping: true };
+      const harness: CheckoutHarness = { dispatch: () => {}, actions: [] };
+      render(
+        <StatefulPaymentForm
+          initial={state({
+            countries: { GB: "United Kingdom", US: "United States" },
+            fullName: "Buyer",
+            paymentMethod: "stripePaymentRequest",
+            status: { type: "starting" },
+            products: requireShipping ? [guide, print] : [guide],
+            ...initial,
+          })}
+          harness={harness}
+        />,
+      );
+      const complete = vi.fn();
+      const address = { country: "GB", region: "", city: "London", postalCode: "SW1A 1AA", recipient: "Buyer" };
+      if (requireShipping) {
+        // The wallet accepts a shipping address only once checkout has loaded a quote for it.
+        const updateWith = vi.fn();
+        act(() => handlers.shippingaddresschange?.({ shippingAddress: address, updateWith }));
+        act(() => harness.dispatch({ type: "set-value", surcharges: state().surcharges }));
+        expect(updateWith).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: "success" }));
+      }
+      await act(async () => {
+        handlers.paymentmethod?.({
+          complete,
+          payerName: "Buyer",
+          payerEmail: "buyer@example.com",
+          shippingAddress: requireShipping ? address : undefined,
+          paymentMethod: {
+            billing_details: {
+              address: { country: requireShipping ? "US" : "GB", postal_code: "SW1A 1AA", state: "" },
+            },
+          },
+        });
+        await Promise.resolve();
+      });
+      expect(harness.actions).toContainEqual(expect.objectContaining({ type: "set-value", fullName: "Buyer" }));
+      return { complete, abort, submitted: harness.actions.some((action) => action.type === "set-payment-method") };
+    };
+
+    it.each([
+      ["billing", false],
+      ["shipping", true],
+    ])("asks for both consents before it submits a new UK %s address", async (_, requireShipping) => {
+      const { complete, abort, submitted } = await payWithWallet({ country: "US" }, requireShipping);
+
+      expect(submitted).toBe(false);
+      expect(complete).toHaveBeenCalledWith("fail");
+      expect(abort).toHaveBeenCalledTimes(1);
+      expect(screen.getAllByText("Confirm this to continue.")).toHaveLength(2);
+    });
+
+    it("submits when the buyer already agreed", async () => {
+      const { complete, submitted } = await payWithWallet({
+        country: "GB",
+        customFieldValues: {
+          "withdrawalConsent.immediate_supply.v1.product-a": "true",
+          "withdrawalConsent.loss_of_right.v1.product-a": "true",
+        },
+      });
+
+      expect(submitted).toBe(true);
+      expect(complete).not.toHaveBeenCalledWith("fail");
+    });
+  });
+
+  // spec/requests/checkout/apple_google_pay_spec.rb covers the main flows. These need exact quote timing.
+  describe("when the buyer changes the shipping address in the Apple Pay or Google Pay sheet", () => {
+    const ukAddress = { country: "GB", region: "", city: "London", postalCode: "SW1A", recipient: "Buyer" };
+    const frenchAddress = { country: "FR", region: "", city: "Paris", postalCode: "75001", recipient: "Buyer" };
+
+    const openSheet = async () => {
+      const handlers: Record<string, (event?: unknown) => void> = {};
+      const update = vi.fn();
+      stripeMock.current = {
+        paymentRequest: () => ({
+          canMakePayment: () => Promise.resolve({ applePay: true }),
+          on: (name: string, handler: (event?: unknown) => void) => (handlers[name] = handler),
+          show: vi.fn(),
+          update,
+        }),
+      };
+      const harness: CheckoutHarness = { dispatch: () => {}, actions: [] };
+      const initial = state({
+        countries: { FR: "France", GB: "United Kingdom", US: "United States" },
+        paymentMethod: "stripePaymentRequest",
+        status: { type: "starting" },
+      });
+      await act(async () => {
+        render(
+          <StatefulPaymentForm
+            initial={{
+              ...initial,
+              products: initial.products.map((product) => ({
+                ...product,
+                price: 10_00,
+                customFields: [],
+                requirePayment: true,
+                requireShipping: true,
+              })),
+            }}
+            harness={harness}
+          />,
+        );
+        await Promise.resolve();
+      });
+      const changeAddress = (shippingAddress: typeof ukAddress) => {
+        const updateWith = vi.fn();
+        act(() => handlers.shippingaddresschange?.({ shippingAddress, updateWith }));
+        return updateWith;
+      };
+      const startQuote = (requestId: number) =>
+        act(() =>
+          harness.dispatch({ type: "set-value", surcharges: { type: "loading", requestId, abort: () => undefined } }),
+        );
+      const finishQuote = (requestId: number, shippingCents: number) =>
+        act(() =>
+          harness.dispatch({
+            type: "surcharges-fetch-succeeded",
+            requestId,
+            result: {
+              vat_id_valid: false,
+              has_vat_id_input: false,
+              shipping_rate_cents: shippingCents,
+              tax_cents: 0,
+              tax_included_cents: 0,
+              subtotal: 10_00,
+              buyer_currency_quote: null,
+            },
+          }),
+        );
+      const failQuote = (requestId: number) =>
+        act(() => harness.dispatch({ type: "surcharges-fetch-failed", requestId }));
+      return { handlers, update, changeAddress, startQuote, finishQuote, failQuote };
+    };
+
+    const acceptedWith = (shippingCents: number) => ({
+      status: "success",
+      shippingOptions: [{ id: "standard", label: "Standard Shipping", detail: "", amount: shippingCents }],
+      total: { amount: 10_00 + shippingCents, label: "Gumroad" },
+    });
+
+    it("rejects the address when the quote fails", async () => {
+      const { changeAddress, startQuote, failQuote } = await openSheet();
+
+      const updateWith = changeAddress(ukAddress);
+      startQuote(1);
+      expect(updateWith).not.toHaveBeenCalled();
+      failQuote(1);
+
+      expect(updateWith).toHaveBeenCalledExactlyOnceWith({ status: "invalid_shipping_address" });
+    });
+
+    it("answers a second address change with its own quote", async () => {
+      const { changeAddress, startQuote, finishQuote } = await openSheet();
+
+      const first = changeAddress(ukAddress);
+      startQuote(1);
+      const second = changeAddress(frenchAddress);
+      finishQuote(1, 7_00);
+      expect(second).not.toHaveBeenCalled();
+      startQuote(2);
+      finishQuote(2, 9_00);
+
+      expect(second).toHaveBeenCalledExactlyOnceWith(acceptedWith(9_00));
+      expect(first).not.toHaveBeenCalled();
+    });
+
+    it("does not answer after the buyer closes the sheet", async () => {
+      const { handlers, update, changeAddress, startQuote, finishQuote } = await openSheet();
+
+      const updateWith = changeAddress(ukAddress);
+      startQuote(1);
+      act(() => handlers.cancel?.());
+      finishQuote(1, 7_00);
+
+      expect(updateWith).not.toHaveBeenCalled();
+      // The next sheet opens with the total for the address the buyer picked.
+      expect(update).toHaveBeenLastCalledWith({ total: { amount: 17_00, label: "Gumroad" } });
+    });
+  });
+
   it("does not scroll while nothing is flagged", () => {
     renderPaymentForm(state());
     expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
+  // Canary Islands / Ceuta / Melilla buyers are outside the EU VAT area; the postal code is the
+  // buyer's own signal that the server honours over the connection's geolocation.
+  const paidState = (overrides: Partial<State>) => {
+    const base = state(overrides);
+    return { ...base, products: base.products.map((product) => ({ ...product, price: 1000, requirePayment: true })) };
+  };
+
+  describe("client-confirm token errors", () => {
+    const message =
+      "We are experiencing issues connecting to our payments provider. Please check your internet connection.";
+    const renderClientConfirm = () => {
+      const submit = vi.fn().mockResolvedValue({});
+      const createConfirmationToken = vi.fn().mockResolvedValue({ error: { type: "api_connection_error", message } });
+      const stripe: Stripe = Object.create(null);
+      stripe.createConfirmationToken = createConfirmationToken;
+      const elements: StripeElements = Object.create(null);
+      elements.submit = submit;
+      paymentElementInputRender.controller = { stripe, elements, mountCurrency: "usd" };
+      const initial = paidState({
+        fullName: "Buyer",
+        zipCode: "10001",
+        customFieldValues: { "field-1": "Nick" },
+        checkoutPayment: {
+          integration: "payment_element_client_confirm",
+          fallback_reason: null,
+          recurring_upi_registration: false,
+          disable_wallets: false,
+          request_apple_pay_merchant_tokens: false,
+          payment_element_wallets: true,
+          flat_payment_methods: true,
+          elements_options: {
+            stripe_elements_mode: "payment",
+            currency: "usd",
+            buyer_currency_presentment: false,
+            presentment_amount_cents: null,
+            listed_currency_display: null,
+            payment_method_types: ["card"],
+            payment_method_list_token: null,
+            stripe_link_enabled: false,
+            stripe_connect_account_id: null,
+          },
+        },
+      });
+      if (initial.surcharges.type !== "loaded") throw new Error("Expected loaded surcharges");
+      initial.surcharges.result.subtotal = 1000;
+      const harness: CheckoutHarness = { dispatch: vi.fn(), actions: [] };
+      render(<StatefulPaymentForm initial={initial} harness={harness} />);
+      const pay = () => {
+        fireEvent.click(screen.getByRole("button", { name: "Pay" }));
+        // Checkout normally advances the offer pipeline before PaymentForm validates.
+        harness.dispatch({ type: "validate" });
+      };
+      return { submit, createConfirmationToken, harness, pay };
+    };
+
+    it("displays the SDK message after token creation fails and permits a fresh retry", async () => {
+      const { submit, createConfirmationToken, harness, pay } = renderClientConfirm();
+      pay();
+      await waitFor(() => expect(harness.actions).toContainEqual({ type: "cancel" }));
+      expect(createConfirmationToken).toHaveBeenCalledTimes(1);
+      expect(showAlert).toHaveBeenCalledExactlyOnceWith(message, "error");
+      expect(screen.getByRole("button", { name: "Pay" })).toHaveProperty("disabled", false);
+
+      createConfirmationToken.mockResolvedValueOnce({
+        confirmationToken: { id: "ctoken_retry", payment_method_preview: { card: { country: "US" } } },
+      });
+      pay();
+      await waitFor(() =>
+        expect(harness.actions).toContainEqual({
+          type: "set-payment-method",
+          paymentMethod: expect.objectContaining({ confirmationTokenId: "ctoken_retry" }),
+        }),
+      );
+      expect(submit).toHaveBeenCalledTimes(2);
+      expect(createConfirmationToken).toHaveBeenCalledTimes(2);
+      expect(showAlert).toHaveBeenCalledTimes(1);
+    });
+
+    it("requests a new quote instead of opening the wallet sheet when Pay is pressed after a failed quote", () => {
+      const { submit, harness } = renderClientConfirm();
+      act(() => paymentElementInputRender.onChange?.({ value: { type: "apple_pay" } }));
+      act(() => harness.dispatch({ type: "set-value", surcharges: { type: "error" } }));
+
+      fireEvent.click(screen.getByRole("button", { name: "Pay" }));
+
+      expect(harness.actions.at(-1)).toEqual({ type: "offer" });
+      expect(submit).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Pay" })).toHaveProperty("disabled", true);
+    });
+
+    it("leaves field validation messages to Stripe's inline UI", async () => {
+      const { submit, createConfirmationToken, harness, pay } = renderClientConfirm();
+      submit.mockResolvedValueOnce({
+        error: { type: "validation_error", code: "incomplete_number", message: "Your card number is incomplete." },
+      });
+      pay();
+      await waitFor(() => expect(harness.actions).toContainEqual({ type: "cancel" }));
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(createConfirmationToken).not.toHaveBeenCalled();
+      expect(showAlert).not.toHaveBeenCalled();
+    });
+
+    it("keeps the wallet submit's incomplete-validation cancellation quiet", async () => {
+      const { submit, createConfirmationToken, harness, pay } = renderClientConfirm();
+      // Stripe's wallet-dismissal branch localizes an incomplete input-validation error.
+      submit.mockResolvedValueOnce({
+        error: { type: "validation_error", code: "incomplete", message: "Your payment information is incomplete." },
+      });
+      pay();
+      await waitFor(() => expect(harness.actions).toContainEqual({ type: "cancel" }));
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(createConfirmationToken).not.toHaveBeenCalled();
+      expect(showAlert).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Pay" })).toHaveProperty("disabled", false);
+    });
+
+    it("does not invent a message for a token error without one", async () => {
+      const { createConfirmationToken, harness, pay } = renderClientConfirm();
+      createConfirmationToken.mockResolvedValueOnce({ error: { type: "api_error" } });
+      pay();
+      await waitFor(() => expect(harness.actions).toContainEqual({ type: "cancel" }));
+      expect(createConfirmationToken).toHaveBeenCalledTimes(1);
+      expect(showAlert).not.toHaveBeenCalled();
+    });
+  });
+
+  it("asks Spanish buyers for a postal code, like US buyers", () => {
+    renderPaymentForm(paidState({ country: "ES" }));
+    expect(screen.getByLabelText("Postal")).toBeTruthy();
+  });
+
+  it("does not ask other EU buyers for a postal code", () => {
+    renderPaymentForm(paidState({ country: "DE" }));
+    expect(screen.queryByLabelText("Postal")).toBeNull();
   });
 
   it("declares off-session future use for the recurring UPI client-confirm lane", () => {
@@ -342,6 +880,134 @@ describe("PaymentForm validation-failure feedback", () => {
       elements_options: {
         stripe_elements_mode: "payment",
         currency: "usd",
+        buyer_currency_presentment: false,
+        presentment_amount_cents: null,
+        listed_currency_display: null,
+        payment_method_types: ["card"],
+        payment_method_list_token: null,
+        stripe_link_enabled: false,
+        stripe_connect_account_id: null,
+      },
+    };
+    const checkoutState = state();
+    const [product] = checkoutState.products;
+    if (product === undefined) throw new Error("Expected a checkout product");
+    if (checkoutState.surcharges.type !== "loaded") throw new Error("Expected loaded surcharges");
+
+    renderPaymentForm({
+      ...checkoutState,
+      buyerCurrency: "cad",
+      products: [{ ...product, price: 2_013, requirePayment: true }],
+      surcharges: {
+        type: "loaded",
+        result: {
+          ...checkoutState.surcharges.result,
+          subtotal: 2_013,
+          buyer_currency_quote: {
+            token: "quote-token",
+            currency: "cad",
+            canonical_total_cents: 2_013,
+            presentment_total_cents: 2_813,
+            charge_presentment_total_cents: 2_813,
+            rate: 1.3974,
+            subunit_to_unit: 100,
+            expires_at: "2026-08-26T16:00:00Z",
+            line_allocations: [
+              {
+                permalink: "product-a",
+                price_cents: 2_813,
+                tip_cents: 0,
+                tax_cents: 0,
+                shipping_cents: 0,
+                total_cents: 2_813,
+              },
+            ],
+          },
+        },
+      },
+      checkoutPayment,
+    });
+
+    expect(paymentElementInputRender.walletsEnabled).toBe(false);
+  });
+
+  it("keeps element wallets on a server-chosen quote remount the server left wallets enabled on", () => {
+    type ClientConfirmPayment = Extract<CheckoutPaymentConfig, { integration: "payment_element_client_confirm" }>;
+    const checkoutPayment: ClientConfirmPayment = {
+      integration: "payment_element_client_confirm",
+      fallback_reason: null,
+      recurring_upi_registration: false,
+      disable_wallets: false,
+      request_apple_pay_merchant_tokens: false,
+      payment_element_wallets: true,
+      flat_payment_methods: true,
+      elements_options: {
+        stripe_elements_mode: "payment",
+        currency: "usd",
+        buyer_currency_presentment: true,
+        presentment_amount_cents: null,
+        listed_currency_display: null,
+        payment_method_types: ["card"],
+        payment_method_list_token: null,
+        stripe_link_enabled: false,
+        stripe_connect_account_id: null,
+      },
+    };
+    const checkoutState = state();
+    const [product] = checkoutState.products;
+    if (product === undefined) throw new Error("Expected a checkout product");
+    if (checkoutState.surcharges.type !== "loaded") throw new Error("Expected loaded surcharges");
+
+    renderPaymentForm({
+      ...checkoutState,
+      buyerCurrency: "cad",
+      products: [{ ...product, price: 2_013, requirePayment: true }],
+      surcharges: {
+        type: "loaded",
+        result: {
+          ...checkoutState.surcharges.result,
+          subtotal: 2_013,
+          buyer_currency_quote: {
+            token: "quote-token",
+            currency: "cad",
+            canonical_total_cents: 2_013,
+            presentment_total_cents: 2_813,
+            charge_presentment_total_cents: 2_813,
+            rate: 1.3974,
+            subunit_to_unit: 100,
+            expires_at: "2026-08-26T16:00:00Z",
+            line_allocations: [
+              {
+                permalink: "product-a",
+                price_cents: 2_813,
+                tip_cents: 0,
+                tax_cents: 0,
+                shipping_cents: 0,
+                total_cents: 2_813,
+              },
+            ],
+          },
+        },
+      },
+      checkoutPayment,
+    });
+
+    expect(paymentElementInputRender.walletsEnabled).toBe(true);
+  });
+
+  it("suppresses element wallets on a quote remount the server disabled wallets on", () => {
+    type ClientConfirmPayment = Extract<CheckoutPaymentConfig, { integration: "payment_element_client_confirm" }>;
+    const checkoutPayment: ClientConfirmPayment = {
+      integration: "payment_element_client_confirm",
+      fallback_reason: null,
+      recurring_upi_registration: false,
+      disable_wallets: true,
+      request_apple_pay_merchant_tokens: false,
+      payment_element_wallets: true,
+      flat_payment_methods: true,
+      elements_options: {
+        stripe_elements_mode: "payment",
+        currency: "usd",
         buyer_currency_presentment: true,
         presentment_amount_cents: null,
         listed_currency_display: null,
@@ -393,6 +1059,51 @@ describe("PaymentForm validation-failure feedback", () => {
     expect(paymentElementInputRender.walletsEnabled).toBe(false);
   });
 
+  it.each([
+    [false, true],
+    [true, false],
+  ])(
+    "on a direct-listed EUR card Element with disable_wallets=%s, wallets enabled is %s",
+    (disableWallets, expected) => {
+      type ClientConfirmPayment = Extract<CheckoutPaymentConfig, { integration: "payment_element_client_confirm" }>;
+      const checkoutPayment: ClientConfirmPayment = {
+        integration: "payment_element_client_confirm",
+        fallback_reason: null,
+        recurring_upi_registration: false,
+        disable_wallets: disableWallets,
+        request_apple_pay_merchant_tokens: false,
+        payment_element_wallets: true,
+        flat_payment_methods: true,
+        elements_options: {
+          stripe_elements_mode: "payment",
+          currency: "eur",
+          buyer_currency_presentment: false,
+          presentment_amount_cents: 1_500,
+          listed_currency_display: { currency: "eur", subunit_to_unit: 100 },
+          payment_method_types: ["card"],
+          payment_method_list_token: null,
+          stripe_link_enabled: false,
+          stripe_connect_account_id: null,
+          direct_listed_card: true,
+        },
+      };
+      const checkoutState = state();
+      const [product] = checkoutState.products;
+      if (product === undefined) throw new Error("Expected a checkout product");
+      if (checkoutState.surcharges.type !== "loaded") throw new Error("Expected loaded surcharges");
+
+      renderPaymentForm({
+        ...checkoutState,
+        buyerCurrency: "eur",
+        products: [{ ...product, price: 1_800, requirePayment: true, listedPriceCents: 1_500 }],
+        surcharges: { type: "loaded", result: { ...checkoutState.surcharges.result, subtotal: 1_800 } },
+        checkoutPayment,
+      });
+
+      expect(paymentElementInputRender.walletsEnabled).toBe(expected);
+    },
+  );
+
   it("does not reuse a native PayPal agreement after PayPal changes the tax location", async () => {
     const surchargeResult = {
       vat_id_valid: false,
@@ -415,6 +1126,10 @@ describe("PaymentForm validation-failure feedback", () => {
         price: 1_000,
         requirePayment: true,
         supportsPaypal: "native" as const,
+        paypalCardFundingDisabled: false,
+        // A discount keeps this cart on the saved-agreement flow, which is the flow this test
+        // covers; the one-time order flow has its own tax-location coverage below.
+        discountCode: "SAVE10",
       })),
     });
     paypalMock.createBillingAgreement.mockImplementation(async (token: string) => ({
@@ -476,6 +1191,191 @@ describe("PaymentForm validation-failure feedback", () => {
     );
   });
 
+  it("keeps a mainland-China buyer on China when PayPal answers C2", async () => {
+    const checkoutState = state({
+      countries: { US: "United States", CN: "China" },
+      country: "CN",
+      paymentMethod: "paypal",
+      paypalClientId: "paypal-client-id",
+      status: { type: "starting" },
+      products: state().products.map((product) => ({
+        ...product,
+        price: 1_000,
+        requirePayment: true,
+        supportsPaypal: "native" as const,
+        paypalCardFundingDisabled: false,
+      })),
+      surcharges: {
+        type: "loaded",
+        result: {
+          vat_id_valid: false,
+          has_vat_id_input: false,
+          shipping_rate_cents: 0,
+          tax_cents: 0,
+          tax_included_cents: 0,
+          subtotal: 1_000,
+          buyer_currency_quote: null,
+        },
+      },
+    });
+    paypalMock.createOneTimeOrder.mockResolvedValue({ id: "PAYPAL-ORDER-1", totalCents: 1_000 });
+    paypalMock.getPaymentMethodResult.mockResolvedValue({ type: "paypal", reusable: false });
+
+    const harness: CheckoutHarness = { dispatch: () => undefined, actions: [] };
+    render(<StatefulPaymentForm initial={checkoutState} harness={harness} />);
+
+    await waitFor(() => expect(paypalMock.buttonsConfig).not.toBeNull());
+    const order = {
+      payment_source: {
+        paypal: { email_address: "paypal-buyer@example.com", address: { country_code: "C2" } },
+      },
+    };
+    await paypalMock.buttonsConfig?.onApprove(
+      { orderID: "PAYPAL-ORDER-1" },
+      { order: { get: () => Promise.resolve(order) } },
+    );
+
+    // C2 is PayPal's code for mainland China; carried through unmapped it is not a country the
+    // checkout list has, and the buyer's country control fell through to Afghanistan.
+    const action = harness.actions.find((action) => action.type === "set-paypal-billing-address");
+    if (!action) throw new Error("Expected the PayPal billing address");
+    expect(action).toMatchObject({ country: "CN" });
+    expect(reduceCheckoutState(checkoutState, action).country).toBe("CN");
+    expect(reduceCheckoutState(checkoutState, action).warning).toBeNull();
+    expect(paypalMock.getPaymentMethodResult).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "paypal-native",
+        info: { kind: "oneTime", orderId: "PAYPAL-ORDER-1", email: "paypal-buyer@example.com", country: "CN" },
+      }),
+    );
+  });
+
+  it.each(["wallet", "payer", "country change"])("approves an order with a %s response", async (shape) => {
+    const checkoutState = state({
+      country: "US",
+      zipCode: "10001",
+      paymentMethod: "paypal",
+      paypalClientId: "paypal-client-id",
+      status: { type: "starting" },
+      products: state().products.map((product) => ({
+        ...product,
+        price: 1_000,
+        requirePayment: true,
+        supportsPaypal: "native" as const,
+        paypalCardFundingDisabled: false,
+      })),
+      surcharges: {
+        type: "loaded",
+        result: {
+          vat_id_valid: false,
+          has_vat_id_input: false,
+          shipping_rate_cents: 0,
+          tax_cents: 0,
+          tax_included_cents: 0,
+          subtotal: 1_000,
+          buyer_currency_quote: null,
+        },
+      },
+    });
+    paypalMock.createOneTimeOrder.mockResolvedValue({ id: "PAYPAL-ORDER-1", totalCents: 1_000 });
+    paypalMock.getPaymentMethodResult.mockResolvedValue({ type: "paypal", reusable: false });
+
+    const harness: CheckoutHarness = { dispatch: () => undefined, actions: [] };
+    render(<StatefulPaymentForm initial={checkoutState} harness={harness} />);
+
+    await waitFor(() => expect(paypalMock.loadScript).toHaveBeenCalled());
+    // No vault flag: the SDK must not offer a saved-payment agreement for a one-time purchase.
+    expect(paypalMock.loadScript).toHaveBeenCalledWith(
+      expect.objectContaining({ clientId: "paypal-client-id", merchantId: "SELLER", vault: false }),
+    );
+
+    await waitFor(() => expect(paypalMock.buttonsConfig).not.toBeNull());
+    await expect(paypalMock.buttonsConfig?.createOrder?.()).resolves.toBe("PAYPAL-ORDER-1");
+    expect(paypalMock.createOneTimeOrder).toHaveBeenCalledWith(
+      expect.objectContaining({
+        permalink: "product-a",
+        priceCents: 1_000,
+        quantity: 1,
+        country: "US",
+        postalCode: "10001",
+      }),
+    );
+
+    const wallet = {
+      email_address: "paypal-buyer@example.com",
+      name: { given_name: "PayPal", surname: "Buyer" },
+      address: { country_code: shape === "country change" ? "CA" : "US" },
+    };
+    const order = shape === "payer" ? { payer: wallet } : { payment_source: { paypal: wallet } };
+    await paypalMock.buttonsConfig?.onApprove(
+      { orderID: "PAYPAL-ORDER-1" },
+      { order: { get: () => Promise.resolve(order) } },
+    );
+    if (shape === "country change") {
+      const action = harness.actions.find((action) => action.type === "set-paypal-billing-address");
+      if (!action) throw new Error("Expected the PayPal billing address");
+      const next = reduceCheckoutState(checkoutState, action);
+      expect(next.country).toBe("CA");
+      expect(next.zipCode).toBe("");
+      expect(paypalMock.getPaymentMethodResult).not.toHaveBeenCalled();
+      return;
+    }
+
+    expect(paypalMock.getPaymentMethodResult).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "paypal-native",
+        info: { kind: "oneTime", orderId: "PAYPAL-ORDER-1", email: "paypal-buyer@example.com", country: "US" },
+      }),
+    );
+  });
+
+  it("drops back to the saved-agreement flow when the server refuses the one-time order", async () => {
+    const checkoutState = state({
+      country: "US",
+      zipCode: "10001",
+      paymentMethod: "paypal",
+      paypalClientId: "paypal-client-id",
+      status: { type: "starting" },
+      products: state().products.map((product) => ({
+        ...product,
+        price: 1_000,
+        requirePayment: true,
+        supportsPaypal: "native" as const,
+        paypalCardFundingDisabled: false,
+      })),
+      surcharges: {
+        type: "loaded",
+        result: {
+          vat_id_valid: false,
+          has_vat_id_input: false,
+          shipping_rate_cents: 0,
+          tax_cents: 0,
+          tax_included_cents: 0,
+          subtotal: 1_000,
+          buyer_currency_quote: null,
+        },
+      },
+    });
+    paypalMock.createOneTimeOrder.mockRejectedValue(new Error("PayPal is not available for this order"));
+    const { rerenderWith } = renderPaymentForm(checkoutState);
+
+    await waitFor(() => expect(paypalMock.buttonsConfig).not.toBeNull());
+    await expect(paypalMock.buttonsConfig?.createOrder?.()).rejects.toThrow("PayPal is not available for this order");
+
+    await waitFor(() =>
+      expect(paypalMock.loadScript).toHaveBeenLastCalledWith(
+        expect.objectContaining({ clientId: "paypal-client-id", vault: true }),
+      ),
+    );
+
+    rerenderWith({ ...checkoutState, zipCode: "97201" });
+    await waitFor(() =>
+      expect(paypalMock.loadScript).toHaveBeenLastCalledWith(
+        expect.objectContaining({ merchantId: "SELLER", vault: false }),
+      ),
+    );
+  });
+
   it("clears a leftover native PayPal payment method when the next approval changes tax location", async () => {
     const leftoverPayment = { type: "paypal", reusable: false, leftover: true };
     const checkoutState = state({
@@ -490,6 +1390,7 @@ describe("PaymentForm validation-failure feedback", () => {
         price: 1_000,
         requirePayment: true,
         supportsPaypal: "native" as const,
+        paypalCardFundingDisabled: false,
       })),
     });
     paypalMock.createBillingAgreement.mockImplementation(async (token: string) => ({
@@ -689,5 +1590,508 @@ describe("PaymentForm validation-failure feedback", () => {
     expect(screen.getByLabelText("Nickname").getAttribute("aria-describedby")).toBe(
       screen.getByText("This field is required.").id,
     );
+  });
+});
+
+describe("PaymentForm import charges notice", () => {
+  afterEach(cleanup);
+
+  const NOTICE = "Import taxes and duties may be charged by the carrier on delivery.";
+  const shippingState = (country: string) => {
+    const base = state();
+    return {
+      ...base,
+      country,
+      products: base.products.map((p) => ({ ...p, requireShipping: true, shippableCountryCodes: ["US", "DE"] })),
+    };
+  };
+
+  it("warns buyers shipping physical goods outside the US, Canada, and the UK", () => {
+    renderPaymentForm(shippingState("DE"));
+    expect(screen.getByText(NOTICE, { exact: false })).toBeTruthy();
+  });
+
+  it("stays quiet for US, Canadian, and UK addresses", () => {
+    for (const country of ["US", "CA", "GB"]) {
+      const { unmount } = renderPaymentForm(shippingState(country));
+      expect(screen.queryByText(NOTICE, { exact: false })).toBeNull();
+      unmount();
+    }
+  });
+
+  it("does not show on digital-only checkouts", () => {
+    renderPaymentForm({ ...state(), country: "DE" });
+    expect(screen.queryByText(NOTICE, { exact: false })).toBeNull();
+  });
+});
+
+describe("PaymentForm payment method visibility", () => {
+  it("passes the seller's Link setting down to the card fields — Link renders the save-info block", () => {
+    const checkoutState = state();
+    const [product] = checkoutState.products;
+    if (product === undefined) throw new Error("Expected a checkout product");
+
+    renderPaymentForm({
+      ...checkoutState,
+      products: [{ ...product, requirePayment: true }],
+      checkoutPayment: { ...cardElementConfig, stripe_link_enabled: false },
+    });
+
+    expect(cardElementInputRender.enableLink).toBe(false);
+  });
+
+  it("leaves Link on the card fields for a lane with no card_element config", () => {
+    type ClientConfirmPayment = Extract<CheckoutPaymentConfig, { integration: "payment_element_client_confirm" }>;
+    const checkoutPayment: ClientConfirmPayment = {
+      integration: "payment_element_client_confirm",
+      fallback_reason: null,
+      recurring_upi_registration: false,
+      disable_wallets: false,
+      request_apple_pay_merchant_tokens: false,
+      payment_element_wallets: false,
+      flat_payment_methods: false,
+      elements_options: {
+        stripe_elements_mode: "payment",
+        currency: "usd",
+        buyer_currency_presentment: false,
+        presentment_amount_cents: null,
+        listed_currency_display: null,
+        payment_method_types: ["card"],
+        inr_local_methods: [],
+        payment_method_list_token: null,
+        stripe_link_enabled: false,
+        stripe_connect_account_id: null,
+      },
+    };
+    const checkoutState = state();
+    const [product] = checkoutState.products;
+    if (product === undefined) throw new Error("Expected a checkout product");
+
+    renderPaymentForm({
+      ...checkoutState,
+      products: [{ ...product, requirePayment: true }],
+      checkoutPayment,
+      usingSavedCard: true,
+    });
+
+    expect(cardElementInputRender.enableLink).toBe(false);
+  });
+
+  it("hides PayPal's card funding button when every seller in the cart switched it off", async () => {
+    const checkoutState = state({
+      paypalClientId: "paypal-client-id",
+      products: state().products.map((product) => ({
+        ...product,
+        requirePayment: true,
+        supportsPaypal: "native" as const,
+        paypalCardFundingDisabled: true,
+      })),
+    });
+    renderPaymentForm(checkoutState);
+
+    await waitFor(() => expect(paypalMock.loadScript).toHaveBeenCalled());
+    expect(paypalMock.loadScript).toHaveBeenCalledWith(
+      expect.objectContaining({ clientId: "paypal-client-id", vault: true, disableFunding: "card" }),
+    );
+  });
+
+  it("re-decides PayPal's card funding button when an accepted offer changes the cart", async () => {
+    paypalMock.loadScript.mockReset();
+    paypalMock.render.mockReset();
+    paypalMock.loadScript.mockResolvedValue({
+      Buttons: (config: PayPalButtonsConfig) => {
+        paypalMock.buttonsConfig = config;
+        return { render: paypalMock.render };
+      },
+    });
+
+    const [product] = state().products;
+    if (product === undefined) throw new Error("Expected a checkout product");
+    const harness: CheckoutHarness = { dispatch: () => {}, actions: [] };
+    const mixedCart = state({
+      paypalClientId: "paypal-client-id",
+      paymentMethod: "paypal",
+      products: [
+        { ...product, requirePayment: true, supportsPaypal: "native" as const, paypalCardFundingDisabled: false },
+        {
+          ...product,
+          permalink: "product-b",
+          requirePayment: true,
+          supportsPaypal: "native" as const,
+          paypalCardFundingDisabled: true,
+        },
+      ],
+    });
+    render(<StatefulPaymentForm initial={mixedCart} harness={harness} />);
+
+    await waitFor(() => expect(paypalMock.render).toHaveBeenCalled());
+    expect(paypalMock.loadScript.mock.calls.at(-1)?.[0]).not.toHaveProperty("disableFunding");
+    const rendersBeforeCartChange = paypalMock.render.mock.calls.length;
+
+    act(() =>
+      harness.dispatch({
+        type: "update-products",
+        products: mixedCart.products.map((item) => ({ ...item, paypalCardFundingDisabled: true })),
+      }),
+    );
+
+    // The aggregate flipped, so the funding set is re-applied...
+    await waitFor(() => expect(paypalMock.loadScript.mock.calls.at(-1)?.[0]).toMatchObject({ disableFunding: "card" }));
+    // ...and the buttons rebuilt, because the funding set is fixed when the script loads.
+    await waitFor(() => expect(paypalMock.render.mock.calls.length).toBeGreaterThan(rendersBeforeCartChange));
+  });
+
+  it("keeps PayPal's card funding button when another seller in the cart still offers it", async () => {
+    const cartState = state();
+    const checkoutState = state({
+      paypalClientId: "paypal-client-id",
+      products: cartState.products
+        .flatMap((item) => [item, { ...item, permalink: "product-b" }])
+        .map((item, index) => ({
+          ...item,
+          requirePayment: true,
+          supportsPaypal: "native" as const,
+          paypalCardFundingDisabled: index === 0,
+        })),
+    });
+    renderPaymentForm(checkoutState);
+
+    await waitFor(() => expect(paypalMock.loadScript).toHaveBeenCalled());
+    expect(paypalMock.loadScript.mock.calls.at(-1)?.[0]).not.toHaveProperty("disableFunding");
+  });
+});
+
+describe("PaymentForm before the first quote", () => {
+  beforeEach(cleanup);
+  afterEach(cleanup);
+
+  const renderForm = (checkoutState: State) =>
+    render(
+      <LoggedInUserProvider value={null}>
+        <StateContext.Provider value={[checkoutState, vi.fn()] as const}>
+          <PaymentForm />
+        </StateContext.Provider>
+      </LoggedInUserProvider>,
+    );
+  const paid = (checkoutState: State): State => ({
+    ...checkoutState,
+    products: checkoutState.products.map((product) => ({ ...product, price: 1000, requirePayment: true })),
+  });
+
+  it("shows a free cart's own layout while its quote loads", () => {
+    renderForm(state({ surcharges: { type: "pending" } }));
+    expect(screen.queryByText("Pay with")).toBeNull();
+    expect(screen.queryByLabelText("Full name")).toBeNull();
+    expect(screen.queryByLabelText("ZIP code")).toBeNull();
+  });
+
+  it("keeps the card form for a paid cart while its quote loads", () => {
+    renderForm(paid(state({ surcharges: { type: "pending" } })));
+    expect(screen.getByText("Pay with")).toBeTruthy();
+    expect(screen.getByLabelText("Full name")).toBeTruthy();
+  });
+});
+
+describe("PaymentForm shipping country", () => {
+  beforeEach(cleanup);
+  afterEach(cleanup);
+
+  const countries = { US: "United States", CA: "Canada", DE: "Germany" };
+  const [baseProduct] = state().products;
+  if (!baseProduct) throw new Error("expected a base product");
+  const product = (overrides: Partial<typeof baseProduct>) => ({
+    ...baseProduct,
+    customFields: [],
+    price: 1000,
+    requirePayment: true,
+    ...overrides,
+  });
+  const physical = (name: string, shippableCountryCodes: string[], shipsNowhere = false) =>
+    product({
+      permalink: name.toLowerCase(),
+      name,
+      requireShipping: true,
+      nativeType: "physical",
+      shippableCountryCodes,
+      shipsNowhere,
+    });
+  const countryOptions = () =>
+    Array.from(within(screen.getByLabelText("Country")).getAllByRole("option")).map((option) => option.textContent);
+  const payButton = () => screen.getByRole("button", { name: "Pay" });
+
+  it("offers only the countries a physical product ships to", () => {
+    renderPaymentForm(state({ countries, products: [physical("Shirt", ["US", "CA"])] }));
+
+    expect(countryOptions()).toEqual(["United States", "Canada"]);
+    expect(payButton().hasAttribute("disabled")).toBe(false);
+  });
+
+  it("shows a physical product that ships nowhere as unavailable, with no country to pick", () => {
+    renderPaymentForm(state({ countries, products: [physical("Poster", [], true)] }));
+
+    expect(screen.getByText("Poster can't be shipped to any country right now.")).toBeTruthy();
+    expect(screen.queryByLabelText("Country")).toBeNull();
+    expect(screen.queryByRole("option", { name: "United States" })).toBeNull();
+    expect(payButton().hasAttribute("disabled")).toBe(true);
+  });
+
+  it("says a physical product can't ship before asking for the shipping address", () => {
+    renderPaymentForm(state({ countries, products: [physical("Poster", [], true)] }));
+
+    const [alert, ...duplicates] = screen.getAllByText("Poster can't be shipped to any country right now.");
+    if (!alert) throw new Error("expected the unavailable alert");
+    expect(duplicates).toHaveLength(0);
+    const fullName = screen.getByLabelText("Full name");
+    expect(alert.compareDocumentPosition(fullName) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByLabelText("Street address")).toBeTruthy();
+  });
+
+  it("names the unshippable product in a mixed cart and keeps Pay disabled", () => {
+    renderPaymentForm(
+      state({
+        countries,
+        products: [
+          physical("Shirt", ["US"]),
+          physical("Poster", [], true),
+          product({ permalink: "ebook", name: "Ebook" }),
+        ],
+      }),
+    );
+
+    expect(
+      screen.getByText("Poster can't be shipped to any country right now. Remove it from your cart to buy the rest."),
+    ).toBeTruthy();
+    expect(payButton().hasAttribute("disabled")).toBe(true);
+  });
+
+  it("lets a digital product that collects a shipping address ship to any country", () => {
+    renderPaymentForm(
+      state({
+        countries,
+        products: [product({ permalink: "zine", name: "Zine", requireShipping: true, shippableCountryCodes: [] })],
+      }),
+    );
+
+    expect(screen.queryByText(/can't be shipped/u)).toBeNull();
+    expect(countryOptions()).toEqual(["United States", "Canada", "Germany"]);
+    expect(payButton().hasAttribute("disabled")).toBe(false);
+  });
+
+  it("asks the buyer to choose a country the physical product ships to, instead of picking one", () => {
+    const lamp = physical("Lamp", ["CA", "DE"]);
+    const initial = reduceCheckoutState(state({ countries, products: [] }), {
+      type: "update-products",
+      products: [lamp],
+    });
+    const harness: CheckoutHarness = { dispatch: vi.fn(), actions: [] };
+    render(<StatefulPaymentForm initial={initial} harness={harness} />);
+
+    const select = screen.getByLabelText<HTMLSelectElement>("Country");
+    expect(select.value).toBe("");
+    expect(within(select).getByRole<HTMLOptionElement>("option", { name: "Choose a country" }).disabled).toBe(true);
+    const explanation = screen.getByText(
+      "This order can't be shipped to your country (United States). Choose the country you're shipping to.",
+    );
+    expect(select.getAttribute("aria-describedby")).toBe(explanation.id);
+    expect(payButton().hasAttribute("disabled")).toBe(true);
+
+    fireEvent.change(select, { target: { value: "CA" } });
+
+    expect(harness.actions).toContainEqual(expect.objectContaining({ type: "set-value", country: "CA" }));
+    expect(screen.getByLabelText<HTMLSelectElement>("Country").value).toBe("CA");
+    expect(screen.queryByText(/can't be shipped to your country/u)).toBeNull();
+  });
+
+  it("keeps a digital cart's billing country choices", () => {
+    renderPaymentForm(state({ countries, products: [product({ permalink: "ebook", name: "Ebook" })] }));
+
+    expect(countryOptions()).toEqual(["United States", "Canada", "Germany"]);
+    expect(payButton().hasAttribute("disabled")).toBe(false);
+  });
+});
+
+describe("PaymentForm saved PayPal account", () => {
+  beforeEach(() => {
+    paypalMock.buttonsConfig = null;
+    paypalMock.createBillingAgreement.mockReset();
+    paypalMock.createOneTimeOrder.mockReset();
+    paypalMock.getPaymentMethodResult.mockReset();
+    paypalMock.loadScript.mockReset();
+    paypalMock.render.mockReset();
+    paypalMock.loadScript.mockResolvedValue({
+      Buttons: (config: PayPalButtonsConfig) => {
+        paypalMock.buttonsConfig = config;
+        return { render: paypalMock.render };
+      },
+    });
+  });
+  afterEach(cleanup);
+
+  const managedPayPalState = (overrides: Partial<State> = {}) =>
+    state({
+      paymentMethod: "paypal",
+      savedPayPal: { visual: "paypal-buyer@example.com" },
+      paypalClientId: "paypal-client-id",
+      payLabel: "Update membership",
+      zipCode: "10001",
+      customFieldValues: { "field-1": "Nick" },
+      products: state().products.map((product) => ({
+        ...product,
+        price: 1_000,
+        requirePayment: true,
+        supportsPaypal: "native" as const,
+      })),
+      ...overrides,
+    });
+  const harness = (): CheckoutHarness => ({ dispatch: () => undefined, actions: [] });
+
+  it("keeps the saved account without asking PayPal for a new agreement", async () => {
+    const checkout = harness();
+    render(<StatefulPaymentForm initial={managedPayPalState()} harness={checkout} />);
+
+    expect(screen.getByRole("radio", { name: "PayPal · paypal-buyer@example.com" })).toHaveProperty("checked", true);
+    fireEvent.click(screen.getByRole("button", { name: "Update membership" }));
+    // The host page moves an accepted offer on to validation.
+    act(() => checkout.dispatch({ type: "validate" }));
+
+    await waitFor(() =>
+      expect(checkout.actions).toContainEqual({ type: "set-payment-method", paymentMethod: { type: "saved" } }),
+    );
+    expect(paypalMock.render).not.toHaveBeenCalled();
+    expect(paypalMock.createBillingAgreement).not.toHaveBeenCalled();
+  });
+
+  it("keeps the saved account selectable without offering another one while the PayPal SDK is unavailable", () => {
+    render(<StatefulPaymentForm initial={managedPayPalState({ paypalClientId: "" })} harness={harness()} />);
+
+    expect(screen.getByRole("radio", { name: "PayPal · paypal-buyer@example.com" })).toHaveProperty("checked", true);
+    expect(screen.queryByRole("button", { name: "Use a different PayPal account" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Update membership" })).toBeTruthy();
+  });
+
+  it("offers PayPal's own button only once the buyer asks for a different account", async () => {
+    render(<StatefulPaymentForm initial={managedPayPalState()} harness={harness()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Use a different PayPal account" }));
+
+    expect(screen.queryByRole("button", { name: "Update membership" })).toBeNull();
+    await waitFor(() => expect(paypalMock.render).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: "Keep the saved PayPal account" })).toBeTruthy();
+  });
+
+  it("lets the buyer switch from the saved account to the card fields", () => {
+    const checkout = harness();
+    render(<StatefulPaymentForm initial={managedPayPalState()} harness={checkout} />);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Card" }));
+
+    expect(checkout.actions).toContainEqual({ type: "set-value", paymentMethod: "card" });
+    expect(screen.queryByRole("button", { name: "Use a different PayPal account" })).toBeNull();
+  });
+
+  it("keeps the submit button when the buyer picks a free plan from the saved PayPal lane", async () => {
+    const checkout = harness();
+    const freePlan = managedPayPalState();
+    render(
+      <StatefulPaymentForm
+        initial={{
+          ...freePlan,
+          products: freePlan.products.map((product) => ({ ...product, price: 0, requirePayment: false })),
+        }}
+        harness={checkout}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Update membership" }));
+    act(() => checkout.dispatch({ type: "validate" }));
+
+    await waitFor(() =>
+      expect(checkout.actions).toContainEqual({
+        type: "set-payment-method",
+        paymentMethod: { type: "not-applicable" },
+      }),
+    );
+  });
+
+  it("leaves checkout without a saved account on PayPal's own button", async () => {
+    render(<StatefulPaymentForm initial={managedPayPalState({ savedPayPal: null })} harness={harness()} />);
+
+    await waitFor(() => expect(paypalMock.render).toHaveBeenCalled());
+    expect(screen.getByRole("radio", { name: "PayPal" })).toHaveProperty("checked", true);
+    expect(screen.queryByRole("button", { name: "Update membership" })).toBeNull();
+  });
+});
+
+describe("pay recap", () => {
+  const renderWithRecap = (recap: PayRecap | null, overrides: Partial<State> = {}) => {
+    const base = state();
+    return render(
+      <LoggedInUserProvider value={null}>
+        <StateContext.Provider
+          value={
+            [
+              state({ products: base.products.map((item) => ({ ...item, requirePayment: true })), ...overrides }),
+              vi.fn(),
+            ] as const
+          }
+        >
+          <PayRecapContext.Provider value={recap}>
+            <PaymentForm />
+          </PayRecapContext.Provider>
+        </StateContext.Provider>
+      </LoggedInUserProvider>,
+    );
+  };
+
+  afterEach(cleanup);
+
+  it("puts the amount on the pay button and names each paid item of a mixed cart", () => {
+    renderWithRecap({ amount: "$49", paidLines: [{ name: "Lifetime Membership", price: "$49" }] });
+
+    expect(screen.getByRole("button", { name: "Pay $49" })).toBeTruthy();
+    expect(screen.getByText("You are paying for: Lifetime Membership ($49)")).toBeTruthy();
+  });
+
+  it("shows no item line when the cart has no free item", () => {
+    renderWithRecap({ amount: "$49", paidLines: [] });
+
+    expect(screen.getByRole("button", { name: "Pay $49" })).toBeTruthy();
+    expect(screen.queryByText(/You are paying for/u)).toBeNull();
+  });
+
+  it("keeps the line in place with pending prices while no amount is settled", () => {
+    renderWithRecap({
+      amount: null,
+      paidLines: [
+        { name: "Lifetime Membership", price: null },
+        { name: "Shipping", price: null },
+      ],
+    });
+
+    expect(screen.getByRole("button", { name: "Pay" })).toBeTruthy();
+    const line = screen.getByText(/You are paying for:/u);
+    expect(line.textContent).toBe("You are paying for: Lifetime Membership , Shipping ");
+    expect(line.getAttribute("aria-busy")).toBe("true");
+    expect(line.querySelectorAll('[data-slot="skeleton"]')).toHaveLength(2);
+  });
+
+  it("names each paid item above the native PayPal button too", async () => {
+    paypalMock.render.mockReset();
+    paypalMock.loadScript.mockResolvedValue({ Buttons: () => ({ render: paypalMock.render }) });
+    renderWithRecap(
+      { amount: "$49", paidLines: [{ name: "Lifetime Membership", price: "$49" }] },
+      {
+        paymentMethod: "paypal",
+        paypalClientId: "paypal-client-id",
+        products: state().products.map((item) => ({
+          ...item,
+          requirePayment: true,
+          supportsPaypal: "native" as const,
+          paypalCardFundingDisabled: false,
+        })),
+      },
+    );
+
+    expect(await screen.findByText("You are paying for: Lifetime Membership ($49)")).toBeTruthy();
   });
 });

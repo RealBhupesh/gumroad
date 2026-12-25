@@ -14,37 +14,6 @@ describe UrlRedirect do
     expect(url_redirect.token.size).to be > 10
   end
 
-  describe "product_files_hash" do
-    let(:product) { create(:product) }
-    let!(:readable_document) { create(:readable_document, link: product) }
-    let!(:video) { create(:streamable_video, link: product) }
-    let!(:stream_only_video) { create(:streamable_video, stream_only: true, link: product, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/43a5363194e74e9ee75b6203eaea6705/original/episode2.mp4") }
-    let!(:deleted_file) { create(:listenable_audio, deleted_at: Time.current) }
-    let(:purchase) { create(:purchase, link: product) }
-    let(:url_redirect) { create(:url_redirect, purchase:) }
-
-    before do
-      allow_any_instance_of(Aws::S3::Object).to receive(:content_length).and_return(1_000_000)
-    end
-
-    it "only contains alive, non-stream only product files" do
-      travel_to(Time.current) do
-        product_files_hash = JSON.parse(url_redirect.product_files_hash)
-
-        expect(product_files_hash.length).to eq 2
-
-        expect(product_files_hash).to include("url" => purchase.url_redirect.signed_location_for_file(readable_document),
-                                              "filename" => readable_document.s3_filename)
-        expect(product_files_hash).to include("url" => purchase.url_redirect.signed_location_for_file(video),
-                                              "filename" => video.s3_filename)
-        expect(product_files_hash).to_not include("url" => purchase.url_redirect.signed_location_for_file(stream_only_video),
-                                                  "filename" => stream_only_video.s3_filename)
-        expect(product_files_hash).to_not include("url" => purchase.url_redirect.signed_location_for_file(deleted_file),
-                                                  "filename" => deleted_file.s3_filename)
-      end
-    end
-  end
-
   describe "referenced_link" do
     describe "test purchase" do
       before do
@@ -144,6 +113,14 @@ describe UrlRedirect do
           .to eq(url)
       end
     end
+
+    it "does not sign the original upload when the only file still needs a stamp" do
+      product = create(:product)
+      product.product_files << create(:readable_document, pdf_stamp_enabled: true)
+      url_redirect = create(:url_redirect, link: product)
+
+      expect(url_redirect.redirect_or_s3_location).to eq(url_redirect.download_page_url)
+    end
   end
 
   describe "#is_file_downloadable" do
@@ -173,6 +150,61 @@ describe UrlRedirect do
       product_file = create(:readable_document, link: product)
 
       expect(url_redirect.is_file_downloadable?(product_file)).to eq(true)
+    end
+
+    # The mobile purchases list maps every file of every purchase through this check.
+    it "does not look up grants for a file whose downloads are on" do
+      product_file = create(:readable_document, link: product)
+      queries = []
+      record_query = ->(*, payload) { queries << payload[:sql] }
+
+      ActiveSupport::Notifications.subscribed(record_query, "sql.active_record") do
+        url_redirect.is_file_downloadable?(product_file)
+      end
+
+      expect(queries.grep(/product_file_download_grants/)).to be_empty
+    end
+
+    context "when this buyer was granted the file" do
+      let(:product_file) { create(:streamable_video, stream_only: true, link: product) }
+
+      before { create(:product_file_download_grant, url_redirect:, product_file:) }
+
+      it "returns true for a file the seller made stream-only" do
+        expect(url_redirect.is_file_downloadable?(product_file)).to eq(true)
+      end
+
+      it "leaves a second stream-only file of the same product unreadable as a download" do
+        other_file = create(:streamable_video, stream_only: true, link: product)
+
+        expect(url_redirect.is_file_downloadable?(other_file)).to eq(false)
+      end
+
+      it "returns false for a rental" do
+        url_redirect.update!(is_rental: true)
+
+        expect(url_redirect.is_file_downloadable?(product_file)).to eq(false)
+      end
+
+      it "lists a download url in this buyer's mobile file data only" do
+        other_redirect = create(:url_redirect, purchase: create(:purchase, link: product))
+
+        expect(url_redirect.mobile_product_file_json_data(product_file)[:download_url]).to include("/#{url_redirect.token}/")
+        expect(other_redirect.mobile_product_file_json_data(product_file)).not_to have_key(:download_url)
+      end
+
+      it "returns false once the grant is revoked" do
+        url_redirect.product_file_download_grants.destroy_all
+
+        expect(UrlRedirect.find(url_redirect.id).is_file_downloadable?(product_file)).to eq(false)
+      end
+    end
+
+    it "returns false for an external link even when granted" do
+      product_file = create(:external_link, link: product)
+      create(:product_file_download_grant, url_redirect:, product_file:)
+
+      expect(url_redirect.reload.is_file_downloadable?(product_file)).to eq(false)
     end
   end
 
@@ -238,12 +270,49 @@ describe UrlRedirect do
       end
     end
 
-    it "returns nil and does not create an archive when a member product has stampable pdfs" do
+    it "keeps the bundle's own files in the archive and leaves out a member's stampable pdf" do
       add_member_files(stampable: true)
+      own_file = create(:product_file, link: bundle, display_name: "bundle-own")
+      bundle_purchase.create_artifacts_and_send_receipt!
+      redirect = bundle_purchase.url_redirect
+
+      stamped_ids = bundle.bundle_products.flat_map { |bundle_product| bundle_product.product.product_files.alive.filter_map { _1.id if _1.must_be_pdf_stamped? } }
+      file_ids = redirect.bundle_archive_product_files.map(&:id)
+
+      expect(stamped_ids).not_to be_empty
+      expect(file_ids).to include(own_file.id)
+      expect(file_ids & stamped_ids).to be_empty
+      expect(redirect.bundle_archive_omits_granted_files?).to eq(true)
+    end
+
+    it "includes the bundle's own files alongside the members'" do
+      add_member_files
+      own_file = create(:product_file, link: bundle, display_name: "bundle-own")
       bundle_purchase.create_artifacts_and_send_receipt!
 
-      expect(bundle_purchase.url_redirect.bundle_archive).to eq(nil)
-      expect(bundle.product_files_archives.alive).to be_empty
+      file_ids = bundle_purchase.url_redirect.bundle_archive_product_files.map(&:id)
+      member_file_ids = bundle.bundle_products.flat_map { |bundle_product| bundle_product.product.product_files.alive.map(&:id) }
+
+      expect(file_ids).to match_array(member_file_ids + [own_file.id])
+    end
+
+    it "leaves the bundle's own deleted files out of the archive" do
+      add_member_files
+      own_file = create(:product_file, link: bundle, display_name: "bundle-own")
+      bundle_purchase.create_artifacts_and_send_receipt!
+      own_file.mark_deleted!
+
+      expect(bundle_purchase.url_redirect.bundle_archive_product_files.map(&:id)).not_to include(own_file.id)
+    end
+
+    it "keeps the members' files in the archive when the bundle's own file is a stampable pdf" do
+      add_member_files
+      create(:readable_document, pdf_stamp_enabled: true, link: bundle, display_name: "stamped-own")
+      bundle_purchase.create_artifacts_and_send_receipt!
+
+      file_ids = bundle_purchase.url_redirect.bundle_archive_product_files.map(&:id)
+
+      expect(file_ids).to match_array(bundle.bundle_products.flat_map { |bundle_product| bundle_product.product.product_files.alive.map(&:id) })
     end
 
     it "does not include files from another purchase of the same bundle" do
@@ -261,6 +330,297 @@ describe UrlRedirect do
       files_for_original_token = bundle_purchase.url_redirect.bundle_archive_product_files
       expect(files_for_original_token.map(&:link_id)).to match_array(original_product_ids)
       expect(files_for_original_token.map(&:link_id)).not_to include(new_bundle_product.product_id)
+    end
+
+    def entity_archive_count
+      ProductFilesArchive.alive.where(link_id: bundle.id, folder_id: nil).count
+    end
+
+    it "does not queue a replacement ZIP while a too-large archive is inside its retry window" do
+      add_member_files
+      bundle_purchase.create_artifacts_and_send_receipt!
+      redirect = bundle_purchase.url_redirect
+      redirect.request_bundle_archive
+      redirect.matching_bundle_archives(redirect.bundle_archive_product_files).each(&:mark_too_large!)
+      redirect.product_files_archives.alive.each { _1.update_columns(updated_at: 1.hour.ago) }
+
+      expect { redirect.request_bundle_archive }.not_to change { entity_archive_count }
+    end
+
+    it "retries a too-large archive once its retry window has passed instead of spending the failure budget" do
+      add_member_files
+      bundle_purchase.create_artifacts_and_send_receipt!
+      redirect = bundle_purchase.url_redirect
+      redirect.request_bundle_archive
+      redirect.matching_bundle_archives(redirect.bundle_archive_product_files).each(&:mark_too_large!)
+      redirect.product_files_archives.alive.each { _1.update_columns(updated_at: 25.hours.ago) }
+
+      expect { redirect.request_bundle_archive }.to change { entity_archive_count }.by(1)
+      expect(bundle.product_files_archives.alive.order(:id).last).to be_queueing
+    end
+
+    it "widens the too-large retry window as attempts accumulate" do
+      add_member_files
+      bundle_purchase.create_artifacts_and_send_receipt!
+      redirect = bundle_purchase.url_redirect
+      bundle_files = redirect.bundle_archive_product_files
+      3.times { redirect.product_files_archives.create!(product_files: bundle_files).mark_too_large! }
+      expect(entity_archive_count).to eq(3)
+
+      redirect.product_files_archives.alive.each { _1.update_columns(updated_at: 25.hours.ago) }
+      expect { redirect.request_bundle_archive }.not_to change { entity_archive_count }
+
+      redirect.product_files_archives.alive.each { _1.update_columns(updated_at: 4.days.ago - 1.hour) }
+      expect { redirect.request_bundle_archive }.to change { entity_archive_count }.by(1)
+    end
+
+    it "caps the too-large retry window at a week" do
+      add_member_files
+      bundle_purchase.create_artifacts_and_send_receipt!
+      redirect = bundle_purchase.url_redirect
+      bundle_files = redirect.bundle_archive_product_files
+      8.times { redirect.product_files_archives.create!(product_files: bundle_files).mark_too_large! }
+
+      redirect.product_files_archives.alive.each { _1.update_columns(updated_at: 6.days.ago) }
+      expect { redirect.request_bundle_archive }.not_to change { entity_archive_count }
+
+      redirect.product_files_archives.alive.each { _1.update_columns(updated_at: 8.days.ago) }
+      expect { redirect.request_bundle_archive }.to change { entity_archive_count }.by(1)
+    end
+
+    it "follows the failed-archive retry rules when the latest attempt failed after an older too-large one" do
+      add_member_files
+      bundle_purchase.create_artifacts_and_send_receipt!
+      redirect = bundle_purchase.url_redirect
+      bundle_files = redirect.bundle_archive_product_files
+      3.times { redirect.product_files_archives.create!(product_files: bundle_files).mark_too_large! }
+      redirect.product_files_archives.alive.each { _1.update_columns(updated_at: 2.days.ago) }
+      redirect.product_files_archives.create!(product_files: bundle_files).mark_failed!
+
+      expect { redirect.request_bundle_archive }.to change { entity_archive_count }.by(1)
+    end
+
+    it "never starts a build when the ZIP is only read" do
+      add_member_files
+      bundle_purchase.create_artifacts_and_send_receipt!
+
+      expect { bundle_purchase.url_redirect.bundle_archive }.not_to change { entity_archive_count }
+    end
+
+    describe "#request_bundle_archive" do
+      let(:redirect) { bundle_purchase.url_redirect }
+
+      before do
+        add_member_files
+        bundle_purchase.create_artifacts_and_send_receipt!
+      end
+
+      it "starts a build and reports it as preparing until it is ready" do
+        expect(redirect.request_bundle_archive).to eq([nil, { status: "preparing", progress: nil }])
+        archive = bundle.product_files_archives.alive.entity_archives.sole
+
+        archive.mark_in_progress!
+        archive.mark_ready!
+
+        expect(redirect.request_bundle_archive).to eq([archive, { status: "ready", progress: 1.0 }])
+        expect(entity_archive_count).to eq(1)
+      end
+
+      context "when the seller replaces a ZIP after the buyer was promised an email" do
+        let(:old_build) { bundle.product_files_archives.alive.entity_archives.sole }
+
+        before do
+          files = redirect.bundle_archive_product_files
+          files.update_all(size: 4096)
+          files.first.update!(size: UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES + 1)
+          expect(redirect.request_bundle_archive.last).to include(email: true)
+          old_build.mark_deleted!
+          files.first.update!(size: 4096)
+        end
+
+        it "sends the email when the replacement is already ready" do
+          redirect.request_bundle_archive
+          replacement = bundle.product_files_archives.alive.entity_archives.sole
+          replacement.mark_in_progress!
+          replacement.mark_ready!
+
+          expect { SendProductFilesArchiveEmailsJob.new.perform(old_build.id) }
+            .to have_enqueued_mail(CustomerMailer, :zip_ready).with(redirect.id)
+        end
+
+        it "keeps the buyer on the old waitlist until the transfer succeeds" do
+          allow_any_instance_of(ProductFilesArchive).to receive(:add_to_email_waitlist).and_return(false)
+          expect { SendProductFilesArchiveEmailsJob.new.perform(old_build.id) }.to raise_error(/replacement waitlist/)
+          expect(old_build.waiting_buyer_ids(2)).to eq([redirect.id])
+
+          allow_any_instance_of(ProductFilesArchive).to receive(:add_to_email_waitlist).and_call_original
+          SendProductFilesArchiveEmailsJob.new.perform(old_build.id)
+          replacement = bundle.product_files_archives.alive.entity_archives.sole
+          expect(replacement.waiting_buyer_ids(2)).to eq([redirect.id])
+          expect(old_build.waiting_buyer_ids(2)).to be_empty
+        end
+
+        it "keeps the email promise when the replacement is below the threshold" do
+          expect(redirect.bundle_archive_product_files.sum(&:size)).to be < UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES
+          SendProductFilesArchiveEmailsJob.new.perform(old_build.id)
+          replacement = bundle.product_files_archives.alive.entity_archives.sole
+          replacement.mark_in_progress!
+          replacement.mark_ready!
+
+          expect { SendProductFilesArchiveEmailsJob.new.perform(replacement.id) }
+            .to have_enqueued_mail(CustomerMailer, :zip_ready).with(redirect.id)
+        end
+      end
+
+      it "lets the buyer request a new build when the first enqueue fails" do
+        allow(UpdateProductFilesArchiveWorker).to receive(:client_push).and_raise(Redis::CannotConnectError)
+        expect { redirect.request_bundle_archive }.to raise_error(Redis::CannotConnectError)
+        expect(bundle.product_files_archives.alive.entity_archives.sole).to be_failed
+
+        allow(UpdateProductFilesArchiveWorker).to receive(:client_push).and_call_original
+        expect(redirect.request_bundle_archive.last).to include(status: "preparing")
+        build = bundle.product_files_archives.alive.entity_archives.last
+        expect(UpdateProductFilesArchiveWorker).to have_enqueued_sidekiq_job(build.id)
+      end
+
+      it "waits for the current ZIP if a member changes after the old ZIP becomes ready" do
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", -1)
+        expect(redirect.request_bundle_archive.last).to include(email: true)
+        old = bundle.product_files_archives.alive.entity_archives.sole
+        old.mark_in_progress!
+        old.mark_ready!
+        redirect.bundle_archive_product_files.first.update!(display_name: "Updated file")
+        expect(redirect.bundle_archive).to be_nil
+
+        expect { SendProductFilesArchiveEmailsJob.new.perform(old.id) }.not_to have_enqueued_mail(CustomerMailer)
+        replacement = bundle.product_files_archives.alive.entity_archives.last
+        expect(replacement.id).not_to eq(old.id)
+        replacement.mark_in_progress!
+        replacement.mark_ready!
+        expect { SendProductFilesArchiveEmailsJob.new.perform(replacement.id) }
+          .to have_enqueued_mail(CustomerMailer, :zip_ready).with(redirect.id)
+      end
+
+      %i[failed too_large].each do |state|
+        it "emails the updated bundle when the previous ZIP becomes #{state}" do
+          stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", -1)
+          expect(redirect.request_bundle_archive.last).to include(email: true)
+          old = bundle.product_files_archives.alive.entity_archives.sole
+          old.mark_in_progress!
+          redirect.bundle_archive_product_files.first.update!(display_name: "Updated file")
+          old.public_send("mark_#{state}!")
+
+          expect { SendProductFilesArchiveEmailsJob.new.perform(old.id) }
+            .to change { bundle.product_files_archives.count }.by(1)
+            .and have_enqueued_mail(CustomerMailer, :zip_failed).exactly(0).times
+          replacement = bundle.product_files_archives.alive.entity_archives.last
+          replacement.mark_in_progress!
+          replacement.mark_ready!
+          expect { SendProductFilesArchiveEmailsJob.new.perform(replacement.id) }
+            .to have_enqueued_mail(CustomerMailer, :zip_ready).with(redirect.id).once
+        end
+      end
+
+      it "sends the ready link if another poll replaced a failed build before the email job ran" do
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", -1)
+        expect(redirect.request_bundle_archive.last).to include(email: true)
+        failed_build = bundle.product_files_archives.alive.entity_archives.sole
+        failed_build.mark_failed!
+        # Another buyer starts the replacement without joining its waitlist.
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", 100.megabytes)
+        redirect.request_bundle_archive
+        replacement = bundle.product_files_archives.alive.entity_archives.last
+        expect(replacement).not_to eq(failed_build)
+        replacement.mark_in_progress!
+        replacement.mark_ready!
+
+        expect { SendProductFilesArchiveEmailsJob.new.perform(failed_build.id) }
+          .to have_enqueued_mail(CustomerMailer, :zip_ready).with(redirect.id)
+          .and have_enqueued_mail(CustomerMailer, :zip_failed).exactly(0).times
+      end
+
+      it "sends a terminal failure without starting another build from the email job" do
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", -1)
+        expect(redirect.request_bundle_archive.last).to include(email: true)
+        failed_build = bundle.product_files_archives.alive.entity_archives.sole
+        failed_build.mark_failed!
+
+        expect { SendProductFilesArchiveEmailsJob.new.perform(failed_build.id) }
+          .to have_enqueued_mail(CustomerMailer, :zip_failed).with(redirect.id)
+          .and change { bundle.product_files_archives.count }.by(0)
+      end
+
+      it "persists the ZIP URL before it dispatches the buyer's build" do
+        allow(UpdateProductFilesArchiveWorker).to receive(:client_push).and_wrap_original do |original, item|
+          expect(ProductFilesArchive.find(item.fetch("args").first).url).to be_present
+          original.call(item)
+        end
+
+        expect(redirect.request_bundle_archive.last).to include(status: "preparing")
+      end
+
+      it "reports a ZIP too large to build" do
+        redirect.request_bundle_archive
+        bundle.product_files_archives.alive.entity_archives.sole.mark_too_large!
+
+        expect(redirect.request_bundle_archive).to eq([nil, { status: "failed", reason: "too_large", progress: nil }])
+      end
+
+      it "puts the buyer on the email waitlist when the files are over the email threshold" do
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", redirect.bundle_archive_product_files.sum { _1.size.to_i } - 1)
+
+        expect(redirect.request_bundle_archive).to eq([nil, { status: "preparing", progress: nil, email: true }])
+        build = bundle.product_files_archives.alive.entity_archives.sole
+        expect(build.waiting_buyer_ids(2)).to eq([redirect.id])
+      end
+
+      it "emails a buyer who joins the waitlist just as the build finishes" do
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", redirect.bundle_archive_product_files.sum { _1.size.to_i } - 1)
+        redirect.request_bundle_archive
+        build = bundle.product_files_archives.alive.entity_archives.sole
+        build.mark_in_progress!
+        allow_any_instance_of(ProductFilesArchive).to receive(:add_to_email_waitlist).and_wrap_original do |original, *args|
+          ProductFilesArchive.find(build.id).mark_ready!
+          original.call(*args)
+        end
+
+        redirect.request_bundle_archive
+
+        expect(SendProductFilesArchiveEmailsJob).to have_enqueued_sidekiq_job(build.id)
+      end
+
+      it "waits for the current build after Redis loses its progress" do
+        redirect.request_bundle_archive
+        build = bundle.product_files_archives.alive.entity_archives.sole
+        build.mark_in_progress!
+        $redis.del(UpdateProductFilesArchiveWorker.progress_key(build.id))
+
+        expect(redirect.request_bundle_archive).to eq([nil, { status: "preparing", progress: nil }])
+        expect(entity_archive_count).to eq(1)
+      end
+
+      it "leaves the buyer off the email waitlist under the email threshold" do
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", redirect.bundle_archive_product_files.sum { _1.size.to_i })
+
+        expect(redirect.request_bundle_archive).to eq([nil, { status: "preparing", progress: nil }])
+        expect(bundle.product_files_archives.alive.entity_archives.sole.waiting_buyer_ids(1)).to be_empty
+      end
+
+      it "only promises an email after Sidekiq accepts the delivery check" do
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", -1)
+        allow(SendProductFilesArchiveEmailsJob).to receive(:perform_in).and_return(nil)
+        expect(redirect.request_bundle_archive.last).not_to include(:email)
+
+        allow(SendProductFilesArchiveEmailsJob).to receive(:perform_in).and_call_original
+        expect(redirect.request_bundle_archive.last).to include(email: true)
+      end
+
+      it "promises no email when the waitlist cannot be written" do
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", -1)
+        allow($redis).to receive(:sadd?).and_raise(Redis::CannotConnectError)
+
+        expect(redirect.request_bundle_archive).to eq([nil, { status: "preparing", progress: nil }])
+      end
     end
   end
 
@@ -296,6 +656,23 @@ describe UrlRedirect do
       signed_s3_url = @url_redirect.signed_location_for_file(pdf_product_file)
       expect(signed_s3_url).to match(/X-Amz-Signature=/)
       expect(signed_s3_url).to match(/stamped_manual/)
+    end
+
+    it "does not sign the original upload when a stampable PDF has no stamped copy" do
+      pdf_product_file = @product.product_files.alive.pdf.last
+      pdf_product_file.update!(pdf_stamp_enabled: true)
+
+      expect(@url_redirect.signed_location_for_file(pdf_product_file)).to be_nil
+      expect(@url_redirect.signed_location_for_file(pdf_product_file, allow_unstamped: true)).to match(/manual/)
+    end
+
+    it "names the stamped copy of a file typed from its bytes with the detected extension" do
+      pdf_product_file = create(:readable_document, link: @product, url: "#{S3_BASE_URL}attachments/#{SecureRandom.hex}/original/Synthetic Book", pdf_stamp_enabled: true)
+      create(:stamped_pdf, url_redirect: @url_redirect, product_file: pdf_product_file, url: "#{S3_BASE_URL}attachments/#{SecureRandom.hex}/original/Synthetic Book_stamped")
+      allow_any_instance_of(Aws::S3::Object).to receive(:content_length).and_return(1)
+      allow_any_instance_of(Aws::S3::Object).to receive(:presigned_url) { |_, _, options| options[:response_content_disposition] }
+
+      expect(@url_redirect.signed_location_for_file(pdf_product_file)).to eq('attachment; filename="Synthetic Book_stamped.pdf"')
     end
   end
 
@@ -613,6 +990,46 @@ describe UrlRedirect do
     end
   end
 
+  describe "#hls_playlist_or_smil_xml_path" do
+    before do
+      @product = create(:product)
+      @product_file = create(:product_file, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/2/original/chapter2.mp4")
+      @product.product_files << @product_file
+      @url_redirect = create(:url_redirect, link: @product, purchase: nil)
+      allow_any_instance_of(Aws::S3::Object).to receive(:content_length).and_return(1_000_000)
+    end
+
+    it "returns the HLS playlist path when the file is marked as transcoded for HLS" do
+      @product_file.update!(is_transcoded_for_hls: true)
+
+      expect(@url_redirect.hls_playlist_or_smil_xml_path(@product_file)).to include "index.m3u8"
+    end
+
+    it "returns the HLS playlist path when the flag is stale but a completed HLS rendition exists" do
+      create(:transcoded_video, streamable: @product_file, original_video_key: @product_file.s3_key,
+                                transcoded_video_key: "attachments/2/original/chapter2/hls/index.m3u8",
+                                is_hls: true, state: "completed")
+
+      expect(@product_file.reload.is_transcoded_for_hls?).to be(false)
+      expect(@url_redirect.hls_playlist_or_smil_xml_path(@product_file)).to include "index.m3u8"
+    end
+
+    it "returns the SMIL path when the file has no HLS rendition" do
+      create(:transcoded_video, streamable: @product_file, original_video_key: @product_file.s3_key,
+                                is_hls: false, state: "completed")
+
+      expect(@url_redirect.hls_playlist_or_smil_xml_path(@product_file)).to include "stream.smil"
+    end
+
+    it "returns the SMIL path when the HLS rendition does not belong to this file's upload" do
+      create(:transcoded_video, streamable: @product_file, original_video_key: "attachments/9/original/other.mp4",
+                                transcoded_video_key: "attachments/9/original/other/hls/index.m3u8",
+                                is_hls: true, state: "completed")
+
+      expect(@url_redirect.hls_playlist_or_smil_xml_path(@product_file)).to include "stream.smil"
+    end
+  end
+
   describe "#html5_video_url_and_guid_for_product_file" do
     before do
       @multifile_product = create(:product)
@@ -647,6 +1064,25 @@ describe UrlRedirect do
         video_url, guid = @multifile_url_redirect.send(:html5_video_url_and_guid_for_product_file, @file_2)
         expect(video_url).to eq(expected_video_url)
         expect(guid).to eq(expected_guid)
+      end
+    end
+
+    context "when the file's key is not under the attachments/<guid>/original layout" do
+      let(:odd_file) { create(:product_file, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/i170probe/variant.mp4") }
+
+      before { @multifile_product.product_files << odd_file }
+
+      it "returns the signed URL unchanged with no guid" do
+        freeze_time do
+          video_url, guid = @multifile_url_redirect.send(:html5_video_url_and_guid_for_product_file, odd_file)
+          expect(guid).to be_nil
+          expect(video_url).to eq(@multifile_url_redirect.signed_video_url(odd_file))
+        end
+      end
+
+      it "still builds the playlist for every video file" do
+        playlist = @multifile_url_redirect.video_files_playlist(odd_file)[:playlist]
+        expect(playlist.map { |video| video[:external_id] }).to contain_exactly(@file_1.external_id, @file_2.external_id, odd_file.external_id)
       end
     end
   end
@@ -769,16 +1205,40 @@ describe UrlRedirect do
         end
       end
 
-      it "returns the rich content of the cheapest variant when the purchase is associated with a deleted variant" do
+      it "serves the variant's own content when the variant's category is gone" do
+        # Legacy variants can have variant_category_id NULL; Variant#link delegates to
+        # the missing category and raises instead of yielding a product.
+        variant_rich_content = @variant.alive_rich_contents.first
+        @variant.update_column(:variant_category_id, nil)
+
+        expect(UrlRedirect.find(@url_redirect.id).rich_content_json).to eq([{ id: variant_rich_content.external_id, page_id: variant_rich_content.external_id, variant_id: @variant.external_id, title: "Variant-level page", description: { type: "doc", content: variant_rich_content.description }, updated_at: variant_rich_content.updated_at }])
+      end
+
+      it "still serves the variant's own content when the variant and its category are gone" do
+        variant_rich_content = @variant.alive_rich_contents.first
+        @variant.update_columns(variant_category_id: nil, deleted_at: Time.current)
+
+        expect(UrlRedirect.find(@url_redirect.id).rich_content_json).to eq([{ id: variant_rich_content.external_id, page_id: variant_rich_content.external_id, variant_id: @variant.external_id, title: "Variant-level page", description: { type: "doc", content: variant_rich_content.description }, updated_at: variant_rich_content.updated_at }])
+      end
+
+      it "serves the variant's file on the mobile delivery endpoint when the variant's category is gone" do
+        @variant.update_column(:variant_category_id, nil)
+
+        file_data = UrlRedirect.find(@url_redirect.id).product_json_data[:file_data]
+        expect(file_data.map { _1[:id] }).to eq([@variant.product_files.first.external_id])
+      end
+
+      it "returns the rich content of the closest-priced alive variant when the purchase is associated with a deleted variant" do
         @product.alive_rich_contents.find_each(&:mark_deleted!)
 
         variant_category = create(:variant_category, link: @product)
-        old_variant = create(:variant, variant_category:, price_difference_cents: 100, product_files: @product.product_files)
-        variant1 = create(:variant, variant_category:, price_difference_cents: 100, product_files: @product.product_files)
-        variant2 = create(:variant, variant_category:, price_difference_cents: 50, product_files: @product.product_files)
+        # @variant (100) is alive too; the deleted 60 is closest to variant1 (50), not the cheapest variant2 (30).
+        old_variant = create(:variant, variant_category:, price_difference_cents: 60, product_files: @product.product_files)
+        variant1 = create(:variant, variant_category:, price_difference_cents: 50, product_files: @product.product_files)
+        variant2 = create(:variant, variant_category:, price_difference_cents: 30, product_files: @product.product_files)
         old_variant_rich_content = create(:rich_content, entity: old_variant, title: "Old variant page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
-        create(:rich_content, entity: variant1, title: "Variant 1 page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
-        variant2_rich_content = create(:rich_content, entity: variant2, title: "Variant 2 page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
+        variant1_rich_content = create(:rich_content, entity: variant1, title: "Variant 1 page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
+        create(:rich_content, entity: variant2, title: "Variant 2 page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
 
         @purchase.variant_attributes = [old_variant]
 
@@ -787,7 +1247,46 @@ describe UrlRedirect do
         old_variant.mark_deleted!
         old_variant.alive_rich_contents.find_each(&:mark_deleted!)
 
-        expect(UrlRedirect.find(@url_redirect.id).rich_content_json).to eq([{ id: variant2_rich_content.external_id, page_id: variant2_rich_content.external_id, variant_id: variant2.external_id, title: "Variant 2 page title", description: { type: "doc", content: variant2_rich_content.description }, updated_at: variant2_rich_content.updated_at }])
+        expect(UrlRedirect.find(@url_redirect.id).rich_content_json).to eq([{ id: variant1_rich_content.external_id, page_id: variant1_rich_content.external_id, variant_id: variant1.external_id, title: "Variant 1 page title", description: { type: "doc", content: variant1_rich_content.description }, updated_at: variant1_rich_content.updated_at }])
+      end
+
+      it "breaks an equal-distance tie toward the cheaper alive variant when the purchase is associated with a deleted variant" do
+        @product.alive_rich_contents.find_each(&:mark_deleted!)
+
+        variant_category = create(:variant_category, link: @product)
+        # @variant (100) is alive too. 50 and 90 are both 20 from the deleted 70; 10 is the cheapest.
+        old_variant = create(:variant, variant_category:, price_difference_cents: 70, product_files: @product.product_files)
+        pricier = create(:variant, variant_category:, price_difference_cents: 90, product_files: @product.product_files)
+        cheaper = create(:variant, variant_category:, price_difference_cents: 50, product_files: @product.product_files)
+        cheapest = create(:variant, variant_category:, price_difference_cents: 10, product_files: @product.product_files)
+        create(:rich_content, entity: old_variant, title: "Old variant page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
+        create(:rich_content, entity: pricier, title: "Pricier page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
+        cheaper_rich_content = create(:rich_content, entity: cheaper, title: "Cheaper page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
+        create(:rich_content, entity: cheapest, title: "Cheapest page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
+
+        @purchase.variant_attributes = [old_variant]
+        old_variant.mark_deleted!
+        old_variant.alive_rich_contents.find_each(&:mark_deleted!)
+
+        expect(UrlRedirect.find(@url_redirect.id).rich_content_json).to eq([{ id: cheaper_rich_content.external_id, page_id: cheaper_rich_content.external_id, variant_id: cheaper.external_id, title: "Cheaper page title", description: { type: "doc", content: cheaper_rich_content.description }, updated_at: cheaper_rich_content.updated_at }])
+      end
+
+      it "breaks an exact price tie toward the lower id when the purchase is associated with a deleted variant" do
+        @product.alive_rich_contents.find_each(&:mark_deleted!)
+
+        variant_category = create(:variant_category, link: @product)
+        old_variant = create(:variant, variant_category:, price_difference_cents: 70, product_files: @product.product_files)
+        lower_id = create(:variant, variant_category:, price_difference_cents: 50, product_files: @product.product_files)
+        higher_id = create(:variant, variant_category:, price_difference_cents: 50, product_files: @product.product_files)
+        # MySQL usually returns equal prices in id order, which would hide a missing tie-break.
+        allow_any_instance_of(Link).to receive(:alive_variants).and_wrap_original { |original| original.call.order(id: :desc) }
+        lower_id_rich_content = create(:rich_content, entity: lower_id, title: "Lower id page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
+        create(:rich_content, entity: higher_id, title: "Higher id page title", description: [{ "type" => "paragraph", "content" => [{ "text" => "Lorem ipsum", "type" => "text" }] }])
+
+        @purchase.variant_attributes = [old_variant]
+        old_variant.mark_deleted!
+
+        expect(UrlRedirect.find(@url_redirect.id).rich_content_json).to eq([{ id: lower_id_rich_content.external_id, page_id: lower_id_rich_content.external_id, variant_id: lower_id.external_id, title: "Lower id page title", description: { type: "doc", content: lower_id_rich_content.description }, updated_at: lower_id_rich_content.updated_at }])
       end
 
       it "returns the product-level rich content when the purchase is associated with a deleted variant and there are no other variants" do
@@ -1161,6 +1660,193 @@ describe UrlRedirect do
 
       url_redirect.enqueue_job_to_regenerate_deleted_transcoded_videos
       expect(TranscodeVideoForStreamingWorker.jobs).to be_empty
+    end
+  end
+
+  describe ".preload_alive_product_files!" do
+    def embed(file) = { "type" => "fileEmbed", "attrs" => { "id" => file.external_id, "uid" => SecureRandom.uuid } }
+
+    def redirect_for(purchase)
+      create(:url_redirect, link: purchase.link, purchase:)
+    end
+
+    let(:buyer) { create(:user) }
+
+    # One purchase for each branch of #alive_product_files.
+    def create_redirects
+      plain = create(:product)
+      create(:product_file, link: plain, position: 2)
+      create(:product_file, link: plain, position: 1)
+      create(:product_file, link: plain, deleted_at: Time.current)
+
+      rich = create(:product)
+      rich_files = Array.new(3) { |i| create(:product_file, link: rich, position: i) }
+      create(:product_rich_content, entity: rich, description: [embed(rich_files[2]), embed(rich_files[0])])
+
+      with_variant = create(:product)
+      category = create(:variant_category, link: with_variant)
+      variant = create(:variant, variant_category: category, product_files: [create(:product_file, link: with_variant, position: 1), create(:product_file, link: with_variant, position: 0)])
+      other_variant = create(:variant, variant_category: category)
+
+      fileless = create(:product)
+
+      [
+        redirect_for(create(:purchase, purchaser: buyer, link: plain)),
+        redirect_for(create(:purchase, purchaser: buyer, link: rich)),
+        redirect_for(create(:purchase, purchaser: buyer, link: with_variant, variant_attributes: [variant])),
+        redirect_for(create(:purchase, purchaser: buyer, link: with_variant, variant_attributes: [other_variant])),
+        redirect_for(create(:purchase, purchaser: buyer, link: fileless))
+      ]
+    end
+
+    let!(:redirects) { create_redirects }
+
+    def reloaded
+      UrlRedirect.where(id: redirects.map(&:id)).order(:id).includes(:purchase).to_a
+    end
+
+    it "caches the same files, in the same order, that #alive_product_files finds on its own" do
+      expected = reloaded.map { |ur| ur.alive_product_files.map(&:id) }
+      expect(expected.map(&:size)).to eq([2, 2, 2, 0, 0])
+
+      preloaded = reloaded
+      described_class.preload_alive_product_files!(preloaded)
+
+      expect(preloaded.map { |ur| ur.alive_product_files.map(&:id) }).to eq(expected)
+    end
+
+    it "serializes the same file data" do
+      expected = reloaded.map(&:product_file_json_data_for_mobile)
+
+      preloaded = reloaded
+      described_class.preload_alive_product_files!(preloaded)
+
+      expect(preloaded.map(&:product_file_json_data_for_mobile)).to eq(expected)
+    end
+
+    it "runs a bounded number of queries however many redirects there are" do
+      count_queries = lambda do |records|
+        count = 0
+        counter = ->(*, payload) { count += 1 unless payload[:name] == "SCHEMA" || payload[:sql].to_s.match?(/\A\s*(BEGIN|COMMIT|SAVEPOINT|RELEASE)/) }
+        ActiveSupport::Notifications.subscribed(counter, "sql.active_record") do
+          described_class.preload_alive_product_files!(records)
+          records.each(&:alive_product_files)
+        end
+        count
+      end
+
+      one_set = count_queries.call(reloaded)
+      create_redirects
+      create_redirects
+      three_sets = count_queries.call(UrlRedirect.where(purchase_id: buyer.purchases.select(:id)).includes(:purchase).to_a)
+
+      expect(three_sets).to be <= one_set + 2
+      expect(one_set).to be < 20
+    end
+
+    # A physical product's purchase carries the product's default Sku in
+    # variant_attributes, and a Sku has no variant_category association. The preload
+    # has to survive that row: it used to raise AssociationNotFoundError and fail the
+    # whole mobile library page.
+    it "serializes a page whose purchase carries a Sku instead of a Variant" do
+      with_sku = create(:product)
+      create(:product_file, link: with_sku, position: 0)
+      sku = create(:sku, link: with_sku)
+      expect(sku).to be_a(Sku)
+      sku_redirect = redirect_for(create(:purchase, purchaser: buyer, link: with_sku, variant_attributes: [sku]))
+
+      expected = [UrlRedirect.find(sku_redirect.id)].first.product_file_json_data_for_mobile
+      preloaded = [UrlRedirect.find(sku_redirect.id)]
+
+      expect { described_class.preload_alive_product_files!(preloaded) }.not_to raise_error
+      expect(preloaded.first.product_file_json_data_for_mobile).to eq(expected)
+    end
+
+    it "leaves redirects of installments to the per-instance path" do
+      installment = create(:installment)
+      redirect = create(:url_redirect, installment:, purchase: create(:purchase, purchaser: buyer))
+      described_class.preload_alive_product_files!([redirect])
+
+      expect(redirect.instance_variable_get(:@cached_alive_product_files)).to be_nil
+    end
+  end
+
+  describe "casting" do
+    let(:seller) { create(:named_seller) }
+    let(:product) { create(:product, user: seller) }
+    let(:video) { create(:streamable_video, link: product) }
+    let(:purchase) { create(:purchase, link: product) }
+    let(:url_redirect) { create(:url_redirect, link: product, purchase:) }
+
+    describe "#video_casting_enabled?" do
+      it "follows the flag on the seller" do
+        expect(url_redirect.video_casting_enabled?).to eq(false)
+
+        Feature.activate_user(:video_casting, seller)
+
+        expect(url_redirect.video_casting_enabled?).to eq(true)
+      end
+    end
+
+    describe ".find_by_cast_token" do
+      it "finds the url redirect until the token expires" do
+        token = url_redirect.cast_token
+
+        expect(described_class.find_by_cast_token(token)).to eq(url_redirect)
+        travel_to((UrlRedirect::CAST_TOKEN_VALID_FOR + 1.minute).from_now) do
+          expect(described_class.find_by_cast_token(token)).to be_nil
+        end
+      end
+
+      it "does not take the url redirect's own token or a token of another scope" do
+        expect(described_class.find_by_cast_token(url_redirect.token)).to be_nil
+        expect(described_class.find_by_cast_token(url_redirect.secure_external_id(scope: "other", expires_at: 1.hour.from_now))).to be_nil
+      end
+    end
+
+    describe "#cast_source_for" do
+      it "answers the cast playlist for a video with an HLS rendition" do
+        video.update!(is_transcoded_for_hls: true)
+
+        source = url_redirect.cast_source_for(video)
+
+        expect(source[:content_type]).to eq("application/x-mpegurl")
+        expect(source[:url]).to start_with("#{PROTOCOL}://#{DOMAIN}/cast/")
+        expect(source[:url]).to end_with("/#{video.external_id}/index.m3u8")
+      end
+
+      it "answers the signed file URL for a video with no HLS rendition" do
+        source = url_redirect.cast_source_for(video)
+
+        expect(source).to eq(url: url_redirect.signed_location_for_file(video), content_type: "video/mp4")
+      end
+    end
+
+    describe "#access_ended?" do
+      it "is false for a purchase in good standing" do
+        expect(url_redirect.access_ended?).to eq(false)
+      end
+
+      it "is true after a refund, an open chargeback, or revoked access" do
+        expect(url_redirect.tap { purchase.update!(stripe_refunded: true) }.access_ended?).to eq(true)
+        purchase.update!(stripe_refunded: false, chargeback_date: Time.current)
+        expect(url_redirect.access_ended?).to eq(true)
+        purchase.update!(chargeback_reversed: true)
+        expect(url_redirect.access_ended?).to eq(false)
+        purchase.update!(is_access_revoked: true)
+        expect(url_redirect.access_ended?).to eq(true)
+      end
+
+      it "is true for an expired rental" do
+        purchase.update!(is_rental: true)
+        purchase.update!(rental_expired: true)
+
+        expect(url_redirect.access_ended?).to eq(true)
+      end
+
+      it "is false with no purchase" do
+        expect(create(:url_redirect, link: product, purchase: nil).access_ended?).to eq(false)
+      end
     end
   end
 end

@@ -46,7 +46,7 @@ const CreateProductResponseFields = () => (
         name: "warning",
         type: "string",
         description:
-          "Explains why the product was saved as a draft instead of being published (for example, an unconfirmed email address; publish it later with POST /v2/products/:id/enable), or that a post-publish step failed. Check the product's published field for its actual state.",
+          "Explains why the product was saved as a draft instead of being published (for example, an unconfirmed email address; publish it later with PUT /v2/products/:id/enable), or that a post-publish step failed. Check the product's published field for its actual state.",
         condition: "present when publishing did not fully succeed",
       },
     ])}
@@ -109,7 +109,8 @@ const CustomHtmlDocumentation = () => (
       </li>
       <li>
         Both <code>PUT</code> and preview return a top-level <code>warning</code> if the custom HTML has no{" "}
-        <code>data-gumroad-action="buy"</code> element or <code>gumroad:checkout</code> postMessage.
+        <code>data-gumroad-action="buy"</code> element or <code>gumroad:checkout</code> postMessage. A waitlist form or{" "}
+        <code>gumroad:waitlist</code> postMessage stands in for it while the product takes waitlist signups.
       </li>
       <li>
         A successful <code>PUT</code> also returns <code>previous_custom_html</code> (the prior value, for one-step
@@ -181,10 +182,27 @@ gumroad products page publish <permalink> ./landing.html`}
       <li>
         <code>data-gumroad-field="name|price|description|rating|review-count"</code> — the element's contents are
         replaced with the product's current value (HTML-escaped). <code>price</code> is the amount a first-time buyer
-        pays: your default offer code is applied, and a membership is quoted at its default recurrence — matching the
-        native product page this HTML replaces. <code>rating</code> and <code>review-count</code> leave the element's
-        existing contents alone when reviews are hidden on the product or it has none yet, so write your own fallback
-        text inside them.
+        pays: a discount code in the visitor's link is applied, otherwise your default offer code is, and a membership
+        is quoted at its default recurrence — matching the native product page this HTML replaces. <code>rating</code>{" "}
+        and <code>review-count</code> leave the element's existing contents alone when reviews are hidden on the product
+        or it has none yet, so write your own fallback text inside them.
+      </li>
+      <li>
+        <code>data-gumroad-field="original-price"</code> — the amount before the discount that <code>price</code> shows,
+        so the two can be paired for a strikethrough. It is written only while something comes off, so leave the element
+        empty and it stays empty at full price.
+      </li>
+      <li>
+        <code>data-gumroad-field="refund-policy"</code> and <code>data-gumroad-field="refund-policy-fine-print"</code> —
+        the title and fine print of the refund policy the native product page shows (the account-level policy when it is
+        on, otherwise the product's own). The fine print keeps its paragraphs and line breaks. If the waitlist is open
+        or you have no policy, both elements keep your text. If the policy has no fine print, only the fine print
+        element keeps your text.
+      </li>
+      <li>
+        <code>data-gumroad-field="price"</code> together with <code>data-gumroad-option="&lt;variant name&gt;"</code> —
+        replaced with that variant's, version's or tier's current price instead, priced the same way. A name the product
+        doesn't have leaves the element's own text alone, so write your set price inside it as a fallback.
       </li>
       <li>
         <code>data-gumroad-action="buy"</code> — wires the element up to launch the Gumroad checkout. Works on any tag (
@@ -215,6 +233,28 @@ gumroad products page publish <permalink> ./landing.html`}
       {`<a data-gumroad-action="buy">Buy now</a>
 <a data-gumroad-action="buy" data-gumroad-option="Pro" data-gumroad-recurrence="yearly">Buy Pro – $99/year</a>
 <button data-gumroad-action="buy" data-gumroad-quantity="2">Buy 2 seats</button>`}
+    </CodeSnippet>
+    <p>
+      To collect waitlist signups before launch, add a <code>form[data-gumroad-waitlist]</code> with an email input.
+      Gumroad sends the email and writes its reply into an optional <code>[data-gumroad-waitlist-message]</code>{" "}
+      element. An inline <code>&lt;script&gt;</code> on the page can instead post{" "}
+      <code>{`{ type: "gumroad:waitlist", email, requestId }`}</code>, with a string <code>requestId</code>, to the
+      parent and read the <code>gumroad:waitlist:result</code> reply. The reply carries <code>success</code>,{" "}
+      <code>message</code>, and the same <code>requestId</code>. Either only works while the product is unpublished with
+      its waitlist turned on, and visitors see your page before launch only if it has the form or the hook; otherwise
+      they get Gumroad's own waitlist page. Once the product is published, <code>&lt;html&gt;</code> gets{" "}
+      <code>data-gumroad-launched</code> and the form stops working, so hide it with that attribute and keep a buy
+      element on the page.
+    </p>
+    <CodeSnippet caption="Example waitlist form">
+      {`<form data-gumroad-waitlist>
+  <input type="email" name="email" required placeholder="you@example.com" />
+  <button type="submit">Notify me</button>
+  <p data-gumroad-waitlist-message></p>
+</form>
+<style>
+  html[data-gumroad-launched] form[data-gumroad-waitlist] { display: none; }
+</style>`}
     </CodeSnippet>
   </div>
 );
@@ -266,9 +306,12 @@ export const GetProducts = () => (
   "success": true,
   "products": [{
     "custom_permalink": null,
-    "custom_receipt": null,
+    "custom_receipt": null, # Deprecated, use custom_receipt_text
+    "custom_receipt_text": "Thanks for your order!",
+    "custom_view_content_button_text": "Open it",
     "custom_summary": "You'll get one PSD file.",
     "custom_fields": [],
+    "additional_details": [{ "name": "Format", "value": "PSD" }, { "name": "Pages", "value": "12" }],
     "customizable_price": null,
     "description": "I made this for fun.",
     "deleted": false,
@@ -347,10 +390,13 @@ export const GetProduct = () => (
   "success": true,
   "product": {
     "custom_permalink": null,
-    "custom_receipt": null,
+    "custom_receipt": null, # Deprecated, use custom_receipt_text
+    "custom_receipt_text": "Thanks for your order!",
+    "custom_view_content_button_text": "Open it",
     "custom_summary": "You'll get one PSD file.",
     "custom_html": null,
     "custom_fields": [],
+    "additional_details": [{ "name": "Format", "value": "PSD" }, { "name": "Pages", "value": "12" }],
     "customizable_price": null,
     "description": "I made this for fun.",
     "deleted": false,
@@ -424,7 +470,7 @@ export const CreateProduct = () => (
         Create a new product. The product is published immediately unless you pass <code>draft=true</code> or{" "}
         <code>published=false</code>. If publishing is blocked (for example, your email address is not confirmed or no
         payout method is set up), the product is saved as a draft and the response includes a <code>warning</code>{" "}
-        explaining why; publish it later with <code>POST /v2/products/:id/enable</code>. Requires the{" "}
+        explaining why; publish it later with <code>PUT /v2/products/:id/enable</code>. Requires the{" "}
         <code>edit_products</code> or <code>account</code> scope.
       </>
     }
@@ -466,6 +512,10 @@ export const CreateProduct = () => (
         description="(optional) numeric category ID; alias for category, cannot be sent with category"
       />
       <ApiParameter name="tags" description="(optional) array of tag strings" />
+      <ApiParameter
+        name="additional_details"
+        description="(optional) array of { name, value } rows for the product page's Additional details section, in display order; each row needs a name"
+      />
       <ApiParameter name="custom_summary" description="(optional)" />
       <ApiParameter
         name="refund_period"
@@ -477,7 +527,7 @@ export const CreateProduct = () => (
       />
       <ApiParameter
         name="rich_content"
-        description="(optional) array of { id, title, description } pages; description is a ProseMirror doc"
+        description='(optional) array of { id, title, description, layout } pages; description is a ProseMirror doc; layout is "list" (default) or "grid". Responses include layout only for grid pages'
       />
       <ApiParameter
         name="files"
@@ -570,7 +620,22 @@ export const UpdateProduct = () => (
         description="(optional) numeric category ID; alias for category, cannot be sent with category"
       />
       <ApiParameter name="tags" description="(optional) array of tag strings; full replacement" />
-      <ApiParameter name="custom_receipt" description="(optional)" />
+      <ApiParameter
+        name="additional_details"
+        description="(optional) array of { name, value } rows for the product page's Additional details section, in display order; each row needs a name, and the list replaces the current rows. Omit it to keep them, or send an empty array to clear them"
+      />
+      <ApiParameter
+        name="custom_receipt"
+        description="(optional, deprecated) legacy receipt text field, no longer shown on receipts; use custom_receipt_text"
+      />
+      <ApiParameter
+        name="custom_receipt_text"
+        description="(optional) message shown on the buyer's receipt, up to 500 characters; an empty string clears it"
+      />
+      <ApiParameter
+        name="custom_view_content_button_text"
+        description="(optional) text on the receipt's button that opens the product, up to 26 characters; an empty string clears it"
+      />
       <ApiParameter name="custom_summary" description="(optional)" />
       <ApiParameter
         name="refund_period"
@@ -585,7 +650,10 @@ export const UpdateProduct = () => (
         description="(optional) custom landing page HTML; null or empty string clears it"
       />
       <ApiParameter name="cover_ids" description="(optional) array of cover GUIDs in display order" />
-      <ApiParameter name="rich_content" description="(optional) array of pages; full replacement" />
+      <ApiParameter
+        name="rich_content"
+        description='(optional) array of pages; full replacement. Each page takes an optional layout, "list" or "grid"; a page sent with its id and no layout keeps the layout it has'
+      />
       <ApiParameter
         name="has_same_rich_content_for_all_variants"
         description="(optional, true or false) switches between product-level and per-variant rich content"
@@ -628,7 +696,8 @@ export const UpdateProduct = () => (
         "size": 102400,
         "url": "https://api.gumroad.com/r/...signed...",
         "filetype": "psd",
-        "filegroup": "image"
+        "filegroup": "image",
+        "stream_only": false
       }
     ]
 # ...remaining product fields
@@ -670,9 +739,12 @@ export const EnableProduct = () => (
   "success": true,
   "product": {
     "custom_permalink": null,
-    "custom_receipt": null,
+    "custom_receipt": null, # Deprecated, use custom_receipt_text
+    "custom_receipt_text": "Thanks for your order!",
+    "custom_view_content_button_text": "Open it",
     "custom_summary": "You'll get one PSD file.",
     "custom_fields": [],
+    "additional_details": [{ "name": "Format", "value": "PSD" }, { "name": "Pages", "value": "12" }],
     "customizable_price": null,
     "description": "I made this for fun.",
     "deleted": false,
@@ -748,9 +820,12 @@ export const DisableProduct = () => (
   "success": true,
   "product": {
     "custom_permalink": null,
-    "custom_receipt": null,
+    "custom_receipt": null, # Deprecated, use custom_receipt_text
+    "custom_receipt_text": "Thanks for your order!",
+    "custom_view_content_button_text": "Open it",
     "custom_summary": "You'll get one PSD file.",
     "custom_fields": [],
+    "additional_details": [{ "name": "Format", "value": "PSD" }, { "name": "Pages", "value": "12" }],
     "customizable_price": null,
     "description": "I made this for fun.",
     "deleted": false,

@@ -1,27 +1,39 @@
+import { DotsHorizontalRounded } from "@boxicons/react";
 import cx from "classnames";
 import * as React from "react";
-import { Link, useMatches, useNavigate } from "react-router-dom";
+import {
+  Link,
+  NavigationType,
+  useBlocker,
+  useLocation,
+  useMatches,
+  useNavigate,
+  useNavigationType,
+} from "react-router-dom";
 
 import { setProductPublished } from "$app/data/publish_product";
-import { classNames } from "$app/utils/classNames";
 import { getAccessibleAccent, getContrastColor, hexToRgb } from "$app/utils/color";
-import { assertResponseError } from "$app/utils/request";
+import { ResponseError } from "$app/utils/request";
 
 import { Button, NavigationButton } from "$app/components/Button";
 import { useCurrentSeller } from "$app/components/CurrentSeller";
 import { useDomains } from "$app/components/DomainSettings";
+import { LoadingSpinner } from "$app/components/LoadingSpinner";
+import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { Preview } from "$app/components/Preview";
 import { PreviewChrome, PreviewSidebar, WithPreviewSidebar } from "$app/components/PreviewSidebar";
+import { PublishScheduleCard } from "$app/components/PublishScheduleCard";
 import { useImageUploadSettings } from "$app/components/RichTextEditor";
 import { showAlert } from "$app/components/server-components/Alert";
-import { SubtitleFile } from "$app/components/SubtitleList/Row";
 import { Alert } from "$app/components/ui/Alert";
-import { PageHeader } from "$app/components/ui/PageHeader";
+import { Select } from "$app/components/ui/Select";
 import { Tab, Tabs } from "$app/components/ui/Tabs";
+import { usePageHeaderOffset } from "$app/components/ui/usePageHeaderOffset";
 import { useRefToLatest } from "$app/components/useRefToLatest";
 import { WithTooltip } from "$app/components/WithTooltip";
 
-import { FileEntry, useProductEditContext } from "./state";
+import { EditorHeader } from "./EditorHeader";
+import { filesAreUploading, useProductEditContext } from "./state";
 
 export const useProductUrl = (params = {}) => {
   const { product, uniquePermalink } = useProductEditContext();
@@ -122,7 +134,7 @@ export const Layout = ({
   children,
   preview,
   isLoading = false,
-  headerActions,
+  versionPicker,
   previewScaleFactor = 0.4,
   showBorder = true,
   showNavigationButton = true,
@@ -131,7 +143,7 @@ export const Layout = ({
   children: React.ReactNode;
   preview?: React.ReactNode;
   isLoading?: boolean;
-  headerActions?: React.ReactNode;
+  versionPicker?: React.ReactNode;
   previewScaleFactor?: number;
   showBorder?: boolean;
   showNavigationButton?: boolean;
@@ -139,14 +151,24 @@ export const Layout = ({
   // preview body), shown in the Receipt tab's email chrome. Null while the preview is loading.
   receiptSubject?: string | null;
 }) => {
-  const { product, updateProduct, uniquePermalink, saving, save, receiptEmailFrom } = useProductEditContext();
+  const {
+    product,
+    updateProduct,
+    uniquePermalink,
+    saving,
+    saveBlocked,
+    save,
+    receiptEmailFrom,
+    webAppUploading,
+    setDiscoverEligibility,
+  } = useProductEditContext();
   const currentSeller = useCurrentSeller();
   const rootPath = Routes.edit_link_path(uniquePermalink);
 
   const url = useProductUrl();
 
   const [match] = useMatches();
-  const tab = match?.handle ?? "product";
+  const tab = typeof match?.handle === "string" ? match.handle : "product";
 
   const navigate = useRefToLatest(useNavigate());
 
@@ -170,6 +192,18 @@ export const Layout = ({
       ? `https://fonts.googleapis.com/css2?family=${currentSeller.profileFont}:wght@400;600&display=swap`
       : null;
 
+  const measureHeader = usePageHeaderOffset();
+  const navigationState: unknown = useLocation().state;
+  const navigationType = useNavigationType();
+  const focusHeader = navigationType === NavigationType.Push && navigationState === "focus-editor-header";
+  const headerRef = React.useCallback(
+    (header: HTMLDivElement | null) => {
+      measureHeader(header);
+      if (focusHeader) header?.focus();
+    },
+    [focusHeader, measureHeader],
+  );
+  const moreActionsRef = React.useRef<HTMLButtonElement>(null);
   const [isPublishing, setIsPublishing] = React.useState(false);
   const setPublished = async (published: boolean) => {
     try {
@@ -180,81 +214,124 @@ export const Layout = ({
       // content" confirmation. save() surfaces its own error alerts and
       // resolves false when it failed or the seller cancelled; stay put then.
       const saved = await save();
-      if (!saved) {
-        setIsPublishing(false);
-        return;
+      if (!saved) return;
+      // The publish request is what records the date, so take it from the response — otherwise
+      // the editor keeps showing the listing as never published until a full reload.
+      const { first_published_at, is_listed_on_discover, discover_reasons } = await setProductPublished(
+        uniquePermalink,
+        published,
+      );
+      // `alive` is a Discover gate, so publishing (or unpublishing) makes the page-load gates wrong:
+      // left alone, the Share tab told a seller the product they had just published "is deleted".
+      // Take the gates the response computed over the publish instead.
+      if (is_listed_on_discover !== undefined)
+        setDiscoverEligibility?.({ isListedOnDiscover: is_listed_on_discover, discoverReasons: discover_reasons });
+      if (!published && tab !== "share" && moreActionsRef.current?.matches(":focus")) {
+        moreActionsRef.current.closest<HTMLElement>('[role="region"]')?.focus();
       }
-      await setProductPublished(uniquePermalink, published);
-      updateProduct({ is_published: published });
+      updateProduct({
+        is_published: published,
+        ...(first_published_at ? { first_published_at } : {}),
+        // Publishing deletes a pending schedule on the server, and a product that has been live can't be scheduled.
+        ...(published ? { publish_schedule: null, can_create_publish_schedule: false } : {}),
+      });
       showAlert(published ? "Published!" : "Unpublished!", "success");
       if (tab === "share") {
-        if (product.native_type === "coffee") navigate.current(rootPath);
-        else navigate.current(`${rootPath}/content`);
+        if (!published) {
+          navigate.current(product.native_type === "coffee" ? rootPath : `${rootPath}/content`, {
+            state: "focus-editor-header",
+          });
+        }
       } else if (published) {
         navigate.current(`${rootPath}/share`);
       }
     } catch (e) {
-      assertResponseError(e);
-      showAlert(e.message, "error", { html: true });
+      if (e instanceof ResponseError) showAlert(e.message, "error", { html: true });
+      else {
+        // Release Save and Publish for any other error too, or they stay disabled with no message.
+        if (typeof reportError === "function") reportError(e);
+        showAlert("Something went wrong. Please try again.", "error");
+      }
+    } finally {
+      setIsPublishing(false);
     }
-    setIsPublishing(false);
   };
 
-  const isUploadingFile = (file: FileEntry | SubtitleFile) =>
-    file.status.type === "unsaved" && file.status.uploadStatus.type === "uploading";
-  const isUploadingFiles =
-    product.public_files.some((f) => f.status?.type === "unsaved" && f.status.uploadStatus.type === "uploading") ||
-    product.files.some((file) => isUploadingFile(file) || file.subtitle_files.some(isUploadingFile));
+  const isUploadingFiles = filesAreUploading(product);
   const imageSettings = useImageUploadSettings();
   const isUploadingFilesOrImages = isLoading || isUploadingFiles || !!imageSettings?.isUploading;
-  const isBusy = isUploadingFilesOrImages || saving || isPublishing;
+  const isBusy = isUploadingFilesOrImages || saving || saveBlocked || isPublishing;
   const saveButtonTooltip = isUploadingFiles
     ? "Files are still uploading..."
     : isUploadingFilesOrImages
       ? "Images are still uploading..."
-      : isBusy
-        ? "Please wait..."
-        : undefined;
+      : saveBlocked
+        ? "Reload the page to save again."
+        : isBusy
+          ? "Please wait..."
+          : undefined;
 
   React.useEffect(() => {
-    if (!isUploadingFilesOrImages) return;
+    if (!isUploadingFilesOrImages && !webAppUploading) return;
 
     const beforeUnload = (e: BeforeUnloadEvent) => e.preventDefault();
 
     window.addEventListener("beforeunload", beforeUnload);
 
     return () => window.removeEventListener("beforeunload", beforeUnload);
-  }, [isUploadingFilesOrImages]);
+  }, [isUploadingFilesOrImages || webAppUploading]);
 
   const saveButton = (
     <WithTooltip tip={saveButtonTooltip}>
-      <Button color="primary" disabled={isBusy} onClick={() => void save()}>
-        {saving ? "Saving changes..." : "Save changes"}
+      <Button color="primary" className="min-h-11 py-2" disabled={isBusy} onClick={() => void save()}>
+        <span>
+          {saving ? "Saving" : "Save"}
+          <span className={product.is_published ? undefined : "@max-4xl:sr-only"}> changes</span>
+          {saving ? "..." : null}
+        </span>
       </Button>
     </WithTooltip>
   );
 
-  const onTabClick = (e: React.MouseEvent<HTMLAnchorElement>, callback?: () => void) => {
-    const message = isUploadingFiles
-      ? "Some files are still uploading, please wait..."
+  const uploadingMessage = isUploadingFiles
+    ? "Some files are still uploading, please wait..."
+    : webAppUploading
+      ? "Your web app is still uploading, please wait..."
       : isUploadingFilesOrImages
         ? "Some images are still uploading, please wait..."
         : undefined;
 
-    if (message) {
-      e.preventDefault();
-      showAlert(message, "warning");
-      return;
-    }
+  // Back and Forward between tabs get the same guard as a tab click.
+  const blocker = useBlocker(({ historyAction }) => historyAction === NavigationType.Pop && !!uploadingMessage);
+  React.useEffect(() => {
+    if (blocker.state !== "blocked") return;
+    if (uploadingMessage) showAlert(uploadingMessage, "warning");
+    blocker.reset();
+  }, [blocker, uploadingMessage]);
 
-    callback?.();
+  const canChangeSection = () => {
+    if (uploadingMessage) showAlert(uploadingMessage, "warning");
+    return !uploadingMessage;
   };
 
   const isCoffee = product.native_type === "coffee";
+  const sections = [
+    { id: "product", label: "Product", path: rootPath },
+    ...(!isCoffee ? [{ id: "content", label: "Content", path: `${rootPath}/content` }] : []),
+    { id: "receipt", label: "Receipt", path: `${rootPath}/receipt` },
+    { id: "share", label: "Share", path: `${rootPath}/share` },
+  ];
 
   return (
     <>
       <NotifyAboutProductUpdatesAlert />
+      <PublishScheduleCard
+        permalink={uniquePermalink}
+        schedule={product.publish_schedule ?? null}
+        onChange={(publish_schedule) => updateProduct({ publish_schedule })}
+        canCreate={product.can_create_publish_schedule ?? false}
+        isPublished={product.is_published}
+      />
       {!currentSeller?.isBuyer && currentSeller && !currentSeller.can_publish_products && !product.is_published ? (
         <div className="p-4 pb-0 md:p-8 md:pb-0">
           <Alert variant="warning">
@@ -265,8 +342,8 @@ export const Layout = ({
               </>
             ) : (
               <>
-                You haven't connected a payout method yet, so you won't be able to publish this product for sale.{" "}
-                <a href={Routes.settings_payments_path()}>Connect a payout method</a> — it only takes a minute.
+                <a href={Routes.settings_payments_path()}>Connect a payout method</a> to publish this product. Until
+                then, you can still build, save, and preview it.
               </>
             )}
           </Alert>
@@ -279,31 +356,96 @@ export const Layout = ({
       !product.is_published ? (
         <div className="p-4 pb-0 md:p-8 md:pb-0">
           <Alert variant="warning">
-            You're under 18, so a parent or guardian needs to be added to your account before you can get paid out for
-            this product. <a href={Routes.settings_payments_path()}>Add a guardian</a> — you can still publish and take
-            orders, but payouts won't go through until that's done.
+            {currentSeller.legalGuardianUnsupported ? (
+              <>
+                You can get paid after you turn 18 and our payment partner verifies you. It cannot verify sellers under
+                18 in your country, even with a legal guardian. If it has paused card payments on your account,
+                customers cannot pay by card until you are verified.{" "}
+                <a href={Routes.settings_payments_path()}>Review your payout setup</a>
+              </>
+            ) : (
+              <>
+                You're under 18, so a parent or guardian needs to be added to your account before you can get paid out
+                for this product. <a href={Routes.settings_payments_path()}>Add a guardian</a> — you can still publish
+                and take orders, but payouts won't go through until that's done.
+              </>
+            )}
           </Alert>
         </div>
       ) : null}
       {/* TODO: remove this legacy uploader stuff */}
       <form className="hidden" data-id={uniquePermalink} id="edit-link-basic-form" />
-      <PageHeader
-        className="sticky-top"
+      <EditorHeader
+        headerRef={headerRef}
+        versionPicker={versionPicker}
+        sections={
+          <Tabs className="gap-0.5">
+            {sections.map(({ id, label, path }) => (
+              <Tab key={id} asChild isSelected={tab === id} className="dark:aria-selected:border-foreground/50">
+                <Link
+                  to={path}
+                  onClick={(event) => {
+                    if (!canChangeSection()) event.preventDefault();
+                  }}
+                >
+                  {label}
+                </Link>
+              </Tab>
+            ))}
+          </Tabs>
+        }
+        sectionPicker={
+          <Select
+            aria-label="Editor section"
+            className="min-h-11 py-2"
+            wrapperClassName="max-w-full"
+            value={tab}
+            onChange={(event) => {
+              const section = sections.find(({ id }) => id === event.target.value);
+              if (section && canChangeSection()) navigate.current(section.path);
+            }}
+          >
+            {sections.map(({ id, label }) => (
+              <option key={id} value={id}>
+                {label}
+              </option>
+            ))}
+          </Select>
+        }
         title={product.name || "Untitled"}
         actions={
           product.is_published ? (
             <>
-              {/* Just these two actions, on desktop and mobile alike. Copying the product /
-                  checkout links lives at the top of the Share tab instead of crowding the
-                  header. */}
-              <Button disabled={isBusy} onClick={() => void setPublished(false)}>
-                {isPublishing ? "Unpublishing..." : "Unpublish"}
-              </Button>
               {saveButton}
+              <Popover>
+                <PopoverTrigger
+                  asChild
+                  className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current focus-visible:outline-solid"
+                >
+                  <Button ref={moreActionsRef} size="icon" className="size-11" aria-label="More product actions">
+                    {isPublishing ? (
+                      <LoadingSpinner className="size-5" aria-hidden="true" />
+                    ) : (
+                      <DotsHorizontalRounded className="size-5" />
+                    )}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="p-1" aria-label="More product actions">
+                  <PopoverClose asChild>
+                    <Button className="border-0" disabled={isBusy} onClick={() => void setPublished(false)}>
+                      Unpublish
+                    </Button>
+                  </PopoverClose>
+                </PopoverContent>
+              </Popover>
+              <span className="sr-only" role="status">
+                {isPublishing ? "Unpublishing…" : null}
+              </span>
             </>
           ) : tab === "product" && !isCoffee ? (
             <Button
               color="primary"
+              className="min-h-11 py-2"
               disabled={isBusy}
               onClick={() =>
                 void save().then((saved) => {
@@ -317,60 +459,24 @@ export const Layout = ({
             <>
               {saveButton}
               <WithTooltip tip={saveButtonTooltip}>
-                <Button color="accent" disabled={isBusy} onClick={() => void setPublished(true)}>
-                  {isPublishing ? "Publishing..." : "Publish and continue"}
+                <Button
+                  color="accent"
+                  className="min-h-11 py-2"
+                  disabled={isBusy}
+                  onClick={() => void setPublished(true)}
+                >
+                  {/* Share is the last tab and publishing from it stays there, so there is nothing to continue to. */}
+                  {isPublishing ? (
+                    "Publishing..."
+                  ) : (
+                    <span>Publish{tab !== "share" && <span className="@max-4xl:sr-only"> and continue</span>}</span>
+                  )}
                 </Button>
               </WithTooltip>
             </>
           )
         }
-      >
-        <div
-          className={classNames(
-            "flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between",
-            headerActions && "mt-2",
-          )}
-        >
-          <Tabs style={{ gridColumn: 1 }}>
-            <Tab asChild isSelected={tab === "product"}>
-              <Link to={rootPath} onClick={onTabClick}>
-                Product
-              </Link>
-            </Tab>
-            {!isCoffee ? (
-              <Tab asChild isSelected={tab === "content"}>
-                <Link to={`${rootPath}/content`} onClick={onTabClick}>
-                  Content
-                </Link>
-              </Tab>
-            ) : null}
-            <Tab asChild isSelected={tab === "receipt"}>
-              <Link to={`${rootPath}/receipt`} onClick={onTabClick}>
-                Receipt
-              </Link>
-            </Tab>
-            <Tab asChild isSelected={tab === "share"}>
-              <Link
-                to={`${rootPath}/share`}
-                onClick={(evt) => {
-                  onTabClick(evt, () => {
-                    if (!product.is_published) {
-                      evt.preventDefault();
-                      showAlert(
-                        "Not yet! You've got to publish your awesome product before you can share it with your audience and the world.",
-                        "warning",
-                      );
-                    }
-                  });
-                }}
-              >
-                Share
-              </Link>
-            </Tab>
-          </Tabs>
-          {headerActions}
-        </div>
-      </PageHeader>
+      />
       {preview ? (
         <WithPreviewSidebar className="flex-1">
           {children}

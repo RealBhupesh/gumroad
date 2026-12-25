@@ -18,6 +18,24 @@ describe "Calls Edit", type: :system, js: true do
 
   before { Feature.activate_user(:product_edit_react, seller) }
 
+  it "adds and saves an hour from the previous interval's exact minute" do
+    zone = ActiveSupport::TimeZone[seller.timezone]
+    create(:call_availability, call:, start_time: zone.parse("2026-10-22 09:00"), end_time: zone.parse("2026-10-22 10:30"))
+    visit edit_link_path(call.unique_permalink)
+    click_on "Add hours"
+
+    within "[aria-label='Availability 2']" do
+      expect(page).to have_field("From", with: "10:30")
+      expect(page).to have_field("To", with: "11:30")
+    end
+    click_on "Save changes"
+    expect(page).to have_alert(text: "Changes saved!")
+    intervals = call.call_availabilities.reload.order(:start_time).to_a
+    expect(intervals.length).to eq(2)
+    expect(intervals.last.start_time).to eq(intervals.first.end_time)
+    expect(intervals.last.end_time).to eq(zone.parse("2026-10-22 11:30"))
+  end
+
   it "supports attaching covers on calls without durations" do
     call = create(:call_product, user: seller, durations: [])
     visit edit_link_path(call.unique_permalink)
@@ -165,5 +183,64 @@ describe "Calls Edit", type: :system, js: true do
     call_limitation_info = call.call_limitation_info.reload
     expect(call_limitation_info.minimum_notice_in_minutes).to eq(1440)
     expect(call_limitation_info.maximum_calls_per_day).to eq(5)
+  end
+
+  it "moves every availability interval when its grouped date changes" do
+    seller.update!(timezone: "UTC")
+    create(:call_availability, call:, start_time: Time.zone.parse("2026-10-14 09:00"), end_time: Time.zone.parse("2026-10-14 10:00"))
+    create(:call_availability, call:, start_time: Time.zone.parse("2026-10-14 14:00"), end_time: Time.zone.parse("2026-10-14 15:00"))
+    create(:call_availability, call:, start_time: Time.zone.parse("2026-10-18 12:00"), end_time: Time.zone.parse("2026-10-18 13:00"))
+
+    visit edit_link_path(call.unique_permalink)
+    within "[aria-label='10/14/2026']" do
+      date_input = find_field("Date")
+      date_input.set(Date.new(2026, 10, 16))
+      date_input.send_keys(:tab)
+    end
+    click_on "Save changes"
+    expect(page).to have_alert(text: "Changes saved!")
+
+    expected_intervals = [
+      [Time.zone.parse("2026-10-16 09:00"), Time.zone.parse("2026-10-16 10:00")],
+      [Time.zone.parse("2026-10-16 14:00"), Time.zone.parse("2026-10-16 15:00")],
+      [Time.zone.parse("2026-10-18 12:00"), Time.zone.parse("2026-10-18 13:00")],
+    ]
+    expect(call.call_availabilities.reload.ordered_chronologically.pluck(:start_time, :end_time)).to eq(expected_intervals)
+
+    refresh
+    within "[aria-label='10/16/2026']" do
+      expect(page).to have_field("From", with: "09:00")
+      expect(page).to have_field("From", with: "14:00")
+    end
+    expect(page).not_to have_selector("[aria-label='10/14/2026']")
+  end
+
+  it "preserves an overnight availability interval when its date changes" do
+    seller.update!(timezone: "UTC")
+    create(:call_availability, call:, start_time: Time.zone.parse("2026-10-14 23:00"), end_time: Time.zone.parse("2026-10-15 00:00"))
+
+    visit edit_link_path(call.unique_permalink)
+    date_input = find_field("Date")
+    date_input.set(Date.new(2026, 10, 16))
+    date_input.send_keys(:tab)
+    click_on "Save changes"
+    expect(page).to have_alert(text: "Changes saved!")
+    availability = call.call_availabilities.reload.sole
+    expect(availability.start_time).to eq(Time.zone.parse("2026-10-16 23:00"))
+    expect(availability.end_time).to eq(Time.zone.parse("2026-10-17 00:00"))
+  end
+
+  it "persists notice period edits when saved with the keyboard" do
+    visit edit_link_path(call.unique_permalink)
+
+    expect(page).to have_field("Notice period", with: 3)
+    fill_in "Notice period", with: 24, fill_options: { clear: :backspace }
+    find_button("Save changes").send_keys(:enter)
+    expect(page).to have_alert(text: "Changes saved!")
+    expect(call.call_limitation_info.reload.minimum_notice_in_minutes).to eq(1440)
+
+    refresh
+    expect(page).to have_field("Notice period", with: 1)
+    expect(page).to have_select("Units", selected: "days", visible: false)
   end
 end

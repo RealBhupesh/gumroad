@@ -67,6 +67,12 @@ def configure_vcr
     # The Stripe client sends the recording machine's hostname and `uname` in this
     # header. That metadata is irrelevant to replaying the interaction, so scrub it
     # before the cassette is written to avoid checking workstation details into the repo.
+    # Stripe adds fraudulent refunds to Radar's blocklist, which includes the shared test cards.
+    config.before_http_request(:recordable?) do |request|
+      if request.uri.include?("api.stripe.com/v1/refunds") && request.body.to_s.include?("reason=fraudulent")
+        raise "Refusing a live Stripe refund with reason=fraudulent: it would blocklist the shared test card."
+      end
+    end
     config.before_record do |interaction|
       if interaction.request.headers["X-Stripe-Client-User-Agent"]
         interaction.request.headers["X-Stripe-Client-User-Agent"] = ["<STRIPE_CLIENT_USER_AGENT>"]
@@ -80,7 +86,6 @@ def configure_vcr
     config.filter_sensitive_data("<PAYPAL_USERNAME>") { GlobalConfig.get("PAYPAL_USERNAME") }
     config.filter_sensitive_data("<PAYPAL_PASSWORD>") { GlobalConfig.get("PAYPAL_PASSWORD") }
     config.filter_sensitive_data("<PAYPAL_SIGNATURE>") { GlobalConfig.get("PAYPAL_SIGNATURE") }
-    config.filter_sensitive_data("<STRONGBOX_GENERAL_PASSWORD>") { GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD") }
     config.filter_sensitive_data("<DROPBOX_API_KEY>") { GlobalConfig.get("DROPBOX_API_KEY") }
     config.filter_sensitive_data("<SENDGRID_GUMROAD_TRANSACTIONS_API_KEY>") { GlobalConfig.get("SENDGRID_GUMROAD_TRANSACTIONS_API_KEY") }
     config.filter_sensitive_data("<SENDGRID_GR_CREATORS_API_KEY>") { GlobalConfig.get("SENDGRID_GR_CREATORS_API_KEY") }
@@ -199,25 +204,49 @@ end
 # unlock and connection cleanup. Without this, a single SAVEPOINT failure
 # poisons every subsequent retry because lock_thread is never reset and
 # clear_active_connections! is never called.
+# Rails 7.2 tracks fixture transactions per pool (`@fixture_connection_pools`,
+# `pin_connection!` / `unpin_connection!`) rather than per connection.
 module ResilientFixtureTeardown
   def teardown_fixtures
     if run_in_transaction?
       ActiveSupport::Notifications.unsubscribe(@connection_subscriber) if @connection_subscriber
-      @fixture_connections.each do |connection|
-        connection.rollback_transaction if connection.transaction_open?
+      pools = @fixture_connection_pools || []
+      clean = pools.map do |pool|
+        pool.unpin_connection!
       rescue StandardError => e
-        Rails.logger.warn("[RSpec] fixture rollback failed: #{e.message}")
-      ensure
-        connection.pool.lock_thread = false
+        Rails.logger.warn("[RSpec] fixture unpin failed: #{e.message}")
+        discard_pinned_connections(pool)
+        false
       end
-      @fixture_connections.clear
+      invalidate_already_loaded_fixtures unless clean.all?
+      pools.clear
       teardown_shared_connection_pool
     else
       ActiveRecord::FixtureSet.reset_cache
+      invalidate_already_loaded_fixtures
     end
 
     ActiveRecord::Base.connection_handler.clear_active_connections!(:all)
   end
+
+  private
+    # unpin_connection! clears @pinned_connection *before* it rolls back, so a failure
+    # inside it leaves the connection pinned, thread-locked and never checked in — and
+    # the next example's pin_connection! finds it through the thread's lease and opens a
+    # transaction on top of the unknown state. Its transaction state is unrecoverable at
+    # this point, so throw the connection away and let the pool make a fresh one.
+    def discard_pinned_connections(pool)
+      pool.connections.each do |connection|
+        next unless connection.pinned
+
+        connection.pinned = false
+        connection.lock_thread = nil
+        pool.remove(connection)
+        connection.disconnect!
+      end
+    rescue StandardError => e
+      Rails.logger.warn("[RSpec] fixture connection discard failed: #{e.message}")
+    end
 end
 ActiveRecord::TestFixtures.prepend(ResilientFixtureTeardown) if BUILDING_ON_CI
 
@@ -257,6 +286,9 @@ RSpec.configure do |config|
   end
 
   config.before(:suite) do
+    # Routes load lazily outside CI, and Devise builds its mappings from them, so a
+    # controller spec run on its own would sign in before any mapping exists.
+    Rails.application.reload_routes_unless_loaded
     # Disable webmock while cleanup, see also https://github.com/teamcapybara/capybara#gotchas
     WebMock.allow_net_connect!(net_http_connect_on_start: true)
     [
@@ -278,12 +310,14 @@ RSpec.configure do |config|
     ViteRuby.commands.build if ViteRuby.instance.config.manifest_paths.empty?
   end
 
-  # Stub SsrfFilter globally to allow localhost/minio in tests
+  # Stub SsrfFilter globally to allow localhost/minio in tests. SsrfFilter hands back the raw
+  # Net::HTTPResponse, so unwrap HTTParty's wrapper — callers branch on `is_a?(Net::HTTPOK)` and
+  # read `content_type` off the response itself.
   # Use `skip_ssrf_stub: true` metadata to opt-out (e.g., for SSRF protection tests)
   config.before(:each) do |example|
     unless example.metadata[:skip_ssrf_stub]
       allow(SsrfFilter).to receive(:get) do |url, **_args|
-        HTTParty.get(url)
+        HTTParty.get(url.to_s).response
       end
     end
   end
@@ -608,8 +642,10 @@ RSpec.configure do |config|
   config.include ProductWantThisHelpers, type: :system
   config.include CheckoutHelpers, type: :system
   config.include RichTextEditorHelpers, type: :system
+  config.include VideoPlayerHelpers, type: :system
   config.include DiscoverHelpers, type: :system
   config.include MockTableHelpers
+  config.include QueryCountHelpers
   config.include SecureHeadersHelpers, type: :system
   config.include ElasticsearchHelpers
   config.include ProductPageViewHelpers

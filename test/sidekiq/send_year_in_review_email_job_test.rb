@@ -26,6 +26,9 @@ class SendYearInReviewEmailJobTest < ActiveSupport::TestCase
   }.freeze
 
   setup do
+    %w[9000_usd 9000_jpy 9000_eur 4000_usd 4000_jpy].each do |key|
+      Rails.cache.delete("gpt_buy_list_#{key}")
+    end
     # The email layout links a Vite-built stylesheet, and premailer inlines it by
     # loading that file off disk — which means the assets have to have been built.
     # The RSpec lane runs in an image that has them; this suite runs on a bare
@@ -81,18 +84,170 @@ class SendYearInReviewEmailJobTest < ActiveSupport::TestCase
     assert_equal [seller.email], mail.to
     assert_equal "Your 2022 in review", mail.subject
     body = sanitized_body(mail)
-    assert_includes body, "Views 2"
-    assert_includes body, "Sales 1"
-    assert_includes body, "Unique customers 1"
-    assert_includes body, "Products sold 1"
+    assert_stat_rows mail, sales: 1, views: 2, unique_customers: 1, products_sold: 1
     assert_includes body, "You ranked #2 among all creators"
     assert_includes body, "Your top product"
-    assert_match(/Product 1 \( \S+ \) -+ Views 2 Sales 1 Total 1K/, body)
-    assert_includes body, "You earned a total of $1,000"
+    assert_match(/Product 1 \( \S+ \) -+ 2 views \S+ 1 sale \S+ \$1K/, body)
+    assert_includes html_text(mail), "You earned a total of $1,000"
     assert_includes body, "You sold products in 1 country"
     assert_not_includes body, "Elsewhere"
     assert_includes body, "United States 2 1 $1K"
     assert_report_link(mail, seller, date)
+  end
+
+  test "perform counts a country with a sub-dollar sale and retains its product total" do
+    date = Date.new(2027, 2, 22)
+    seller = seller_with_annual_report(year: date.year, created_at: (date - 1.year).to_time)
+    User.any_instance.stubs(:rank).returns(nil)
+    travel_to(date) do
+      product = create_product(user: seller, name: "Fifty-cent fixture", price_cents: 99)
+      purchase = create_payment_with_purchase(seller, date, product:, amount_cents: 99, ip_country: "United States").fetch(:purchase)
+      create_refund(purchase:, amount_cents: 49, total_transaction_cents: 49)
+      purchase.update!(stripe_partially_refunded: true)
+      add_page_view(product, Time.current.iso8601, country: "United States")
+    end
+    refresh_page_views!
+    index_model_records(Purchase)
+
+    travel_to(Time.utc(date.year + 1, 2, 22)) do
+      SendYearInReviewEmailJob.new.perform(seller.id, date.year)
+    end
+
+    mail = ActionMailer::Base.deliveries.last
+    body = sanitized_body(mail)
+    assert_includes body, "You sold products in 1 country"
+    assert_includes body, "United States 1 1 $0.50"
+    assert_match(/Fifty-cent fixture \( \S+ \) -+ 1 view \S+ 1 sale \S+ \$0\.50/, body)
+    assert_includes html_text(mail), "You earned a total of $0.50"
+  end
+
+  test "country stats retain fractional cents, signed values and existing ordering" do
+    data = {
+      views: { "product" => { "United States" => 2, "Romania" => 1, "Canada" => 1, "Singapore" => 1, "Elsewhere" => 1 } },
+      sales: { "product" => { "United States" => 2, "Romania" => 1, "Canada" => 1, "Singapore" => 1, "Elsewhere" => 1 } },
+      totals: {
+        "first" => { "United States" => 50, "Romania" => 101, "Canada" => -50, "Singapore" => 0, "Elsewhere" => 99 },
+        "second" => { "United States" => 49 }
+      }
+    }
+    stats = SendYearInReviewEmailJob.new.send(:build_stats_by_country, data)
+    expected = {
+      Compliance::Countries.country_with_flag_by_name("Romania") => [1, 1, 1.01],
+      Compliance::Countries.country_with_flag_by_name("United States") => [2, 2, 0.99],
+      Compliance::Countries.country_with_flag_by_name("Canada") => [1, 1, -0.5],
+      Compliance::Countries.elsewhere_with_flag => [1, 1, 0.99]
+    }
+
+    assert_equal expected, stats
+    assert_equal expected.keys, stats.keys
+    assert_equal expected, JSON.parse(JSON.generate(stats))
+  end
+
+  test "top product stats retain fractional amounts without changing selection" do
+    seller = create_user(currency_type: "jpy")
+    product = create_product(user: seller, name: "Fractional fixture", price_cents: 99)
+    data = {
+      views: { product.unique_permalink => [2, 1] },
+      sales: { product.unique_permalink => [1, 1] },
+      totals: { product.unique_permalink => [50, 49] }
+    }
+
+    products = SendYearInReviewEmailJob.new.send(:map_top_selling_products, seller, data)
+
+    assert_equal 1, products.size
+    assert_equal [3, 2, 0.99], products.sole.fetch(:stats)
+    assert_equal [3, 2, 0.99], JSON.parse(JSON.generate(products.sole)).fetch("stats")
+  end
+
+  test "whole-dollar and zero country totals keep their existing meanings" do
+    data = {
+      views: { "product" => { "United States" => 1, "Romania" => 1, "Canada" => 1 } },
+      sales: { "product" => { "United States" => 1, "Romania" => 1, "Canada" => 1 } },
+      totals: { "product" => { "United States" => 10_000, "Romania" => 0, "Canada" => 1 } }
+    }
+    stats = SendYearInReviewEmailJob.new.send(:build_stats_by_country, data)
+
+    assert_equal(
+      {
+        Compliance::Countries.country_with_flag_by_name("United States") => [1, 1, 100],
+        Compliance::Countries.country_with_flag_by_name("Canada") => [1, 1, 0.01]
+      },
+      stats
+    )
+  end
+
+  test "perform displays exact cent totals for small net sales" do
+    date = Date.new(2027, 2, 22)
+    User.any_instance.stubs(:rank).returns(nil)
+    [1, 9, 99].each do |net_cents|
+      seller = seller_with_annual_report(year: date.year, created_at: (date - 1.year).to_time)
+      travel_to(date) do
+        product = create_product(user: seller, name: "Small-net fixture", price_cents: 99)
+        purchase = create_payment_with_purchase(seller, date, product:, amount_cents: 99, ip_country: "United States").fetch(:purchase)
+        if net_cents < 99
+          create_refund(purchase:, amount_cents: 99 - net_cents, total_transaction_cents: 99 - net_cents)
+          purchase.update!(stripe_partially_refunded: true)
+        end
+      end
+      index_model_records(Purchase)
+
+      travel_to(Time.utc(date.year + 1, 2, 22)) do
+        SendYearInReviewEmailJob.new.perform(seller.id, date.year)
+      end
+
+      body = sanitized_body(ActionMailer::Base.deliveries.last)
+      total = format("%.2f", net_cents / 100.0)
+      assert_includes body, "You sold products in 1 country"
+      assert_includes body, "United States 0 1 $#{total}"
+      assert_match(/Small-net fixture \( \S+ \) -+ 0 views \S+ 1 sale \S+ \$#{Regexp.escape(total)}/, body)
+    end
+  end
+
+  test "the mailer retains signed fractional money and compact larger totals" do
+    seller = create_user
+    product = create_product(user: seller, name: "Signed-net fixture")
+    analytics_data = {
+      total_views_count: 1, total_sales_count: 1, total_unique_customers_count: 1, total_products_sold_count: 1,
+      total_amount_cents: -9,
+      top_selling_products: [ProductPresenter.card_for_email(product:).merge(stats: [1, 1, -0.09])],
+      by_country: {
+        "United States" => [1, 1, -0.09], "Romania" => [1, 1, 1200], "Canada" => [1, 1, 1], "Elsewhere" => [0, 0, 0]
+      },
+      total_countries_with_sales_count: 3
+    }
+
+    mail = CreatorMailer.year_in_review(seller:, year: 2027, analytics_data:).message
+    html = Nokogiri::HTML((mail.html_part || mail).decoded)
+    body = html.text.gsub(/\s+/, " ")
+    product_row = html.css("table.product").sole
+
+    assert_includes body, "United States 1 1 $-0.09"
+    assert_equal "Signed-net fixture", product_row.at_css("h4.product-name").text.strip
+    assert_equal "1 view · 1 sale · $-0.09", product_stats(product_row)
+    assert_includes body, "Romania 1 1 $1.2K"
+    assert_includes body, "Canada 1 1 $1"
+    assert_includes body, "Elsewhere 0 0 $0"
+  end
+
+  test "the mailer formats a fractional country total in its native currency" do
+    seller = create_user(currency_type: "eur")
+    Redis::Namespace.new(:currencies, redis: $redis).set("EUR", "0.9")
+    product = create_product(user: seller, name: "Native-currency fixture")
+    analytics_data = {
+      total_views_count: 1, total_sales_count: 1, total_unique_customers_count: 1, total_products_sold_count: 1,
+      total_amount_cents: 99,
+      top_selling_products: [ProductPresenter.card_for_email(product:).merge(stats: [1, 1, 0.99])],
+      by_country: { "United States" => [1, 1, 0.99] }, total_countries_with_sales_count: 1
+    }
+    mail = CreatorMailer.year_in_review(seller:, year: 2027, analytics_data:).message
+    html = Nokogiri::HTML((mail.html_part || mail).decoded)
+    body = html.text.gsub(/\s+/, " ")
+    product_row = html.css("table.product").sole
+
+    assert_includes body, "United States 1 1 €0.89"
+    assert_includes body, "You earned a total of €0.89"
+    assert_equal "Native-currency fixture", product_row.at_css("h4.product-name").text.strip
+    assert_equal "1 view · 1 sale · $0.99", product_stats(product_row)
   end
 
   test "perform renders the AI-generated buy list" do
@@ -110,6 +265,61 @@ class SendYearInReviewEmailJobTest < ActiveSupport::TestCase
     ["A nice desk lamp", "A hardcover notebook", "A cozy throw blanket", "A set of headphones", "A gourmet coffee kit"].each do |suggestion|
       assert_includes body, suggestion
     end
+  end
+
+  test "perform sends canonical dollar earnings to the buy list for a yen seller" do
+    seller, year = seller_with_budget_sale(currency: "jpy")
+    expect_buy_list_budget("$90")
+
+    travel_to(Time.utc(year + 1, 2, 22)) do
+      SendYearInReviewEmailJob.new.perform(seller.id, year)
+    end
+
+    assert_includes sanitized_body(ActionMailer::Base.deliveries.last), "A nice desk lamp"
+  end
+
+  test "perform sends canonical dollar earnings to the buy list for a euro seller" do
+    seller, year = seller_with_budget_sale(currency: "eur")
+    expect_buy_list_budget("$90")
+
+    travel_to(Time.utc(year + 1, 2, 22)) do
+      SendYearInReviewEmailJob.new.perform(seller.id, year)
+    end
+
+    assert_includes sanitized_body(ActionMailer::Base.deliveries.last), "A nice desk lamp"
+  end
+
+  test "perform reuses a dollar buy list instead of a legacy yen budget cache" do
+    seller, year = seller_with_budget_sale(currency: "jpy")
+    Rails.cache.write("gpt_buy_list_9000_usd", ["Dollar-budget fixture"])
+    Rails.cache.write("gpt_buy_list_9000_jpy", ["Legacy yen-budget fixture"])
+    OpenAI::Client.expects(:new).never
+
+    travel_to(Time.utc(year + 1, 2, 22)) do
+      SendYearInReviewEmailJob.new.perform(seller.id, year)
+    end
+
+    body = sanitized_body(ActionMailer::Base.deliveries.last)
+    assert_includes body, "Dollar-budget fixture"
+    assert_not_includes body, "Legacy yen-budget fixture"
+    assert_equal ["Legacy yen-budget fixture"], Rails.cache.read("gpt_buy_list_9000_jpy")
+  end
+
+  test "the buy list helper preserves its explicit non-dollar currency API" do
+    expect_buy_list_budget("€90")
+
+    assert_equal ["A nice desk lamp", "A hardcover notebook", "A cozy throw blanket", "A set of headphones", "A gourmet coffee kit"],
+                 SendYearInReviewEmailJob.get_buy_list_from_total(total_amount_cents: 9000, currency: "eur")
+  end
+
+  test "the official preview sends its canonical dollar budget for a yen seller" do
+    require Rails.root.join("lib/mailer_previews/creator_mailer_preview")
+    seller = create_user(currency_type: "jpy")
+    preview = CreatorMailerPreview.new
+    preview.stubs(:seller).returns(seller)
+    expect_buy_list_budget("$40")
+
+    assert_equal 4000, preview.send(:analytics_data).fetch(:total_amount_cents)
   end
 
   test "perform tells a 1099-eligible US seller their form is ready" do
@@ -183,14 +393,11 @@ class SendYearInReviewEmailJobTest < ActiveSupport::TestCase
     assert_equal [seller.email], mail.to
     assert_equal "Your 2022 in review", mail.subject
     body = sanitized_body(mail)
-    assert_includes body, "Views 1"
-    assert_includes body, "Sales 13"
-    assert_includes body, "Unique customers 13"
-    assert_includes body, "Products sold #{permalinks.size}"
+    assert_stat_rows mail, sales: 13, views: 1, unique_customers: 13, products_sold: permalinks.size
     top_product_names.each do |name|
-      assert_match(/#{name} \( \S+ \) -+ Views \d+ Sales \d+ Total \d+/, body)
+      assert_match(/#{name} \( \S+ \) -+ \d+ views? \S+ \d+ sales? \S+ \$\d+/, body)
     end
-    assert_includes body, "You earned a total of $1,300"
+    assert_includes html_text(mail), "You earned a total of $1,300"
     assert_includes body, "You sold products in 2 countries"
     assert_not_includes body, "United States"
     assert_includes body, "Romania 1 1 $100"
@@ -201,6 +408,31 @@ class SendYearInReviewEmailJobTest < ActiveSupport::TestCase
   end
 
   private
+    def expect_buy_list_budget(budget)
+      parameters = {
+        model: "gpt-4o-mini",
+        messages: [{ role: "user", content: "Print a numbered list of 5 things that I could buy with #{budget}. Don't include their prices. Don't start the answer with any introduction, just list the items." }],
+        max_tokens: 125
+      }
+      client = mock("OpenAI transport")
+      client.expects(:chat).with(parameters:).returns(BUY_LIST_RESPONSE)
+      OpenAI::Client.stubs(:new).returns(client)
+    end
+
+    def seller_with_budget_sale(currency:)
+      date = Date.new(2027, 2, 22)
+      seller = seller_with_annual_report(year: date.year, created_at: (date - 1.year).to_time)
+      seller.update!(currency_type: currency)
+      User.any_instance.stubs(:rank).returns(nil)
+      Redis::Namespace.new(:currencies, redis: $redis).set(currency.upcase, currency == "jpy" ? "150" : "0.9")
+      travel_to(date) do
+        product = create_product(user: seller, name: "Budget fixture")
+        create_payment_with_purchase(seller, date, product:, amount_cents: 9000, ip_country: "United States")
+      end
+      index_model_records(Purchase)
+      [seller, date.year]
+    end
+
     # Like Mail::Body#sanitized (spec/support/mail_body_extensions.rb), but
     # unfolds quoted-printable soft breaks ("=\r\n") first — they land at
     # positions that depend on the random test subdomain length.
@@ -209,6 +441,26 @@ class SendYearInReviewEmailJobTest < ActiveSupport::TestCase
         .sanitize(mail.body.encoded.gsub("=\r\n", ""))
         .gsub("\r\n", " ")
         .gsub(/\s{2,}/, " ")
+    end
+
+    # The HTML part as a reader sees it. sanitized_body leaves the part
+    # quoted-printable, so text that spans two elements (a tile's value and its
+    # label, the total under its eyebrow) is only contiguous here.
+    def html_text(mail)
+      Nokogiri::HTML(mail.html_part.decoded).at_css("body").text.squish
+    end
+
+    # The four rows print the label before its value, so they read "Sales 12".
+    # Matched as one run so each number is pinned to its own label.
+    def assert_stat_rows(mail, sales:, views:, unique_customers:, products_sold:)
+      assert_match(
+        /Sales #{sales} Views #{views} Unique customers #{unique_customers} Products sold #{products_sold}(?![\d,.])/,
+        html_text(mail)
+      )
+    end
+
+    def product_stats(product_row)
+      product_row.at_css(".product-byline").text.squish
     end
 
     # The download link for the seller's annual report. Asserted against the
@@ -298,14 +550,11 @@ class SendYearInReviewEmailJobTest < ActiveSupport::TestCase
     def assert_us_seller_stats(mail, seller, permalinks, date)
       assert_equal "Your 2022 in review", mail.subject
       body = sanitized_body(mail)
-      assert_includes body, "Views 24"
-      assert_includes body, "Sales 12"
-      assert_includes body, "Unique customers 12"
-      assert_includes body, "Products sold #{permalinks.size}"
+      assert_stat_rows mail, sales: 12, views: 24, unique_customers: 12, products_sold: permalinks.size
       seller.products.where(unique_permalink: permalinks.first(5)).pluck(:name).each do |name|
-        assert_match(/#{name} \( \S+ \) -+ Views \d+ Sales \d+ Total \d+/, body)
+        assert_match(/#{name} \( \S+ \) -+ \d+ views? \S+ \d+ sales? \S+ \$\d+/, body)
       end
-      assert_includes body, "You earned a total of $1,200"
+      assert_includes html_text(mail), "You earned a total of $1,200"
       assert_includes body, "You sold products in 1 country"
       assert_not_includes body, "United States"
       assert_includes body, "Elsewhere 24 12 $1.2K"

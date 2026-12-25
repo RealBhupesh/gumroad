@@ -32,6 +32,42 @@ describe SendPostBlastEmailsSliceJob, :freeze_time do
   end
 
   describe "#perform" do
+    it "bounds purchase revalidation queries and rebinds to the newest qualifying purchase" do
+      stub_const("PostBlastSending::PURCHASE_REVALIDATION_SLICE_SIZE", 2)
+      purchase_queries = []
+      subscriber = lambda do |*, payload|
+        sql = payload[:sql]
+        purchase_queries << sql if sql.start_with?("SELECT `purchases`.* FROM `purchases` WHERE `purchases`.`id`")
+      end
+      product = create(:product, user: @seller)
+      email = "buyer@example.com"
+      create(:purchase, link: product, email:, price_cents: 500)
+      qualifying = create(:purchase, link: product, email:, price_cents: 10_000)
+      newest = create(:purchase, link: product, email:, price_cents: 10_000)
+      post = create(:product_post, :published, seller: @seller, link: product,
+                                               bought_products: [product.unique_permalink], paid_more_than_cents: 5_000)
+      blast = create(:blast, :just_requested, post:)
+      activate_partition(blast)
+      job = described_class.new
+      allow(job).to receive(:send_members).and_wrap_original do |method, members|
+        expect(members.sole.purchase_id).to eq(newest.id)
+        newest.update_column(:can_contact, false)
+        expect(@seller.audience_members.find_by!(email:).details["purchases"].pluck("id")).to include(newest.id)
+        ActiveSupport::Notifications.subscribed(subscriber, "sql.active_record") { method.call(members) }
+      end
+
+      job.perform(blast.id, partition_key, 0, 1, audience_ids)
+
+      expect(purchase_queries.size).to eq(2)
+      expect(purchase_queries.first).to include("IN (")
+      expect(purchase_queries.first[/IN \(([^)]+)\)/, 1].split(",").size).to eq(2)
+      expect(purchase_queries.last).to include("`purchases`.`id` = #{newest.id}")
+      expect_sent_count 1
+      expect(PostSendgridApi.mails.fetch(email)[:custom_args]["purchase_id"]).to eq(qualifying.id.to_s)
+      expect(UrlRedirect.find_by!(installment: post).purchase_id).to eq(qualifying.id)
+      expect(blast.reload.completed_at).to be_present
+    end
+
     it "sends only the handed chunk and records it as done" do
       post = post_with_audience
       blast = create(:blast, :just_requested, post:)
@@ -45,6 +81,100 @@ describe SendPostBlastEmailsSliceJob, :freeze_time do
       expect(blast.reload.completed_at).to be_present
       # Done-slices set is cleared by the completion stamp.
       expect($redis.exists?(RedisKey.blast_done_slices(blast.id, partition_key))).to eq(false)
+    end
+
+    it "drops a chunk recipient who left the audience after the chunk was partitioned" do
+      post = create(:seller_post, :published, seller: @seller)
+      opted_out = create(:purchase, :from_seller, seller: @seller)
+      opted_out.update_column(:can_contact, false)
+      expect(AudienceMember.find_by!(seller_id: @seller.id, email: opted_out.email).details["purchases"].pluck("id")).to include(opted_out.id)
+      still_contactable = create(:purchase, :from_seller, seller: @seller)
+      blast = create(:blast, :just_requested, post:)
+      activate_partition(blast)
+
+      described_class.new.perform(blast.id, partition_key, 0, 1, audience_ids)
+
+      expect_sent_count 1
+      expect(PostSendgridApi.mails.keys).to eq([still_contactable.email])
+    end
+
+    it "drops a chunk recipient whose audience details were cleared by GDPR erasure after the chunk was partitioned" do
+      post = create(:audience_post, :published, seller: @seller)
+      follower = create(:active_follower, user: @seller)
+      blast = create(:blast, :just_requested, post:)
+      chunk_ids = audience_ids
+      activate_partition(blast)
+      job = described_class.new
+      allow(job).to receive(:send_members).and_wrap_original do |method, members|
+        expect(members.map(&:email)).to eq([follower.email])
+        AudienceMember.where(id: members.map(&:id)).update_all(details: nil)
+        method.call(members)
+      end
+
+      job.perform(blast.id, partition_key, 0, 1, chunk_ids)
+
+      expect_sent_count 0
+      expect(blast.reload.completed_at).to be_present
+      expect(AudienceMember.find_by!(seller_id: @seller.id, email: follower.email).details).to be_nil
+    end
+
+    it "charges the count for a recipient whose send row was written but whose charge never ran" do
+      post = create(:seller_post, :published, seller: @seller)
+      stranded = create(:purchase, :from_seller, seller: @seller)
+      create(:purchase, :from_seller, seller: @seller)
+      blast = create(:blast, :just_requested, post:)
+      activate_partition(blast)
+      pending_key = RedisKey.blast_pending_recipients(blast.id)
+      $redis.set(pending_key, 2)
+      job = described_class.new
+      # The row lands after the chunk filter, standing in for an earlier execution that handed
+      # this recipient over and died before charging the count it published.
+      allow(job).to receive(:remove_already_emailed_members).and_wrap_original do |method|
+        method.call
+        create(:sent_post_email, post:, email: stranded.email)
+      end
+      allow(job).to receive(:recipients_slice_size).and_return(1)
+      allow(job).to receive(:load_chunk_members).and_wrap_original do |method, ids|
+        method.call(ids).sort_by { _1.email == stranded.email ? 0 : 1 }
+      end
+      allow(PostSendgridApi).to receive(:process).and_raise(StandardError, "provider down")
+
+      expect { job.perform(blast.id, partition_key, 0, 1, audience_ids) }.to raise_error(StandardError, "provider down")
+      expect($redis.get(pending_key).to_i).to eq(1)
+    ensure
+      $redis.del(pending_key, RedisKey.blast_done_slices(blast.id, partition_key)) if blast
+    end
+
+    it "does not count skipped recipients again when a later provider slice fails and the child retries" do
+      post = create(:seller_post, :published, seller: @seller)
+      skipped_emails = 2.times.map do
+        purchase = create(:purchase, :from_seller, seller: @seller)
+        purchase.update_column(:can_contact, false)
+        expect(AudienceMember.find_by!(seller_id: @seller.id, email: purchase.email).details["purchases"].pluck("id")).to include(purchase.id)
+        purchase.email
+      end
+      create(:purchase, :from_seller, seller: @seller)
+      blast = create(:blast, :just_requested, post:)
+      activate_partition(blast)
+      pending_key = RedisKey.blast_pending_recipients(blast.id)
+      skipped_key = RedisKey.blast_skipped_emails(blast.id)
+      $redis.set(pending_key, 3)
+      allow_any_instance_of(described_class).to receive(:recipients_slice_size).and_return(1)
+      allow_any_instance_of(described_class).to receive(:load_chunk_members).and_wrap_original do |method, ids|
+        method.call(ids).sort_by { skipped_emails.include?(_1.email) ? 0 : 1 }
+      end
+      allow(PostSendgridApi).to receive(:process).and_raise(StandardError, "provider down")
+
+      expect { described_class.new.perform(blast.id, partition_key, 0, 1, audience_ids) }.to raise_error(StandardError, "provider down")
+      pending_after_first = $redis.get(pending_key).to_i
+      expect($redis.smembers(skipped_key)).to match_array(skipped_emails)
+      expect(pending_after_first).to eq(1)
+
+      expect { described_class.new.perform(blast.id, partition_key, 0, 1, audience_ids) }.to raise_error(StandardError, "provider down")
+      expect($redis.get(pending_key).to_i).to eq(pending_after_first)
+      expect(SendPostBlastEmailsJob.fully_delivered?(blast.reload)).to eq(false)
+    ensure
+      $redis.del(pending_key, skipped_key, RedisKey.blast_done_slices(blast.id, partition_key)) if blast
     end
 
     it "decrements the pending recipient count the parent published" do
@@ -545,6 +675,74 @@ describe SendPostBlastEmailsSliceJob, :freeze_time do
 
       expect_sent_count 0
       expect(blast.reload.completed_at).to be_blank
+    end
+  end
+
+  describe "after the seller's newsletter moved to Feature announcements" do
+    def retire_newsletter = FeatureAnnouncementNewsletterCutover.create!(seller: @seller, state: "retired", cutoff_at: 1.day.ago, retired_at: Time.current)
+
+    it "sends nothing from a chunk queued before retirement and leaves it unfinished" do
+      blast = create(:blast, :just_requested, post: post_with_audience)
+      activate_partition(blast)
+      retire_newsletter
+
+      described_class.new.perform(blast.id, partition_key, 0, 1, audience_ids)
+
+      expect_sent_count 0
+      expect(blast.reload.attributes.slice("expiry_reason", "completed_at")).to eq("expiry_reason" => "newsletter_retired", "completed_at" => nil)
+      expect($redis.sismember(RedisKey.blast_done_slices(blast.id, partition_key), 0)).to be(false)
+    end
+
+    it "ends a running chunk at the next provider handoff, keeping what was delivered and clearing what it owed" do
+      blast = create(:blast, :just_requested, post: post_with_audience)
+      activate_partition(blast)
+      $redis.set(RedisKey.blast_pending_recipients(blast.id), 3)
+      job = described_class.new
+      allow(job).to receive(:recipients_slice_size).and_return(1)
+      allow(job).to receive(:send_provider_slice).and_wrap_original do |method, **args|
+        method.call(**args)
+        next if FeatureAnnouncementNewsletterCutover.exists?
+
+        blast.update_columns(first_email_delivered_at: Time.current, delivery_count: 1) # the provider's delivery event
+        retire_newsletter
+      end
+
+      job.perform(blast.id, partition_key, 0, 1, audience_ids)
+
+      expect_sent_count 1
+      expect(blast.reload.attributes.slice("expiry_reason", "completed_at", "delivery_count"))
+        .to eq("expiry_reason" => "newsletter_retired", "completed_at" => nil, "delivery_count" => 1)
+      expect(blast.expired_at).to be_present
+      expect(blast.first_email_delivered_at).to be_present
+      expect(blast.delivery_status).to eq("stopped")
+      expect($redis.exists?(RedisKey.blast_pending_recipients(blast.id), RedisKey.blast_active_slice_partition(blast.id))).to be(false)
+      expect($redis.sismember(RedisKey.blast_done_slices(blast.id, partition_key), 0)).to be(false)
+    end
+
+    it "gives the pending count back its expiry when a chunk settles into a key the stop already cleared" do
+      blast = create(:blast, :just_requested, post: post_with_audience)
+      key = RedisKey.blast_pending_recipients(blast.id)
+      job = described_class.new.tap { _1.instance_variable_set(:@blast, blast) }
+
+      job.send(:settle_pending_recipients, [], 1)
+
+      expect($redis.get(key)).to eq("-1")
+      expect($redis.ttl(key)).to be_between(1, PostBlastSending::PENDING_RECIPIENTS_TTL.to_i)
+    ensure
+      $redis.del(key) if key
+    end
+
+    it "still sends a product post chunk to customers" do
+      product = create(:product, user: @seller)
+      create(:purchase, link: product, email: "customer@example.com")
+      blast = create(:blast, :just_requested, post: create(:product_post, :published, link: product, bought_products: [product.unique_permalink]))
+      activate_partition(blast)
+      retire_newsletter
+
+      described_class.new.perform(blast.id, partition_key, 0, 1, audience_ids)
+
+      expect(PostSendgridApi.mails.keys).to eq(["customer@example.com"])
+      expect(blast.reload.completed_at).to be_present
     end
   end
 end

@@ -2,32 +2,87 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import * as React from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { type SaveProductResponse } from "$app/data/product_edit";
-import { confirmRemovedVariantPageDeletions } from "$app/data/product_save_contract";
+import {
+  HiddenVariantContentConflictError,
+  markFileRemoved,
+  reconcileFileRemovalsWithEmbeds,
+  type SaveProductResponse,
+  saveProductError,
+  UnconfirmedSaveError,
+} from "$app/data/product_edit";
+import { buildDeletionOperations, confirmRemovedVariantPageDeletions } from "$app/data/product_save_contract";
+import { cast } from "$app/utils/cast";
 
-import { ProductEditContext, type Product, type Version } from "$app/components/ProductEdit/state";
+import { resolveCopiedFileEmbeds } from "$app/components/ProductEdit/ContentTab/resolveCopiedFileEmbeds";
+import { CancellationDiscountSelector } from "$app/components/ProductEdit/ProductTab/CancellationDiscountSelector";
+import { ShippingDestinationsEditor } from "$app/components/ProductEdit/ProductTab/ShippingDestinationsEditor";
+import { type FileEntry, ProductEditContext, type Product, type Version } from "$app/components/ProductEdit/state";
+import { type ImageUploadSettings, useImageUploadSettings } from "$app/components/RichTextEditor";
 import { showAlert } from "$app/components/server-components/Alert";
 import { ProductEditPage, type ProductEditPageProps } from "$app/components/server-components/ProductEditPage";
 
 type ProductEditContextValue = NonNullable<React.ContextType<typeof ProductEditContext>>;
 
-const contextCapture: { current: ProductEditContextValue | null } = { current: null };
+const contextCapture: {
+  current: ProductEditContextValue | null;
+  showCancellationDiscount: boolean;
+  showShippingEditor: boolean;
+  renders: number;
+} = {
+  current: null,
+  showCancellationDiscount: false,
+  showShippingEditor: false,
+  renders: 0,
+};
 const saveProductMock = vi.hoisted(() => vi.fn());
 const applyRichContentPageSaveResponseSpy = vi.hoisted(() => vi.fn());
+const imageSettingsCapture: { current: ImageUploadSettings | null } = { current: null };
+const imageUploads = vi.hoisted((): { pending: ((error: Error | null, blob: { key: string }) => void)[] } => ({
+  pending: [],
+}));
+vi.mock("@rails/activestorage", () => ({
+  DirectUpload: class {
+    create(callback: (error: Error | null, blob: { key: string }) => void) {
+      imageUploads.pending.push(callback);
+    }
+  },
+}));
 
 vi.mock("react-router-dom", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react-router-dom")>()),
   createBrowserRouter: () => ({}),
-  RouterProvider: () => (
-    <ProductEditContext.Consumer>
-      {(value) => {
-        contextCapture.current = value;
-        return null;
-      }}
-    </ProductEditContext.Consumer>
-  ),
+  RouterProvider: () => {
+    imageSettingsCapture.current = useImageUploadSettings();
+    return (
+      <ProductEditContext.Consumer>
+        {(value) => {
+          contextCapture.current = value;
+          // Wired the way ProductTab wires it, so the editor's own controls drive the page state.
+          if (contextCapture.showShippingEditor && value)
+            return (
+              <ShippingDestinationsEditor
+                shippingDestinations={value.product.shipping_destinations}
+                onChange={(shipping_destinations) => value.updateProduct({ shipping_destinations })}
+                excludedCountryCodes={value.product.shipping_excluded_country_codes}
+                onExcludedCountryCodesChange={(shipping_excluded_country_codes) =>
+                  value.updateProduct({ shipping_excluded_country_codes })
+                }
+              />
+            );
+          if (contextCapture.showCancellationDiscount) {
+            contextCapture.renders += 1;
+            const MAX_EDITOR_RENDERS = 20;
+            // Bound the broken effect loop so the regression fails without hanging the runner.
+            if (contextCapture.renders > MAX_EDITOR_RENDERS) return <p role="alert">Editor did not settle</p>;
+            return <CancellationDiscountSelector />;
+          }
+          return null;
+        }}
+      </ProductEditContext.Consumer>
+    );
+  },
 }));
 
 vi.mock("$app/data/product_edit", async (importOriginal) => {
@@ -46,7 +101,11 @@ vi.mock("$app/components/server-components/Alert", () => ({ showAlert: vi.fn() }
 
 beforeEach(() => {
   contextCapture.current = null;
+  contextCapture.showCancellationDiscount = false;
+  contextCapture.showShippingEditor = false;
+  contextCapture.renders = 0;
   saveProductMock.mockReset();
+  imageUploads.pending.length = 0;
 });
 
 afterEach(cleanup);
@@ -69,6 +128,9 @@ it("saves changed state after the active save reconciles server ids", async () =
     custom_view_content_button_text_max_length: 20,
     custom_receipt_text: null,
     custom_receipt_text_max_length: 1_000,
+    custom_failed_payment_text: null,
+    custom_failed_payment_text_max_length: 500,
+    receipt_upsell: { enabled: false, product_id: null, text: null, text_max_length: 200, options: [] },
     custom_attributes: [],
     taxonomy_attribute_values: {},
     inferred_taxonomy_attribute_values: {},
@@ -78,16 +140,20 @@ it("saves changed state after the active save reconciles server ids", async () =
     can_enable_quantity: true,
     should_show_sales_count: false,
     hide_sold_out_variants: false,
+    waitlist_enabled: false,
+    exclude_from_search: false,
     is_epublication: false,
     product_refund_policy_enabled: false,
     refund_policy: {
       allowed_refund_periods_in_days: [],
       max_refund_period_in_days: 30,
       fine_print_enabled: false,
+      refund_approval_required: false,
       fine_print: null,
       title: "",
     },
     is_published: false,
+    first_published_at: null,
     free_trial_enabled: false,
     free_trial_duration_amount: null,
     free_trial_duration_unit: null,
@@ -106,6 +172,7 @@ it("saves changed state after the active save reconciles server ids", async () =
     is_adult: false,
     discover_fee_per_thousand: 0,
     shipping_destinations: [],
+    shipping_excluded_country_codes: [],
     custom_domain: "",
     collaborating_user: null,
     native_type: "digital",
@@ -142,7 +209,11 @@ it("saves changed state after the active save reconciles server ids", async () =
     refund_policies: [],
     currency_type: "usd",
     is_tiered_membership: false,
+    can_close_membership_tiers: false,
     is_listed_on_discover: false,
+    user_under_review: false,
+    risk_review_reason: null,
+    discover_reasons: {},
     is_physical: false,
     profile_sections: [],
     taxonomies: [],
@@ -153,6 +224,7 @@ it("saves changed state after the active save reconciles server ids", async () =
     ratings: { count: 0, average: 0, percentages: [0, 0, 0, 0, 0] },
     seller: { id: "seller-id", name: "Seller", avatar_url: "", profile_url: "", is_verified: false },
     existing_files: [],
+    current_seller_external_id: "seller-external-id",
     aws_key: "",
     s3_url: "",
     available_countries: [],
@@ -162,12 +234,17 @@ it("saves changed state after the active save reconciles server ids", async () =
     cancellation_discounts_enabled: false,
     receipt_email_from: "seller@example.com",
     price_checker_enabled: false,
+    web_build_player_enabled: false,
+    has_web_builds: false,
     custom_html_pages_enabled: false,
+    auto_marketing_enabled: false,
+    waitlist: null,
     custom_html_store_hostnames: [],
     custom_html_global_nav_hosts: [],
     custom_html_global_nav_paths: [],
     successful_sales_count: 0,
     ai_generated: false,
+    custom_attribute_name_suggestions: [],
   };
   const requests: { resolve: (response: SaveProductResponse) => void }[] = [];
   saveProductMock.mockImplementation(() => new Promise<SaveProductResponse>((resolve) => requests.push({ resolve })));
@@ -235,6 +312,9 @@ it("reconciles same-id pages in different variant scopes using each variant's ow
     custom_view_content_button_text_max_length: 20,
     custom_receipt_text: null,
     custom_receipt_text_max_length: 1_000,
+    custom_failed_payment_text: null,
+    custom_failed_payment_text_max_length: 500,
+    receipt_upsell: { enabled: false, product_id: null, text: null, text_max_length: 200, options: [] },
     custom_attributes: [],
     taxonomy_attribute_values: {},
     inferred_taxonomy_attribute_values: {},
@@ -244,16 +324,20 @@ it("reconciles same-id pages in different variant scopes using each variant's ow
     can_enable_quantity: true,
     should_show_sales_count: false,
     hide_sold_out_variants: false,
+    waitlist_enabled: false,
+    exclude_from_search: false,
     is_epublication: false,
     product_refund_policy_enabled: false,
     refund_policy: {
       allowed_refund_periods_in_days: [],
       max_refund_period_in_days: 30,
       fine_print_enabled: false,
+      refund_approval_required: false,
       fine_print: null,
       title: "",
     },
     is_published: false,
+    first_published_at: null,
     free_trial_enabled: false,
     free_trial_duration_amount: null,
     free_trial_duration_unit: null,
@@ -272,6 +356,7 @@ it("reconciles same-id pages in different variant scopes using each variant's ow
     is_adult: false,
     discover_fee_per_thousand: 0,
     shipping_destinations: [],
+    shipping_excluded_country_codes: [],
     custom_domain: "",
     collaborating_user: null,
     native_type: "digital",
@@ -338,7 +423,11 @@ it("reconciles same-id pages in different variant scopes using each variant's ow
     refund_policies: [],
     currency_type: "usd",
     is_tiered_membership: true,
+    can_close_membership_tiers: false,
     is_listed_on_discover: false,
+    user_under_review: false,
+    risk_review_reason: null,
+    discover_reasons: {},
     is_physical: false,
     profile_sections: [],
     taxonomies: [],
@@ -349,6 +438,7 @@ it("reconciles same-id pages in different variant scopes using each variant's ow
     ratings: { count: 0, average: 0, percentages: [0, 0, 0, 0, 0] },
     seller: { id: "seller-id", name: "Seller", avatar_url: "", profile_url: "", is_verified: false },
     existing_files: [],
+    current_seller_external_id: "seller-external-id",
     aws_key: "",
     s3_url: "",
     available_countries: [],
@@ -358,12 +448,17 @@ it("reconciles same-id pages in different variant scopes using each variant's ow
     cancellation_discounts_enabled: false,
     receipt_email_from: "seller@example.com",
     price_checker_enabled: false,
+    web_build_player_enabled: false,
+    has_web_builds: false,
     custom_html_pages_enabled: false,
+    auto_marketing_enabled: false,
+    waitlist: null,
     custom_html_store_hostnames: [],
     custom_html_global_nav_hosts: [],
     custom_html_global_nav_paths: [],
     successful_sales_count: 0,
     ai_generated: false,
+    custom_attribute_name_suggestions: [],
   };
 
   saveProductMock.mockResolvedValue({
@@ -428,6 +523,9 @@ it("keeps a newly-created variant's move provenance after its own id is remapped
     custom_view_content_button_text_max_length: 20,
     custom_receipt_text: null,
     custom_receipt_text_max_length: 1_000,
+    custom_failed_payment_text: null,
+    custom_failed_payment_text_max_length: 500,
+    receipt_upsell: { enabled: false, product_id: null, text: null, text_max_length: 200, options: [] },
     custom_attributes: [],
     taxonomy_attribute_values: {},
     inferred_taxonomy_attribute_values: {},
@@ -437,16 +535,20 @@ it("keeps a newly-created variant's move provenance after its own id is remapped
     can_enable_quantity: true,
     should_show_sales_count: false,
     hide_sold_out_variants: false,
+    waitlist_enabled: false,
+    exclude_from_search: false,
     is_epublication: false,
     product_refund_policy_enabled: false,
     refund_policy: {
       allowed_refund_periods_in_days: [],
       max_refund_period_in_days: 30,
       fine_print_enabled: false,
+      refund_approval_required: false,
       fine_print: null,
       title: "",
     },
     is_published: false,
+    first_published_at: null,
     free_trial_enabled: false,
     free_trial_duration_amount: null,
     free_trial_duration_unit: null,
@@ -465,6 +567,7 @@ it("keeps a newly-created variant's move provenance after its own id is remapped
     is_adult: false,
     discover_fee_per_thousand: 0,
     shipping_destinations: [],
+    shipping_excluded_country_codes: [],
     custom_domain: "",
     collaborating_user: null,
     native_type: "digital",
@@ -511,7 +614,11 @@ it("keeps a newly-created variant's move provenance after its own id is remapped
     refund_policies: [],
     currency_type: "usd",
     is_tiered_membership: true,
+    can_close_membership_tiers: false,
     is_listed_on_discover: false,
+    user_under_review: false,
+    risk_review_reason: null,
+    discover_reasons: {},
     is_physical: false,
     profile_sections: [],
     taxonomies: [],
@@ -522,6 +629,7 @@ it("keeps a newly-created variant's move provenance after its own id is remapped
     ratings: { count: 0, average: 0, percentages: [0, 0, 0, 0, 0] },
     seller: { id: "seller-id", name: "Seller", avatar_url: "", profile_url: "", is_verified: false },
     existing_files: [],
+    current_seller_external_id: "seller-external-id",
     aws_key: "",
     s3_url: "",
     available_countries: [],
@@ -531,12 +639,17 @@ it("keeps a newly-created variant's move provenance after its own id is remapped
     cancellation_discounts_enabled: false,
     receipt_email_from: "seller@example.com",
     price_checker_enabled: false,
+    web_build_player_enabled: false,
+    has_web_builds: false,
     custom_html_pages_enabled: false,
+    auto_marketing_enabled: false,
+    waitlist: null,
     custom_html_store_hostnames: [],
     custom_html_global_nav_hosts: [],
     custom_html_global_nav_paths: [],
     successful_sales_count: 0,
     ai_generated: false,
+    custom_attribute_name_suggestions: [],
   };
 
   saveProductMock.mockResolvedValue({
@@ -565,7 +678,7 @@ it("keeps a newly-created variant's move provenance after its own id is remapped
   // itself created.
   const call = applyRichContentPageSaveResponseSpy.mock.calls[0];
   expect(call).toBeDefined();
-  const sentScope = call?.[4];
+  const sentScope: unknown = call?.[4];
   expect(sentScope).toBe("server-new-tier");
   expect(contextCapture.current?.richContentIdMappings["server-new-tier\u0000moved-page"]).toBe(
     "server-page-canonical",
@@ -599,6 +712,9 @@ const buildTieredProduct = (variants: Version[]): Product => ({
   custom_view_content_button_text_max_length: 20,
   custom_receipt_text: null,
   custom_receipt_text_max_length: 1_000,
+  custom_failed_payment_text: null,
+  custom_failed_payment_text_max_length: 500,
+  receipt_upsell: { enabled: false, product_id: null, text: null, text_max_length: 200, options: [] },
   custom_attributes: [],
   taxonomy_attribute_values: {},
   inferred_taxonomy_attribute_values: {},
@@ -608,16 +724,20 @@ const buildTieredProduct = (variants: Version[]): Product => ({
   can_enable_quantity: true,
   should_show_sales_count: false,
   hide_sold_out_variants: false,
+  waitlist_enabled: false,
+  exclude_from_search: false,
   is_epublication: false,
   product_refund_policy_enabled: false,
   refund_policy: {
     allowed_refund_periods_in_days: [],
     max_refund_period_in_days: 30,
     fine_print_enabled: false,
+    refund_approval_required: false,
     fine_print: null,
     title: "",
   },
   is_published: false,
+  first_published_at: null,
   free_trial_enabled: false,
   free_trial_duration_amount: null,
   free_trial_duration_unit: null,
@@ -636,6 +756,7 @@ const buildTieredProduct = (variants: Version[]): Product => ({
   is_adult: false,
   discover_fee_per_thousand: 0,
   shipping_destinations: [],
+  shipping_excluded_country_codes: [],
   custom_domain: "",
   collaborating_user: null,
   native_type: "digital",
@@ -662,7 +783,11 @@ const buildTieredProps = (product: Product): ProductEditPageProps => ({
   refund_policies: [],
   currency_type: "usd",
   is_tiered_membership: true,
+  can_close_membership_tiers: false,
   is_listed_on_discover: false,
+  user_under_review: false,
+  risk_review_reason: null,
+  discover_reasons: {},
   is_physical: false,
   profile_sections: [],
   taxonomies: [],
@@ -673,6 +798,7 @@ const buildTieredProps = (product: Product): ProductEditPageProps => ({
   ratings: { count: 0, average: 0, percentages: [0, 0, 0, 0, 0] },
   seller: { id: "seller-id", name: "Seller", avatar_url: "", profile_url: "", is_verified: false },
   existing_files: [],
+  current_seller_external_id: "seller-external-id",
   aws_key: "",
   s3_url: "",
   available_countries: [],
@@ -682,12 +808,149 @@ const buildTieredProps = (product: Product): ProductEditPageProps => ({
   cancellation_discounts_enabled: false,
   receipt_email_from: "seller@example.com",
   price_checker_enabled: false,
+  web_build_player_enabled: false,
+  has_web_builds: false,
   custom_html_pages_enabled: false,
+  auto_marketing_enabled: false,
+  waitlist: null,
   custom_html_store_hostnames: [],
   custom_html_global_nav_hosts: [],
   custom_html_global_nav_paths: [],
   successful_sales_count: 0,
   ai_generated: false,
+  custom_attribute_name_suggestions: [],
+});
+
+describe("shipping exclusion rows without a country", () => {
+  const physicalProps = (shipping_excluded_country_codes: string[]): ProductEditPageProps => ({
+    ...buildTieredProps({
+      ...buildTieredProduct([]),
+      native_type: "physical",
+      variants: [],
+      require_shipping: true,
+      shipping_destinations: [{ country_code: "ELSEWHERE", one_item_rate_cents: 0, multiple_items_rate_cents: 0 }],
+      shipping_excluded_country_codes,
+    }),
+    is_tiered_membership: false,
+    is_physical: true,
+  });
+  const save = async () => {
+    let saved: boolean | undefined;
+    await act(async () => {
+      saved = await contextCapture.current?.save();
+    });
+    return saved;
+  };
+
+  it("refuses to save until the seller chooses a country", async () => {
+    saveProductMock.mockResolvedValue({});
+    render(<ProductEditPage {...physicalProps(["US", ""])} />);
+
+    expect(await save()).toBe(false);
+    expect(saveProductMock).not.toHaveBeenCalled();
+    expect(showAlert).toHaveBeenCalledWith("Choose a country to exclude, or remove the empty row.", "error");
+
+    act(() => contextCapture.current?.updateProduct({ shipping_excluded_country_codes: ["US", "DE"] }));
+
+    expect(await save()).toBe(true);
+    expect(saveProductMock.mock.lastCall?.[2]).toMatchObject({ shipping_excluded_country_codes: ["US", "DE"] });
+  });
+
+  it("saves once the last destination is removed, which also hides the unchosen row", async () => {
+    contextCapture.showShippingEditor = true;
+    saveProductMock.mockResolvedValue({});
+    render(
+      <ProductEditPage
+        {...physicalProps(["US"])}
+        available_countries={[
+          { code: "ELSEWHERE", name: "Elsewhere" },
+          { code: "US", name: "United States" },
+          { code: "DE", name: "Germany" },
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add excluded country" }));
+    expect(await save()).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove shipping destination" }));
+    expect(screen.queryByText("Do not ship to")).toBeNull();
+
+    expect(await save()).toBe(true);
+    expect(saveProductMock.mock.lastCall?.[2]).toMatchObject({
+      shipping_destinations: [],
+      shipping_excluded_country_codes: ["US", ""],
+    });
+  });
+
+  it("saves once the empty row is removed", async () => {
+    saveProductMock.mockResolvedValue({});
+    render(<ProductEditPage {...physicalProps([""])} />);
+
+    expect(await save()).toBe(false);
+
+    act(() => contextCapture.current?.updateProduct({ shipping_excluded_country_codes: [] }));
+
+    expect(await save()).toBe(true);
+    expect(saveProductMock.mock.lastCall?.[2]).toMatchObject({ shipping_excluded_country_codes: [] });
+  });
+});
+
+describe("cancellation discount editing", () => {
+  it.each([
+    null,
+    { discount: { type: "percent", percents: 10 }, duration_in_billing_cycles: 3 },
+  ] satisfies Product["cancellation_discount"][])("settles without rewriting the loaded discount %j", (discount) => {
+    contextCapture.showCancellationDiscount = true;
+    const product: Product = {
+      ...buildTieredProduct([]),
+      native_type: "membership",
+      variants: [],
+      cancellation_discount: discount,
+    };
+    render(<ProductEditPage {...buildTieredProps(product)} cancellation_discounts_enabled />);
+
+    expect(screen.queryByText("Editor did not settle")).toBeNull();
+    expect(contextCapture.current?.product.cancellation_discount).toEqual(discount);
+
+    act(() => contextCapture.current?.updateProduct({ name: "Updated membership" }));
+    expect(screen.queryByText("Editor did not settle")).toBeNull();
+    expect(contextCapture.current?.product.name).toBe("Updated membership");
+    expect(contextCapture.current?.product.cancellation_discount).toEqual(discount);
+  });
+
+  it("saves creation, percentage changes, duration changes, and removal without repeated updates", async () => {
+    contextCapture.showCancellationDiscount = true;
+    const product: Product = { ...buildTieredProduct([]), native_type: "membership", variants: [] };
+    saveProductMock.mockResolvedValue({});
+    render(<ProductEditPage {...buildTieredProps(product)} cancellation_discounts_enabled />);
+    expect(screen.queryByText("Editor did not settle")).toBeNull();
+
+    fireEvent.click(screen.getByLabelText("Offer a cancellation discount"));
+    fireEvent.change(screen.getByRole("textbox", { name: "Fixed amount" }), { target: { value: "1.25" } });
+    expect(contextCapture.current?.product.cancellation_discount).toEqual({
+      discount: { type: "fixed", cents: 125 },
+      duration_in_billing_cycles: null,
+    });
+
+    fireEvent.click(screen.getByRole("radio", { name: "Percentage" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Percentage" }), { target: { value: "15" } });
+    fireEvent.change(screen.getByLabelText("Duration in billing cycles"), { target: { value: "2" } });
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+    expect(saveProductMock.mock.lastCall?.[2]).toMatchObject({
+      cancellation_discount: { discount: { type: "percent", percents: 15 }, duration_in_billing_cycles: 2 },
+    });
+    expect(screen.queryByText("Editor did not settle")).toBeNull();
+
+    fireEvent.click(screen.getByLabelText("Offer a cancellation discount"));
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+    expect(saveProductMock.mock.lastCall?.[2]).toMatchObject({ cancellation_discount: null });
+    expect(screen.queryByText("Editor did not settle")).toBeNull();
+  });
 });
 
 // Pins the in-flight cross-scope move path: the scoped sentPagesById lookup
@@ -1134,6 +1397,385 @@ it("does not report a content update when only the send-time stamp differs", asy
   expect(showAlert).toHaveBeenCalledWith("Changes saved!", "success");
 });
 
+// A failed upload's embed is stripped from the save, so it must not read as
+// changed content either — otherwise a seller with sales gets the
+// customer-notification prompt for content that was never published.
+describe("a failed upload's embed", () => {
+  const failedFile: FileEntry = {
+    id: "failed-file",
+    display_name: "huge",
+    description: null,
+    extension: "ZIP",
+    file_size: 1024,
+    is_pdf: false,
+    pdf_stamp_enabled: false,
+    hide_kindle_and_read_buttons: false,
+    is_streamable: false,
+    stream_only: false,
+    is_transcoding_in_progress: false,
+    url: null,
+    subtitle_files: [],
+    status: { type: "unsaved", uploadStatus: { type: "failed" }, url: "blob:huge" },
+    thumbnail: null,
+  };
+  const body = { type: "paragraph", content: [{ type: "text", text: "Body" }] };
+  const embed = { type: "fileEmbed", attrs: { id: failedFile.id, uid: "uid-1" } };
+
+  const renderWithSales = async () => {
+    const product = buildTieredProduct([
+      buildTier("tier-a", "Tier A", [
+        {
+          id: "existing-page",
+          title: "Unchanged",
+          description: { type: "doc", content: [body] },
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ]),
+    ]);
+    saveProductMock.mockResolvedValue({} satisfies SaveProductResponse);
+    vi.mocked(showAlert).mockClear();
+    render(<ProductEditPage {...buildTieredProps(product)} successful_sales_count={5} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+  };
+  const setTierA = (files: FileEntry[], content: object[]) =>
+    act(() =>
+      contextCapture.current?.updateProduct((current) => {
+        current.files = files;
+        current.variants
+          .find((variant) => variant.id === "tier-a")
+          ?.rich_content.forEach((page) => {
+            page.description = { type: "doc", content };
+          });
+      }),
+    );
+  const save = async () => {
+    vi.mocked(showAlert).mockClear();
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+  };
+
+  it("does not report a content update, and says the file was not saved", async () => {
+    await renderWithSales();
+    setTierA([failedFile], [body, embed]);
+
+    await save();
+
+    expect(contextCapture.current?.contentUpdates).toBeNull();
+    expect(showAlert).toHaveBeenCalledWith("Changes saved, except 1 file that did not upload.", "warning");
+  });
+
+  it("keeps the failed-file note when the save also returns a warning", async () => {
+    await renderWithSales();
+    setTierA([failedFile], [body, embed]);
+    saveProductMock.mockResolvedValue({ warning_message: "The following offer code is invalid: SAVE10." });
+
+    await save();
+
+    expect(showAlert).toHaveBeenCalledWith(
+      "Changes saved, except 1 file that did not upload. The following offer code is invalid: SAVE10.",
+      "warning",
+    );
+  });
+
+  it("does not warn about a failed file whose embed the seller deleted", async () => {
+    await renderWithSales();
+    // Backspace on the embed removes the node but leaves the failed entry in files.
+    setTierA([failedFile], [body]);
+
+    await save();
+
+    expect(showAlert).toHaveBeenCalledWith("Changes saved!", "success");
+  });
+
+  it("does not report a content update when the failed row is removed after a save", async () => {
+    await renderWithSales();
+    setTierA([failedFile], [body, embed]);
+    await save();
+
+    setTierA([], [body]);
+    await save();
+
+    expect(contextCapture.current?.contentUpdates).toBeNull();
+    expect(showAlert).toHaveBeenCalledWith("Changes saved!", "success");
+  });
+
+  it("offers to notify buyers about saved edits before asking to reload another tab's changes", async () => {
+    await renderWithSales();
+    setTierA([], [body, { type: "paragraph", content: [{ type: "text", text: "New lesson" }] }]);
+    saveProductMock.mockResolvedValueOnce({ kept_newer_content: true } satisfies SaveProductResponse);
+
+    await save();
+    expect(contextCapture.current?.saveBlocked).toBe(true);
+    expect(contextCapture.current?.contentUpdates).toEqual({ uniquePermalinkOrVariantIds: ["tier-a"] });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => contextCapture.current?.setContentUpdates(null));
+    expect(await screen.findByRole("dialog", { name: "Reload the page to keep editing" })).toBeTruthy();
+  });
+
+  it("reports a content update when Upload again succeeds after a save", async () => {
+    await renderWithSales();
+    setTierA([failedFile], [body, embed]);
+    await save();
+
+    // "Upload again" keeps the file id, so only the status tells the two saves apart.
+    setTierA(
+      [{ ...failedFile, status: { type: "unsaved", uploadStatus: { type: "uploaded" }, url: "blob:huge" } }],
+      [body, embed],
+    );
+    await save();
+
+    expect(contextCapture.current?.contentUpdates).toEqual({ uniquePermalinkOrVariantIds: ["tier-a"] });
+  });
+});
+
+// A finished upload whose block never reached the submitted page is dropped from the product with
+// no server error and no row on reload, so the save must say so instead of "Changes saved!"
+// (gp#2502).
+describe("a finished upload that no submitted page embeds", () => {
+  const uploadedFile: FileEntry = {
+    id: "uploaded-file",
+    display_name: "terms",
+    description: null,
+    extension: "TXT",
+    file_size: 1024,
+    is_pdf: false,
+    pdf_stamp_enabled: false,
+    hide_kindle_and_read_buttons: false,
+    is_streamable: false,
+    stream_only: false,
+    is_transcoding_in_progress: false,
+    url: "blob:terms",
+    subtitle_files: [],
+    status: { type: "unsaved", uploadStatus: { type: "uploaded" }, url: "blob:terms" },
+    thumbnail: null,
+  };
+  const body = { type: "paragraph", content: [{ type: "text", text: "Body" }] };
+  const uploadingFile: FileEntry = {
+    ...uploadedFile,
+    status: {
+      type: "unsaved",
+      uploadStatus: { type: "uploading", progress: { percent: 40, bitrate: 0 } },
+      url: "blob:terms",
+    },
+  };
+
+  const renderEditor = async () => {
+    const product = buildTieredProduct([
+      buildTier("tier-a", "Tier A", [
+        {
+          id: "existing-page",
+          title: "Unchanged",
+          description: { type: "doc", content: [body] },
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ]),
+    ]);
+    saveProductMock.mockResolvedValue({} satisfies SaveProductResponse);
+    vi.mocked(showAlert).mockClear();
+    render(<ProductEditPage {...buildTieredProps(product)} successful_sales_count={5} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+  };
+  const setTierA = (files: FileEntry[], content: object[]) =>
+    act(() =>
+      contextCapture.current?.updateProduct((current) => {
+        current.files = files;
+        current.variants
+          .find((variant) => variant.id === "tier-a")
+          ?.rich_content.forEach((page) => {
+            page.description = { type: "doc", content };
+          });
+      }),
+    );
+  const save = async () => {
+    vi.mocked(showAlert).mockClear();
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+  };
+
+  it("says the file is not on a page instead of reporting a plain save", async () => {
+    await renderEditor();
+    setTierA([uploadedFile], [body]);
+
+    await save();
+
+    expect(showAlert).toHaveBeenCalledWith(
+      "Changes saved, except 1 file that isn't on a page. Add it to a page, then save again.",
+      "warning",
+    );
+  });
+
+  it("counts several such files and keeps a server warning after the note", async () => {
+    await renderEditor();
+    setTierA([uploadedFile, { ...uploadedFile, id: "uploaded-file-2" }], [body]);
+    saveProductMock.mockResolvedValue({ warning_message: "The following offer code is invalid: SAVE10." });
+
+    await save();
+
+    expect(showAlert).toHaveBeenCalledWith(
+      "Changes saved, except 2 files that aren't on a page. Add them to a page, then save again. The following offer code is invalid: SAVE10.",
+      "warning",
+    );
+  });
+
+  it("says nothing when the block is in the submitted page", async () => {
+    await renderEditor();
+    setTierA([uploadedFile], [body, { type: "fileEmbed", attrs: { id: uploadedFile.id, uid: "uid-1" } }]);
+
+    await save();
+
+    expect(showAlert).not.toHaveBeenCalledWith(expect.stringContaining("isn't on a page"), "warning");
+  });
+
+  it("keeps quiet about an upload still in flight, which holds Save anyway", async () => {
+    await renderEditor();
+    setTierA([uploadingFile], [body]);
+
+    await save();
+
+    expect(showAlert).toHaveBeenCalledWith("Changes saved!", "success");
+  });
+});
+
+// Save must be released after an error the editor does not know, and stay off only when a retry
+// could repeat changes the server already kept.
+describe("a save that fails with an unexpected error", () => {
+  const reportErrorSpy = vi.fn();
+  beforeEach(() => {
+    reportErrorSpy.mockReset();
+    vi.stubGlobal("reportError", reportErrorSpy);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+  const renderEditor = async () => {
+    const product = buildTieredProduct([
+      buildTier("tier-a", "Tier A", [
+        {
+          id: "existing-page",
+          title: "Unchanged",
+          description: { type: "doc", content: [] },
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ]),
+    ]);
+    vi.mocked(showAlert).mockClear();
+    render(<ProductEditPage {...buildTieredProps(product)} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+  };
+  const save = async () => {
+    let saved: boolean | undefined;
+    await act(async () => {
+      saved = await contextCapture.current?.save();
+    });
+    return saved;
+  };
+
+  it("releases the saving state and tells the seller, so Save can be pressed again", async () => {
+    await renderEditor();
+    saveProductMock.mockRejectedValueOnce(new TypeError("Unexpected response shape"));
+
+    expect(await save()).toBe(false);
+
+    expect(contextCapture.current?.saving).toBe(false);
+    expect(reportErrorSpy).toHaveBeenCalledTimes(1);
+    expect(showAlert).toHaveBeenCalledWith("Something went wrong while saving. Please try again.", "error");
+
+    saveProductMock.mockResolvedValueOnce({} satisfies SaveProductResponse);
+    expect(await save()).toBe(true);
+    expect(saveProductMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps Save disabled and reports no success when a saved response cannot be reconciled", async () => {
+    await renderEditor();
+    saveProductMock.mockResolvedValueOnce({
+      get variant_id_mappings(): Record<string, string> {
+        throw new Error("reconcile failed");
+      },
+    } satisfies SaveProductResponse);
+
+    expect(await save()).toBe(false);
+
+    // The server kept the save but the editor holds stale ids, so another save must wait for a reload.
+    expect(contextCapture.current?.saving).toBe(false);
+    expect(contextCapture.current?.saveBlocked).toBe(true);
+    expect(
+      await screen.findByText("Your changes were saved, but this page could not refresh to match them."),
+    ).toBeTruthy();
+  });
+
+  it("keeps Save disabled and reports the cause when the server's answer cannot be confirmed", async () => {
+    await renderEditor();
+    const cause = new SyntaxError("Unexpected end of JSON input");
+    saveProductMock.mockRejectedValueOnce(new UnconfirmedSaveError(cause));
+
+    expect(await save()).toBe(false);
+
+    expect(contextCapture.current?.saving).toBe(false);
+    expect(contextCapture.current?.saveBlocked).toBe(true);
+    expect(reportErrorSpy).toHaveBeenCalledWith(cause);
+    expect(
+      await screen.findByText(
+        "We could not confirm that your changes saved. Reload the page to check before saving again.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("requires a reload before saving over newer content from another tab", async () => {
+    await renderEditor();
+    saveProductMock.mockResolvedValueOnce({ kept_newer_content: true } satisfies SaveProductResponse);
+
+    expect(await save()).toBe(false);
+    expect(await screen.findByText("We saved your changes and kept newer content from another tab.")).toBeTruthy();
+    expect(contextCapture.current?.saveBlocked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Keep this page open" }));
+    expect(await save()).toBe(false);
+    expect(saveProductMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a later save from any caller while a reload is required", async () => {
+    await renderEditor();
+    saveProductMock.mockRejectedValueOnce(new UnconfirmedSaveError(new SyntaxError("Unexpected end of JSON input")));
+    await save();
+    saveProductMock.mockClear();
+
+    expect(await save()).toBe(false);
+    expect(saveProductMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the reload explanation on the page after the seller dismisses the modal", async () => {
+    await renderEditor();
+    saveProductMock.mockRejectedValueOnce(new UnconfirmedSaveError(new SyntaxError("Unexpected end of JSON input")));
+    await save();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Keep this page open" }));
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText(/Save is turned off until you reload\./u)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reload page" })).toBeTruthy();
+  });
+
+  it("keeps Save disabled while the page reloads after keeping version content", async () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { ...window.location, reload });
+    await renderEditor();
+    saveProductMock.mockRejectedValueOnce(
+      new HiddenVariantContentConflictError("conflict", [
+        { id: "hidden-page", title: "Hidden", variant_name: "Tier A" },
+      ]),
+    );
+    await save();
+    saveProductMock.mockResolvedValueOnce({} satisfies SaveProductResponse);
+
+    await act(async () => {
+      fireEvent.click(await screen.findByRole("button", { name: /^Keep (?!shared).* content$/u }));
+    });
+
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(contextCapture.current?.saving).toBe(false);
+    expect(contextCapture.current?.saveBlocked).toBe(true);
+  });
+});
+
 // Pins the missing-content reload guard (gp#2023 follow-up): every UI
 // deletion path records the removed id into confirmed_removed_*_ids, so a
 // page that is missing from browser state WITHOUT a confirmed id was lost by
@@ -1577,4 +2219,597 @@ it("blocks the save when a lost page's raw id survives only on a different page 
   expect(saveProductMock).toHaveBeenCalledOnce();
   expect(screen.getByText("Some content couldn't be loaded")).toBeTruthy();
   expect(screen.getByText("Real lesson")).toBeTruthy();
+});
+
+// Pins the per-save description marker. `description_changed` tells the server a
+// blank description in the snapshot is a deliberate clear, so clearing it at the
+// wrong moment either loses a real clear (cleared too early) or lets a stale tab
+// wipe newer copy (never cleared). The safe rule is the one the file already uses
+// for the sent snapshot: only the marker THIS request carried is spent.
+it("keeps a description clear the seller made while the save was in flight", async () => {
+  const product = { ...buildTieredProduct([buildTier("tier-a", "Tier A", [])]), description: "<p>Old copy</p>" };
+  const props = buildTieredProps(product);
+
+  const requests: { resolve: (response: SaveProductResponse) => void }[] = [];
+  saveProductMock.mockImplementation(() => new Promise<SaveProductResponse>((resolve) => requests.push({ resolve })));
+
+  render(<ProductEditPage {...props} />);
+  await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+  let save: Promise<boolean> | undefined;
+  act(() => {
+    save = contextCapture.current?.save();
+  });
+  await waitFor(() => expect(saveProductMock).toHaveBeenCalledOnce());
+  expect(saveProductMock.mock.calls[0]?.[2]).toMatchObject({ description: "<p>Old copy</p>" });
+
+  // The seller empties the description while the request runs: the clear is not
+  // in this request, so the follow-up save must still claim it.
+  act(() => contextCapture.current?.updateProduct({ description: "", description_changed: true }));
+
+  await act(async () => {
+    requests[0]?.resolve({});
+    await save;
+  });
+
+  expect(contextCapture.current?.product.description_changed).toBe(true);
+});
+
+it("spends a description marker the completed save carried", async () => {
+  const product = buildTieredProduct([buildTier("tier-a", "Tier A", [])]);
+  const props = buildTieredProps(product);
+
+  const requests: { resolve: (response: SaveProductResponse) => void }[] = [];
+  saveProductMock.mockImplementation(() => new Promise<SaveProductResponse>((resolve) => requests.push({ resolve })));
+
+  render(<ProductEditPage {...props} />);
+  await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+  act(() => contextCapture.current?.updateProduct({ description: "", description_changed: true }));
+
+  let save: Promise<boolean> | undefined;
+  act(() => {
+    save = contextCapture.current?.save();
+  });
+  await waitFor(() => expect(saveProductMock).toHaveBeenCalledOnce());
+  expect(saveProductMock.mock.calls[0]?.[2]).toMatchObject({ description_changed: true });
+
+  await act(async () => {
+    requests[0]?.resolve({});
+    await save;
+  });
+
+  expect(contextCapture.current?.product.description_changed).toBe(false);
+});
+
+describe("a file removal", () => {
+  const savedFile = (id: string): FileEntry => ({
+    id,
+    display_name: id,
+    description: null,
+    extension: "PDF",
+    file_size: 1024,
+    is_pdf: true,
+    pdf_stamp_enabled: false,
+    hide_kindle_and_read_buttons: false,
+    is_streamable: false,
+    stream_only: false,
+    is_transcoding_in_progress: false,
+    url: `https://example.com/${id}.pdf`,
+    subtitle_files: [],
+    status: { type: "saved" },
+    thumbnail: null,
+  });
+  beforeEach(() => {
+    Object.assign(globalThis, { Routes: { download_product_files_path: () => "/download" } });
+  });
+  const markRemoved = (id: string) =>
+    act(() =>
+      contextCapture.current?.updateProduct((current) => {
+        current.files = markFileRemoved(current.files, id);
+      }),
+    );
+  const sentDeletedFileIds = (call: number) => {
+    const sent = cast<Product | undefined>(saveProductMock.mock.calls[call]?.[2]);
+    return sent ? buildDeletionOperations(sent).deleted_ids.files : undefined;
+  };
+
+  it("is spent by the save that carried it, so a later save states no deletion", async () => {
+    const product = { ...buildTieredProduct([]), files: [savedFile("keep"), savedFile("detach")] };
+    saveProductMock.mockResolvedValue({} satisfies SaveProductResponse);
+    render(<ProductEditPage {...buildTieredProps(product)} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+    markRemoved("detach");
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+    expect(sentDeletedFileIds(0)).toEqual(["detach"]);
+
+    // A deletion restated on every later save would trip the server's stale-deletion refusal as soon
+    // as any other edit moved the editor revision, even though there is nothing left to delete.
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+    expect(sentDeletedFileIds(1)).toBeUndefined();
+    expect(contextCapture.current?.product.files.map(({ id }) => id)).toEqual(["keep"]);
+    expect(contextCapture.current?.deletedFileIds).toEqual(new Set(["detach"]));
+  });
+
+  it("drops a file a save deleted from the library, so a pasted block with its url resolves to the file it names", async () => {
+    const product = { ...buildTieredProduct([]), files: [savedFile("keep"), savedFile("detach")] };
+    const library = [
+      ...product.files.map((file) => ({ ...file, attached_product_name: "Product" })),
+      { ...savedFile("linked-copy"), url: "https://example.com/detach.pdf", attached_product_name: "Other" },
+    ];
+    saveProductMock.mockResolvedValue({} satisfies SaveProductResponse);
+    render(<ProductEditPage {...buildTieredProps(product)} existing_files={library} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+    markRemoved("detach");
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+
+    // Another product's copy of the same object: the url alone would match the deleted file listed first.
+    const pasted = document.createElement("div");
+    pasted.innerHTML = '<file-embed id="linked-copy" url="https://example.com/detach.pdf"></file-embed>';
+    const context = contextCapture.current;
+    expect(
+      context && resolveCopiedFileEmbeds(pasted, context.filesById, context.existingFiles).map(({ id }) => id),
+    ).toEqual(["linked-copy"]);
+  });
+
+  it("keeps a file restored while the save deleting it ran, so the next save stores it again", async () => {
+    const product = { ...buildTieredProduct([]), files: [savedFile("keep"), savedFile("detach")] };
+    const library = product.files.map((file) => ({ ...file, attached_product_name: "Product" }));
+    const requests: { resolve: (response: SaveProductResponse) => void }[] = [];
+    saveProductMock.mockImplementation(() => new Promise<SaveProductResponse>((resolve) => requests.push({ resolve })));
+    render(<ProductEditPage {...buildTieredProps(product)} existing_files={library} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+    markRemoved("detach");
+    let save: Promise<boolean> | undefined;
+    act(() => {
+      save = contextCapture.current?.save();
+    });
+    await waitFor(() => expect(saveProductMock).toHaveBeenCalledOnce());
+    // Undo brings the block back while the request runs.
+    act(() =>
+      contextCapture.current?.updateProduct((current) => {
+        current.files = reconcileFileRemovalsWithEmbeds(
+          current,
+          { deleted: new Set(), inserted: new Set(["detach"]) },
+          new Set(),
+        );
+      }),
+    );
+    await act(async () => {
+      requests[0]?.resolve({});
+      await save;
+    });
+
+    expect(contextCapture.current?.deletedFileIds).toEqual(new Set());
+    expect(contextCapture.current?.existingFiles.map(({ id }) => id)).toEqual(["keep", "detach"]);
+    act(() => {
+      save = contextCapture.current?.save();
+    });
+    await waitFor(() => expect(saveProductMock).toHaveBeenCalledTimes(2));
+    expect(sentDeletedFileIds(1)).toBeUndefined();
+    const sent = cast<Product | undefined>(saveProductMock.mock.calls[1]?.[2]);
+    expect(sent?.files.find(({ id }) => id === "detach")?.status).toEqual({ type: "saved" });
+    // The server deleted its row, so the next save creates one and must carry the stamp setting.
+    expect(
+      cast<{ storedFileIds?: ReadonlySet<string> }>(saveProductMock.mock.calls[1]?.[4]).storedFileIds?.has("detach"),
+    ).toBe(false);
+    await act(async () => {
+      requests[1]?.resolve({});
+      await save;
+    });
+  });
+
+  it("of a file this product never saved names nothing to delete", async () => {
+    const product = { ...buildTieredProduct([]), files: [savedFile("keep")] };
+    saveProductMock.mockResolvedValue({} satisfies SaveProductResponse);
+    render(<ProductEditPage {...buildTieredProps(product)} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+    // Picked from another product's files, then its block deleted before any save.
+    act(() =>
+      contextCapture.current?.updateProduct((current) => {
+        current.files = [...current.files, savedFile("from-another-product")];
+      }),
+    );
+    markRemoved("from-another-product");
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+
+    expect(sentDeletedFileIds(0)).toBeUndefined();
+  });
+
+  it("names a file a save stored, but not one that save left out", async () => {
+    const product = { ...buildTieredProduct([]), files: [savedFile("keep")] };
+    saveProductMock.mockResolvedValueOnce({ file_id_mappings: { "client-upload": "stored-upload" } });
+    saveProductMock.mockResolvedValue({} satisfies SaveProductResponse);
+    render(<ProductEditPage {...buildTieredProps(product)} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+    // A removal is sent only for a file in the loaded files or sent by a save. The save sends the
+    // upload, which a page embeds, and leaves out the library file, which no page embeds.
+    act(() =>
+      contextCapture.current?.updateProduct((current) => {
+        current.files = [...current.files, savedFile("client-upload"), savedFile("from-another-product")];
+        current.rich_content = [
+          {
+            id: "page",
+            title: null,
+            description: { type: "doc", content: [{ type: "fileEmbed", attrs: { id: "client-upload", uid: "uid" } }] },
+            updated_at: "2026-01-01T00:00:00Z",
+          },
+        ];
+      }),
+    );
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+    markRemoved("stored-upload");
+    markRemoved("from-another-product");
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+
+    expect(sentDeletedFileIds(1)).toEqual(["stored-upload"]);
+    // The id the editor's blocks carry after the first save's mapping.
+    expect(contextCapture.current?.deletedFileIds).toEqual(new Set(["stored-upload"]));
+  });
+
+  it("names a file a save sent under its own id, which the server keeps without a mapping", async () => {
+    const product = { ...buildTieredProduct([]), files: [savedFile("keep")] };
+    saveProductMock.mockResolvedValue({} satisfies SaveProductResponse);
+    render(<ProductEditPage {...buildTieredProps(product)} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+    // This product's file that another tab added, picked from the library and placed on a page.
+    act(() =>
+      contextCapture.current?.updateProduct((current) => {
+        current.files = [...current.files, savedFile("added-elsewhere")];
+        current.rich_content = [
+          {
+            id: "page",
+            title: null,
+            description: {
+              type: "doc",
+              content: [{ type: "fileEmbed", attrs: { id: "added-elsewhere", uid: "uid" } }],
+            },
+            updated_at: "2026-01-01T00:00:00Z",
+          },
+        ];
+      }),
+    );
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+    markRemoved("added-elsewhere");
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+
+    expect(sentDeletedFileIds(1)).toEqual(["added-elsewhere"]);
+  });
+
+  it("is kept when the server skipped file deletions, and sent again by the next save", async () => {
+    const product = { ...buildTieredProduct([]), files: [savedFile("keep"), savedFile("detach")] };
+    saveProductMock.mockResolvedValueOnce({ file_deletions_skipped: true } satisfies SaveProductResponse);
+    saveProductMock.mockResolvedValue({} satisfies SaveProductResponse);
+    render(<ProductEditPage {...buildTieredProps(product)} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+    markRemoved("detach");
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+    expect(sentDeletedFileIds(0)).toEqual(["detach"]);
+
+    await act(async () => {
+      await contextCapture.current?.save();
+    });
+    expect(sentDeletedFileIds(1)).toEqual(["detach"]);
+    expect(contextCapture.current?.product.files.map(({ id }) => id)).toEqual(["keep"]);
+    // Only the second save deleted it.
+    expect(contextCapture.current?.deletedFileIds).toEqual(new Set(["detach"]));
+  });
+
+  describe("skipped by a save that kept version content", () => {
+    const embeddingPage = {
+      id: "version-page",
+      title: "Version page",
+      description: { type: "doc", content: [{ type: "fileEmbed", attrs: { id: "detach", uid: "embed-uid" } }] },
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    const loadedProduct = (editorRevision: string) => ({
+      ...buildTieredProduct([buildTier("tier-a", "Tier A", [embeddingPage])]),
+      files: [savedFile("keep"), savedFile("detach")],
+      editor_revision: editorRevision,
+    });
+    const renderLoaded = async (editorRevision: string) => {
+      contextCapture.current = null;
+      render(<ProductEditPage {...buildTieredProps(loadedProduct(editorRevision))} />);
+      await waitFor(() => expect(contextCapture.current).not.toBeNull());
+    };
+    const removeThenKeepVersionContent = async (response: SaveProductResponse) => {
+      const reload = vi.fn();
+      vi.stubGlobal("location", { ...window.location, reload });
+      await renderLoaded("rev-1");
+      markRemoved("detach");
+      saveProductMock.mockRejectedValueOnce(
+        new HiddenVariantContentConflictError("conflict", [
+          { id: "hidden-page", title: "Hidden", variant_name: "Tier A" },
+        ]),
+      );
+      await act(async () => {
+        await contextCapture.current?.save();
+      });
+      saveProductMock.mockResolvedValueOnce(response);
+      await act(async () => {
+        fireEvent.click(await screen.findByRole("button", { name: /^Keep (?!shared).* content$/u }));
+      });
+      expect(reload).toHaveBeenCalledOnce();
+      expect(sentDeletedFileIds(1)).toEqual(["detach"]);
+      cleanup();
+      vi.mocked(showAlert).mockClear();
+    };
+    beforeEach(() => window.sessionStorage.clear());
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("is removed again after the reload, and sent by the next save", async () => {
+      await removeThenKeepVersionContent({ file_deletions_skipped: true, editor_revision: "rev-2" });
+
+      await renderLoaded("rev-2");
+
+      const reloaded = contextCapture.current?.product;
+      expect(reloaded?.files.find(({ id }) => id === "detach")?.status.type).toBe("removed");
+      expect(JSON.stringify(reloaded?.variants[0]?.rich_content)).not.toContain("fileEmbed");
+      expect(showAlert).toHaveBeenCalledWith(
+        "A file you removed is still attached. Save changes to remove it.",
+        "warning",
+      );
+      saveProductMock.mockResolvedValueOnce({} satisfies SaveProductResponse);
+      await act(async () => {
+        await contextCapture.current?.save();
+      });
+      expect(sentDeletedFileIds(2)).toEqual(["detach"]);
+    });
+
+    it.each([
+      ["the product changed after that save", { editor_revision: "rev-2" }, "rev-3"],
+      ["that save could not vouch for this tab's snapshot", {}, "rev-2"],
+    ])("is left attached when %s", async (_case, revision, reloadedRevision) => {
+      await removeThenKeepVersionContent({ file_deletions_skipped: true, ...revision });
+
+      await renderLoaded(reloadedRevision);
+
+      const reloaded = contextCapture.current?.product;
+      expect(reloaded?.files.map(({ status }) => status.type)).toEqual(["saved", "saved"]);
+      expect(reloaded?.variants[0]?.rich_content).toEqual([embeddingPage]);
+      expect(showAlert).toHaveBeenCalledWith(
+        "A file you removed is still attached because the product changed since. Remove it again to detach it.",
+        "warning",
+      );
+    });
+
+    it("is not carried over when the save applied it", async () => {
+      await removeThenKeepVersionContent({ editor_revision: "rev-2" });
+
+      await renderLoaded("rev-2");
+
+      expect(contextCapture.current?.product.files.map(({ status }) => status.type)).toEqual(["saved", "saved"]);
+      expect(showAlert).not.toHaveBeenCalled();
+    });
+  });
+
+  it("made while a save is in flight is still sent by the next save", async () => {
+    const product = { ...buildTieredProduct([]), files: [savedFile("first"), savedFile("second")] };
+    const requests: { resolve: (response: SaveProductResponse) => void }[] = [];
+    saveProductMock.mockImplementation(() => new Promise<SaveProductResponse>((resolve) => requests.push({ resolve })));
+    render(<ProductEditPage {...buildTieredProps(product)} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+    markRemoved("first");
+    let save: Promise<boolean> | undefined;
+    act(() => {
+      save = contextCapture.current?.save();
+    });
+    await waitFor(() => expect(saveProductMock).toHaveBeenCalledOnce());
+    markRemoved("second");
+    await act(async () => {
+      requests[0]?.resolve({});
+      await save;
+    });
+
+    act(() => {
+      save = contextCapture.current?.save();
+    });
+    await waitFor(() => expect(saveProductMock).toHaveBeenCalledTimes(2));
+    expect(sentDeletedFileIds(1)).toEqual(["second"]);
+    await act(async () => {
+      requests[1]?.resolve({});
+      await save;
+    });
+  });
+});
+
+it("shows an unmarked installment-plan clear refusal inline, keeps the seller's edits, and clears it once a save succeeds", async () => {
+  const product = buildTieredProduct([buildTier("tier-a", "Tier A", [])]);
+  const props = buildTieredProps(product);
+  const message = "This page is out of date, so none of your changes were saved.";
+
+  saveProductMock.mockRejectedValueOnce(
+    saveProductError({ error_message: message, error_code: "unmarked_installment_plan_clear_conflict" }),
+  );
+  saveProductMock.mockResolvedValueOnce({} satisfies SaveProductResponse);
+  vi.mocked(showAlert).mockClear();
+
+  render(<ProductEditPage {...props} />);
+  await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+  act(() => contextCapture.current?.updateProduct({ name: "Unsaved name" }));
+
+  let saved: boolean | undefined;
+  await act(async () => {
+    saved = await contextCapture.current?.save();
+  });
+
+  expect(saved).toBe(false);
+  const alert = screen.getByRole("alert");
+  expect(alert.textContent).toBe(message);
+  expect(document.activeElement).toBe(alert);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(showAlert).not.toHaveBeenCalled();
+  expect(contextCapture.current?.product.name).toBe("Unsaved name");
+
+  await act(async () => {
+    saved = await contextCapture.current?.save();
+  });
+
+  expect(saved).toBe(true);
+  expect(saveProductMock.mock.calls[1]?.[2]).toMatchObject({ name: "Unsaved name" });
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("keeps content image uploads busy until their CDN URLs resolve", async () => {
+  vi.stubGlobal("Routes", new Proxy({}, { get: (_, name: string) => () => `/${name}` }));
+  let releaseCdn: ((response: Response) => void) | undefined;
+  vi.stubGlobal(
+    "fetch",
+    () =>
+      new Promise<Response>((resolve) => {
+        releaseCdn = resolve;
+      }),
+  );
+  try {
+    render(<ProductEditPage {...buildTieredProps(buildTieredProduct([]))} />);
+    let uploaded: Promise<string> | undefined;
+    act(() => {
+      uploaded = imageSettingsCapture.current?.onUpload(
+        new File(["pixels"], "content.png", { type: "image/png" }),
+        "blob:preview",
+      );
+    });
+    expect(imageSettingsCapture.current?.isUploading).toBe(true);
+    act(() => {
+      imageUploads.pending[0]?.(null, { key: "content-blob" });
+    });
+    await waitFor(() => expect(releaseCdn).toBeDefined());
+    expect(imageSettingsCapture.current?.isUploading).toBe(true);
+    await act(async () => {
+      releaseCdn?.(
+        new Response(JSON.stringify({ url: "https://cdn.example.com/content.png" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await expect(uploaded).resolves.toBe("https://cdn.example.com/content.png");
+    });
+    expect(imageSettingsCapture.current?.isUploading).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(["upload", "CDN lookup"])(
+  "releases content image guards after a failed %s and permits retry",
+  async (failure) => {
+    vi.stubGlobal("Routes", new Proxy({}, { get: (_, name: string) => () => `/${name}` }));
+    const responses: ((response: Response) => void)[] = [];
+    vi.stubGlobal(
+      "fetch",
+      () =>
+        new Promise<Response>((resolve) => {
+          responses.push(resolve);
+        }),
+    );
+    try {
+      render(<ProductEditPage {...buildTieredProps(buildTieredProduct([]))} />);
+      let result: Promise<unknown> | undefined;
+      act(() => {
+        result = imageSettingsCapture.current
+          ?.onUpload(new File(["pixels"], "content.png"), "blob:preview")
+          ?.catch((error: unknown) => error);
+      });
+      expect(imageSettingsCapture.current?.isUploading).toBe(true);
+      if (failure === "upload") {
+        await act(async () => {
+          imageUploads.pending.shift()?.(new Error("Upload failed"), { key: "unused" });
+          expect(await result).toBeInstanceOf(Error);
+        });
+      } else {
+        act(() => {
+          imageUploads.pending.shift()?.(null, { key: "content-blob" });
+        });
+        await waitFor(() => expect(responses).toHaveLength(1));
+        await act(async () => {
+          responses.shift()?.(new Response("Unavailable", { status: 500 }));
+          expect(await result).toBeInstanceOf(Error);
+        });
+      }
+      expect(imageSettingsCapture.current?.isUploading).toBe(false);
+      act(() => {
+        result = imageSettingsCapture.current?.onUpload(new File(["pixels"], "retry.png"), "blob:retry");
+      });
+      expect(imageSettingsCapture.current?.isUploading).toBe(true);
+      act(() => {
+        imageUploads.pending.shift()?.(null, { key: "retry-blob" });
+      });
+      await waitFor(() => expect(responses).toHaveLength(1));
+      expect(imageSettingsCapture.current?.isUploading).toBe(true);
+      await act(async () => {
+        responses.shift()?.(
+          new Response(JSON.stringify({ url: "https://cdn.example.com/retry.png" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        expect(await result).toBe("https://cdn.example.com/retry.png");
+      });
+      expect(imageSettingsCapture.current?.isUploading).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+describe("ProductEditPage thumbnail", () => {
+  it("holds an upload in the page's own state, which a tab that mounts again reads", async () => {
+    render(<ProductEditPage {...buildTieredProps(buildTieredProduct([]))} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+    expect(contextCapture.current?.thumbnail).toBeNull();
+
+    const uploaded = { guid: "thumb-1", url: "https://cdn.example.com/thumb.png" };
+    act(() => contextCapture.current?.setThumbnail(uploaded));
+
+    await waitFor(() => expect(contextCapture.current?.thumbnail).toEqual(uploaded));
+  });
+});
+
+describe("the Discover gates the page shows", () => {
+  it("takes the gates a publish computed over the page-load snapshot", async () => {
+    const product = buildTieredProduct([buildTier("tier-a", "Tier A", [])]);
+    render(<ProductEditPage {...buildTieredProps(product)} />);
+    await waitFor(() => expect(contextCapture.current).not.toBeNull());
+
+    expect(contextCapture.current?.discoverReasons).toEqual({});
+
+    // Publishing flips `Link#alive?`, one of the gates, so the page-load snapshot is wrong the
+    // moment the publish lands. The Share tab read `alive: false` on a just-published listing as
+    // "This product is deleted".
+    act(() =>
+      contextCapture.current?.setDiscoverEligibility?.({
+        isListedOnDiscover: false,
+        discoverReasons: { alive: true, sale_made: false },
+      }),
+    );
+
+    await waitFor(() => expect(contextCapture.current?.discoverReasons).toEqual({ alive: true, sale_made: false }));
+  });
 });

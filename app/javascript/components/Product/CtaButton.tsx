@@ -3,11 +3,13 @@ import * as React from "react";
 import { trackUserProductAction } from "$app/data/user_action_event";
 import type { Discount } from "$app/parsers/checkout";
 import { CustomButtonTextOption } from "$app/parsers/product";
+import { CurrencyCode, getIsSingleUnitCurrency } from "$app/utils/currency";
 import { formatInstallmentPaymentSchedule } from "$app/utils/price";
 import { assertResponseError } from "$app/utils/request";
 import { trackProductEvent } from "$app/utils/user_analytics";
 
 import { NavigationButton } from "$app/components/Button";
+import { LoadingSpinner } from "$app/components/LoadingSpinner";
 import { getNotForSaleMessage, Product, ProductDiscount, Purchase } from "$app/components/Product";
 import {
   applySelection,
@@ -16,6 +18,7 @@ import {
   PriceSelection,
   withConfiguredOncePerCartAmount,
 } from "$app/components/Product/ConfigurationSelector";
+import { INCOMPLETE_PURCHASE_CTA_LABEL, needsOptionChoice } from "$app/components/Product/purchaseReadiness";
 import { useOriginalLocation } from "$app/components/useOriginalLocation";
 import { useRunOnce } from "$app/components/useRunOnce";
 
@@ -24,8 +27,12 @@ type Props = {
   purchase: Purchase | null;
   discountCode: ProductDiscount | null;
   selection: PriceSelection;
-  label: string | undefined;
+  label?: string | undefined;
   showInstallmentPlanNotes?: boolean;
+  // The discount for this selection is not quoted yet: there is no checkout link to follow.
+  pricePending?: boolean;
+  // A quote for it is on its way, as opposed to failed or waiting for the buyer.
+  priceLoading?: boolean;
   onClick?: React.MouseEventHandler<HTMLAnchorElement>;
 };
 
@@ -33,16 +40,26 @@ export const trackCtaClick = ({
   sellerId,
   permalink,
   name,
+  priceCents,
+  currencyCode,
 }: {
   sellerId: string | undefined;
   permalink: string;
   name: string;
+  priceCents?: number;
+  currencyCode?: CurrencyCode;
 }) => {
   if (sellerId)
     trackProductEvent(sellerId, {
       permalink,
       action: "iwantthis",
       product_name: name,
+      ...(priceCents !== undefined && currencyCode
+        ? {
+            value: priceCents / (getIsSingleUnitCurrency(currencyCode) ? 1 : 100),
+            currency: currencyCode.toUpperCase(),
+          }
+        : {}),
     });
   trackUserProductAction({
     name: "i_want_this",
@@ -96,19 +113,28 @@ const PARAMETERS_NOT_INHERITED_FROM_URL = new Set([
 ]);
 
 export const CtaButton = React.forwardRef<HTMLAnchorElement, Props>(
-  ({ product, purchase, discountCode, selection, label, onClick, showInstallmentPlanNotes = false }, ref) => {
-    const hasInstallments = product.installment_plan != null && product.installment_plan.number_of_installments > 1;
-    const compactOnMobile = hasInstallments ? "max-lg:text-sm max-lg:px-2 max-lg:py-3" : undefined;
+  (
+    {
+      product,
+      purchase,
+      discountCode,
+      selection,
+      label,
+      onClick,
+      showInstallmentPlanNotes = false,
+      pricePending = false,
+      priceLoading = false,
+    },
+    ref,
+  ) => {
+    const compactOnMobile = "max-lg:text-sm max-lg:px-2 max-lg:py-3 whitespace-nowrap shrink-0";
     const { searchParams } = new URL(useOriginalLocation());
 
     const [referrer, setReferrer] = React.useState("");
     useRunOnce(() => setReferrer(document.referrer));
 
-    const { selectedOption, priceCents, pppDiscounted, discountedPriceCents } = applySelection(
-      product,
-      discountCode?.valid ? discountCode.discount : null,
-      selection,
-    );
+    const { selectedOption, priceCents, pppDiscounted, discountedPriceCents, discountedTotalCents, maxQuantity } =
+      applySelection(product, discountCode?.valid ? discountCode.discount : null, selection);
 
     const url = new URL(Routes.checkout_url());
 
@@ -129,7 +155,12 @@ export const CtaButton = React.forwardRef<HTMLAnchorElement, Props>(
     if ((product.pwyw || selectedOption?.is_pwyw) && selection.price.value != null) {
       if (pppDiscounted && product.ppp_details) {
         price /= product.ppp_details.factor;
-      } else if (discountCode?.valid && hasMetDiscountConditions(discountCode.discount, selection.quantity)) {
+      } else if (
+        discountCode?.valid &&
+        hasMetDiscountConditions(discountCode.discount, selection.quantity) &&
+        Math.max(price, priceCents) * Math.min(selection.quantity, maxQuantity ?? Infinity) >=
+          (discountCode.discount.minimum_amount_cents ?? 0)
+      ) {
         price = getUndiscountedPWYWPrice(price, discountCode.discount, selection.quantity, {
           discounted: discountedPriceCents,
           undiscounted: priceCents,
@@ -151,13 +182,24 @@ export const CtaButton = React.forwardRef<HTMLAnchorElement, Props>(
 
     const buttonCommonProps = {
       target: "_top",
+      disabled: pricePending,
+      "aria-busy": priceLoading,
       onClick: (evt: React.MouseEvent<HTMLAnchorElement>) => {
+        if (pricePending) {
+          evt.preventDefault();
+          return;
+        }
         onClick?.(evt);
         if (evt.defaultPrevented) return;
         trackCtaClick({
           sellerId: product.seller?.id,
           name: product.name,
           permalink: product.permalink,
+          priceCents:
+            (product.pwyw || selectedOption?.is_pwyw) && selection.price.value != null
+              ? selection.price.value * selection.quantity
+              : discountedTotalCents,
+          currencyCode: product.currency_code,
         });
       },
       // Resolves a Safari rendering bug that makes the button too tall
@@ -168,28 +210,31 @@ export const CtaButton = React.forwardRef<HTMLAnchorElement, Props>(
       <>
         <NavigationButton
           ref={ref}
-          href={url.toString()}
+          href={pricePending ? undefined : url.toString()}
           color="accent"
           className={compactOnMobile}
           {...buttonCommonProps}
         >
-          {label ??
-            (purchase && (purchase.was_paid || product.recurrences)
-              ? "Purchase again"
-              : product.recurrences
-                ? "Subscribe"
-                : selection.rent
-                  ? "Rent"
-                  : product.custom_button_text_option
-                    ? getCtaName(product.custom_button_text_option)
-                    : "I want this!")}
+          {priceLoading ? <LoadingSpinner /> : null}
+          {needsOptionChoice(product, selection)
+            ? INCOMPLETE_PURCHASE_CTA_LABEL
+            : (label ??
+              (purchase && (purchase.was_paid || product.recurrences)
+                ? "Purchase again"
+                : product.recurrences
+                  ? "Subscribe"
+                  : selection.rent
+                    ? "Rent"
+                    : product.custom_button_text_option
+                      ? getCtaName(product.custom_button_text_option)
+                      : "I want this!"))}
         </NavigationButton>
 
         {product.installment_plan && product.installment_plan.number_of_installments > 1 && discountedPriceCents > 0 ? (
           <>
             <NavigationButton
               color="black"
-              href={urlWithInstallments.toString()}
+              href={pricePending ? undefined : urlWithInstallments.toString()}
               className={compactOnMobile}
               {...buttonCommonProps}
             >

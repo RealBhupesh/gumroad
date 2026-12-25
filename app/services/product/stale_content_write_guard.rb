@@ -137,6 +137,91 @@ class Product::StaleContentWriteGuard
     raise StaleContentConflict.new(MESSAGE, stale_records:)
   end
 
+  END_OF_SECOND_USEC = 999_999
+  KEPT_MESSAGE = "Kept newer page content over an unedited page from a stale product-editor snapshot"
+
+  # The editor resubmits every page. Only a match against its historical copy proves
+  # the seller left the page untouched. Restore it before reconciling files and deletions.
+  def self.keep_newer_unedited_pages!(product:, page_groups:, files:, diagnostics: {})
+    stored_pages_by_external_id = alive_pages_by_external_id(product)
+
+    kept_pages = page_groups.flat_map do |pages|
+      pages.each_with_index.filter_map do |page, index|
+        next unless page.is_a?(ActionController::Parameters) || page.is_a?(Hash)
+
+        stored = stored_pages_by_external_id[page[:id]]
+        next unless stale?(stored, page[:updated_at]) && unedited_since_snapshot?(stored, page)
+
+        # The page snapshot does not prove which file settings or order the seller intended.
+        if stored.position != index || conflicting_file?(product, stored, files)
+          raise StaleContentConflict.new(MESSAGE, stale_records: [{ type: "page", id: stored.external_id, name: stored.title }])
+        end
+
+        page[:title] = stored.title
+        page[:description] = ActionController::Parameters.new("type" => "doc", "content" => stored.description || []).permit!
+        page[:layout] = stored.layout if page.key?(:layout)
+        stored
+      end
+    end
+
+    ErrorNotifier.notify(KEPT_MESSAGE, product_id: product.id, kept_page_external_ids: kept_pages.map(&:external_id), **diagnostics) if kept_pages.any?
+    kept_pages
+  end
+
+  def self.conflicting_file?(product, page, files)
+    return false if files.blank?
+
+    ids = page.embedded_product_file_ids_in_order.to_set
+    return false if ids.empty?
+
+    embedded = product.alive_product_files.select { ids.include?(_1.id) }.index_by(&:external_id)
+    files.any? do |params|
+      file = embedded[params[:id]]
+      next false unless file
+
+      current = file.slice(:url, :folder_id, :position, :isbn, :description, :pdf_stamp_enabled, :hide_kindle_and_read_buttons)
+      current.merge!(display_name: file.name_displayable, stream_only: file.stream_only?)
+      next true if current.any? { |key, value| params.key?(key) && params[key].to_s != value.to_s }
+      thumbnail_id = params.dig(:thumbnail, :signed_id)
+      next true if thumbnail_id.present? && (!file.thumbnail.attached? || thumbnail_id != file.thumbnail.signed_id)
+
+      Array.wrap(params[:subtitle_files]).map { [_1[:url], _1[:language]] } != file.alive_subtitle_files.map { [_1.url, _1.language] }
+    end
+  end
+  private_class_method :conflicting_file?
+
+  def self.alive_pages_by_external_id(product)
+    (product.alive_rich_contents.to_a +
+      product.current_base_variants.flat_map { _1.alive_rich_contents.to_a }).index_by(&:external_id)
+  end
+  private_class_method :alive_pages_by_external_id
+
+  def self.unedited_since_snapshot?(stored, page)
+    submitted = page_state(title: page[:title], description: page.dig(:description, :content), layout: page[:layout], with_layout: page.key?(:layout))
+    return false if submitted == page_state(title: stored.title, description: stored.description, layout: stored.layout, with_layout: page.key?(:layout))
+
+    # The editor's timestamps are whole seconds (json_time_precision), so the
+    # session's copy is the page as it stood at the end of that second.
+    echoed = Time.zone.parse(page[:updated_at].to_s)
+    snapshot = stored.paper_trail.version_at(echoed.change(usec: END_OF_SECOND_USEC))
+    return false if snapshot.nil?
+
+    submitted == page_state(title: snapshot.title, description: snapshot.description, layout: snapshot.try(:layout), with_layout: page.key?(:layout))
+  rescue StandardError => e
+    Rails.logger.warn("StaleContentWriteGuard: snapshot lookup failed for page #{stored&.external_id} (#{e.class}: #{e.message}); writing the page as submitted")
+    false
+  end
+  private_class_method :unedited_since_snapshot?
+
+  # Same blank rules as the page write in LinksController#update
+  # (`title.presence`, `description.presence || []`), compared as plain JSON.
+  def self.page_state(title:, description:, layout:, with_layout:)
+    state = { title: title.presence, description: JSON.parse((description.presence || []).to_json) }
+    state[:layout] = layout.presence if with_layout
+    state
+  end
+  private_class_method :page_state
+
   # Whether the seller-visible rejection is switched on for this product's
   # owner.
   #
@@ -162,8 +247,7 @@ class Product::StaleContentWriteGuard
   private_class_method :enforcement_enabled?
 
   def self.stale_pages(product, pages_params)
-    stored_pages_by_external_id = (product.alive_rich_contents.to_a +
-      product.current_base_variants.flat_map { _1.alive_rich_contents.to_a }).index_by(&:external_id)
+    stored_pages_by_external_id = alive_pages_by_external_id(product)
 
     Array.wrap(pages_params).filter_map do |page|
       stored = page[:id].present? ? stored_pages_by_external_id[page[:id]] : nil
@@ -215,7 +299,7 @@ class Product::StaleContentWriteGuard
   # Variant attributes the editor lets a seller change that live on the variant
   # row itself, so a stale save would revert them. Membership prices live in a
   # separate table and are compared separately (overwrites_variant_prices?).
-  COMPARED_VARIANT_ATTRIBUTES = %i[name description price_difference_cents max_purchase_count duration_in_minutes].freeze
+  COMPARED_VARIANT_ATTRIBUTES = %i[name description price_difference_cents max_purchase_count duration_in_minutes closed_to_new_purchases].freeze
 
   # Whether a stale variant snapshot would actually change anything the seller
   # edits. A newer updated_at on a variant row does NOT by itself mean another
@@ -237,10 +321,22 @@ class Product::StaleContentWriteGuard
       next false unless submitted.key?(attribute) || submitted.key?(attribute.to_s)
 
       submitted_value = submitted[attribute].nil? ? submitted[attribute.to_s] : submitted[attribute]
+      next overwrites_close_setting?(stored, submitted_value) if attribute == :closed_to_new_purchases
+
       submitted_value.to_s != stored.public_send(attribute).to_s
     end
   end
   private_class_method :overwrites_variant_attributes?
+
+  # Same rules as VariantCategoryUpdaterService#closed_to_new_purchases_param, which ignores the
+  # value while the seller can't close tiers or when it casts to nil. A null cap is a real write.
+  def self.overwrites_close_setting?(stored, submitted_value)
+    return false unless stored.can_close_to_new_buyers?
+
+    closed = ActiveModel::Type::Boolean.new.cast(submitted_value)
+    !closed.nil? && closed != stored.closed_to_new_purchases?
+  end
+  private_class_method :overwrites_close_setting?
 
   # Whether the payload's membership prices for this tier differ from what's
   # stored — the same "would this write revert someone else's change?" question

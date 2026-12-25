@@ -17,7 +17,7 @@ describe DefaultAbandonedCartWorkflowGeneratorService do
         end.to change { seller.workflows.abandoned_cart_type.published.count }.from(0).to(1)
 
         workflow = seller.workflows.abandoned_cart_type.published.sole
-        expect(workflow.name).to eq("Abandoned cart")
+        expect(workflow.name).to eq("Abandoned cart email")
         expect(workflow.bought_products).to be_nil
         expect(workflow.bought_variants).to be_nil
         installment = workflow.installments.alive.sole
@@ -26,6 +26,17 @@ describe DefaultAbandonedCartWorkflowGeneratorService do
         expect(installment.abandoned_cart_type?).to be(true)
         expect(installment.installment_rule.displayable_time_duration).to eq(24)
         expect(installment.installment_rule.time_period).to eq("hour")
+      end
+    end
+
+    context "when the seller has not confirmed their email address" do
+      before { seller.update_columns(confirmed_at: nil) }
+
+      it "creates nothing, then creates and publishes the workflow at a later payout" do
+        expect { described_class.new(seller:).generate }.not_to change { Workflow.count }
+
+        seller.update_columns(confirmed_at: Time.current)
+        expect { described_class.new(seller:).generate }.to change { seller.workflows.abandoned_cart_type.published.count }.from(0).to(1)
       end
     end
 

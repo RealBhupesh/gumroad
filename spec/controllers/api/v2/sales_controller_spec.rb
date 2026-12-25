@@ -78,6 +78,51 @@ describe Api::V2::SalesController do
         expect(per_row_queries).to be_empty
       end
 
+      it "serializes url_params on index without per-sale url parameter queries" do
+        @purchase.url_parameters = { "gclid" => "abc123" }
+        @purchase.save!
+        @free_trial_purchase.url_parameters = { "plan" => "pro" }
+        @free_trial_purchase.save!
+
+        per_row_queries = []
+        callback = lambda do |_name, _start, _finish, _id, payload|
+          sql = payload[:sql].to_s
+          # IN-lists are the batched preload; equality probes are the N+1 shape.
+          per_row_queries << sql if sql.include?("purchase_url_parameters") && sql.match?(/purchase_id`? = /)
+        end
+
+        ActiveSupport::Notifications.subscribed(callback, "sql.active_record") do
+          get :index, params: @params
+        end
+
+        expect(response.parsed_body["success"]).to eq true
+        sales_with_params = response.parsed_body["sales"].select { |sale| sale["url_params"].present? }
+        expect(sales_with_params.size).to eq(2)
+        expect(per_row_queries).to be_empty
+      end
+
+      it "serializes offer codes on index without per-sale discount or offer code queries" do
+        offer_code = create(:offer_code, user: @seller, products: [@product], amount_cents: 2000)
+        2.times { create(:purchase, purchaser: create(:user), link: @product, seller: @seller, offer_code:) }
+
+        per_row_queries = []
+        callback = lambda do |_name, _start, _finish, _id, payload|
+          sql = payload[:sql].to_s
+          next unless sql.include?("purchase_offer_code_discounts") || sql.include?("`offer_codes`")
+          # IN-lists are the batched preload; equality probes are the N+1 shape.
+          per_row_queries << sql if sql.match?(/\bpurchase_id`? = \d+|`offer_codes`\.`id` = \d+ LIMIT 1/)
+        end
+
+        ActiveSupport::Notifications.subscribed(callback, "sql.active_record") do
+          get :index, params: @params
+        end
+
+        expect(response.parsed_body["success"]).to eq true
+        sales_with_offer_codes = response.parsed_body["sales"].select { |sale| sale["offer_code"].present? }
+        expect(sales_with_offer_codes.size).to eq(2)
+        expect(per_row_queries).to be_empty
+      end
+
       it "reports is_following when the stored follower email uses different casing" do
         mixed = "Buyer.Case@Example.COM"
         purchase = create(:purchase, purchaser: create(:user), link: @product, email: mixed)
@@ -104,6 +149,9 @@ describe Api::V2::SalesController do
       end
 
       it "serializes a full page without per-sale association lookups" do
+        # This spec budgets queries per association, not the shipped page size: stub a small page so
+        # the eleven-row-per-purchase fixtures stay cheap now that a real page is 100 sales.
+        stub_const("Api::V2::SalesController::RESULTS_PER_PAGE", 4)
         purchases_with_upsells = (Api::V2::SalesController::RESULTS_PER_PAGE - 2).times.map do |index|
           product = create(:physical_product, user: @seller, name: "Product #{index}")
           variant_category = create(:variant_category, link: product, title: "Format")
@@ -154,9 +202,95 @@ describe Api::V2::SalesController do
         )
         expect(query_counts.fetch("users", 0)).to be <= 9
         expect(query_counts.fetch("links", 0)).to be <= 3
-        expect(query_counts.fetch("base_variants", 0)).to be <= 2
+        # 2 for the variants themselves, 1 for the link alive_variants preload the licensed-sale
+        # serialization reads instead of probing per sale.
+        expect(query_counts.fetch("base_variants", 0)).to be <= 3
         expect(query_counts.fetch("variant_categories", 0)).to be <= 2
         expect(query_counts.fetch("product_review_stats", 0)).to be <= 1
+      end
+
+      it "serializes a page of licensed sales without per-sale license, merchant account or variant lookups" do
+        stub_const("Api::V2::SalesController::RESULTS_PER_PAGE", 2)
+        stripe_connect = create(:merchant_account_stripe_connect, user: @seller)
+
+        # One more than the page holds, so the overflow row the index reads to decide
+        # `has_next_page` is a licensed sale too — otherwise the shared fixtures' free-trial
+        # membership sale is preloaded with the page and its subscription adds its own lookups.
+        3.times do |index|
+          product = create(:product, user: @seller, is_licensed: true, name: "Licensed #{index}")
+          purchase = create(:purchase, purchaser: create(:user), link: product, seller: @seller)
+          purchase.update!(merchant_account: stripe_connect)
+          create(:license, purchase:, link: product)
+          create(:product_review, purchase:, link: product, rating: 5, message: "Review #{index}")
+        end
+
+        query_counts = Hash.new(0)
+        variant_exists_probes = []
+        callback = lambda do |_name, _start, _finish, _id, payload|
+          sql = payload[:sql].to_s
+          table = sql[/FROM [`](\w+)[`]/, 1]
+          query_counts[table] += 1 if table
+          variant_exists_probes << sql if sql.include?("SELECT 1 AS one FROM `base_variants`")
+        end
+
+        ActiveSupport::Notifications.subscribed(callback, "sql.active_record") do
+          get :index, params: @params
+        end
+
+        expect(response).to be_successful
+        expect(response.parsed_body["sales"].size).to eq(Api::V2::SalesController::RESULTS_PER_PAGE)
+        response.parsed_body["sales"].each do |sale_json|
+          expect(sale_json).to include(
+            "payment_processor" => "stripe_connect",
+            "product_rating" => 5
+          )
+          expect(sale_json["license_key"]).to be_present
+          expect(sale_json["review"]).to match(/\AReview \d+\z/)
+        end
+
+        # One batched query each — a per-sale lookup would scale with the page size.
+        expect(query_counts.fetch("licenses", 0)).to eq(1)
+        expect(query_counts.fetch("merchant_accounts", 0)).to eq(1)
+        expect(query_counts.fetch("product_reviews", 0)).to eq(1)
+        # license_json reaches the license through has_product_level_rich_content?, which reads
+        # link.alive_variants per sale unless that is preloaded.
+        expect(variant_exists_probes).to be_empty
+      end
+
+      it "serializes a page of subscription sales without walking each subscription per sale" do
+        stub_const("Api::V2::SalesController::RESULTS_PER_PAGE", 2)
+
+        purchases = 2.times.map do |index|
+          product = create(:membership_product, user: @seller, name: "Membership #{index}")
+          purchase = create(:membership_purchase, link: product, seller: @seller)
+          create(:product_review, purchase: purchase.true_original_purchase, link: product, rating: 4, message: "Membership #{index}")
+          purchase
+        end
+
+        query_counts = Hash.new(0)
+        callback = lambda do |_name, _start, _finish, _id, payload|
+          table = payload[:sql].to_s[/FROM [`](\w+)[`]/, 1]
+          query_counts[table] += 1 if table
+        end
+
+        ActiveSupport::Notifications.subscribed(callback, "sql.active_record") do
+          get :index, params: @params
+        end
+
+        expect(response).to be_successful
+        purchases.each_with_index do |purchase, index|
+          expect(response.parsed_body["sales"].find { _1["id"] == purchase.external_id }).to include(
+            "product_rating" => 4,
+            "review" => "Membership #{index}"
+          )
+        end
+
+        # alive_original_product_review and subscription_duration walk the subscription's original
+        # purchase, its review and its payment option; each is one batched query when preloaded and
+        # one per sale when it is not.
+        expect(query_counts.fetch("product_reviews", 0)).to eq(2)
+        expect(query_counts.fetch("payment_options", 0)).to eq(1)
+        expect(query_counts.fetch("purchases", 0)).to be <= 4
       end
 
       it "includes web CSV parity fields in the response" do
@@ -188,7 +322,8 @@ describe Api::V2::SalesController do
         expect(sale_json.keys).to include("preorder_authorization_time", "cancellation_date", "subscription_end_date")
       end
 
-      it "returns a link to the next page if there are more than 10 sales" do
+      it "returns a link to the next page if there are more sales than fit on one page" do
+        stub_const("Api::V2::SalesController::RESULTS_PER_PAGE", 5)
         per_page = Api::V2::SalesController::RESULTS_PER_PAGE
         create_list(:purchase, per_page, link: @product)
         expected_sales = @seller.sales.for_sales_api.order(created_at: :desc, id: :desc).to_a
@@ -236,7 +371,22 @@ describe Api::V2::SalesController do
         end
       end
 
+      it "returns the full page the API documents, so a large history costs few requests" do
+        expect(Api::V2::SalesController::RESULTS_PER_PAGE).to eq(100)
+        create_list(:purchase, Api::V2::SalesController::RESULTS_PER_PAGE, link: @product)
+        expected_total = @seller.sales.for_sales_api.count
+
+        get :index, params: @params
+        expect(response.parsed_body["sales"].size).to eq(Api::V2::SalesController::RESULTS_PER_PAGE)
+        expect(response.parsed_body["next_page_key"]).to be_present
+
+        @params[:page_key] = response.parsed_body["next_page_key"]
+        get :index, params: @params
+        expect(response.parsed_body["sales"].size).to eq(expected_total - Api::V2::SalesController::RESULTS_PER_PAGE)
+      end
+
       it "returns the correct link to the next pages from second page onwards" do
+        stub_const("Api::V2::SalesController::RESULTS_PER_PAGE", 5)
         per_page = Api::V2::SalesController::RESULTS_PER_PAGE
         create_list(:purchase, (per_page * 3), link: @product)
         expected_sales = @seller.sales.for_sales_api.order(created_at: :desc, id: :desc).to_a
@@ -386,6 +536,28 @@ describe Api::V2::SalesController do
         $redis.del(RedisKey.api_v2_sales_page_key_query_timeout)
       end
 
+      it "falls back to the default timeout when the Redis read stalls" do
+        allow($redis).to receive(:get).and_call_original
+        allow($redis).to receive(:get).with(RedisKey.api_v2_sales_page_key_query_timeout)
+          .and_raise(Redis::TimeoutError.new("Waited 1.0 seconds"))
+        expect(WithMaxExecutionTime).to receive(:timeout_queries).with(seconds: 15).and_call_original
+
+        get :index, params: @params
+
+        expect(response.code).to eq "200"
+      end
+
+      it "falls back to the default timeout on the deprecated page path when the Redis read stalls" do
+        allow($redis).to receive(:get).and_call_original
+        allow($redis).to receive(:get).with(RedisKey.api_v2_sales_deprecated_pagination_query_timeout)
+          .and_raise(RedisClient::Error.new("Waited 1.0 seconds"))
+        expect(WithMaxExecutionTime).to receive(:timeout_queries).with(seconds: 15).and_call_original
+
+        get :index, params: @params.merge(page: 1)
+
+        expect(response.code).to eq "200"
+      end
+
       it "returns a 400 error if date format is incorrect" do
         @params.merge!(after: "394293")
         get :index, params: @params
@@ -396,8 +568,76 @@ describe Api::V2::SalesController do
         }.as_json)
       end
 
+      it "returns a 400 error when the after or before date is a non-scalar param" do
+        @params.merge!(after: ["2026-01-01"])
+        get :index, params: @params
+        expect(response.code).to eq "400"
+        expect(response.parsed_body).to eq({
+          status: 400,
+          error: "Invalid date format provided in field 'after'. Dates must be in the format YYYY-MM-DD."
+        }.as_json)
+
+        @params.delete(:after)
+        @params.merge!(before: { a: "1" })
+        get :index, params: @params
+        expect(response.code).to eq "400"
+        expect(response.parsed_body).to eq({
+          status: 400,
+          error: "Invalid date format provided in field 'before'. Dates must be in the format YYYY-MM-DD."
+        }.as_json)
+      end
+
+      it "returns a 400 error for non-scalar string filters instead of dropping them" do
+        { email: "email", name: "name", license_key: "license_key" }.each do |key, label|
+          get :index, params: @params.merge(key => ["ABC"])
+
+          expect(response.code).to eq "400"
+          expect(response.parsed_body).to eq({ status: 400, error: "Invalid #{label}." }.as_json)
+        end
+      end
+
+      it "returns a 400 error for a non-scalar order_id or page_key" do
+        get :index, params: @params.merge(order_id: ["1"])
+        expect(response.code).to eq "400"
+        expect(response.parsed_body).to eq({ status: 400, error: "Invalid order ID." }.as_json)
+
+        get :index, params: @params.merge(page_key: ["a-b"])
+        expect(response.code).to eq "400"
+        expect(response.parsed_body).to eq({ status: 400, error: "Invalid page_key." }.as_json)
+      end
+
       it "returns a 400 error if page number is invalid" do
         @params.merge!(page: "e3")
+        get :index, params: @params
+        expect(response.code).to eq "400"
+        expect(response.parsed_body).to eq({
+          status: 400,
+          error: "Invalid page number. Page numbers start at 1."
+        }.as_json)
+      end
+
+      it "returns a 400 error if the page number is too large for the SQL offset" do
+        @params.merge!(page: "20261020143608000000-690371289")
+        get :index, params: @params
+        expect(response.code).to eq "400"
+        expect(response.parsed_body).to eq({
+          status: 400,
+          error: "Invalid page number. Page numbers start at 1."
+        }.as_json)
+      end
+
+      it "accepts the largest page within the signed 64-bit offset range" do
+        # The ceiling is derived from RESULTS_PER_PAGE, so compute it rather than hardcoding an
+        # offset that only holds for one page size: MAX_DEPRECATED_PAGE's offset fits the signed
+        # 64-bit range, the next page's offset does not.
+        @params.merge!(page: Api::V2::SalesController::MAX_DEPRECATED_PAGE.to_s)
+        get :index, params: @params
+
+        expect(response.code).to eq "200"
+      end
+
+      it "returns a 400 error for the first page past the signed 64-bit offset range" do
+        @params.merge!(page: (Api::V2::SalesController::MAX_DEPRECATED_PAGE + 1).to_s)
         get :index, params: @params
         expect(response.code).to eq "400"
         expect(response.parsed_body).to eq({
@@ -542,6 +782,32 @@ describe Api::V2::SalesController do
           "processor_transaction_id" => "ch_123",
           "sent_abandoned_cart_email" => true
         )
+      end
+
+      it "includes the buyer's URL parameters when the sale carries them" do
+        @purchase.url_parameters = { "gclid" => "abc123" }
+        @purchase.save!
+
+        get :show, params: @params
+
+        expect(response.parsed_body["sale"]["url_params"]).to eq("gclid" => "abc123")
+      end
+
+      it "omits url_params from a sale that carries none" do
+        get :show, params: @params
+
+        expect(response.parsed_body["sale"]).not_to have_key("url_params")
+      end
+
+      it "omits the rating and message of a review soft-deleted by a full refund" do
+        review = create(:product_review, purchase: @purchase, rating: 5, message: "Worth it")
+        @purchase.update!(stripe_refunded: true)
+        expect(review.reload).to be_deleted
+
+        get :show, params: @params
+
+        expect(response.parsed_body["sale"]).to include("product_rating" => nil)
+        expect(response.parsed_body["sale"]).not_to have_key("review")
       end
 
       it "omits buyer_presentment for canonical-currency sales" do
@@ -756,6 +1022,31 @@ describe Api::V2::SalesController do
         expect(Exports::PurchaseExportService).not_to have_received(:export)
       end
 
+      # A nested param arrives as `ActionController::Parameters`, which `Date.strptime` answers with
+      # a `TypeError` rather than the `Date::Error` the rescue above catches, so it used to answer a
+      # 500 on the caller's own token instead of the same 400 a malformed string gets.
+      it "returns a 400 error if from is a nested param" do
+        post :export, params: @params.merge(from: { a: "1" })
+
+        expect(response.code).to eq "400"
+        expect(response.parsed_body).to eq({
+          status: 400,
+          error: "Invalid date format provided in field 'from'. Dates must be in the format YYYY-MM-DD."
+        }.as_json)
+        expect(Exports::PurchaseExportService).not_to have_received(:export)
+      end
+
+      it "returns a 400 error if to is a repeated param" do
+        post :export, params: @params.merge(to: ["2026-05-21"])
+
+        expect(response.code).to eq "400"
+        expect(response.parsed_body).to eq({
+          status: 400,
+          error: "Invalid date format provided in field 'to'. Dates must be in the format YYYY-MM-DD."
+        }.as_json)
+        expect(Exports::PurchaseExportService).not_to have_received(:export)
+      end
+
       it "returns a 400 error if product ID is invalid" do
         post :export, params: @params.merge(product_id: "invalid base64")
 
@@ -851,6 +1142,17 @@ describe Api::V2::SalesController do
 
       it "returns a 400 error if from date format is incorrect" do
         get :summary, params: @params.merge(from: "394293")
+
+        expect(response.code).to eq "400"
+        expect(response.parsed_body).to eq({
+          status: 400,
+          error: "Invalid date format provided in field 'from'. Dates must be in the format YYYY-MM-DD."
+        }.as_json)
+        expect(Api::V2::SalesSummary).not_to have_received(:new)
+      end
+
+      it "returns a 400 error if from is a nested param" do
+        get :summary, params: @params.merge(from: { a: "1" })
 
         expect(response.code).to eq "400"
         expect(response.parsed_body).to eq({
@@ -1010,6 +1312,24 @@ describe Api::V2::SalesController do
         }.as_json)
       end
 
+      it "marks the sale shipped without a tracking URL when tracking_url is null" do
+        put :mark_as_shipped, params: @params.merge(tracking_url: nil), as: :json
+
+        expect(response.parsed_body["success"]).to be true
+        expect(@purchase.reload.shipment.shipped?).to be true
+        expect(@purchase.shipment.tracking_url).to be_nil
+      end
+
+      it "rejects a list without changing the existing shipment" do
+        shipment = @purchase.create_shipment!(tracking_url: "https://example.com/original")
+
+        put :mark_as_shipped, params: @params.merge(tracking_url: ["https://example.com/track"])
+
+        expect(response.parsed_body).to eq({ "success" => false, "message" => "Tracking URL #{Shipment::VALID_TRACKING_LINK_MESSAGE}" })
+        expect(shipment.reload.shipped?).to be false
+        expect(shipment.tracking_url).to eq "https://example.com/original"
+      end
+
       it "rejects tracking values that are not full URLs" do
         @params.merge!(tracking_url: "1Z999AA10123456784")
 
@@ -1055,6 +1375,39 @@ describe Api::V2::SalesController do
       it "the response is 403 forbidden for incorrect scope" do
         put :mark_as_shipped, params: @params
         expect(response.code).to eq "403"
+      end
+    end
+  end
+
+  describe "PUT 'refund' with a JSON amount" do
+    before do
+      token = create("doorkeeper/access_token", application: @app, resource_owner_id: @seller.id, scopes: "edit_sales")
+      @params = { id: @purchase.external_id, access_token: token.token }
+    end
+
+    it "accepts a JSON number that represents whole cents" do
+      expect_any_instance_of(Purchase).to receive(:refund!).with(refunding_user_id: @seller.id, amount: 19.99).and_return(true)
+
+      put :refund, params: @params.merge(amount_cents: 1999.0), as: :json
+
+      expect(response.parsed_body["success"]).to be true
+    end
+
+    it "accepts a form-encoded whole amount written as a decimal" do
+      expect_any_instance_of(Purchase).to receive(:refund!).with(refunding_user_id: @seller.id, amount: 19.99).and_return(true)
+
+      put :refund, params: @params.merge(amount_cents: "1999.0")
+
+      expect(response.parsed_body["success"]).to be true
+    end
+
+    [[], {}, false, nil, "", "100x", 19.5, "19.5", 0.0, "0", -1].each do |amount|
+      it "rejects #{amount.inspect} without calling refund!" do
+        expect_any_instance_of(Purchase).not_to receive(:refund!)
+
+        put :refund, params: @params.merge(amount_cents: amount), as: :json
+
+        expect(response.parsed_body).to eq({ "success" => false, "message" => "Invalid amount." })
       end
     end
   end
@@ -1172,9 +1525,17 @@ describe Api::V2::SalesController do
           expect(@purchase.amount_refundable_cents).to eq 20_00
         end
 
+        it "rejects a non-scalar amount_cents without refunding" do
+          put :refund, params: @params.merge(amount_cents: ["50"])
+
+          expect(response.parsed_body["success"]).to eq false
+          expect(@purchase.reload.refunded?).to be false
+        end
+
         it "does nothing if refund amount is negative" do
           expect(@purchase.refunded?).to be false
 
+          expect_any_instance_of(Purchase).not_to receive(:refund!)
           put :refund, params: @params.merge(amount_cents: -1)
 
           @purchase.reload
@@ -1184,7 +1545,7 @@ describe Api::V2::SalesController do
 
           expect(response.parsed_body).to eq({
             success: false,
-            message: Purchase::Refundable::PROCESSOR_REJECTED_REFUND_ERROR_MESSAGE
+            message: "Invalid amount."
           }.as_json)
         end
 
@@ -1376,7 +1737,27 @@ describe Api::V2::SalesController do
         post :resend_receipt, params: @params
         expect(response).to be_successful
         expect(response.parsed_body["success"]).to be true
-        expect(SendPurchaseReceiptJob).to have_enqueued_sidekiq_job(@sale.id).on("critical")
+        expect(SendPurchaseReceiptJob).to have_enqueued_sidekiq_job(@sale.id, true).on("critical")
+      end
+
+      it "returns a retry window when the seller reaches the daily limit" do
+        allow(ReceiptResendThrottle).to receive(:check!).and_raise(ReceiptResendThrottle::Exceeded.new(120))
+
+        post :resend_receipt, params: @params
+
+        expect(response).to have_http_status(:too_many_requests)
+        expect(response.headers["Retry-After"]).to eq("120")
+        expect(response.parsed_body).to include("success" => false, "retry_after" => 120)
+        expect(SendPurchaseReceiptJob.jobs.size).to eq(0)
+      end
+
+      it "resends the receipt when the cache Redis is unreachable" do
+        allow($redis).to receive(:eval).and_raise(RedisClient::CannotConnectError)
+
+        post :resend_receipt, params: @params
+
+        expect(response).to be_successful
+        expect(SendPurchaseReceiptJob).to have_enqueued_sidekiq_job(@sale.id, true).on("critical")
       end
 
       it "returns a not found error when sale does not exist" do

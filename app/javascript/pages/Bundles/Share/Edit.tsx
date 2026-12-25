@@ -1,9 +1,9 @@
 import { Link } from "@boxicons/react";
 import { useForm, usePage } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
 
 import { AssetPreview, CustomButtonTextOption, RatingsWithPercentages } from "$app/parsers/product";
+import { cast } from "$app/utils/cast";
 import { CurrencyCode } from "$app/utils/currency";
 import { Taxonomy } from "$app/utils/discover";
 
@@ -18,10 +18,12 @@ import { FacebookShareButton } from "$app/components/FacebookShareButton";
 import { Seller } from "$app/components/Product";
 import { Attribute } from "$app/components/ProductEdit/ProductTab/AttributesEditor";
 import { RefundPolicy } from "$app/components/ProductEdit/RefundPolicy";
+import { LandingPageEditor } from "$app/components/ProductEdit/ShareTab/LandingPageEditor";
 import { ProfileSectionsEditor } from "$app/components/ProductEdit/ShareTab/ProfileSectionsEditor";
 import { TagSelector } from "$app/components/ProductEdit/ShareTab/TagSelector";
 import { TaxonomyEditor } from "$app/components/ProductEdit/ShareTab/TaxonomyEditor";
 import { ProfileSection, PublicFileWithStatus } from "$app/components/ProductEdit/state";
+import { PublishSchedule } from "$app/components/PublishScheduleCard";
 import { TwitterShareButton } from "$app/components/TwitterShareButton";
 import { Fieldset } from "$app/components/ui/Fieldset";
 import { Switch } from "$app/components/ui/Switch";
@@ -31,6 +33,8 @@ type SharePageProps = {
     name: string;
     description: string;
     custom_permalink: string | null;
+    publish_schedule?: PublishSchedule | null;
+    can_create_publish_schedule?: boolean;
     covers: AssetPreview[];
     collaborating_user: Seller | null;
     customizable_price: boolean;
@@ -40,12 +44,15 @@ type SharePageProps = {
     allow_installment_plan: boolean;
     installment_plan: { number_of_installments: number } | null;
     display_product_reviews: boolean;
+    hide_bundle_product_reviews: boolean;
+    exclude_from_search: boolean;
     quantity_enabled: boolean;
     should_show_sales_count: boolean;
     custom_button_text_option: CustomButtonTextOption | null;
     custom_summary: string | null;
     custom_attributes: Attribute[];
     refund_policy: RefundPolicy;
+    product_refund_policy_enabled: boolean;
     public_files: PublicFileWithStatus[];
     is_published: boolean;
     taxonomy_id: string | null;
@@ -63,6 +70,8 @@ type SharePageProps = {
   ratings: RatingsWithPercentages;
   seller_refund_policy_enabled: boolean;
   seller_refund_policy: Pick<RefundPolicy, "title" | "fine_print">;
+  custom_html_pages_enabled: boolean;
+  has_custom_landing_page: boolean;
 };
 
 type ShareFormData = {
@@ -70,13 +79,15 @@ type ShareFormData = {
   taxonomy_id: string | null;
   tags: string[];
   display_product_reviews: boolean;
+  hide_bundle_product_reviews: boolean;
+  exclude_from_search: boolean;
   is_adult: boolean;
   unpublish?: boolean;
 };
 
 export default function BundlesShareEdit() {
   const page = usePage();
-  const props = typia.assert<SharePageProps>(page.props);
+  const props = cast<SharePageProps>(page.props);
   const {
     bundle,
     id,
@@ -88,10 +99,13 @@ export default function BundlesShareEdit() {
     ratings,
     seller_refund_policy_enabled,
     seller_refund_policy,
+    custom_html_pages_enabled,
+    has_custom_landing_page,
   } = props;
 
   const currentSeller = useCurrentSeller();
   const url = useProductUrl(unique_permalink, bundle.custom_permalink);
+  const [hasLandingPage, setHasLandingPage] = React.useState(has_custom_landing_page);
 
   if (!currentSeller) return null;
 
@@ -100,6 +114,8 @@ export default function BundlesShareEdit() {
     taxonomy_id: bundle.taxonomy_id,
     tags: bundle.tags,
     display_product_reviews: bundle.display_product_reviews,
+    hide_bundle_product_reviews: bundle.hide_bundle_product_reviews,
+    exclude_from_search: bundle.exclude_from_search,
     is_adult: bundle.is_adult,
   });
 
@@ -122,9 +138,11 @@ export default function BundlesShareEdit() {
       customPermalink={bundle.custom_permalink}
       uniquePermalink={unique_permalink}
       isPublished={bundle.is_published}
+      publishSchedule={bundle.publish_schedule ?? null}
+      canCreatePublishSchedule={bundle.can_create_publish_schedule ?? false}
       preview={
         <ProductPreview
-          bundle={bundle}
+          bundle={{ ...bundle, hide_bundle_product_reviews: form.data.hide_bundle_product_reviews }}
           id={id}
           uniquePermalink={unique_permalink}
           currencyType={currency_type}
@@ -166,11 +184,35 @@ export default function BundlesShareEdit() {
             />
           </section>
         </section>
+        {custom_html_pages_enabled ? (
+          <LandingPageEditor
+            uniquePermalink={unique_permalink}
+            url={url}
+            hasLandingPage={hasLandingPage}
+            onRemoved={() => setHasLandingPage(false)}
+          />
+        ) : null}
         <ProfileSectionsEditor
           sectionIds={form.data.section_ids}
           onChange={(sectionIds) => form.setData("section_ids", sectionIds)}
           profileSections={profile_sections}
         />
+        <section className="grid gap-8 border-t border-border p-4 md:p-8">
+          <header>
+            <h2>Search engines</h2>
+          </header>
+          <Fieldset>
+            <Switch
+              checked={form.data.exclude_from_search}
+              onChange={(e) => form.setData("exclude_from_search", e.target.checked)}
+              label="Keep this product out of Google and other search results"
+            />
+          </Fieldset>
+          <p>
+            Buyers who have the link can still open and buy the product. Google may take a few weeks to drop a page it
+            has already indexed.
+          </p>
+        </section>
         <section className="grid gap-8 border-t border-border p-4 md:p-8">
           <header className="flex items-center justify-between">
             <h2>Gumroad Discover</h2>
@@ -196,6 +238,11 @@ export default function BundlesShareEdit() {
               checked={form.data.display_product_reviews}
               onChange={(e) => form.setData("display_product_reviews", e.target.checked)}
               label="Display your product's 1-5 star rating to prospective customers"
+            />
+            <Switch
+              checked={form.data.hide_bundle_product_reviews}
+              onChange={(e) => form.setData("hide_bundle_product_reviews", e.target.checked)}
+              label="Hide ratings of included products on this bundle page"
             />
             <Switch
               checked={form.data.is_adult}

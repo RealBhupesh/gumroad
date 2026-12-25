@@ -1,18 +1,34 @@
 import { InfoCircle } from "@boxicons/react";
 import { router, usePage } from "@inertiajs/react";
 import React from "react";
-import typia from "typia";
 
-import { Pagination, PublishedInstallment } from "$app/data/installments";
+import {
+  ClickedUrl,
+  getClickedUrls,
+  MINIMUM_BEHAVIOR_SEGMENT_SIZE,
+  Pagination,
+  PublishedInstallment,
+  WITHHELD_COUNT_TEXT,
+} from "$app/data/installments";
 import { assertDefined } from "$app/utils/assert";
+import { cast } from "$app/utils/cast";
 import { formatStatNumber } from "$app/utils/formatStatNumber";
+import { asyncVoid } from "$app/utils/promise";
+import { AbortError, assertResponseError } from "$app/utils/request";
 
 import { useCurrentSeller } from "$app/components/CurrentSeller";
 import { EmptyStatePlaceholder } from "$app/components/EmailsPage/EmptyStatePlaceholder";
 import { EmailsLayout } from "$app/components/EmailsPage/Layout";
-import { DeleteEmailModal, EmailSheetActions, LoadMoreButton } from "$app/components/EmailsPage/shared";
+import {
+  DeleteEmailModal,
+  EmailSheetActions,
+  LoadMoreButton,
+  type RemainingSend,
+} from "$app/components/EmailsPage/shared";
 import { useEmailSearch } from "$app/components/EmailsPage/useEmailSearch";
+import { LoadingSpinner } from "$app/components/LoadingSpinner";
 import { Modal } from "$app/components/Modal";
+import { showAlert } from "$app/components/server-components/Alert";
 import { Card, CardContent } from "$app/components/ui/Card";
 import { LinkButton } from "$app/components/ui/LinkButton";
 import { Sheet, SheetHeader } from "$app/components/ui/Sheet";
@@ -29,7 +45,7 @@ type PageProps = {
 };
 
 export default function EmailsPublished() {
-  const { installments, pagination, has_posts } = typia.assert<PageProps>(usePage().props);
+  const { installments, pagination, has_posts } = cast<PageProps>(usePage().props);
 
   const currentSeller = assertDefined(useCurrentSeller(), "currentSeller is required");
   const [selectedInstallmentId, setSelectedInstallmentId] = React.useState<string | null>(null);
@@ -57,6 +73,96 @@ export default function EmailsPublished() {
 
   const userAgentInfo = useUserAgentInfo();
 
+  const deliveryLabel = (installment: PublishedInstallment) => {
+    if (!installment.send_emails) return "n/a";
+    if (!installment.delivery) return "Sent";
+    return {
+      sent: "Sent",
+      sending: "Sending",
+      waiting: "Waiting to send",
+      incomplete: "Incomplete",
+      expired: "Not sent",
+      abandoned: "Not sent",
+      stopped: "Stopped",
+      too_few_recipients: "Not sent",
+    }[installment.delivery.status];
+  };
+  // On mobile every row is a card, so a finished send keeps the lines it has today and only an
+  // unfinished one earns a Status line. Desktop shows the column for every row.
+  const isUnfinished = (installment: PublishedInstallment) =>
+    installment.send_emails && installment.delivery !== null && installment.delivery.status !== "sent";
+
+  const remainingSendFor = (delivery: PublishedInstallment["delivery"]): RemainingSend | null => {
+    switch (delivery?.status) {
+      case "incomplete":
+        return delivery.retrying ? null : { kind: "rest", count: delivery.remaining_count };
+      case "expired":
+      case "abandoned":
+        return { kind: "neverSent" };
+      default:
+        return null;
+    }
+  };
+
+  const sentCountText = (installment: PublishedInstallment) =>
+    installment.delivery_counts_withheld ? WITHHELD_COUNT_TEXT : formatStatNumber({ value: installment.sent_count });
+
+  const resendEmailedText = (count: number | null) =>
+    count === null ? WITHHELD_COUNT_TEXT : `${formatStatNumber({ value: count })} emailed`;
+
+  // With delivery counts withheld a rate would give them back, so the open count is shown instead.
+  const resendOpenedValue = (
+    installment: PublishedInstallment,
+    resend: PublishedInstallment["non_opener_resends"][number],
+  ) => (installment.delivery_counts_withheld ? resend.open_count : resend.open_rate);
+  const resendOpenedText = (
+    installment: PublishedInstallment,
+    resend: PublishedInstallment["non_opener_resends"][number],
+  ) =>
+    formatStatNumber({
+      value: resendOpenedValue(installment, resend),
+      suffix: installment.delivery_counts_withheld ? "" : "%",
+      placeholder: "n/a",
+    });
+
+  const deliveryNote = (delivery: PublishedInstallment["delivery"], sentCount: number | null) => {
+    if (!delivery || delivery.status === "sent") return null;
+    const people = (count: number) => `${formatStatNumber({ value: count })} ${count === 1 ? "person" : "people"}`;
+    switch (delivery.status) {
+      case "sending":
+        return delivery.remaining_count !== null
+          ? `Still sending. ${people(delivery.remaining_count)} left.`
+          : "Still sending.";
+      case "waiting":
+        return delivery.scheduled_for
+          ? `Sends ${new Date(delivery.scheduled_for).toLocaleString(userAgentInfo.locale, {
+              timeZone: currentSeller.timeZone.name,
+              dateStyle: "medium",
+              timeStyle: "short",
+            })}, when your daily limit for large emails resets.`
+          : "Sends when your daily limit for large emails resets.";
+      case "expired":
+        return "This email never got a turn under your daily limit for large emails, so we stopped trying before it went out late.";
+      case "abandoned":
+        return "A problem on our side stopped this email before it reached anyone.";
+      case "too_few_recipients":
+        return `Fewer than ${MINIMUM_BEHAVIOR_SEGMENT_SIZE} customers matched this email's filters when it was time to send, so it didn't go out.`;
+      case "stopped":
+        return `This newsletter was retired, so we stopped sending this email.${delivery.delivered_count === null ? "" : ` ${people(delivery.delivered_count)} got it.`}`;
+      case "incomplete": {
+        // Emailed shows the post's total, which can differ from this send's own count after a
+        // resend; repeat the count only when it adds something.
+        const got =
+          delivery.delivered_count === null || delivery.delivered_count === sentCount
+            ? ""
+            : `${people(delivery.delivered_count)} got this email. `;
+        const missing =
+          delivery.remaining_count !== null ? `${people(delivery.remaining_count)} have` : "Some people have";
+        return `${got}${missing} not received it yet.${delivery.retrying ? " We are retrying automatically." : ""}`;
+      }
+    }
+  };
+
   return (
     <EmailsLayout selectedTab="published" hasPosts={has_posts} query={query} onQueryChange={setQuery}>
       <div className="space-y-4 p-4 md:p-8">
@@ -68,6 +174,7 @@ export default function EmailsPublished() {
                   <TableHead>Subject</TableHead>
                   <TableHead>Date</TableHead>
                   <TableHead>Emailed</TableHead>
+                  <TableHead>Status</TableHead>
                   <TableHead>Opened</TableHead>
                   <TableHead>Clicks</TableHead>
                   <TableHead>
@@ -99,15 +206,25 @@ export default function EmailsPublished() {
                         })}
                       </TableCell>
                       <TableCell className="whitespace-nowrap">
-                        {installment.send_emails ? formatStatNumber({ value: installment.sent_count }) : "n/a"}
+                        {installment.send_emails ? sentCountText(installment) : "n/a"}
+                      </TableCell>
+                      <TableCell
+                        className={isUnfinished(installment) ? "whitespace-nowrap" : "whitespace-nowrap max-lg:hidden"}
+                      >
+                        {deliveryLabel(installment)}
                       </TableCell>
                       <TableCell className="whitespace-nowrap">
                         {installment.send_emails
-                          ? formatStatNumber({ value: installment.open_rate, suffix: "%" })
+                          ? formatStatNumber(
+                              installment.delivery_counts_withheld
+                                ? { value: installment.open_count }
+                                : { value: installment.open_rate, suffix: "%" },
+                            )
                           : "n/a"}
                       </TableCell>
                       <TableCell className="whitespace-nowrap">
-                        {installment.clicked_urls.length > 0 ? (
+                        {/* click_count goes up in the same write as a per-URL count, so a non-zero count means there are URLs to list. */}
+                        {installment.click_count > 0 ? (
                           <LinkButton
                             className="decoration-dotted underline-offset-2 hover:decoration-solid"
                             aria-label={`View clicked URLs for ${installment.name}`}
@@ -149,10 +266,9 @@ export default function EmailsPublished() {
                                     timeZone: currentSeller.timeZone.name,
                                   })}
                                   {" · "}
-                                  {formatStatNumber({ value: resend.delivery_count })} emailed
+                                  {resendEmailedText(resend.delivery_count)}
                                   {" · "}
-                                  {formatStatNumber({ value: resend.open_rate, suffix: "%", placeholder: "n/a" })}{" "}
-                                  opened
+                                  {resendOpenedText(installment, resend)} opened
                                 </div>
                               ))}
                           </div>
@@ -178,10 +294,11 @@ export default function EmailsPublished() {
                             })}
                           </TableCell>
                           <TableCell className="whitespace-nowrap text-muted">
-                            {formatStatNumber({ value: resend.delivery_count })}
+                            {formatStatNumber({ value: resend.delivery_count, placeholder: WITHHELD_COUNT_TEXT })}
                           </TableCell>
+                          <TableCell className="whitespace-nowrap text-muted">n/a</TableCell>
                           <TableCell className="whitespace-nowrap text-muted">
-                            {formatStatNumber({ value: resend.open_rate, suffix: "%", placeholder: "n/a" })}
+                            {resendOpenedText(installment, resend)}
                           </TableCell>
                           <TableCell className="whitespace-nowrap text-muted">n/a</TableCell>
                           <TableCell className="whitespace-nowrap text-muted">n/a</TableCell>
@@ -197,23 +314,35 @@ export default function EmailsPublished() {
                 <SheetHeader>{selectedInstallment.name}</SheetHeader>
                 <Card>
                   <CardContent>
-                    <h5>Sent</h5>
+                    <h5>{isUnfinished(selectedInstallment) ? "Published" : "Sent"}</h5>
                     {new Date(selectedInstallment.published_at).toLocaleString(userAgentInfo.locale, {
                       timeZone: currentSeller.timeZone.name,
                     })}
                   </CardContent>
                   <CardContent>
                     <h5 className="grow font-bold">Emailed</h5>
-                    {selectedInstallment.send_emails
-                      ? formatStatNumber({ value: selectedInstallment.sent_count })
-                      : "n/a"}
+                    {selectedInstallment.send_emails ? sentCountText(selectedInstallment) : "n/a"}
                   </CardContent>
+                  <CardContent>
+                    <h5 className="grow font-bold">Status</h5>
+                    {deliveryLabel(selectedInstallment)}
+                  </CardContent>
+                  {selectedInstallment.send_emails &&
+                  deliveryNote(selectedInstallment.delivery, selectedInstallment.sent_count) ? (
+                    <CardContent>
+                      <p className="text-sm text-muted">
+                        {deliveryNote(selectedInstallment.delivery, selectedInstallment.sent_count)}
+                      </p>
+                    </CardContent>
+                  ) : null}
                   <CardContent>
                     <h5 className="grow font-bold">Opened</h5>
                     {selectedInstallment.send_emails
                       ? selectedInstallment.open_rate !== null
                         ? `${formatStatNumber({ value: selectedInstallment.open_count })} (${formatStatNumber({ value: selectedInstallment.open_rate, suffix: "%" })})`
-                        : formatStatNumber({ value: selectedInstallment.open_rate })
+                        : formatStatNumber({
+                            value: selectedInstallment.delivery_counts_withheld ? selectedInstallment.open_count : null,
+                          })
                       : "n/a"}
                   </CardContent>
                   <CardContent>
@@ -221,7 +350,11 @@ export default function EmailsPublished() {
                     {selectedInstallment.send_emails
                       ? selectedInstallment.click_rate !== null
                         ? `${formatStatNumber({ value: selectedInstallment.click_count })} (${formatStatNumber({ value: selectedInstallment.click_rate, suffix: "%" })})`
-                        : formatStatNumber({ value: selectedInstallment.click_rate })
+                        : formatStatNumber({
+                            value: selectedInstallment.delivery_counts_withheld
+                              ? selectedInstallment.click_count
+                              : null,
+                          })
                       : "n/a"}
                   </CardContent>
                   <CardContent>
@@ -241,12 +374,14 @@ export default function EmailsPublished() {
                               timeZone: currentSeller.timeZone.name,
                             })}
                             {resend.completed
-                              ? ` — ${formatStatNumber({ value: resend.delivery_count })} emailed${
-                                  resend.open_rate !== null
-                                    ? `, ${formatStatNumber({ value: resend.open_rate, suffix: "%" })} opened`
+                              ? ` — ${resendEmailedText(resend.delivery_count)}${
+                                  resendOpenedValue(selectedInstallment, resend) !== null
+                                    ? `, ${resendOpenedText(selectedInstallment, resend)} opened`
                                     : ""
                                 }`
-                              : " — in progress"}
+                              : resend.expired
+                                ? " — not sent"
+                                : " — in progress"}
                           </li>
                         ))}
                       </ul>
@@ -255,6 +390,8 @@ export default function EmailsPublished() {
                 </Card>
                 <EmailSheetActions
                   installment={selectedInstallment}
+                  allowResend={!selectedInstallment.never_reached_anyone}
+                  remainingSend={remainingSendFor(selectedInstallment.delivery)}
                   onDelete={() =>
                     setDeletingInstallment({
                       id: selectedInstallment.external_id,
@@ -265,32 +402,10 @@ export default function EmailsPublished() {
               </Sheet>
             ) : null}
             {clickedUrlsInstallment ? (
-              <Modal
-                open
-                title="Clicked URLs"
+              <ClickedUrlsModal
+                installment={clickedUrlsInstallment}
                 onClose={() => setClickedUrlsInstallmentId(null)}
-                className="w-full max-w-2xl"
-              >
-                <p className="text-muted">{clickedUrlsInstallment.name}</p>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>URL</TableHead>
-                      <TableHead className="text-right">Clicks</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {clickedUrlsInstallment.clicked_urls.map(({ url, count }) => (
-                      <TableRow key={url}>
-                        <TableCell className="break-all whitespace-normal">{url}</TableCell>
-                        <TableCell className="text-right whitespace-nowrap">
-                          {formatStatNumber({ value: count })}
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </Modal>
+              />
             ) : null}
             <DeleteEmailModal
               installment={deletingInstallment}
@@ -309,3 +424,50 @@ export default function EmailsPublished() {
     </EmailsLayout>
   );
 }
+
+const ClickedUrlsModal = ({ installment, onClose }: { installment: PublishedInstallment; onClose: () => void }) => {
+  const [clickedUrls, setClickedUrls] = React.useState<ClickedUrl[] | null>(null);
+
+  React.useEffect(() => {
+    const abort = new AbortController();
+    asyncVoid(async () => {
+      try {
+        setClickedUrls(await getClickedUrls(installment.external_id, abort.signal));
+      } catch (error) {
+        if (error instanceof AbortError) return;
+        assertResponseError(error);
+        showAlert("Couldn't load clicked URLs. Please try again.", "error");
+        onClose();
+      }
+    })();
+    return () => abort.abort();
+  }, [installment.external_id]);
+
+  return (
+    <Modal open title="Clicked URLs" onClose={onClose} className="w-full max-w-2xl">
+      <p className="text-muted">{installment.name}</p>
+      {clickedUrls ? (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>URL</TableHead>
+              <TableHead className="text-right">Clicks</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {clickedUrls.map(({ url, count }) => (
+              <TableRow key={url}>
+                <TableCell className="break-all whitespace-normal">{url}</TableCell>
+                <TableCell className="text-right whitespace-nowrap">{formatStatNumber({ value: count })}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      ) : (
+        <div className="flex justify-center">
+          <LoadingSpinner className="size-8" />
+        </div>
+      )}
+    </Modal>
+  );
+};

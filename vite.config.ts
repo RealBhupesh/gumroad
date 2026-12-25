@@ -1,4 +1,3 @@
-import UnpluginTypia from "@typia/unplugin/vite";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import path from "path";
@@ -7,7 +6,8 @@ import AutoImport from "unplugin-auto-import/vite";
 import { defineConfig } from "vite";
 import RubyPlugin from "vite-plugin-ruby";
 
-import { staleModuleGuard } from "./config/vite/stale-module-guard";
+import { codeSplittingGroups } from "./config/vite/manual-chunks.ts";
+import { staleModuleGuard } from "./config/vite/stale-module-guard.ts";
 
 const rootPath = path.dirname(fileURLToPath(import.meta.url));
 
@@ -22,14 +22,6 @@ function stripCjsExportsPlugin() {
   };
 }
 
-// Vendor chunk splitting — keeps large, leaf-node dependencies in stable,
-// independently cacheable chunks so that app-code deploys don't bust CDN
-// caches for vendor code that rarely changes.
-//
-// Strategy: pull out large libraries that DON'T import React (pure JS libs)
-// into their own chunks. Everything React-dependent stays in one "vendor"
-// chunk to avoid circular cross-chunk imports between React internals and
-// the many small packages that re-export them.
 // Some client-side security software (antivirus web shields, tracker blockers, corporate
 // proxies) block or quarantine requests purely on the URL/filename containing tracker-like
 // words such as "google_analytics". Our chunk names come from the source module name, so a
@@ -47,55 +39,11 @@ function sanitizeChunkName(name: string) {
   return BLOCKABLE_NAME_PATTERNS.some((pattern) => pattern.test(name)) ? "third_party_tracking" : name;
 }
 
-function manualChunks(id: string) {
-  if (!id.includes("node_modules")) return;
-
-  // Rich-text editor (Tiptap + ProseMirror) — self-contained, ~97KB gzip
-  if (id.includes("/@tiptap/") || id.includes("/prosemirror-")) {
-    return "vendor-editor";
-  }
-
-  // Charts (Recharts + D3) — self-contained, ~82KB gzip
-  if (id.includes("/recharts/") || id.includes("/d3-") || id.includes("/recharts-scale/") || id.includes("/victory-")) {
-    return "vendor-charts";
-  }
-
-  // Braintree / PayPal — self-contained, ~41KB gzip
-  if (id.includes("/braintree-web/") || id.includes("/@paypal/")) {
-    return "vendor-payments";
-  }
-
-  // EPUB reader — loaded only from the buyer's EPUB read page
-  if (
-    id.includes("/epubjs/") ||
-    id.includes("/jszip/") ||
-    id.includes("/localforage/") ||
-    id.includes("/@xmldom/xmldom/") ||
-    id.includes("/event-emitter/") ||
-    id.includes("/marks-pane/") ||
-    id.includes("/path-webpack/")
-  ) {
-    return "vendor-epub";
-  }
-
-  // PDF.js worker — huge (2.3MB), loaded lazily on demand
-  if (id.includes("/pdfjs-dist/")) {
-    return "vendor-pdf";
-  }
-
-  // Everything else from node_modules → single vendor chunk.
-  // This includes React, Inertia, Radix, Stripe, date-fns, lodash, etc.
-  // Keeping them together avoids circular chunk warnings from the deep
-  // cross-imports between React and its ecosystem packages.
-  return "vendor";
-}
-
-export default defineConfig(({ mode }) => ({
+export default defineConfig(() => ({
   plugins: [
     RubyPlugin(),
     react(),
     staleModuleGuard(),
-    UnpluginTypia({ cache: true }),
     AutoImport({
       imports: [
         { "$app/utils/routes": [["*", "Routes"]] },
@@ -108,9 +56,9 @@ export default defineConfig(({ mode }) => ({
       ],
     }),
     stripCjsExportsPlugin(),
-    // Bundle visualizer — only emitted during production builds.
-    // Run `npx vite build` then open tmp/bundle-stats.html to audit chunk sizes.
-    ...(mode === "production"
+    // Bundle visualizer, opt-in: it adds about a quarter to a production build.
+    // Run `BUNDLE_STATS=1 npx vite build` then open tmp/bundle-stats.html to audit chunk sizes.
+    ...(process.env.BUNDLE_STATS === "1"
       ? [
           visualizer({
             filename: "tmp/bundle-stats.html",
@@ -125,7 +73,6 @@ export default defineConfig(({ mode }) => ({
       $app: path.join(rootPath, "app/javascript"),
       $assets: path.join(rootPath, "public"),
       $vendor: path.join(rootPath, "vendor/assets/javascripts"),
-      jwplayer: path.join(rootPath, "vendor/assets/components/jwplayer-7.12.13/jwplayer"),
     },
   },
   define: {
@@ -141,7 +88,7 @@ export default defineConfig(({ mode }) => ({
     // pattern explicit so it survives Vite major bumps.
     rollupOptions: {
       output: {
-        manualChunks,
+        codeSplitting: { groups: codeSplittingGroups },
         // [name]-[hash] keeps filenames readable in devtools / logs.
         // sanitizeChunkName strips tracker-like words (see above) so client-side
         // blockers can't take a page down by refusing one of its static imports.
@@ -150,8 +97,8 @@ export default defineConfig(({ mode }) => ({
         assetFileNames: "assets/[name]-[hash][extname]",
       },
     },
-    // Raise chunk size warning limit — the combined vendor chunk is large
-    // but it's a single cacheable unit that changes infrequently.
+    // Raise chunk size warning limit — the vendor chunk is large but it's a single cacheable unit
+    // that changes infrequently.
     chunkSizeWarningLimit: 800,
   },
 }));

@@ -2,7 +2,6 @@ import { AlertShield } from "@boxicons/react";
 import { usePage, router } from "@inertiajs/react";
 import * as React from "react";
 import { GroupBase, SelectInstance } from "react-select";
-import typia from "typia";
 
 import {
   ROLES,
@@ -16,6 +15,7 @@ import {
   updateMember,
 } from "$app/data/settings/team";
 import { SettingPage } from "$app/parsers/settings";
+import { cast } from "$app/utils/cast";
 import { isValidEmail } from "$app/utils/email";
 import { asyncVoid } from "$app/utils/promise";
 import { assertResponseError } from "$app/utils/request";
@@ -52,7 +52,7 @@ type TeamPageProps = {
 };
 
 export default function TeamPage() {
-  const props = typia.assert<TeamPageProps>(usePage().props);
+  const props = cast<TeamPageProps>(usePage().props);
 
   const options: Option[] = ROLES.map((role) => ({
     id: role,
@@ -126,7 +126,7 @@ const AddTeamMembersSection = ({
       showAlert("Invitation sent!", "success");
       updateTeamInvitation({ email: "", role: null });
     } else {
-      showAlert(result.error_message, "error");
+      showAlert(result.error_message, "error", { position: "bottom" });
       errors.set("error", result.error_message);
     }
     setErrors(errors);
@@ -138,7 +138,7 @@ const AddTeamMembersSection = ({
       header={
         <>
           <h2>Add team members</h2>
-          <div>Invite as many team members as you need to help run this account.</div>
+          <div>Invite team members to help run this account.</div>
           <a href="/help/article/326-teams-and-roles" target="_blank" rel="noreferrer">
             Learn more
           </a>
@@ -239,13 +239,17 @@ const TeamMembersSection = ({
           break;
         }
         case "resend_invitation": {
-          await resendInvitation(memberInfo);
+          const result = await resendInvitation(memberInfo);
+          if (!result.success) {
+            showAlert(result.error_message, "error", { position: "bottom" });
+            break;
+          }
           refreshMemberInfos();
           showAlert("Invitation sent!", "success");
           break;
         }
         default: {
-          const newRole = typia.assert<Role>(selectedOption);
+          const newRole = cast<Role>(selectedOption);
           if (ROLES.includes(newRole) && memberInfo.role !== newRole) {
             await updateMember(memberInfo, newRole);
             refreshMemberInfos();
@@ -259,7 +263,7 @@ const TeamMembersSection = ({
       }
     } catch (e) {
       assertResponseError(e);
-      showAlert(e.message, "error");
+      showAlert(e.message, "error", { position: selectedOption === "resend_invitation" ? "bottom" : "top" });
     }
     setLoading(false);
   };
@@ -333,6 +337,7 @@ const TeamMembersSection = ({
                 <div className="flex items-center gap-2">
                   <Select
                     instanceId={memberInfo.id}
+                    aria-label={`Role for ${memberInfo.email}`}
                     options={memberInfo.options}
                     onChange={(newOption) => {
                       if (newOption !== null) {

@@ -183,7 +183,8 @@ describe("Product Edit Scenario", type: :system, js: true) do
     expect(upsell.offer_code.deleted?).to be(true)
 
     product.reload
-    expect(product.description).to eq("<p><br></p>")
+    # A deliberate clear sends a null description, stored as an empty string.
+    expect(product.description).to eq("")
   end
 
   it "allows creating and deleting an upsell with variants in the product description" do
@@ -275,7 +276,8 @@ describe("Product Edit Scenario", type: :system, js: true) do
     expect(upsell.offer_code.deleted?).to be(true)
 
     product.reload
-    expect(product.description).to eq("<p><br></p>")
+    # A deliberate clear sends a null description, stored as an empty string.
+    expect(product.description).to eq("")
   end
 
   it "allows creating and deleting an upsell in the product rich content" do
@@ -576,8 +578,8 @@ describe("Product Edit Scenario", type: :system, js: true) do
     expect(product.customizable_price).to be false
 
     within_section "Pricing" do
-      expect(page).to have_unchecked_field("Allow customers to pay what they want", disabled: true)
-      expect(page).to have_content("Pay what you want isn't available on products with paid pricing options.")
+      expect(page).to have_unchecked_field("Allow customers to pay what they want")
+      expect(page).not_to have_content("Pay what you want isn't available on products with paid pricing options.")
       check "Allow customers to pay in installments"
       fill_in "Number of installments", with: 2
     end
@@ -619,7 +621,8 @@ describe("Product Edit Scenario", type: :system, js: true) do
 
     click_on "Publish and continue"
     expect(page).to have_alert(text: "Published!")
-    expect(page).to have_button "Unpublish"
+    click_on "More product actions"
+    expect(page).to have_button("Unpublish")
     expect(product.reload.alive?).to be(true)
   end
 
@@ -702,6 +705,49 @@ describe("Product Edit Scenario", type: :system, js: true) do
     expect do
       save_change
     end.to(change { product.reload.should_show_sales_count }.to(false))
+  end
+
+  it "allows creator to let people join a waitlist while the product is unpublished" do
+    product.unpublish!
+
+    visit edit_link_path(product.unique_permalink)
+    check "Let people join a waitlist on your product page"
+    in_preview do
+      expect(page).to have_button("Notify me", disabled: true)
+    end
+    expect(page).to have_text("Save your changes to get a waitlist form for your website.")
+    expect(page).not_to have_field("Waitlist form embed code")
+    expect do
+      click_on "Save and continue"
+      expect(page).to have_alert(text: "Changes saved!")
+    end.to(change { product.reload.waitlist_enabled? }.to(true))
+    expect(page).to have_current_path("#{edit_link_path(product.unique_permalink)}/content")
+    select_tab "Product"
+    expect(page).to have_field("Waitlist form embed code", with: /name="product_id" value="#{Regexp.escape(product.external_id)}"/)
+    expect(page).not_to have_text("Save your changes to get a waitlist form for your website.")
+
+    product.publish!
+    visit edit_link_path(product.unique_permalink)
+    expect(page).to have_text("Publicly show the number of sales on your product page")
+    expect(page).not_to have_text("Let people join a waitlist on your product page")
+  end
+
+  it "gives the creator a waitlist form to embed on their website" do
+    seller.update!(user_risk_state: "compliant")
+    product.update!(waitlist_enabled: true)
+    product.unpublish!
+
+    visit edit_link_path(product.unique_permalink)
+    expect(page).to have_field("Waitlist form embed code", with: /name="product_id" value="#{Regexp.escape(product.external_id)}".*Notify me/m)
+    expect(page).to have_field("Waitlist form embed code", with: /name="seller_id" value="#{Regexp.escape(seller.external_id)}"/)
+
+    fill_in "Test your waitlist form with your email", with: "waitlister@example.com"
+    click_button "Notify me", id: "gumroad-follow-form-embed-button"
+    expect(page).to have_alert(text: "You're on the list for #{seller.name_or_username}'s launch. Check your inbox to confirm.")
+    expect(WaitlistEntry.sole.product).to eq(product)
+
+    uncheck "Let people join a waitlist on your product page"
+    expect(page).not_to have_field("Waitlist form embed code")
   end
 
   it "allows creator to limit the number of sales" do
@@ -1013,7 +1059,7 @@ describe("Product Edit Scenario", type: :system, js: true) do
           visit edit_link_path(product.unique_permalink)
 
           select "£", from: "Currency", visible: false
-          expect(page).to have_select("Currency", selected: "£", visible: false)
+          expect(page).to have_select("Currency", selected: "£ (British Pounds)", visible: false)
 
           click_on "Save changes"
           expect(page).to have_alert(text: "The following offer code has currency mismatch with this product: usd. Please update it or it will not work at checkout.")
@@ -1028,7 +1074,7 @@ describe("Product Edit Scenario", type: :system, js: true) do
       visit edit_link_path(product.unique_permalink)
 
       select "£", from: "Currency", visible: false
-      expect(page).to have_select("Currency", selected: "£", visible: false)
+      expect(page).to have_select("Currency", selected: "£ (British Pounds)", visible: false)
 
       click_on "Save changes"
       wait_for_ajax
@@ -1050,6 +1096,16 @@ describe("Product Edit Scenario", type: :system, js: true) do
         fill_in("Amount", with: 777)
         save_change
       end.to change { product.reload.name }.to(new_name)
+    end
+
+    it "gives the collaborator a waitlist form for the product owner" do
+      product.update!(waitlist_enabled: true)
+      product.unpublish!
+      login_as(collaborator.affiliate_user)
+
+      visit edit_link_path(product.unique_permalink)
+
+      expect(page).to have_field("Waitlist form embed code", with: /name="seller_id" value="#{Regexp.escape(seller.external_id)}"/)
     end
   end
 
@@ -1078,7 +1134,7 @@ describe("Product Edit Scenario", type: :system, js: true) do
           expect(page).to have_selector("li", text: "The current content of your product will no longer be editable.")
           expect(page).to have_selector("li", text: "You'll select the products to include in your new bundle.")
           expect(page).to have_selector("li", text: "After you save your product, new customers will get access to the selected products.")
-          expect(page).to have_selector("li", text: "Your previous customers will retain access to the original content. They will not have access to the new content.")
+          expect(page).to have_selector("li", text: "Your earlier customers will keep access to the original content. They will not get the new products unless you choose to give them access later.")
           expect(page).to have_selector("li", text: "All your sales data will remain intact.")
         end
         expect(page).to have_text("Conversion is not reversible once completed.")
@@ -1093,8 +1149,8 @@ describe("Product Edit Scenario", type: :system, js: true) do
 
   it "allows creating and deleting a testimonial in the product rich content" do
     product = create(:product, user: seller, name: "Sample product", price_cents: 1000)
-    purchase1 = create(:purchase, link: product, email: "reviewer1@example.com", full_name: "Reviewer 1")
-    purchase2 = create(:purchase, link: product, email: "reviewer2@example.com", full_name: "Reviewer 2")
+    purchase1 = create(:purchase, link: product, email: "reviewer1@example.com", purchaser: create(:user, name: "Reviewer 1"), full_name: "Reviewer 1")
+    purchase2 = create(:purchase, link: product, email: "reviewer2@example.com", purchaser: create(:user, name: "Reviewer 2"), full_name: "Reviewer 2")
 
     visit edit_link_path(product.unique_permalink)
     select_tab "Content"
@@ -1149,8 +1205,8 @@ describe("Product Edit Scenario", type: :system, js: true) do
 
   it "allows creating and deleting a testimonial in the product description" do
     product = create(:product, user: seller, name: "Sample product", price_cents: 1000)
-    purchase1 = create(:purchase, link: product, email: "reviewer1@example.com", full_name: "Reviewer 1")
-    purchase2 = create(:purchase, link: product, email: "reviewer2@example.com", full_name: "Reviewer 2")
+    purchase1 = create(:purchase, link: product, email: "reviewer1@example.com", purchaser: create(:user, name: "Reviewer 1"), full_name: "Reviewer 1")
+    purchase2 = create(:purchase, link: product, email: "reviewer2@example.com", purchaser: create(:user, name: "Reviewer 2"), full_name: "Reviewer 2")
 
     visit edit_link_path(product.unique_permalink)
 

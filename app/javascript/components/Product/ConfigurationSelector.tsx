@@ -29,18 +29,21 @@ import {
   getMinPriceCents,
 } from "$app/utils/currency";
 import { formatCallDate } from "$app/utils/date";
-import { applyOfferCodeToCents } from "$app/utils/offer-code";
+import { fetchWithOneRetry, lazyWithRetry } from "$app/utils/lazy_chunk";
+import { applyOfferCodeToCents, discountAppliesToOption } from "$app/utils/offer-code";
 import { formatInstallmentPaymentSchedule } from "$app/utils/price";
 import { isSingleChargeDuration, recurrenceNames, recurrenceLabels, RecurrenceId } from "$app/utils/recurringPricing";
 
 import { Breaklines } from "$app/components/Breaklines";
 import { Button } from "$app/components/Button";
+import { FallbackOnError } from "$app/components/FallbackOnError";
 import { LoadingSpinner } from "$app/components/LoadingSpinner";
 import { NumberInput } from "$app/components/NumberInput";
 import { PriceInput } from "$app/components/PriceInput";
+import { needsOptionChoice } from "$app/components/Product/purchaseReadiness";
 import { TypeSafeOptionSelect } from "$app/components/TypeSafeOptionSelect";
 import { Alert } from "$app/components/ui/Alert";
-import { Calendar } from "$app/components/ui/Calendar";
+import { CalendarPlaceholder } from "$app/components/ui/CalendarPlaceholder";
 import { Fieldset, FieldsetTitle } from "$app/components/ui/Fieldset";
 import { Input } from "$app/components/ui/Input";
 import { Label } from "$app/components/ui/Label";
@@ -48,6 +51,17 @@ import { Pill } from "$app/components/ui/Pill";
 import { Select } from "$app/components/ui/Select";
 import { Tab, Tabs } from "$app/components/ui/Tabs";
 import { useRunOnce } from "$app/components/useRunOnce";
+
+// The words the seller sees in the product editor, so a picker's group name matches the version,
+// variant or tier they built. A call's options are its durations.
+const optionSetLabel = (product: Product) =>
+  product.is_tiered_membership
+    ? "Tier"
+    : product.native_type === "physical"
+      ? "Variant"
+      : product.native_type === "call"
+        ? "Duration"
+        : "Version";
 
 const PWYWInput = React.forwardRef<
   HTMLInputElement,
@@ -153,10 +167,12 @@ export type PurchasingPowerParityDetails = { country: string; factor: number; mi
 
 export type Recurrences = {
   default: RecurrenceId;
-  enabled: { recurrence: RecurrenceId; price_cents: number; id: string }[];
+  enabled: { recurrence: RecurrenceId; price_cents: number; id: string; renewal_reminder_days?: number[] }[];
+  free_trial_reminder_days?: number | null;
 };
 
 export type Product = {
+  id: string;
   permalink: string;
   rental: Rental | null;
   options: Option[];
@@ -170,7 +186,8 @@ export type Product = {
   quantity_remaining: number | null;
   recurrences: Recurrences | null;
   duration_in_months?: number | null;
-  pwyw: { suggested_price_cents: number | null } | null;
+  // default_price_cents is the amount the box starts with; null leaves it empty. Rails decides it.
+  pwyw: { suggested_price_cents: number | null; default_price_cents?: number | null } | null;
   ppp_details: PurchasingPowerParityDetails | null;
   native_type: ProductNativeType;
   hide_sold_out_variants?: boolean;
@@ -255,7 +272,10 @@ export const applySelection = (
   product: Product,
   discount: Discount | null,
   selection: PriceSelection,
-  { preserveOncePerCartAllocation = false }: { preserveOncePerCartAllocation?: boolean } = {},
+  {
+    preserveOncePerCartAllocation = false,
+    discountConditionsVerified = false,
+  }: { preserveOncePerCartAllocation?: boolean; discountConditionsVerified?: boolean } = {},
 ) => {
   const basePriceCents = !product.is_legacy_subscription
     ? selection.rent && product.rental
@@ -265,11 +285,17 @@ export const applySelection = (
   const selectedOption = product.options.find(({ id }) => id === selection.optionId) ?? null;
   const maxQuantity = getMaxQuantity(product, selectedOption);
   const priceCents = basePriceCents + (selectedOption ? computeOptionPrice(selectedOption, selection.recurrence) : 0);
+  // An option the code is not scoped to keeps its normal price, before and after purchase.
+  const optionDiscount = discount && discountAppliesToOption(discount, product, selection.optionId) ? discount : null;
   const applicableDiscount =
-    discount && hasMetDiscountConditions(discount, selection.quantity)
+    optionDiscount &&
+    (discountConditionsVerified ||
+      (hasMetDiscountConditions(optionDiscount, Math.min(selection.quantity, maxQuantity ?? Infinity)) &&
+        priceCents * Math.min(selection.quantity, maxQuantity ?? Infinity) >=
+          (optionDiscount.minimum_amount_cents ?? 0)))
       ? preserveOncePerCartAllocation
-        ? discount
-        : withConfiguredOncePerCartAmount(discount)
+        ? optionDiscount
+        : withConfiguredOncePerCartAmount(optionDiscount)
       : null;
   const discountedPrice = computeSelectionDiscountedPrice(priceCents, applicableDiscount, product, selection.quantity);
   const discountedTotalCents =
@@ -280,6 +306,7 @@ export const applySelection = (
     selectedOption,
     basePriceCents,
     priceCents,
+    applicableDiscount,
     discountedPriceCents: discountedPrice.value,
     discountedTotalCents,
     pppDiscounted: discountedPrice.ppp,
@@ -313,6 +340,7 @@ export const OptionRadioButton = ({
   product,
   quantity = 1,
   hidePrice,
+  includeInOffer = true,
 }: {
   disabled?: boolean;
   selected: boolean;
@@ -329,6 +357,7 @@ export const OptionRadioButton = ({
   product: Product;
   quantity?: number;
   hidePrice?: boolean | undefined;
+  includeInOffer?: boolean;
 }) => {
   priceCents ??= 0;
   const { value: discountedPriceCents } = computeSelectionDiscountedPrice(priceCents, discount, product, quantity);
@@ -350,9 +379,7 @@ export const OptionRadioButton = ({
         aria-label={name}
         aria-describedby={describedBy}
         onClick={onClick}
-        itemProp="offer"
-        itemType="https://schema.org/Offer"
-        itemScope
+        {...(includeInOffer ? { itemProp: "offer", itemType: "https://schema.org/Offer", itemScope: true } : {})}
         className="items-start justify-start text-left"
       >
         {status ? (
@@ -361,7 +388,7 @@ export const OptionRadioButton = ({
           </Alert>
         ) : null}
         {hidePrice ? null : (
-          <Pill id={priceId} className="shrink-0">
+          <Pill id={priceId} className="shrink-0 gap-1">
             {discountedPriceCents < priceCents ? (
               <>
                 <s>{formatBuyerLocalOrSetPrice(priceCents, buyerLocalContext)}</s>{" "}
@@ -374,12 +401,16 @@ export const OptionRadioButton = ({
                 // once, so "a year" would wrongly suggest a recurring charge.
                 ` ${isSingleChargeDuration(recurrence, product.duration_in_months ?? null) ? "once" : recurrenceLabels[recurrence]}`
               : null}
-            <div itemProp="price" className="hidden">
-              {formatPriceCentsWithoutCurrencySymbolAndComma(currencyCode, discountedPriceCents)}
-            </div>
-            <div itemProp="priceCurrency" className="hidden">
-              {currencyCode}
-            </div>
+            {includeInOffer ? (
+              <>
+                <div itemProp="price" className="hidden">
+                  {formatPriceCentsWithoutCurrencySymbolAndComma(currencyCode, discountedPriceCents)}
+                </div>
+                <div itemProp="priceCurrency" className="hidden">
+                  {currencyCode}
+                </div>
+              </>
+            ) : null}
           </Pill>
         )}
         <div>
@@ -403,6 +434,15 @@ const getClientTimeZone = () => ({
 
 const roundToNearestDisplayTime = (time: Date) =>
   roundToNearestMinutes(time, { nearestTo: 30, roundingMethod: "ceil" });
+
+// react-day-picker brings its own copy of date-fns, and only call products show a calendar.
+const importCalendar = () => import("$app/components/ui/Calendar");
+const Calendar = lazyWithRetry(importCalendar, (module) => module.Calendar);
+
+// Offline, the import would fail and React.lazy would keep that failure for the rest of the visit.
+const warmCalendar = () => {
+  if (navigator.onLine) void fetchWithOneRetry(importCalendar).catch(() => {});
+};
 
 const CallDateAndTimeSelector = ({
   product,
@@ -523,6 +563,7 @@ const CallDateAndTimeSelector = ({
   const dateSelectId = React.useId();
   const timeGroupName = React.useId();
   const selectedDateValue = selectedStartTime ? format(selectedStartTime, "yyyy-MM-dd") : "";
+  const calendarStartMonth = firstAvailableStartTime ?? new Date();
 
   if (firstAvailableStartTime === null && !isLoading) {
     return (
@@ -566,17 +607,21 @@ const CallDateAndTimeSelector = ({
               );
             })}
           </Select>
-          <Calendar
-            locale={{ code: "en-US" }}
-            mode="single"
-            selected={selectedStartTime}
-            startMonth={firstAvailableStartTime ?? new Date()}
-            endMonth={lastAvailability ? new Date(lastAvailability.end_time) : new Date()}
-            disabled={(date) => !isAvailableOnDate(date)}
-            onSelect={(date) => {
-              if (date) setSelectedDateFromReactCalendar(date);
-            }}
-          />
+          <FallbackOnError fallback={null}>
+            <React.Suspense fallback={<CalendarPlaceholder month={calendarStartMonth} />}>
+              <Calendar
+                locale={{ code: "en-US" }}
+                mode="single"
+                selected={selectedStartTime}
+                startMonth={calendarStartMonth}
+                endMonth={lastAvailability ? new Date(lastAvailability.end_time) : new Date()}
+                disabled={(date) => !isAvailableOnDate(date)}
+                onSelect={(date) => {
+                  if (date) setSelectedDateFromReactCalendar(date);
+                }}
+              />
+            </React.Suspense>
+          </FallbackOnError>
         </Fieldset>
       </section>
       {selectedStartTime ? (
@@ -651,7 +696,7 @@ const PaymentOptionSelector = ({
   return (
     <section>
       <h4 className="mb-2">Payment option</h4>
-      <Tabs variant="buttons" role="radiogroup">
+      <Tabs variant="buttons" role="radiogroup" aria-label="Payment option">
         <Tab isSelected={!selection.payInInstallments} asChild>
           <Button
             role="radio"
@@ -692,6 +737,7 @@ const PaymentOptionSelector = ({
 
 export type ConfigurationSelectorHandle = {
   focusRequiredInput: () => void;
+  scrollIntoView: (arg?: boolean | ScrollIntoViewOptions) => void;
 };
 
 export const ConfigurationSelector = React.forwardRef<
@@ -702,9 +748,16 @@ export const ConfigurationSelector = React.forwardRef<
     setSelection?: React.Dispatch<React.SetStateAction<PriceSelection>> | undefined;
     discount: Discount | null;
     discountForSelection?: ((selection: PriceSelection) => Discount | null) | undefined;
+    // The code that prices each previewed choice, when choices get different ones.
+    rowDiscount?: ((selection: PriceSelection) => Discount | null) | undefined;
+    // The discount for this selection is still being quoted, so its minimum price is not known yet.
+    discountPending?: boolean | undefined;
     hidePrices?: boolean;
     initialSelection?: PriceSelection;
     pwywMinimumPriceCents?: number;
+    // The product page's buy button divides the box amount by the code before sending it, so its box — and hint —
+    // hold the amount after the code. Checkout puts the box amount on the item price and applies the code on top.
+    pwywAmountIsAfterDiscount?: boolean;
     showInstallmentPlan?: boolean;
   }
 >((props, ref) => {
@@ -714,9 +767,12 @@ export const ConfigurationSelector = React.forwardRef<
     setSelection,
     discount,
     discountForSelection,
+    rowDiscount,
+    discountPending = false,
     hidePrices,
     initialSelection,
     pwywMinimumPriceCents,
+    pwywAmountIsAfterDiscount = false,
     showInstallmentPlan = false,
   } = props;
   const update = (update: Partial<PriceSelection> | ((selection: PriceSelection) => Partial<PriceSelection>)) =>
@@ -724,24 +780,45 @@ export const ConfigurationSelector = React.forwardRef<
       ...prevSelection,
       ...(typeof update === "function" ? update(prevSelection) : update),
     }));
-  const previewDiscount = (previewSelection: PriceSelection) =>
-    discountForSelection ? discountForSelection(previewSelection) : discount;
+  const previewDiscount = (previewSelection: PriceSelection) => {
+    if (discountForSelection) return discountForSelection(previewSelection);
+    return applySelection(product, rowDiscount ? rowDiscount(previewSelection) : discount, previewSelection)
+      .applicableDiscount;
+  };
 
   const selectedOption = product.options.find(({ id }) => id === selection.optionId) ?? null;
   const {
     basePriceCents,
+    applicableDiscount,
     discountedPriceCents,
+    pppDiscounted,
     isPWYW,
     maxQuantity,
     hasOptions,
     hasRentOption,
     hasMultipleRecurrences,
     hasConfigurableQuantity,
-  } = applySelection(product, discount, selection);
-  const suggestedPriceCents = Math.max(
+  } = applySelection(product, discount, selection, {
+    discountConditionsVerified: !!discountForSelection,
+    preserveOncePerCartAllocation: !!discountForSelection,
+  });
+  const configuredSuggestedPriceCents =
     (selectedOption && selection.recurrence
       ? selectedOption.recurrence_price_values?.[selection.recurrence]?.suggested_price_cents
-      : product.pwyw?.suggested_price_cents) ?? 0,
+      : product.pwyw?.suggested_price_cents) ?? 0;
+  // CtaButton undoes PPP when PPP priced the selection, and the code otherwise, so the hint applies the same one.
+  const hintDiscount = discountForSelection ? discountForSelection(selection) : applicableDiscount;
+  const suggestedPriceCents = Math.max(
+    !pwywAmountIsAfterDiscount
+      ? configuredSuggestedPriceCents
+      : pppDiscounted
+        ? computeDiscountedPrice(configuredSuggestedPriceCents, null, product).value
+        : computeSelectionDiscountedPrice(
+            configuredSuggestedPriceCents,
+            hintDiscount,
+            { ...product, ppp_details: null },
+            selection.quantity,
+          ).value,
     pwywMinimumPriceCents ?? discountedPriceCents,
   );
   const usePreexistingPrice =
@@ -750,23 +827,58 @@ export const ConfigurationSelector = React.forwardRef<
     selection.optionId === initialSelection.optionId &&
     selection.quantity === initialSelection.quantity;
 
+  // A new option or recurrence resets the amount, unless no choice can change the minimum.
+  const priceAfterChoice = (current: PriceSelection["price"]): PriceSelection["price"] =>
+    product.pwyw?.default_price_cents == null ? { value: null, error: false } : current;
+
   const quantityInputUID = React.useId();
 
   const pwywInputRef = React.useRef<HTMLInputElement>(null);
+  const rootRef = React.useRef<HTMLDivElement>(null);
   React.useImperativeHandle(ref, () => ({
-    focusRequiredInput: () => pwywInputRef.current?.focus(),
+    focusRequiredInput: () => {
+      const optionRadio = rootRef.current?.querySelector<HTMLElement>(
+        "[data-option-picker] [role='radio']:not([disabled])",
+      );
+      if (needsOptionChoice(product, selection) && optionRadio) {
+        optionRadio.focus();
+        return;
+      }
+      pwywInputRef.current?.focus();
+    },
+    scrollIntoView: (arg?: boolean | ScrollIntoViewOptions) => {
+      // The wrapper is display: contents, so it has no box of its own to scroll to — aim at the
+      // option picker when there is one, else the first control inside.
+      const root = rootRef.current;
+      const target = root?.querySelector("[data-option-picker]") ?? root?.firstElementChild;
+      target?.scrollIntoView(arg ?? { block: "nearest" });
+    },
   }));
+  // Fetched now, the calendar is ready when the buyer picks a duration.
+  React.useEffect(() => {
+    if (product.native_type === "call") warmCalendar();
+  }, [product.native_type]);
   const buyerCurrencyCode = currencyCodeList.find((code) => code === product.buyer_currency) ?? null;
+  const checkPrice = () =>
+    update(({ price }) => ({
+      price: { ...price, error: (price.value ?? 0) < (pwywMinimumPriceCents ?? discountedPriceCents) },
+    }));
+  // A blur while the discount is being quoted checks the amount once the quote gives the real minimum.
+  const [checkPriceWhenQuoted, setCheckPriceWhenQuoted] = React.useState(false);
+  React.useEffect(() => {
+    if (!checkPriceWhenQuoted || discountPending) return;
+    setCheckPriceWhenQuoted(false);
+    checkPrice();
+  }, [checkPriceWhenQuoted, discountPending]);
   const pwywInput = (
     <PWYWInput
       currencyCode={product.currency_code}
       cents={usePreexistingPrice ? initialSelection.price.value : selection.price.value}
-      onChange={(newPriceCents) => update({ price: { value: newPriceCents, error: false } })}
-      onBlur={() =>
-        update(({ price }) => ({
-          price: { ...price, error: (price.value ?? 0) < (pwywMinimumPriceCents ?? discountedPriceCents) },
-        }))
-      }
+      onChange={(newPriceCents) => {
+        setCheckPriceWhenQuoted(false);
+        update({ price: { value: newPriceCents, error: false } });
+      }}
+      onBlur={() => (discountPending ? setCheckPriceWhenQuoted(true) : checkPrice())}
       suggestedPriceCents={suggestedPriceCents}
       hasError={selection.price.error}
       hideLabel={product.native_type === "coffee"}
@@ -780,12 +892,18 @@ export const ConfigurationSelector = React.forwardRef<
   );
 
   if (product.native_type === "coffee") {
-    if (product.options.length === 1) return pwywInput;
+    if (product.options.length === 1)
+      return (
+        <div ref={rootRef} className="contents">
+          {pwywInput}
+        </div>
+      );
     return (
-      <>
+      <div ref={rootRef} className="contents">
         <Tabs
           variant="buttons"
           role="radiogroup"
+          aria-label="Amount"
           className="md:grid-flow-row"
           style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(6rem, 100%), 1fr))" }}
         >
@@ -816,7 +934,13 @@ export const ConfigurationSelector = React.forwardRef<
             <Button
               role="radio"
               aria-checked={selection.optionId === null}
-              onClick={() => setSelection?.({ ...selection, optionId: null, price: { value: null, error: false } })}
+              onClick={() =>
+                setSelection?.({
+                  ...selection,
+                  optionId: null,
+                  price: priceAfterChoice(selection.price),
+                })
+              }
               className="justify-center"
             >
               Other
@@ -824,17 +948,35 @@ export const ConfigurationSelector = React.forwardRef<
           </Tab>
         </Tabs>
         {selection.optionId === null ? pwywInput : null}
-      </>
+      </div>
     );
   }
 
+  const optionPurchasable = (option: Option) =>
+    option.quantity_left !== 0 &&
+    !(
+      product.is_tiered_membership &&
+      !!selection.recurrence &&
+      !option.recurrence_price_values?.[selection.recurrence]
+    );
+  const purchasableOptions = product.options.filter(optionPurchasable);
+  const purchasableOptionPrices = purchasableOptions.map(
+    (option) => basePriceCents + computeOptionPrice(option, selection.recurrence),
+  );
+  const membershipSoldOut =
+    product.is_tiered_membership &&
+    product.options.length > 0 &&
+    product.options.every((option) => option.quantity_left === 0);
+
   return (
-    <>
+    <div ref={rootRef} className="contents">
       {hasMultipleRecurrences && product.recurrences ? (
         <TypeSafeOptionSelect
           aria-label="Recurrence"
           value={selection.recurrence ?? ""}
-          onChange={(recurrence) => update({ recurrence: recurrence || null, price: { value: null, error: false } })}
+          onChange={(recurrence) =>
+            update(({ price }) => ({ recurrence: recurrence || null, price: priceAfterChoice(price) }))
+          }
           options={product.recurrences.enabled.map(({ recurrence }) => ({
             id: recurrence,
             label: recurrenceNames[recurrence],
@@ -845,6 +987,7 @@ export const ConfigurationSelector = React.forwardRef<
         <Tabs
           variant="buttons"
           role="radiogroup"
+          aria-label="Rent or buy"
           className="md:grid-flow-row"
           style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(15rem, 100%), 1fr))" }}
           itemProp="offers"
@@ -881,64 +1024,75 @@ export const ConfigurationSelector = React.forwardRef<
       ) : null}
       {hasOptions && hasRentOption ? <hr /> : null}
       {hasOptions ? (
-        <Tabs
-          variant="buttons"
-          role="radiogroup"
-          className="md:grid-flow-row"
-          style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(15rem, 100%), 1fr))" }}
-          itemProp="offers"
-          itemType="https://schema.org/AggregateOffer"
-          itemScope
-        >
-          {product.options
-            .filter((option) => !(product.hide_sold_out_variants && option.quantity_left === 0))
-            .map((option) => (
-              <OptionRadioButton
-                key={option.id}
-                disabled={
-                  option.quantity_left === 0 ||
-                  (product.is_tiered_membership &&
-                    !!selection.recurrence &&
-                    !option.recurrence_price_values?.[selection.recurrence])
-                }
-                selected={option.id === selection.optionId}
-                onClick={() => {
-                  if (option.id === selection.optionId) return;
-                  update({ optionId: option.id, price: { value: null, error: false } });
-                }}
-                priceCents={basePriceCents + computeOptionPrice(option, selection.recurrence)}
-                name={option.name}
-                description={option.description}
-                quantityLeft={option.quantity_left}
-                currencyCode={product.currency_code}
-                isPWYW={product.is_tiered_membership ? option.is_pwyw : !!product.pwyw}
-                status={option.status}
-                discount={previewDiscount({
-                  ...selection,
-                  optionId: option.id,
-                  price: { value: null, error: false },
-                })}
-                recurrence={selection.recurrence}
-                product={product}
-                quantity={selection.quantity}
-                hidePrice={hidePrices}
-              />
-            ))}
-          <div itemProp="offerCount" className="hidden">
-            {product.options.length}
-          </div>
-          <div itemProp="lowPrice" className="hidden">
-            {formatPriceCentsWithoutCurrencySymbol(
-              product.currency_code,
-              Math.min(
-                ...product.options.map((option) => basePriceCents + computeOptionPrice(option, selection.recurrence)),
-              ),
-            )}
-          </div>
-          <div itemProp="priceCurrency" className="hidden">
-            {product.currency_code}
-          </div>
-        </Tabs>
+        <div data-option-picker>
+          <Tabs
+            variant="buttons"
+            role="radiogroup"
+            aria-label={optionSetLabel(product)}
+            className="md:grid-flow-row"
+            style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(15rem, 100%), 1fr))" }}
+            itemProp="offers"
+            itemType="https://schema.org/AggregateOffer"
+            itemScope
+          >
+            {product.options
+              .filter((option) => !(product.hide_sold_out_variants && option.quantity_left === 0))
+              .map((option) => (
+                <OptionRadioButton
+                  key={option.id}
+                  disabled={
+                    option.quantity_left === 0 ||
+                    (product.is_tiered_membership &&
+                      !!selection.recurrence &&
+                      !option.recurrence_price_values?.[selection.recurrence])
+                  }
+                  selected={option.id === selection.optionId}
+                  onClick={() => {
+                    if (option.id === selection.optionId) return;
+                    update(({ price }) => ({ optionId: option.id, price: priceAfterChoice(price) }));
+                  }}
+                  priceCents={basePriceCents + computeOptionPrice(option, selection.recurrence)}
+                  name={option.name}
+                  description={option.description}
+                  quantityLeft={option.quantity_left}
+                  currencyCode={product.currency_code}
+                  isPWYW={product.is_tiered_membership ? option.is_pwyw : !!product.pwyw}
+                  status={option.status}
+                  discount={previewDiscount({
+                    ...selection,
+                    optionId: option.id,
+                    price: priceAfterChoice(selection.price),
+                  })}
+                  recurrence={selection.recurrence}
+                  product={product}
+                  quantity={selection.quantity}
+                  hidePrice={
+                    hidePrices ||
+                    (product.is_tiered_membership &&
+                      !!selection.recurrence &&
+                      !option.recurrence_price_values?.[selection.recurrence])
+                  }
+                  includeInOffer={optionPurchasable(option)}
+                />
+              ))}
+            <div itemProp="offerCount" className="hidden">
+              {purchasableOptions.length}
+            </div>
+            {membershipSoldOut ? (
+              <div itemProp="availability" className="hidden">
+                https://schema.org/SoldOut
+              </div>
+            ) : null}
+            {purchasableOptionPrices.length > 0 ? (
+              <div itemProp="lowPrice" className="hidden">
+                {formatPriceCentsWithoutCurrencySymbol(product.currency_code, Math.min(...purchasableOptionPrices))}
+              </div>
+            ) : null}
+            <div itemProp="priceCurrency" className="hidden">
+              {product.currency_code}
+            </div>
+          </Tabs>
+        </div>
       ) : null}
       {isPWYW ? pwywInput : null}
       {product.native_type === "call" && selectedOption ? (
@@ -964,7 +1118,7 @@ export const ConfigurationSelector = React.forwardRef<
       {showInstallmentPlan && product.installment_plan ? (
         <PaymentOptionSelector product={product} selection={selection} onChange={update} />
       ) : null}
-    </>
+    </div>
   );
 });
 ConfigurationSelector.displayName = "ConfigurationSelector";

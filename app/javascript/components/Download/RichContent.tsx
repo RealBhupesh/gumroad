@@ -4,20 +4,21 @@ import { LinkOptions as BaseLinkOptions } from "@tiptap/extension-link";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { EditorContent, NodeViewContent, NodeViewProps, NodeViewWrapper, ReactNodeViewRenderer } from "@tiptap/react";
 import * as React from "react";
-import typia from "typia";
 
-import { RichContent } from "$app/parsers/richContent";
+import { FolderArchiveStatus } from "$app/data/products";
+import { RichContent, RichContentLayout } from "$app/parsers/richContent";
 import { assertDefined } from "$app/utils/assert";
 import { classNames } from "$app/utils/classNames";
+import { assertString } from "$app/utils/guards";
 import { asyncVoid } from "$app/utils/promise";
 import { assertResponseError } from "$app/utils/request";
 
 import { Button, buttonVariants, NavigationButton } from "$app/components/Button";
 import { useDomains } from "$app/components/DomainSettings";
-import { FileRow, shouldShowSubtitlesForFile } from "$app/components/Download/FileList";
-import { License, useContentFiles } from "$app/components/DownloadPage/WithContent";
-import { LoadingSpinner } from "$app/components/LoadingSpinner";
-import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "$app/components/Popover";
+import { FileItem, FileRow, imageThumbnailUrlFor, shouldShowSubtitlesForFile } from "$app/components/Download/FileList";
+import { startZipDownload } from "$app/components/Download/ZipDownloads";
+import { License, useContentFiles, usePurchaseInfo } from "$app/components/DownloadPage/WithContent";
+import { Popover, PopoverAnchor, PopoverClose, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { titleWithFallback } from "$app/components/ProductEdit/ContentTab/FileEmbedGroup";
 import { useRichTextEditor } from "$app/components/RichTextEditor";
 import { showAlert } from "$app/components/server-components/Alert";
@@ -28,32 +29,64 @@ import { ExternalMediaFileEmbed } from "$app/components/TiptapExtensions/MediaEm
 import { MoreLikeThis } from "$app/components/TiptapExtensions/MoreLikeThis";
 import { Posts } from "$app/components/TiptapExtensions/Posts";
 import { ShortAnswer } from "$app/components/TiptapExtensions/ShortAnswer";
+import { ProductCardGrid } from "$app/components/ui/ProductCardGrid";
 import { Row, RowActions, RowContent, RowDetails, Rows } from "$app/components/ui/Rows";
 import { useRunOnce } from "$app/components/useRunOnce";
 
 type SaleInfo = { sale_id: string; product_id: string | null; product_permalink: string | null };
 
+const AudioPlaybackContext = React.createContext<
+  [string | null, React.Dispatch<React.SetStateAction<string | null>>] | null
+>(null);
+
+const FILE_EMBED_NODE_TYPE = "fileEmbed";
+const FILE_EMBED_GRID_NODE_TYPE = "fileEmbedGrid";
+
+// A grid page shows each run of top-level file embeds as one grid. Only the rendered document
+// changes: the stored one keeps its fileEmbed nodes, so switching back to the list loses nothing.
+// Embeds inside a folder are not top-level and keep their rows.
+export const withFileEmbedGrids = (richContent: RichContent): RichContent => {
+  const content: RichContent[] = [];
+  let openGridFileIds: unknown[] | null = null;
+  for (const node of richContent.content ?? []) {
+    if (node.type !== FILE_EMBED_NODE_TYPE) {
+      openGridFileIds = null;
+      content.push(node);
+    } else if (openGridFileIds) {
+      openGridFileIds.push(node.attrs?.id);
+    } else {
+      openGridFileIds = [node.attrs?.id];
+      content.push({ type: FILE_EMBED_GRID_NODE_TYPE, attrs: { fileIds: openGridFileIds } });
+    }
+  }
+  return { ...richContent, content };
+};
+
 export const RichContentView = ({
   richContent,
+  layout = "list",
   saleInfo,
   license,
 }: {
   richContent: RichContent | null;
+  layout?: RichContentLayout | undefined;
   saleInfo: SaleInfo | null;
   license: License | null;
 }) => {
   const { rootDomain } = useDomains();
+  const audioPlayback = React.useState<string | null>(null);
   const licenseKey = license?.license_key ?? null;
   const editor = useRichTextEditor({
     ariaLabel: "Product content",
     // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- to be fixed with product edit refactor
-    initialValue: richContent as Content,
+    initialValue: (richContent && layout === "grid" ? withFileEmbedGrids(richContent) : richContent) as Content,
     editable: false,
     extensions: [
-      Link.configure({ saleInfo, licenseKey, rootDomain }),
+      RichContentLink.configure({ saleInfo, licenseKey, rootDomain }),
       TiptapLink.configure({ saleInfo, licenseKey, rootDomain }),
       TiptapButton.configure({ saleInfo, licenseKey, rootDomain }),
       FileEmbed,
+      FileEmbedGrid,
       FileEmbedGroup,
       ExternalMediaFileEmbed,
       LicenseKey,
@@ -71,9 +104,11 @@ export const RichContentView = ({
   };
 
   return (
-    <LicenseProvider value={licenseInfo}>
-      <EditorContent className="rich-text grid h-full flex-1" editor={editor} />
-    </LicenseProvider>
+    <AudioPlaybackContext.Provider value={audioPlayback}>
+      <LicenseProvider value={licenseInfo}>
+        <EditorContent className="rich-text grid h-full flex-1" editor={editor} />
+      </LicenseProvider>
+    </AudioPlaybackContext.Provider>
   );
 };
 
@@ -131,7 +166,7 @@ type LinkRenderOptions = { saleInfo: SaleInfo | null; licenseKey: string | null;
 const resolveHref = (href: string, options: LinkRenderOptions) =>
   addSaleInfoQueryParams(substituteLicenseKey(href, options.licenseKey), options.saleInfo, options.rootDomain);
 
-const Link = Mark.create<BaseLinkOptions & LinkRenderOptions>({
+export const RichContentLink = Mark.create<BaseLinkOptions & LinkRenderOptions>({
   name: "link",
   addAttributes: () => ({
     href: { default: null },
@@ -144,8 +179,9 @@ const Link = Mark.create<BaseLinkOptions & LinkRenderOptions>({
       "a",
       {
         ...HTMLAttributes,
-        href: resolveHref(typia.assert<string>(HTMLAttributes.href), this.options),
+        href: resolveHref(assertString(HTMLAttributes.href), this.options),
         target: "_blank",
+        rel: "noopener noreferrer nofollow",
       },
       0,
     ];
@@ -165,7 +201,7 @@ const TiptapLink = TiptapNode.create<LinkRenderOptions>({
         ...HTMLAttributes,
         target: "_blank",
         rel: "noopener noreferrer nofollow",
-        href: resolveHref(typia.assert<string>(HTMLAttributes.href), this.options),
+        href: resolveHref(assertString(HTMLAttributes.href), this.options),
       },
       0,
     ];
@@ -188,7 +224,7 @@ const TiptapButton = TiptapNode.create<LinkRenderOptions>({
           class: buttonVariants({ size: "default", color: "primary" }),
           target: "_blank",
           rel: "noopener noreferrer nofollow",
-          href: resolveHref(typia.assert<string>(HTMLAttributes.href), this.options),
+          href: resolveHref(assertString(HTMLAttributes.href), this.options),
         },
         0,
       ],
@@ -199,10 +235,22 @@ const TiptapButton = TiptapNode.create<LinkRenderOptions>({
 export const connectedFileRowClassName = (isLastInGroup: boolean) =>
   isLastInGroup ? "border-none!" : "rounded-b-none! border-0! border-b! border-border";
 
+// Only the current page counts: contentFiles holds the files of every page.
+const pageHasImageThumbnail = (doc: ProseMirrorNode, files: FileItem[]) => {
+  const thumbnailFileIds = new Set(files.filter((file) => imageThumbnailUrlFor(file)).map((file) => file.id));
+  let found = false;
+  doc.descendants((node) => {
+    if (node.type.name === FileEmbed.name && thumbnailFileIds.has(String(node.attrs.id))) found = true;
+    return !found;
+  });
+  return found;
+};
+
 const FileEmbedNodeView = ({ node, getPos, editor }: NodeViewProps) => {
   const contentFiles = useContentFiles();
   const file = contentFiles.find((file) => file.id === node.attrs.id);
-  const [playingAudioForId, setPlayingAudioForId] = React.useState<null | string>(null);
+  const [playingAudioEmbedId, setPlayingAudioEmbedId] = assertDefined(React.useContext(AudioPlaybackContext));
+  const audioEmbedId = React.useId();
   const pos = getPos();
   const groupNode =
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Tiptap types are wrong
@@ -218,11 +266,12 @@ const FileEmbedNodeView = ({ node, getPos, editor }: NodeViewProps) => {
   const fileRow = file ? (
     <FileRow
       file={file}
-      playingAudioForId={playingAudioForId}
-      setPlayingAudioForId={setPlayingAudioForId}
+      playingAudioForId={playingAudioEmbedId === audioEmbedId ? file.id : null}
+      setPlayingAudioForId={(id) => setPlayingAudioEmbedId(id === null ? null : audioEmbedId)}
       isEmbed
       isTreeItem={!!groupNode}
       collapsed={!!node.attrs.collapsed}
+      reserveThumbnailSlot={pageHasImageThumbnail(editor.state.doc, contentFiles)}
       className={isConnectedRow ? connectedFileRowClassName(isLastInGroup) : undefined}
     />
   ) : null;
@@ -240,13 +289,51 @@ const FileEmbedNodeView = ({ node, getPos, editor }: NodeViewProps) => {
 };
 
 const FileEmbed = TiptapNode.create({
-  name: "fileEmbed",
+  name: FILE_EMBED_NODE_TYPE,
   group: "block",
   selectable: false,
   addAttributes: () => ({ id: { default: null }, collapsed: { default: false } }),
   parseHTML: () => [{ tag: "file-embed" }],
   renderHTML: ({ HTMLAttributes }) => ["file-embed", HTMLAttributes],
   addNodeView: () => ReactNodeViewRenderer(FileEmbedNodeView),
+});
+
+const FileEmbedGridNodeView = ({ node }: NodeViewProps) => {
+  const contentFiles = useContentFiles();
+  const [playingAudioEmbedId, setPlayingAudioEmbedId] = assertDefined(React.useContext(AudioPlaybackContext));
+  const gridId = React.useId();
+  const fileIds: unknown[] = Array.isArray(node.attrs.fileIds) ? node.attrs.fileIds : [];
+  const files = fileIds.flatMap((id) => contentFiles.find((file) => file.id === id) ?? []);
+  return files.length > 0 ? (
+    <NodeViewWrapper>
+      <ProductCardGrid role="list" aria-label="Files">
+        {files.map((file, index) => {
+          // Keyed by position as the rows are by node: one file can be embedded twice on a page.
+          const audioEmbedId = `${gridId}-${index}`;
+          return (
+            <FileRow
+              key={audioEmbedId}
+              file={file}
+              playingAudioForId={playingAudioEmbedId === audioEmbedId ? file.id : null}
+              setPlayingAudioForId={(id) => setPlayingAudioEmbedId(id === null ? null : audioEmbedId)}
+              card
+            />
+          );
+        })}
+      </ProductCardGrid>
+    </NodeViewWrapper>
+  ) : null;
+};
+
+const FileEmbedGrid = TiptapNode.create({
+  name: FILE_EMBED_GRID_NODE_TYPE,
+  group: "block",
+  atom: true,
+  selectable: false,
+  addAttributes: () => ({ fileIds: { default: [] } }),
+  parseHTML: () => [{ tag: "file-embed-grid" }],
+  renderHTML: ({ HTMLAttributes }) => ["file-embed-grid", HTMLAttributes],
+  addNodeView: () => ReactNodeViewRenderer(FileEmbedGridNodeView),
 });
 
 export type FileDownloadInfo = {
@@ -261,7 +348,7 @@ type FilesAndFoldersDownloadInfo = {
   downloadableFiles: FileDownloadInfo[];
   isMobileAppWebView: boolean;
   pdfStampingEnabled: boolean;
-  getFolderArchive: (folderId: string) => Promise<{ url: string | null }>;
+  getFolderArchive: (folderId: string, signal: AbortSignal) => Promise<FolderArchiveStatus>;
   getDownloadUrlsForFiles: (ids: string[]) => Promise<{ url: string; filename: string | null }[]>;
   hasStreamable: (ids: string[]) => boolean;
 };
@@ -283,7 +370,7 @@ const useFilesInGroup = (node: ProseMirrorNode | undefined) => {
     const fileIds: string[] = [];
     node.content.descendants((c) => {
       if (!c.attrs.id) return;
-      const fileId = typia.assert<string>(c.attrs.id);
+      const fileId = assertString(c.attrs.id);
       fileIds.push(fileId);
       const file = downloadInfo.downloadableFiles.find((f) => f.id === fileId);
       if (file) files.push(file);
@@ -292,7 +379,6 @@ const useFilesInGroup = (node: ProseMirrorNode | undefined) => {
   }, [node?.content.childCount, downloadInfo]);
 };
 
-const ARCHIVE_FETCH_INTERVAL_DURATION_IN_MS = 5000;
 // The actual archive size limit is 500 MB (524288000B)
 const ARCHIVE_SIZE_LIMIT_IN_BYTES = 500000000;
 const FileEmbedGroupNodeView = ({ node, editor }: NodeViewProps) => {
@@ -319,7 +405,7 @@ const FileEmbedGroupNodeView = ({ node, editor }: NodeViewProps) => {
     downloadableFilesInFolder.length === 0 ||
     (!canGenerateArchive && downloadableFilesInFolder.length > 1)
   );
-  const folderId = typia.assert<string>(node.attrs.uid);
+  const folderId = assertString(node.attrs.uid);
 
   useRunOnce(() => {
     const groupWrapper = ref.current?.querySelector("[data-node-view-content]")?.firstElementChild;
@@ -340,7 +426,11 @@ const FileEmbedGroupNodeView = ({ node, editor }: NodeViewProps) => {
           </RowContent>
           {downloadAllButtonIsVisible ? (
             <RowActions>
-              <FileGroupDownloadAllButton folderId={folderId} files={downloadableFilesInFolder} />
+              <FileGroupDownloadAllButton
+                folderId={folderId}
+                folderName={folderTitle}
+                files={downloadableFilesInFolder}
+              />
             </RowActions>
           ) : null}
           <RowDetails role="group" className={classNames({ hidden: !expanded })}>
@@ -389,48 +479,29 @@ const FileEmbedGroup = TiptapNode.create({
   },
 });
 
-const FileGroupDownloadAllButton = ({ folderId, files }: { folderId: string; files: FileDownloadInfo[] }) => {
+const FileGroupDownloadAllButton = ({
+  folderId,
+  folderName,
+  files,
+}: {
+  folderId: string;
+  folderName: string;
+  files: FileDownloadInfo[];
+}) => {
   const downloadInfo = useFilesAndFoldersDownloadInfo();
-
-  const [isArchiving, setIsArchiving] = React.useState(false);
-  const archiveFetchIntervalRef = React.useRef<ReturnType<typeof setInterval> | undefined>();
-  React.useEffect(() => {
-    if (isArchiving) {
-      archiveFetchIntervalRef.current = setInterval(
-        asyncVoid(async () => {
-          try {
-            const archive = await downloadInfo.getFolderArchive(folderId);
-            if (archive.url) {
-              setIsArchiving(false);
-              showAlert(
-                `<span>Your ZIP file is ready! <a href="${archive.url}" target="_blank">Download</a></span>`,
-                "success",
-                { html: true },
-              );
-              clearInterval(archiveFetchIntervalRef.current);
-            }
-          } catch (e) {
-            setIsArchiving(false);
-            assertResponseError(e);
-            showAlert(e.message, "error");
-          }
-        }),
-        ARCHIVE_FETCH_INTERVAL_DURATION_IN_MS,
-      );
-    }
-
-    return () => clearInterval(archiveFetchIntervalRef.current);
-  }, [isArchiving]);
-
+  const { token } = usePurchaseInfo();
   const [isDownloading, setIsDownloading] = React.useState(false);
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
 
   const firstDownloadableFile = files[0];
+  const contentFiles = useContentFiles();
+  const zipHasEveryFile = files.every((f) => contentFiles.find((c) => c.id === f.id)?.archivable !== false);
 
   return (
     <Popover>
       <PopoverAnchor>
         <PopoverTrigger disabled={isDownloading} contentEditable={false} asChild>
-          <Button>
+          <Button ref={triggerRef}>
             Download all
             <ChevronDown className="size-5" />
           </Button>
@@ -438,12 +509,7 @@ const FileGroupDownloadAllButton = ({ folderId, files }: { folderId: string; fil
       </PopoverAnchor>
       <PopoverContent sideOffset={4}>
         <div className="grid gap-2">
-          {isArchiving ? (
-            <Button contentEditable={false} disabled>
-              <LoadingSpinner />
-              Zipping files...
-            </Button>
-          ) : files.length === 1 && firstDownloadableFile ? (
+          {files.length === 1 && firstDownloadableFile ? (
             <NavigationButton
               contentEditable={false}
               href={firstDownloadableFile.url}
@@ -453,26 +519,24 @@ const FileGroupDownloadAllButton = ({ folderId, files }: { folderId: string; fil
             >
               Download file
             </NavigationButton>
-          ) : (
-            <Button
-              contentEditable={false}
-              disabled={isDownloading}
-              onClick={asyncVoid(async () => {
-                setIsDownloading(true);
-                try {
-                  const archive = await downloadInfo.getFolderArchive(folderId);
-                  if (!archive.url) setIsArchiving(true);
-                  else window.location.href = archive.url;
-                } catch (e) {
-                  assertResponseError(e);
-                  showAlert(e.message, "error");
+          ) : zipHasEveryFile ? (
+            <PopoverClose asChild>
+              <Button
+                contentEditable={false}
+                disabled={isDownloading}
+                onClick={() =>
+                  startZipDownload({
+                    id: `${token}/${folderId}`,
+                    name: folderName,
+                    fetchStatus: (signal) => downloadInfo.getFolderArchive(folderId, signal),
+                    returnFocusTo: triggerRef.current,
+                  })
                 }
-                setIsDownloading(false);
-              })}
-            >
-              Download as ZIP
-            </Button>
-          )}
+              >
+                Download as ZIP
+              </Button>
+            </PopoverClose>
+          ) : null}
           <Button
             contentEditable={false}
             disabled={isDownloading}

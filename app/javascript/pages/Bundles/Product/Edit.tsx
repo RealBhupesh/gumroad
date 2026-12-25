@@ -1,6 +1,5 @@
 import { useForm, usePage } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
 
 import { OtherRefundPolicy } from "$app/data/products/other_refund_policies";
 import { Thumbnail } from "$app/data/thumbnails";
@@ -10,10 +9,12 @@ import {
   CUSTOM_BUTTON_TEXT_OPTIONS,
   RatingsWithPercentages,
 } from "$app/parsers/product";
+import { cast } from "$app/utils/cast";
 import { CurrencyCode, currencyCodeList, formatPriceCentsWithCurrencySymbol } from "$app/utils/currency";
 
 import { BundleEditLayout, useProductUrl } from "$app/components/BundleEdit/Layout";
 import { ProductPreview } from "$app/components/BundleEdit/ProductPreview";
+import { RetainedFile, RetainedFilesEditor } from "$app/components/BundleEdit/RetainedFilesEditor";
 import { BundleProduct } from "$app/components/BundleEdit/types";
 import {
   computeDiscountedPriceCents,
@@ -34,6 +35,7 @@ import { PriceEditor } from "$app/components/ProductEdit/ProductTab/PriceEditor"
 import { ThumbnailEditor } from "$app/components/ProductEdit/ProductTab/ThumbnailEditor";
 import { RefundPolicy, RefundPolicySelector } from "$app/components/ProductEdit/RefundPolicy";
 import { OfferCode, PublicFileWithStatus } from "$app/components/ProductEdit/state";
+import { PublishSchedule } from "$app/components/PublishScheduleCard";
 import { Fieldset, FieldsetDescription } from "$app/components/ui/Fieldset";
 import { Input } from "$app/components/ui/Input";
 import { InputGroup } from "$app/components/ui/InputGroup";
@@ -64,8 +66,12 @@ type ProductPageProps = {
     custom_attributes: Attribute[];
     refund_policy: RefundPolicy;
     display_product_reviews: boolean;
+    hide_bundle_product_reviews: boolean;
     public_files: PublicFileWithStatus[];
+    retained_files: RetainedFile[];
     is_published: boolean;
+    publish_schedule?: PublishSchedule | null;
+    can_create_publish_schedule?: boolean;
     products: BundleProduct[];
     default_offer_code: OfferCode | null;
   };
@@ -108,7 +114,7 @@ type ProductFormData = {
 
 export default function BundlesProductEdit() {
   const page = usePage();
-  const props = typia.assert<ProductPageProps>(page.props);
+  const props = cast<ProductPageProps>(page.props);
   const {
     bundle,
     id,
@@ -130,6 +136,7 @@ export default function BundlesProductEdit() {
   const [initialBundle] = React.useState(bundle);
   const [showRefundPolicyPreview, setShowRefundPolicyPreview] = React.useState(false);
   const [publicFiles, setPublicFiles] = React.useState(bundle.public_files);
+  const [retainedFiles, setRetainedFiles] = React.useState(bundle.retained_files);
   // Not persisted: applying a discount just computes and sets price_cents, so it does not
   // survive re-opening the editor.
   const [discountPercent, setDiscountPercent] = React.useState<number | null>(null);
@@ -270,6 +277,7 @@ export default function BundlesProductEdit() {
     custom_summary: form.data.custom_summary,
     custom_attributes: form.data.custom_attributes,
     refund_policy: form.data.refund_policy,
+    product_refund_policy_enabled: form.data.product_refund_policy_enabled,
     public_files: publicFiles,
   };
 
@@ -280,6 +288,8 @@ export default function BundlesProductEdit() {
       customPermalink={form.data.custom_permalink}
       uniquePermalink={unique_permalink}
       isPublished={bundle.is_published}
+      publishSchedule={bundle.publish_schedule ?? null}
+      canCreatePublishSchedule={bundle.can_create_publish_schedule ?? false}
       publicFiles={publicFiles}
       preview={
         <ProductPreview
@@ -453,6 +463,11 @@ export default function BundlesProductEdit() {
             setCustomAttributes={(custom_attributes) => form.setData("custom_attributes", custom_attributes)}
           />
         </section>
+        <RetainedFilesEditor
+          bundleId={id}
+          files={retainedFiles}
+          onRemoved={(fileId) => setRetainedFiles((files) => files.filter((file) => file.id !== fileId))}
+        />
         <section className="grid gap-8 border-t border-border p-4 md:p-8">
           <h2>Settings</h2>
           <Fieldset>

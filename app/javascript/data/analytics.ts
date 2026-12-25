@@ -1,6 +1,5 @@
-import typia from "typia";
-
-import { request, ResponseError } from "$app/utils/request";
+import { cast } from "$app/utils/cast";
+import { request, ResponseError, readJson } from "$app/utils/request";
 
 export type AnalyticsDataByReferral = {
   dates_and_months: {
@@ -37,7 +36,7 @@ export const fetchAnalyticsDataByReferral = ({
       if (!response.ok) throw new ResponseError();
       return response.json();
     })
-    .then((json) => typia.assert<AnalyticsDataByReferral>(json));
+    .then((json) => cast<AnalyticsDataByReferral>(json));
   return { response, abort };
 };
 
@@ -60,8 +59,50 @@ export const fetchAnalyticsDataByState = ({ startTime, endTime }: { startTime: s
     accept: "json",
     url: Routes.analytics_data_by_state_path({ start_time: startTime, end_time: endTime }),
     abortSignal: abort.signal,
-  })
-    .then((response) => response.json())
-    .then((json) => typia.assert<AnalyticsDataByState>(json));
+  }).then((response) => readJson<AnalyticsDataByState>(response));
+  return { response, abort };
+};
+
+export type AnalyticsFileDownloads = {
+  id: string;
+  product_permalink: string;
+  product_name: string;
+  name: string;
+  deleted: boolean;
+  downloads: number;
+  unique_buyers: number;
+};
+
+export const fetchAnalyticsDataByFile = ({ startTime, endTime }: { startTime: string; endTime: string }) => {
+  const abort = new AbortController();
+  const response = request({
+    method: "GET",
+    accept: "json",
+    url: Routes.analytics_data_by_file_path({ start_time: startTime, end_time: endTime }),
+    abortSignal: abort.signal,
+  }).then((response) => readJson<{ files: AnalyticsFileDownloads[] }>(response));
+  return { response, abort };
+};
+
+export type AnalyticsCheckoutFunnel = {
+  since: string | null;
+  rows: {
+    date: string;
+    product_permalink: string;
+    product_name: string;
+    visitors: number;
+    abandoned: number;
+    provisional: boolean;
+  }[];
+};
+
+export const fetchAnalyticsDataByCheckout = ({ startTime, endTime }: { startTime: string; endTime: string }) => {
+  const abort = new AbortController();
+  const response = request({
+    method: "GET",
+    accept: "json",
+    url: Routes.analytics_data_by_checkout_path({ start_time: startTime, end_time: endTime }),
+    abortSignal: abort.signal,
+  }).then((response) => readJson<AnalyticsCheckoutFunnel>(response));
   return { response, abort };
 };

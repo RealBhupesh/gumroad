@@ -8,6 +8,21 @@ class Api::V2::BaseController < ApplicationController
       super(*scopes, :account)
     end
 
+    # Closure revokes the owner's tokens, but accounts closed before it did still hold theirs.
+    # Both overrides are needed: the second makes Doorkeeper answer 401, not 403.
+    def valid_doorkeeper_token?
+      super && !resource_owner_deleted?
+    end
+
+    def doorkeeper_invalid_token_response?
+      super || resource_owner_deleted?
+    end
+
+    # Client-credentials tokens have no resource owner, so they are left to the scope check.
+    def resource_owner_deleted?
+      doorkeeper_token&.resource_owner_id.present? && !current_resource_owner&.alive?
+    end
+
     # Most legacy v2 endpoints intentionally accept the broad `account` scope as a fallback. New
     # endpoints with a narrower security boundary can call this immediately after
     # `doorkeeper_authorize!` to preserve the normal OAuth 401/expired-token handling while refusing
@@ -30,7 +45,24 @@ class Api::V2::BaseController < ApplicationController
     end
 
     def current_resource_owner
-      User.find(doorkeeper_token.resource_owner_id) if doorkeeper_token.present?
+      return unless doorkeeper_token.present?
+
+      @current_resource_owner ||= User.find(doorkeeper_token.resource_owner_id)
+    end
+
+    # Call only after the change is saved.
+    def alert_seller_of_api_change(kind, subject)
+      ApiChangeAlert.record(user: current_resource_owner, application: doorkeeper_token.application, kind:, subject:)
+    end
+
+    def custom_page_change_kind(before, after)
+      if before.blank?
+        "page_added"
+      elsif after.blank?
+        "page_deleted"
+      else
+        "page_changed"
+      end
     end
 
     def success_with_object(object_type, object, additional_info = {})
@@ -137,6 +169,10 @@ class Api::V2::BaseController < ApplicationController
     end
 
     def decode_page_key(string)
+      # Callers check `params[:page_key].present?` first, so a repeated or nested `page_key`
+      # (Array or ActionController::Parameters) reaches here; answer it like any malformed key.
+      raise ArgumentError unless string.is_a?(String)
+
       date_string, obfuscated_id = string.split("-")
       last_record_obfuscated_id = obfuscated_id.to_i
       raise ArgumentError if last_record_obfuscated_id == 0
@@ -152,11 +188,75 @@ class Api::V2::BaseController < ApplicationController
     end
 
     def unwrap_description_content(description)
-      if description.respond_to?(:key?) && description.key?(:content)
-        description[:content] || []
-      else
-        Array(description)
+      return [] if blank_description_content?(description)
+
+      content = description.respond_to?(:key?) ? description[:content] : description
+      content.is_a?(Array) ? content : []
+    end
+
+    # Blank means the caller described an empty page: nil, "", [], or a { content: } wrapper whose
+    # content is nil, "" or []. Anything else that is not an array of content nodes — a hash with
+    # no :content key, a non-blank non-array content, or a node that is not an object — is
+    # malformed and is rejected by rich_content_validation_error: coercing it to [] would
+    # overwrite the page's existing content with nothing and report success.
+    def blank_description_content?(description)
+      return description.blank? unless description.respond_to?(:key?)
+
+      description.key?(:content) && description[:content].blank?
+    end
+
+    # First validation error for normalized rich_content pages, or nil. Call it on the output of
+    # normalize_params_recursively, where a numeric-keyed hash (an empty one included) has already
+    # become an Array in a spot that expects a JSON object.
+    def rich_content_validation_error(pages)
+      pages.each do |page|
+        return "rich_content must be an array of content page objects." unless page.respond_to?(:key?)
+        next unless page.key?(:description)
+
+        description = page[:description]
+        next if blank_description_content?(description)
+
+        if description.respond_to?(:key?)
+          content = description[:content]
+          return "rich_content description content must be an array." unless content.is_a?(Array)
+        elsif description.is_a?(Array)
+          content = description
+        else
+          return "Each rich_content page description must be a JSON object or array."
+        end
+
+        content.each do |node|
+          if (node_error = rich_content_node_error(node))
+            return node_error
+          end
+        end
       end
+      nil
+    end
+
+    def rich_content_node_error(node)
+      return "Each rich_content content node must be a JSON object." unless node.respond_to?(:key?)
+      return "Each rich_content node attrs must be a JSON object." unless node[:attrs].nil? || node[:attrs].respond_to?(:key?)
+
+      marks = node[:marks]
+      unless marks.nil? || marks.is_a?(Array)
+        return "Each rich_content node marks must be an array of JSON objects."
+      end
+      marks&.each do |mark|
+        return "Each rich_content node marks must be an array of JSON objects." unless mark.respond_to?(:key?)
+        return "Each rich_content node marks attrs must be a JSON object." unless mark[:attrs].nil? || mark[:attrs].respond_to?(:key?)
+      end
+
+      nested = node[:content]
+      return nil if nested.nil?
+      return "Each rich_content content node must be a JSON object." unless nested.is_a?(Array)
+
+      nested.each do |child|
+        if (child_error = rich_content_node_error(child))
+          return child_error
+        end
+      end
+      nil
     end
 
     def retire_upsells_from_rich_contents!(rich_contents)

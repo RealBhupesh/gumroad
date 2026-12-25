@@ -102,7 +102,7 @@ describe MerchantRegistrationMailer do
   end
 
   describe "stripe_payouts_under_review" do
-    it "notifies the user that their payouts are paused while under review, with no action needed" do
+    it "tells the user why payouts are paused and names one next step they can take" do
       user = create(:user)
       mail = described_class.stripe_payouts_under_review(user.id)
 
@@ -110,11 +110,41 @@ describe MerchantRegistrationMailer do
       expect(mail.to).to include(user.email)
       expect(mail.from).to eq([ApplicationMailer::NOREPLY_EMAIL])
       expect(mail.reply_to).to eq([ApplicationMailer::SUPPORT_EMAIL])
-      expect(mail.body.encoded).to include("temporarily paused payouts on your account while it completes a review")
-      expect(mail.body.encoded).to include("There's nothing you need to do right now.")
+      expect(mail.body.encoded).to include("temporarily paused payouts on your account because it is re-checking some information about you before releasing them")
+      expect(mail.body.encoded).to include("in most cases this finishes on its own and your payouts resume")
+      expect(mail.body.encoded).to include("connect your largest social account other than Instagram")
+      expect(mail.body.encoded).to include(settings_social_connections_url)
+      expect(mail.body.encoded).not_to include("There's nothing you need to do right now.")
       expect(mail.body.encoded).to include("reply to this email")
       expect(mail.body.encoded).to include(ApplicationMailer::SUPPORT_EMAIL)
       expect(mail.body.encoded).to include("Thank you for your patience and understanding.")
+    end
+  end
+
+  describe "stripe_restraint_notice" do
+    it "tells the seller about the court order and gives them the law firm's contact" do
+      user = create(:user)
+      mail = described_class.stripe_restraint_notice(user.id, "Example Legal LLP", "notices@example.com")
+
+      expect(mail.subject).to eq("Important notice regarding your Gumroad payment account")
+      expect(mail.to).to eq([user.email])
+      expect(mail.from).to eq([ApplicationMailer::NOREPLY_EMAIL])
+      expect(mail.reply_to).to eq([ApplicationMailer::SUPPORT_EMAIL])
+      text = Nokogiri::HTML(mail.body.decoded).text.squish
+      expect(text).to include(
+        "Hi, Stripe, our payment processor, received a court order about your Gumroad payment account and acted on it. " \
+        "Your payouts are paused. They stay paused until Stripe receives confirmation from the court that the matter is resolved. " \
+        "If you have questions about the court order, contact the law firm listed below: " \
+        "Law firm: Example Legal LLP Email: notices@example.com " \
+        "We cannot give legal advice, and we cannot lift this pause. If you have questions about your Gumroad account, reply to this email."
+      )
+      expect(mail.body.decoded).to include('href="mailto:notices@example.com"')
+    end
+
+    it "escapes the firm name" do
+      mail = described_class.stripe_restraint_notice(create(:user).id, "<b>Example</b> & Partners", "notices@example.com")
+
+      expect(mail.body.decoded).to include("&lt;b&gt;Example&lt;/b&gt; &amp; Partners")
     end
   end
 
@@ -146,6 +176,17 @@ describe MerchantRegistrationMailer do
       expect(mail.body.encoded).to include("will be paid out to your bank account automatically on #{user.next_payout_date.strftime("%B %-d, %Y")}")
       expect(mail.body.encoded).to include("even though it's below the usual $100 minimum")
       expect(mail.body.encoded).to include("You don't need to do anything")
+    end
+
+    it "names the local minimum when the seller has one, and only below it" do
+      Redis::Namespace.new(:currencies, redis: $redis).set("INR", "92.82")
+      create(:user_compliance_info_empty, user:, country: "India")
+      Feature.activate_user(:local_payout_minimums, user)
+      balance = create(:balance, user:, amount_cents: 5_00)
+      expect(described_class.stripe_account_rejected(user.id).body.encoded).to include("below the usual $10 (based on ₹1,000) minimum")
+
+      balance.update!(amount_cents: 68_17)
+      expect(described_class.stripe_account_rejected(user.id).body.encoded).not_to include("below the usual")
     end
 
     it "doesn't claim the balance is below the minimum when it isn't" do

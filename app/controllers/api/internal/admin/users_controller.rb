@@ -135,8 +135,13 @@ class Api::Internal::Admin::UsersController < Api::Internal::Admin::BaseControll
     user = find_internal_admin_user_for_read_or_render(include_deleted: true)
     return unless user
 
+    verifications = user.social_connect_verifications.usable_in_reviews.order(:platform, Arel.sql("superseded_at IS NOT NULL"), last_verified_at: :desc).to_a
+    shared_identity_user_counts = shared_identity_user_counts_for(user, verifications)
+    SocialConnectFunnel.record_reviewed!(user:, verifications:)
+
     render json: internal_admin_user_success_payload(user, {
-                                                       social_connections: user.social_connect_verifications.order(:platform).map { serialize_social_connect_verification(_1) },
+                                                       social_connections: verifications.map { serialize_social_connect_verification(_1, shared_identity_user_count: shared_identity_user_counts[[_1.platform, _1.uid]] || 0) },
+                                                       latest_shadow_evaluation: serialize_latest_social_shadow_evaluation(user),
                                                      })
   end
 
@@ -511,7 +516,6 @@ class Api::Internal::Admin::UsersController < Api::Internal::Admin::BaseControll
 
     record_admin_write(action: "users.add_credit", target: user) do
       credit = Credit.create_for_credit!(user:, amount_cents:, crediting_user: Current.admin_actor, reason:)
-      credit.notify_user if amount_cents > 0
       render json: internal_admin_user_success_payload(user, credit: serialize_credit(credit))
     rescue ActiveRecord::RecordInvalid => e
       render json: { success: false, message: e.message }, status: :unprocessable_entity
@@ -585,6 +589,42 @@ class Api::Internal::Admin::UsersController < Api::Internal::Admin::BaseControll
 
       watched_user.mark_deleted!
       render json: internal_admin_user_success_payload(user, message: "User removed from watchlist")
+    end
+  end
+
+  def restore_bank_payout_rail
+    user = find_internal_admin_user_for_write_or_render
+    return unless user
+
+    record_admin_write(action: "users.restore_bank_payout_rail", target: user) do
+      # Validated first so a bad note cannot leave a committed restore behind a 422.
+      note = build_admin_note(user, params[:note]) if params[:note].present?
+      return render_invalid_comment(note) if note&.invalid?
+
+      result = RestoreBankPayoutRail.new(user:).process
+      unless result.success
+        message = case result.error
+                  when :payout_rail_changed then "Payout details changed during the restore; please try again"
+                  when :incompatible_bank_rail then "The removed bank rail does not match the seller's current country"
+                  when :rail_recreatable then "This seller can add a bank account themselves; no restore needed"
+                  when :bank_account_already_active then "User already has an active bank account"
+                  when :no_deleted_bank_account then "No removed bank account to restore"
+                  when :no_deleted_merchant_account then "No removed Stripe account matches the bank account"
+                  when :not_removed_by_paypal_switch then "The bank account was not removed by a PayPal switch"
+                  when :retired_by_adoption then "The bank rail was removed when a Google or Apple sign-in took over the account, so it cannot be restored"
+                  when :stripe_account_unavailable then "The Stripe account is closed or cannot receive payouts"
+        end
+        return render json: { success: false, message: }, status: :unprocessable_entity
+      end
+
+      note&.save!
+
+      render json: internal_admin_user_success_payload(user, {
+                                                         status: "bank_payout_rail_restored",
+                                                         message: "Bank payouts restored",
+                                                         bank_account: { id: result.bank_account.external_id, account_number_visual: result.bank_account.account_number_visual },
+                                                         merchant_account_id: result.merchant_account.charge_processor_merchant_id,
+                                                       })
     end
   end
 
@@ -712,7 +752,7 @@ class Api::Internal::Admin::UsersController < Api::Internal::Admin::BaseControll
     def tax_id_last_four(encrypted_tax_id)
       return nil if encrypted_tax_id.blank?
 
-      encrypted_tax_id.decrypt(GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD")).to_s[-4..]
+      encrypted_tax_id.to_s[-4..]
     end
 
     def open_compliance_info_requests(user)
@@ -881,7 +921,14 @@ class Api::Internal::Admin::UsersController < Api::Internal::Admin::BaseControll
 
       {
         id: user.external_id,
-        email: user.form_email,
+        # The confirmed address, which is the one every admin mutation's
+        # expected_email guard checks. Reporting form_email here made the
+        # payload's own email fail that guard whenever a pending change existed,
+        # so `users info` and `users suspend --expected-email <its own email>`
+        # disagreed. The pending address is reported separately instead.
+        # See antiwork/gumroad-private#5663.
+        email: user.email,
+        unconfirmed_email: user.unconfirmed_email,
         name: user.name,
         username: user.username,
         profile_url: user.subdomain_with_protocol,
@@ -910,6 +957,7 @@ class Api::Internal::Admin::UsersController < Api::Internal::Admin::BaseControll
           comments_count: user.comments.size
         },
         stripe: serialize_stripe_connect(stripe_merchant_account),
+        recent_ping_deliveries: user.ping_deliveries.recent.limit(PingDelivery::MAX_RECENT).includes(:purchase).map(&:as_props),
         admin_links: serialize_admin_links(user, stripe_merchant_account)
       }
     end
@@ -1008,36 +1056,53 @@ class Api::Internal::Admin::UsersController < Api::Internal::Admin::BaseControll
       }
     end
 
-    def serialize_social_connect_verification(verification)
+    def serialize_latest_social_shadow_evaluation(user)
+      evaluation = SocialScoreShadowEvaluation.usable_in_reviews.where(user_id: user.id).order(evaluated_on: :desc, id: :desc).first
+      return nil unless evaluation
+
+      {
+        mode: "historical_shadow",
+        notice: "Stored shadow evidence only; not current eligibility or payout authorization.",
+        evaluated_on: evaluation.evaluated_on.iso8601,
+        recorded_at: evaluation.created_at.iso8601,
+        score: evaluation.score,
+        unpaid_balance_cents: evaluation.unpaid_balance_cents,
+        would_have_released: evaluation.would_have_released,
+        hold_source: evaluation.hold_source,
+        signals: evaluation.signals,
+      }
+    end
+
+    # Counts other accounts sharing each (platform, uid) in one query so retained
+    # superseded history does not add a query per row.
+    def shared_identity_user_counts_for(user, verifications)
+      return {} if verifications.empty?
+
+      pairs = verifications.map { |verification| [verification.platform, verification.uid] }.uniq
+      connection = SocialConnectVerification.connection
+      tuple_list = pairs.map { |platform, uid| "(#{connection.quote(platform)}, #{connection.quote(uid)})" }.join(", ")
+
+      SocialConnectVerification
+        .where.not(user_id: user.id)
+        .where("(platform, uid) IN (#{tuple_list})")
+        .group(:platform, :uid)
+        .count
+    end
+
+    def serialize_social_connect_verification(verification, shared_identity_user_count:)
       {
         platform: verification.platform,
         uid: verification.uid,
         handle: verification.handle,
-        currently_linked: currently_linked?(verification),
+        currently_linked: verification.currently_linked?,
         account_created_at: verification.account_created_at&.iso8601,
         follower_count: verification.follower_count,
         post_count: verification.post_count,
         last_posted_at: verification.last_posted_at&.iso8601,
         last_verified_at: verification.last_verified_at.iso8601,
-        shared_identity_user_count: verification.shared_identity_user_ids.size,
+        superseded_at: verification.superseded_at&.iso8601,
+        shared_identity_user_count:,
       }
-    end
-
-    # Unlinking clears the user's twitter columns but keeps the verification row as evidence,
-    # so the row alone cannot tell a reviewer whether the connection is still live.
-    def currently_linked?(verification)
-      case verification.platform
-      when "twitter"
-        verification.user.twitter_user_id.present? && verification.user.twitter_user_id.to_s == verification.uid.to_s
-      when "youtube"
-        channel_id = verification.user.youtube_identity&.channel_id
-        channel_id.present? && channel_id.to_s == verification.uid.to_s
-      when "instagram"
-        instagram_user_id = verification.user.instagram_identity&.instagram_user_id
-        instagram_user_id.present? && instagram_user_id.to_s == verification.uid.to_s
-      else
-        false
-      end
     end
 
     def build_admin_note(user, content)

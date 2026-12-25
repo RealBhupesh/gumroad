@@ -1,11 +1,12 @@
 import { CheckCircle, Paypal } from "@boxicons/react";
 import * as React from "react";
-import typia from "typia";
 
+import { cast } from "$app/utils/cast";
 import { asyncVoid } from "$app/utils/promise";
 import { request } from "$app/utils/request";
 
 import { Button } from "$app/components/Button";
+import { FeeInfoDetails, type FeeInfo } from "$app/components/FeeInfo";
 import { Modal } from "$app/components/Modal";
 import { showAlert } from "$app/components/server-components/Alert";
 import { Alert } from "$app/components/ui/Alert";
@@ -25,7 +26,36 @@ export type PayPalConnect = {
   paypal_disconnect_removes_payout_rail: boolean;
   paypal_disconnect_blocks_publishing: boolean;
   payout_setup_method: "bank_account" | "paypal_email";
+  adult_content_paypal_block: AdultContentPayPalBlock | null;
 };
+
+// Set when checkout hides PayPal on every product because the store is rated as adult content.
+export type AdultContentPayPalBlock =
+  | { field: "all_adult_products"; keyword: null }
+  | { field: "name" | "username"; keyword: string };
+
+const PROFILE_FIELD_LABELS = { name: "name", username: "username" } as const;
+
+export const AdultContentAlert = ({ block }: { block: AdultContentPayPalBlock }) => (
+  <Alert variant="warning">
+    {block.field === "all_adult_products" ? (
+      <>
+        PayPal is hidden at checkout. Your store is marked as adult content.{" "}
+        <a href={Routes.help_center_root_path()}>Contact support</a> if this is wrong.
+      </>
+    ) : (
+      <>
+        PayPal is hidden at checkout. Your {PROFILE_FIELD_LABELS[block.field]} contains "{block.keyword}", which we
+        treat as adult content.{" "}
+        {block.field === "username" ? (
+          <a href={Routes.settings_main_path()}>Change your username</a>
+        ) : (
+          <a href={Routes.settings_profile_path()}>Edit your profile</a>
+        )}
+      </>
+    )}
+  </Alert>
+);
 
 const ConnectWithPayPalButton = ({ disabled }: { disabled: boolean }) => (
   <Button asChild color="paypal" disabled={disabled}>
@@ -49,10 +79,10 @@ const EligibilityAlert = () => (
 
 const PayPalConnectSection = ({
   paypalConnect,
-  connectAccountFeeInfoText,
+  connectAccountFeeInfo,
 }: {
   paypalConnect: PayPalConnect;
-  connectAccountFeeInfoText: string;
+  connectAccountFeeInfo: FeeInfo;
 }) => {
   const [confirmingDisconnect, setConfirmingDisconnect] = React.useState(false);
 
@@ -64,7 +94,7 @@ const PayPalConnectSection = ({
       accept: "json",
     });
 
-    const parsedResponse = typia.assert<{ success: boolean }>(await response.json());
+    const parsedResponse = cast<{ success: boolean }>(await response.json());
     if (parsedResponse.success) {
       showAlert("Your PayPal account has been disconnected.", "success");
       window.location.reload();
@@ -95,9 +125,12 @@ const PayPalConnectSection = ({
         — payouts are configured in your <a href={Routes.settings_payments_path()}>payout settings</a>. Payments via
         PayPal are supported in every country except {paypalConnect.unsupported_countries.join(", ")}.
       </p>
+      {paypalConnect.adult_content_paypal_block ? (
+        <AdultContentAlert block={paypalConnect.adult_content_paypal_block} />
+      ) : null}
       {!paypalConnect.charge_processor_merchant_id ? (
         <>
-          <p>{connectAccountFeeInfoText}</p>
+          <FeeInfoDetails feeInfo={connectAccountFeeInfo} />
           <div>
             <ConnectWithPayPalButton disabled={!paypalConnect.allow_paypal_connect} />
           </div>
@@ -105,7 +138,7 @@ const PayPalConnectSection = ({
         </>
       ) : paypalConnect.charge_processor_verified ? (
         <>
-          <p>{connectAccountFeeInfoText}</p>
+          <FeeInfoDetails feeInfo={connectAccountFeeInfo} />
           <div className="grid gap-8">
             <Fieldset>
               <FieldsetTitle>
@@ -165,7 +198,7 @@ const PayPalConnectSection = ({
         </>
       ) : (
         <>
-          <p>{connectAccountFeeInfoText}</p>
+          <FeeInfoDetails feeInfo={connectAccountFeeInfo} />
           <p>
             <ConnectWithPayPalButton disabled={!paypalConnect.allow_paypal_connect} />
           </p>

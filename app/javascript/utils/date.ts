@@ -1,4 +1,8 @@
-import { parseISO } from "date-fns";
+import { formatDistanceToNow, parseISO } from "date-fns";
+import { formatInTimeZone } from "date-fns-tz";
+
+export const calendarDateInTimeZone = (date: Date, timeZone: string): Date =>
+  parseISO(formatInTimeZone(date, timeZone, "yyyy-MM-dd"));
 
 export const formatDate = (
   date: Date,
@@ -42,3 +46,5 @@ export const formatCallDate = (
 
   return date.toLocaleString("en-US", localeStringOptions);
 };
+
+export const deployedAgo = (date: string) => `${formatDistanceToNow(parseISO(date))} ago`;

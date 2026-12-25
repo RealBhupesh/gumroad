@@ -53,6 +53,13 @@ describe User::PasswordsController, type: :controller, inertia: true do
       expect(response).to redirect_to(login_url)
       expect(flash[:warning]).to eq("An account does not exist with that email.")
     end
+
+    it "redirects with warning when the user param is a scalar" do
+      post(:create, params: { user: "abc" })
+
+      expect(response).to redirect_to(login_url)
+      expect(flash[:warning]).to eq("An account does not exist with that email.")
+    end
   end
 
   describe "#edit" do
@@ -71,6 +78,13 @@ describe User::PasswordsController, type: :controller, inertia: true do
   end
 
   describe "#update" do
+    it "redirects with a warning when the user param is a scalar" do
+      patch :update, params: { user: "abc" }
+
+      expect(response).to redirect_to(edit_user_password_path(reset_password_token: nil))
+      expect(flash[:warning]).to eq "That reset password token doesn't look valid (or may have expired)."
+    end
+
     it "logs in after successful pw reset" do
       token = @user.send_reset_password_instructions
       post :update, params: { user: { password: "password_new", password_confirmation: "password_new", reset_password_token: token } }
@@ -85,6 +99,19 @@ describe User::PasswordsController, type: :controller, inertia: true do
       expect_any_instance_of(User).to receive(:invalidate_active_sessions!).and_call_original
 
       post :update, params: { user: { password: "password_new", password_confirmation: "password_new", reset_password_token: @user.send_reset_password_instructions } }
+    end
+
+    it "revokes the user's current and legacy mobile application tokens after a successful password reset" do
+      mobile_access_token = create("doorkeeper/access_token", application: create(:oauth_application, uid: OauthApplication::MOBILE_API_OAUTH_APPLICATION_UID), resource_owner_id: @user.id, scopes: "mobile_api")
+      legacy_access_token = create("doorkeeper/access_token", application: create(:oauth_application, uid: OauthApplication::LEGACY_MOBILE_API_OAUTH_APPLICATION_UID), resource_owner_id: @user.id, scopes: "mobile_api creator_api")
+      third_party_access_token = create("doorkeeper/access_token", application: create(:oauth_application, scopes: "mobile_api"), resource_owner_id: @user.id, scopes: "mobile_api")
+
+      post :update, params: { user: { password: "password_new", password_confirmation: "password_new", reset_password_token: @user.send_reset_password_instructions } }
+
+      expect(@user.reload.valid_password?("password_new")).to be(true)
+      expect(mobile_access_token.reload.revoked_at).to be_present
+      expect(legacy_access_token.reload.revoked_at).to be_present
+      expect(third_party_access_token.reload.revoked_at).to be_nil
     end
 
     context "when the user has email two-factor authentication enabled" do

@@ -40,6 +40,28 @@ describe Api::Mobile::SalesController, :vcr do
       expect(body["emails"].length).to eq(1)
       expect(body["emails"].first).to include("type" => "receipt", "id" => @purchase.external_id)
     end
+
+    it "returns a post whose email info has no state timestamp" do
+      post = create(:published_installment, link: @product, seller: @seller)
+      create(:creator_contacting_customers_email_info, installment: post, purchase: @purchase)
+      get :show, params: @params.merge(id: @purchase.external_id)
+
+      expect(response).to be_successful
+      emails = response.parsed_body["emails"]
+      expect(emails.find { _1["type"] == "post" }["state_at"]).to be_present
+    end
+
+    it "omits the rating of a review soft-deleted by a full refund",
+       vcr: { cassette_name: "Api_Mobile_SalesController/GET_show/returns_customer_details_charges_and_emails" } do
+      review = create(:product_review, purchase: @purchase, rating: 4)
+      @purchase.update!(stripe_refunded: true)
+      expect(review.reload).to be_deleted
+
+      get :show, params: @params.merge(id: @purchase.external_id)
+
+      expect(response).to be_successful
+      expect(response.parsed_body["purchase"]["product_rating"]).to be_nil
+    end
   end
 
   describe "GET index" do
@@ -314,11 +336,26 @@ describe Api::Mobile::SalesController, :vcr do
 
       expect(response.parsed_body["success"]).to eq(true)
       expect(@purchase.reload.original_product_review.response.message).to eq("Thank you!")
+      expect(@purchase.original_product_review.response.user).to eq(@seller)
 
       delete :destroy_review_response, params: @params.merge(id: @purchase.external_id)
 
       expect(response.parsed_body["success"]).to eq(true)
       expect(@purchase.reload.original_product_review.response).to be_nil
+    end
+
+    it "records the team member who switched in as the author of a response on the brand's review",
+       vcr: { cassette_name: "Api_Mobile_SalesController/PUT_review_response/creates_and_deletes_a_review_response" } do
+      member = create(:user)
+      membership = create(:team_membership, user: member, seller: @seller, role: TeamMembership::ROLE_ADMIN)
+      brand_token = MobileAccountToken.issue!(application: @app, scopes: "mobile_api", expires_in: nil, resource_owner: @seller, team_membership: membership)
+
+      put :update_review_response, params: @params.merge(access_token: brand_token.token, id: @purchase.external_id, message: "Thank you!")
+
+      expect(response.parsed_body["success"]).to eq(true)
+      review_response = @purchase.reload.original_product_review.response
+      expect(review_response.message).to eq("Thank you!")
+      expect(review_response.user).to eq(member)
     end
   end
 
@@ -424,6 +461,22 @@ describe Api::Mobile::SalesController, :vcr do
       end
     end
 
+    context "when a Gumroad staff member who administers the brand refunds through a brand token" do
+      it "requires a reason, as the website does, because the refund is attributed to the member",
+         vcr: { cassette_name: "Api_Mobile_SalesController/PATCH_refund/when_the_purchase_is_refunded/responds_with_HTTP_success" } do
+        allow_any_instance_of(User).to receive(:unpaid_balance_cents).and_return(10_00)
+        member = create(:admin_user)
+        membership = create(:team_membership, user: member, seller: @seller, role: TeamMembership::ROLE_ADMIN)
+        brand_token = MobileAccountToken.issue!(application: @app, scopes: "mobile_api", expires_in: nil, resource_owner: @seller, team_membership: membership)
+
+        patch :refund, params: @params.merge(access_token: brand_token.token, id: @purchase.external_id)
+
+        expect(response.parsed_body).to eq "success" => false, "message" => "A reason is required when refunding on the creator's behalf."
+        expect(@purchase.reload.stripe_refunded?).to eq(false)
+        expect(@purchase.refunds).to be_empty
+      end
+    end
+
     context "when the purchase is refunded" do
       it "responds with HTTP success" do
         allow_any_instance_of(User).to receive(:unpaid_balance_cents).and_return(10_00)
@@ -435,6 +488,22 @@ describe Api::Mobile::SalesController, :vcr do
           expect(response.parsed_body).to eq "success" => true, "id" => @purchase.external_id, "message" => "Purchase successfully refunded.", "partially_refunded" => false
         end.to change { @purchase.reload.refunded? }.from(false).to(true)
          .and change { @purchase.seller.refund_fee_notice_shown? }.from(false).to(true)
+        expect(@purchase.refunds.last.refunding_user_id).to eq(@seller.id)
+      end
+
+      it "refunds the brand's sale as the team member who switched in",
+         vcr: { cassette_name: "Api_Mobile_SalesController/PATCH_refund/when_the_purchase_is_refunded/responds_with_HTTP_success" } do
+        allow_any_instance_of(User).to receive(:unpaid_balance_cents).and_return(10_00)
+        member = create(:user)
+        membership = create(:team_membership, user: member, seller: @seller, role: TeamMembership::ROLE_ADMIN)
+        brand_token = MobileAccountToken.issue!(application: @app, scopes: "mobile_api", expires_in: nil, resource_owner: @seller, team_membership: membership)
+
+        patch :refund, params: @params.merge(access_token: brand_token.token, id: @purchase.external_id)
+
+        expect(response.parsed_body["success"]).to eq(true)
+        expect(@purchase.reload.refunded?).to eq(true)
+        expect(@purchase.seller).to eq(@seller)
+        expect(@purchase.refunds.last.refunding_user_id).to eq(member.id)
       end
     end
 
@@ -475,6 +544,17 @@ describe Api::Mobile::SalesController, :vcr do
 
       expect(response).to be_successful
       expect(response.parsed_body).to eq("success" => true)
+    end
+
+    it "returns a retry window when the seller reaches the daily limit",
+       vcr: { cassette_name: "Api_Mobile_SalesController/POST_resend_receipt/resends_the_receipt" } do
+      allow(ReceiptResendThrottle).to receive(:check!).and_raise(ReceiptResendThrottle::Exceeded.new(120))
+
+      post :resend_receipt, params: @params.merge(id: @purchase.external_id)
+
+      expect(response).to have_http_status(:too_many_requests)
+      expect(response.headers["Retry-After"]).to eq("120")
+      expect(response.parsed_body).to include("success" => false, "retry_after" => 120)
     end
 
     it "responds with a controlled 404 when the chargeable order has no buyer email" do

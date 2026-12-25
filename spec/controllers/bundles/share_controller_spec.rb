@@ -24,8 +24,26 @@ describe Bundles::ShareController, inertia: true do
         expect(inertia.props[:currency_type]).to eq(bundle.price_currency_type)
         expect(inertia.props[:bundle][:name]).to eq(bundle.name)
         expect(inertia.props[:bundle][:products]).to be_an(Array)
+        expect(inertia.props[:bundle][:hide_bundle_product_reviews]).to eq(false)
+        expect(inertia.props[:bundle][:exclude_from_search]).to eq(false)
         expect(inertia.props[:taxonomies]).to be_an(Array)
         expect(inertia.props[:profile_sections]).to be_an(Array)
+        expect(inertia.props[:custom_html_pages_enabled]).to eq(false)
+        expect(inertia.props[:has_custom_landing_page]).to eq(false)
+      end
+    end
+
+    context "when the bundle carries a custom landing page" do
+      before do
+        Feature.activate_user(:custom_html_pages, seller)
+        bundle.update!(custom_html: "<h1>Bundle landing page</h1>")
+      end
+
+      it "reports the flag and the live page so the Share tab can offer Remove" do
+        get :edit, params: { bundle_id: bundle.external_id }
+
+        expect(inertia.props[:custom_html_pages_enabled]).to eq(true)
+        expect(inertia.props[:has_custom_landing_page]).to eq(true)
       end
     end
 
@@ -72,16 +90,30 @@ describe Bundles::ShareController, inertia: true do
           taxonomy_id: taxonomy.id,
           tags: ["tag1", "tag2"],
           display_product_reviews: false,
+          hide_bundle_product_reviews: true,
           is_adult: true
         }
         bundle.reload
       end.to change { bundle.taxonomy_id }.from(nil).to(taxonomy.id)
       .and change { bundle.tags.pluck(:name) }.from([]).to(["tag1", "tag2"])
       .and change { bundle.display_product_reviews }.from(true).to(false)
+      .and change { bundle.hide_bundle_product_reviews }.from(false).to(true)
       .and change { bundle.is_adult }.from(false).to(true)
 
       expect(response).to redirect_to(edit_bundle_share_path(bundle.external_id))
       expect(flash[:notice]).to eq("Changes saved!")
+    end
+
+    it "updates the search engines flag, and leaves it alone when the form omits it" do
+      put :update, params: { bundle_id: bundle.external_id, exclude_from_search: true }
+      expect(bundle.reload.exclude_from_search?).to eq(true)
+
+      put :update, params: { bundle_id: bundle.external_id, display_product_reviews: false }
+      expect(bundle.reload.exclude_from_search?).to eq(true)
+      expect(bundle.display_product_reviews).to eq(false)
+
+      put :update, params: { bundle_id: bundle.external_id, exclude_from_search: false }
+      expect(bundle.reload.exclude_from_search?).to eq(false)
     end
 
     context "when unpublishing" do

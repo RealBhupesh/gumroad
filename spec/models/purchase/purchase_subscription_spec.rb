@@ -125,6 +125,40 @@ describe "PurchaseSubscription", :vcr do
               end
             end
 
+            %w[yearly every_two_years].each do |recurrence|
+              it "also schedules an advance notice 30 days out if the billing period is #{recurrence}" do
+                freeze_time do
+                  @subscription.last_payment_option.update!(price: @product.prices.find_by(recurrence:))
+
+                  @purchase.update_balance_and_mark_successful!
+
+                  advance_at = @subscription.reload.end_time_of_subscription - 30.days
+                  expect(RecurringChargeReminderWorker).to have_enqueued_sidekiq_job(@subscription.id, RecurringChargeReminderWorker::ADVANCE).at(advance_at)
+                end
+              end
+            end
+
+            it "schedules no advance notice once its time has passed" do
+              freeze_time do
+                @subscription.last_payment_option.update!(price: @product.prices.find_by(recurrence: "yearly"))
+                allow_any_instance_of(Subscription).to receive(:end_time_of_subscription).and_return(20.days.from_now)
+
+                @purchase.update_balance_and_mark_successful!
+
+                expect(RecurringChargeReminderWorker.jobs.map { _1["args"] }).to eq([[@subscription.id]])
+              end
+            end
+
+            it "schedules no advance notice if the billing period is quarterly" do
+              freeze_time do
+                @subscription.last_payment_option.update!(price: @product.prices.find_by(recurrence: "quarterly"))
+
+                @purchase.update_balance_and_mark_successful!
+
+                expect(RecurringChargeReminderWorker.jobs.map { _1["args"] }).to eq([[@subscription.id]])
+              end
+            end
+
             it "schedules a renewal reminder if the billing period is every two years" do
               freeze_time do
                 payment_option = @subscription.last_payment_option
@@ -575,6 +609,62 @@ describe "PurchaseSubscription", :vcr do
           expect(purchase.error_code).to eq PurchaseErrorCode::BLOCKED_SANCTIONED_LOCATION
           expect(purchase.stripe_transaction_id).to be_nil
         end
+      end
+    end
+
+    describe "VAT-exempt territory on a renewal" do
+      let(:product) { create(:membership_product_with_preset_tiered_pricing, recurrence_price_values: [{ monthly: { enabled: true, price: 10 } }, { monthly: { enabled: true, price: 20 } }]) }
+      let(:original_purchase) do
+        create(:membership_purchase, link: product, price_cents: 1000, country: "Spain", ip_country: "Spain", ip_address: "83.48.106.100")
+      end
+      let(:subscription) { original_purchase.subscription }
+
+      before { create(:zip_tax_rate, country: "ES", state: nil, zip_code: nil, combined_rate: 0.21, is_seller_responsible: false) }
+
+      def renewal_of(subscription)
+        purchase = subscription.build_purchase
+        purchase.purchase_state = "in_progress"
+        purchase.skip_preparing_for_charge = true
+        purchase.process!
+        purchase
+      end
+
+      it "charges Spanish VAT from the checkout IP by default" do
+        expect(renewal_of(subscription).gumroad_tax_cents).to eq 210
+      end
+
+      it "charges no VAT once the subscription is marked as an exempt territory" do
+        subscription.mark_vat_exempt_territory!
+
+        purchase = renewal_of(subscription)
+        expect(purchase.vat_exempt_territory?).to be(true)
+        expect(purchase.gumroad_tax_cents).to eq 0
+        expect(purchase.errors).to be_empty
+      end
+
+      it "charges no VAT once the subscriber saves a Canary Islands postal code" do
+        original_purchase.update!(zip_code: "35001")
+
+        purchase = renewal_of(subscription.reload)
+        expect(purchase.zip_code).to eq "35001"
+        expect(purchase.gumroad_tax_cents).to eq 0
+        expect(purchase.errors).to be_empty
+      end
+
+      ["3500A", ""].each do |postal_code|
+        it "still charges VAT for #{postal_code.inspect} instead of granting the postal exemption" do
+          original_purchase.update!(zip_code: postal_code)
+
+          purchase = renewal_of(subscription.reload)
+          expect(purchase.gumroad_tax_cents).to eq 210
+          expect(purchase.errors).to be_empty
+        end
+      end
+
+      it "still charges VAT for a mainland postal code" do
+        original_purchase.update!(zip_code: "28001")
+
+        expect(renewal_of(subscription.reload).gumroad_tax_cents).to eq 210
       end
     end
   end

@@ -17,6 +17,20 @@ describe Api::Mobile::DevicesController do
       end
     end
 
+    context "when making a request with a brand account token" do
+      it "registers the device to the team member, not the brand" do
+        brand = create(:user)
+        membership = create(:team_membership, user: @user, seller: brand, role: TeamMembership::ROLE_ADMIN)
+        brand_token = MobileAccountToken.issue!(application: @app, scopes: "mobile_api", expires_in: nil, resource_owner: brand, team_membership: membership)
+
+        post :create, params: { mobile_token: Api::Mobile::BaseController::MOBILE_TOKEN, access_token: brand_token.token, device: { token: "abc", device_type: "ios", app_type: Device::APP_TYPES[:consumer], app_version: "1.0.0" } }
+
+        expect(response).to have_http_status(:created)
+        expect(@user.devices.pluck(:token)).to eq(["abc"])
+        expect(brand.devices).to be_empty
+      end
+    end
+
     context "when making a request with mobile_api scope" do
       let(:token) { create("doorkeeper/access_token", application: @app, resource_owner_id: @user.id, scopes: "mobile_api") }
 
@@ -33,6 +47,22 @@ describe Api::Mobile::DevicesController do
         expect(created_device.device_type).to eq "ios"
         expect(created_device.app_type).to eq Device::APP_TYPES[:creator]
         expect(created_device.app_version).to eq "1.0.0"
+      end
+
+      it "treats a registration that loses the unique index to a concurrent one as success" do
+        attempts = 0
+        allow_any_instance_of(Device).to receive(:save).and_wrap_original do |original|
+          attempts += 1
+          raise ActiveRecord::RecordNotUnique if attempts == 1
+          original.call
+        end
+
+        expect do
+          post :create, params: { mobile_token: Api::Mobile::BaseController::MOBILE_TOKEN, access_token: token.token, device: { token: "abc", device_type: "ios", app_type: Device::APP_TYPES[:creator], app_version: "1.0.0" } }
+        end.to change { Device.count }.by(1)
+
+        expect(response).to have_http_status(:created)
+        expect(response.parsed_body).to eq({ success: true }.as_json)
       end
 
       it "deletes existing device token if already present" do

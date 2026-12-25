@@ -18,7 +18,7 @@ describe Api::Internal::Installments::NonOpenerResendsController do
 
   before do
     # Original blast: both recipients emailed, only one opened.
-    [opened_sale, unopened_sale].each { |sale| SentPostEmail.create!(post: installment, email: sale.email) }
+    [opened_sale, unopened_sale].each { |sale| create(:sent_post_email, post: installment, email: sale.email) }
     create(:creator_contacting_customers_email_info_opened, installment: installment, purchase: opened_sale)
     create(:creator_contacting_customers_email_info_sent, installment: installment, purchase: unopened_sale)
   end
@@ -56,6 +56,31 @@ describe Api::Internal::Installments::NonOpenerResendsController do
       expect(response.parsed_body).to eq({ "count" => 1, "recently_resent" => false, "audience_filtered_out" => false })
     end
 
+    it "counts an Everyone post's non-openers from its own sent set, which includes followers" do
+      audience_post = create(:audience_post, :published, seller:)
+      follower = create(:active_follower, user: seller, email: "follower@example.com")
+      [opened_sale, unopened_sale, follower].each { create(:sent_post_email, post: audience_post, email: _1.email) }
+      allow(EmailEngagementDynamoStore).to receive(:opened_recipient_ids).with(audience_post.id, deadline: kind_of(Float))
+        .and_return({ purchase_ids: [opened_sale.id], follower_ids: [], affiliate_ids: [] })
+
+      get :show, params: { id: audience_post.external_id }
+
+      expect(response).to be_successful
+      expect(response.parsed_body["count"]).to eq(2)
+    end
+
+    it "returns a null count when the open scan cannot finish inside the preview budget" do
+      audience_post = create(:audience_post, :published, seller:)
+      create(:sent_post_email, post: audience_post, email: "someone@example.com")
+      allow_any_instance_of(Installment).to receive(:unopened_recipient_emails)
+        .and_raise(EmailEngagementDynamoStore::ScanBudgetExceeded)
+
+      get :show, params: { id: audience_post.external_id }
+
+      expect(response).to be_successful
+      expect(response.parsed_body["count"]).to be_nil
+    end
+
     it "flags audience_filtered_out when unopened recipients exist but are no longer in the audience" do
       not_bought_product = create(:product, user: seller)
       installment.update!(not_bought_products: [product.unique_permalink], bought_products: [not_bought_product.unique_permalink])
@@ -84,10 +109,31 @@ describe Api::Internal::Installments::NonOpenerResendsController do
       expect(response).to have_http_status(:not_found)
     end
 
+    it "returns 404 for a post whose send expired without reaching anyone" do
+      create(:blast, post: installment, requested_at: 3.days.ago, expired_at: 1.day.ago, completed_at: nil, first_email_delivered_at: nil)
+      get :show, params: { id: installment.external_id }
+      expect(response).to have_http_status(:not_found)
+    end
+
+    it "still resends when a later republish blast expired but an earlier send reached people" do
+      create(:blast, post: installment, requested_at: 5.days.ago, completed_at: 5.days.ago, first_email_delivered_at: 5.days.ago)
+      create(:blast, post: installment, requested_at: 3.days.ago, expired_at: 1.day.ago, completed_at: nil, first_email_delivered_at: nil)
+      get :show, params: { id: installment.external_id }
+      expect(response).to be_successful
+    end
+
     it "returns 404 for an unpublished post" do
       draft = create(:product_post, seller:, link: product, bought_products: [product.unique_permalink])
       get :show, params: { id: draft.external_id }
       expect(response).to have_http_status(:not_found)
+    end
+
+    it "withholds the count when the email's delivery counts are withheld, since it plus the opens is the sent count" do
+      installment.update!(opened_post_id: "post-1", delivery_counts_withheld: true)
+
+      get :show, params: { id: installment.external_id }
+
+      expect(response.parsed_body).to eq({ "count" => nil, "count_withheld" => true, "recently_resent" => false, "audience_filtered_out" => false })
     end
 
     it "returns a null count instead of erroring when the count queries time out" do

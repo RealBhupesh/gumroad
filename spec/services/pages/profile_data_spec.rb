@@ -262,6 +262,72 @@ describe Pages::ProfileData do
       end
     end
 
+    context "query count" do
+      # The payload's `price` resolves through the currency-scoped Price and the alive variants,
+      # so the product relation has to preload them; without that, every product costs its own
+      # handful of queries on each uncached rebuild of a public storefront page.
+      def sql_queries(&block)
+        count = 0
+        counter = ->(_name, _start, _finish, _id, payload) do
+          count += 1 unless payload[:name] == "SCHEMA" || payload[:cached]
+        end
+        ActiveSupport::Notifications.subscribed(counter, "sql.active_record", &block)
+        count
+      end
+
+      it "does not issue per-product queries as the catalogue grows" do
+        create(:product, user: seller, price_cents: 1000)
+        one_product = sql_queries { Pages::ProfileData.products(seller.reload) }
+
+        create_list(:product, 4, user: seller, price_cents: 1000)
+        five_products = sql_queries { Pages::ProfileData.products(seller.reload) }
+
+        expect(five_products).to eq(one_product)
+      end
+
+      it "does not issue a variant lookup per cover or thumbnail as the catalogue grows" do
+        product = create(:product, user: seller, price_cents: 1000)
+        create(:thumbnail, product:)
+        create(:asset_preview, link: product)
+        warm_variants(seller)
+        one_product = variant_reads { Pages::ProfileData.products(seller.reload) }
+
+        create_list(:product, 4, user: seller, price_cents: 1000).each do |extra|
+          create(:thumbnail, product: extra)
+          create(:asset_preview, link: extra)
+        end
+        warm_variants(seller)
+        five_products = variant_reads { Pages::ProfileData.products(seller.reload) }
+
+        expect(five_products).to eq(one_product)
+      end
+
+      # Rendering a cover asks whether its resized variant has already been processed, which is
+      # one row lookup per image unless the blob arrives with its variant records loaded.
+      def variant_reads(&block)
+        count = 0
+        counter = lambda do |_name, _start, _finish, _id, payload|
+          next if payload[:name] == "SCHEMA" || payload[:cached]
+          count += 1 if payload[:sql].match?(/\bFROM `active_storage_variant_records`/)
+        end
+        ActiveSupport::Notifications.subscribed(counter, "sql.active_record", &block)
+        count
+      end
+
+      # A cover's first render processes its variant, which writes; that one-time cost is not
+      # the N+1 this example is about, so pay it before counting. The retina variant is built
+      # by a worker, so run the worker the way production would.
+      def warm_variants(seller)
+        seller.reload.products.each do |product|
+          product.thumbnail_alive&.url
+          product.display_asset_previews.each do |preview|
+            preview.url
+            ProcessAssetPreviewRetinaWorker.new.perform(preview.id) if preview.should_post_process?
+          end
+        end
+      end
+    end
+
     context "product images" do
       it "emits the thumbnail and the first image cover for each product" do
         product = create(:product, user: seller)
@@ -320,6 +386,31 @@ describe Pages::ProfileData do
         cover = create(:asset_preview, link: product)
 
         expect(Pages::ProfileData.build(seller.reload)[:products].first[:cover_url]).to eq(cover.url)
+      end
+    end
+
+    context "product description excerpts" do
+      def excerpt_for(description)
+        create(:product, user: seller, description:)
+        Pages::ProfileData.build(seller.reload)[:products].first[:description]
+      end
+
+      # Block elements carry no whitespace of their own, so stripping their tags fused
+      # "</p><p>" into one word and two paragraphs read as one glued sentence.
+      it "keeps the boundary between two blocks instead of gluing them together" do
+        expect(excerpt_for("<p>Buy the template here.</p><p>Organize your files.</p>"))
+          .to eq("Buy the template here. Organize your files.")
+      end
+
+      it "cuts a long excerpt on a word boundary, not inside a word" do
+        words = excerpt_for("calculations " * 20).delete_suffix("...").split
+
+        expect(words.length).to be > 1
+        expect(words).to all(eq("calculations"))
+      end
+
+      it "caps the excerpt at the description limit" do
+        expect(excerpt_for("word " * 100).length).to be <= Pages::ProfileData::DESCRIPTION_LIMIT
       end
     end
 

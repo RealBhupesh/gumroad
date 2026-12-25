@@ -148,9 +148,14 @@ const CustomerDetailPage = ({
 
   const [canGoBackToCustomers] = React.useState(() => {
     if (typeof window === "undefined") return false;
-    const flag = window.sessionStorage.getItem("CustomersPage:canGoBack") === "1";
-    if (flag) window.sessionStorage.removeItem("CustomersPage:canGoBack");
-    return flag;
+    try {
+      const flag = window.sessionStorage.getItem("CustomersPage:canGoBack") === "1";
+      if (flag) window.sessionStorage.removeItem("CustomersPage:canGoBack");
+      return flag;
+    } catch {
+      // Fall back to the Sales link if the optional return-route flag is unavailable.
+      return false;
+    }
   });
 
   const [customer, setCustomer] = React.useState(initialCustomer);
@@ -390,7 +395,7 @@ const CustomerDetailPage = ({
             </CardContent>
             {customer.download_count ? (
               <CardContent>
-                <h5 className="grow font-bold">Download count</h5>
+                <h5 className="grow font-bold">Times opened</h5>
                 {customer.download_count}
               </CardContent>
             ) : null}
@@ -633,23 +638,25 @@ const CustomerDetailPage = ({
         ) : null}
         {shipping ? (
           <Card className="break-inside-avoid">
-            <CardContent>
-              <TrackingSection
-                tracking={shipping.tracking}
-                onMarkShipped={(url) =>
-                  markShipped(customer.id, url).then(
-                    () => {
-                      showAlert("Changes saved!", "success");
-                      updateCustomer({ shipping: { ...shipping, tracking: { url, shipped: true } } });
-                    },
-                    (e: unknown) => {
-                      assertResponseError(e);
-                      showAlert(e.message, "error");
-                    },
-                  )
-                }
-              />
-            </CardContent>
+            {shipping.tracking ? (
+              <CardContent>
+                <TrackingSection
+                  tracking={shipping.tracking}
+                  onMarkShipped={(url) =>
+                    markShipped(customer.id, url).then(
+                      () => {
+                        showAlert("Changes saved!", "success");
+                        updateCustomer({ shipping: { ...shipping, tracking: { url, shipped: true } } });
+                      },
+                      (e: unknown) => {
+                        assertResponseError(e);
+                        showAlert(e.message, "error");
+                      },
+                    )
+                  }
+                />
+              </CardContent>
+            ) : null}
             <CardContent>
               <AddressSection
                 address={shipping.address}

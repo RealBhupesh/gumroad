@@ -159,6 +159,17 @@ class PurchaseExportServiceTest < ActiveSupport::TestCase
     assert_equal "This is a great product!", field_value(row, "Review")
   end
 
+  test "leaves rating and review blank when the review was soft-deleted by a full refund" do
+    review = create_product_review(purchase: @purchase, rating: 5, message: "This is a great product!")
+    @purchase.update!(stripe_refunded: true)
+    assert review.reload.deleted?
+
+    row = last_data_row
+    assert_exported_row_is @purchase, row
+    assert_nil field_value(row, "Rating")
+    assert_nil field_value(row, "Review")
+  end
+
   # Note: this one cannot pin the service's own gift indirection. Purchase#original_product_review
   # resolves the giftee independently, so the Rating column is correct even with
   # main_or_giftee_purchase collapsed to `purchase`. The License Key tests below do pin it.
@@ -837,6 +848,17 @@ class PurchaseExportServiceBuyerCurrencyTest < ActiveSupport::TestCase
     row = last_data_row
     assert_equal "JPY", field_value(row, "Buyer Currency")
     assert_equal "1500", field_value(row, "Buyer Total")
+  end
+
+  test "reports Korean won in the whole won Stripe charged, not Gumroad's 1/100-won storage scale" do
+    create_purchase_presentment(purchase: @purchase, presentment_currency: Currency::KRW,
+                                presentment_price_cents: 13_889, presentment_tip_cents: 0,
+                                presentment_seller_tax_cents: 0, presentment_gumroad_tax_cents: 0,
+                                presentment_shipping_cents: 0, presentment_total_cents: 13_889)
+
+    row = last_data_row
+    assert_equal "KRW", field_value(row, "Buyer Currency")
+    assert_equal "13889", field_value(row, "Buyer Total")
   end
 
   test "keeps the canonical USD columns and the totals row unchanged" do

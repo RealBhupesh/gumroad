@@ -4,17 +4,20 @@ import * as React from "react";
 import { isWalletPaymentElementType } from "$app/data/card_payment_method_data";
 import type { SurchargesResponse } from "$app/data/customer_surcharge";
 import { computeOfferDiscount } from "$app/data/offer_code";
+import { recommendedProductsHeading } from "$app/data/recommended_products";
 import { CardProduct, COMMISSION_DEPOSIT_PROPORTION } from "$app/parsers/product";
 import { isOpenTuple } from "$app/utils/array";
 import { classNames } from "$app/utils/classNames";
 import { findCurrencyByCode, isCurrencyCode } from "$app/utils/currency";
 import { formatCallDate } from "$app/utils/date";
+import { isInAppBrowser } from "$app/utils/inAppBrowser";
 import { variantLabel } from "$app/utils/labels";
 import {
   formatAmountPerRecurrence,
   isSingleChargeDuration,
   recurrenceNames,
   recurrenceDurationLabels,
+  renewalReminderNotice,
 } from "$app/utils/recurringPricing";
 
 import { Button, NavigationButton } from "$app/components/Button";
@@ -30,6 +33,7 @@ import {
   CartItemActions,
 } from "$app/components/CartItemList";
 import { GiftForm } from "$app/components/Checkout/GiftForm";
+import { InAppBrowserNotice } from "$app/components/Checkout/InAppBrowserNotice";
 import { PaymentForm } from "$app/components/Checkout/PaymentForm";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { PriceInput } from "$app/components/PriceInput";
@@ -43,6 +47,7 @@ import {
 } from "$app/components/Product/ConfigurationSelector";
 import { Thumbnail } from "$app/components/Product/Thumbnail";
 import { showAlert } from "$app/components/server-components/Alert";
+import { Skeleton } from "$app/components/Skeleton";
 import { Alert } from "$app/components/ui/Alert";
 import { Fieldset, FieldsetTitle } from "$app/components/ui/Fieldset";
 import { Input } from "$app/components/ui/Input";
@@ -53,7 +58,6 @@ import { Placeholder, PlaceholderImage } from "$app/components/ui/Placeholder";
 import { ProductCardGrid } from "$app/components/ui/ProductCardGrid";
 import { Select } from "$app/components/ui/Select";
 import { Tab, Tabs } from "$app/components/ui/Tabs";
-import { useOriginalLocation } from "$app/components/useOriginalLocation";
 import { useRunOnce } from "$app/components/useRunOnce";
 import { WithTooltip } from "$app/components/WithTooltip";
 
@@ -67,11 +71,13 @@ import {
   getCheckoutPresentmentAmounts,
   getMatchingDirectListedAllocations,
   isRecurringUpiPaymentConfig,
+  summaryAmountsAreAllWhole,
   toBuyerCurrencyCents,
   toCanonicalCents,
 } from "./buyerCurrencyDisplay";
 import {
   type CartState,
+  checkoutDiscount,
   convertToUSD,
   hasFreeTrial,
   getDiscountedPrice,
@@ -80,7 +86,7 @@ import {
 } from "./cartState";
 import {
   canDisplayBuyerCurrencyQuote,
-  canUseStripePaymentElementClientConfirm,
+  paySurfaceChargesListedCurrency,
   computeTip,
   computeTipForListedLines,
   computeTipForPrice,
@@ -89,10 +95,15 @@ import {
   getConfiguredDirectListedCurrency,
   getFutureInstallmentsTotal,
   getSelectableDirectListedCurrency,
+  getShippingCountryCodes,
   getTotalPriceFromProducts,
+  getPaymentSplit,
   getTotalPriceFromSurcharges,
+  getUnshippableProducts,
   isProcessing,
   isTippingEnabled,
+  PayRecapContext,
+  saveCardSuppressesBuyerCurrencyQuote,
   useState,
 } from "./payment";
 
@@ -187,7 +198,7 @@ const CurrencyPicker = ({
     !isWalletPaymentElementType(state.paymentElementType) &&
     (configuredDirectListedCurrency
       ? directListedCurrencyOptionAvailable || directListedUsdFallbackAvailable
-      : canDisplayBuyerCurrencyQuote(state) && !state.willSaveCard && !isListedCurrency);
+      : canDisplayBuyerCurrencyQuote(state) && !saveCardSuppressesBuyerCurrencyQuote(state) && !isListedCurrency);
 
   React.useEffect(() => {
     if (!canChooseCurrency || state.buyerCurrency == null || state.buyerCurrency === value) return;
@@ -249,17 +260,61 @@ const CurrencyRefusalNotice = ({ summaryCurrencyCode }: { summaryCurrencyCode: s
   );
 };
 
+const joinNames = (names: string[]) =>
+  names.length > 2 ? `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}` : names.join(" and ");
+
+const removeCartItem = (cart: CartState, item: CartItemProps, updateCart: (updated: Partial<CartState>) => void) => {
+  const newItems = cart.items.filter((i) => i !== item);
+  updateCart({
+    discountCodes: cart.discountCodes.filter(({ products }) =>
+      Object.keys(products).some((permalink) => newItems.some((item) => item.product.permalink === permalink)),
+    ),
+    items: newItems.map(({ accepted_offer, ...rest }) => ({
+      ...rest,
+      accepted_offer: accepted_offer?.original_product_id === item.product.id ? null : (accepted_offer ?? null),
+    })),
+  });
+};
+
 export const Checkout = ({
   discoverUrl,
   cart,
   updateCart,
   recommendedProducts,
+  recommendationsAbovePaymentForm = false,
+  soldOutArrival,
+  ownedInCart = [],
+  shareUrl = null,
 }: {
   discoverUrl: string;
   cart: CartState;
   updateCart: (updated: Partial<CartState>) => void;
   recommendedProducts?: CardProduct[] | null;
+  // Experiment arm: on phones the row sits above the payment form, in a slot that holds its height
+  // while the products load so the form does not move.
+  recommendationsAbovePaymentForm?: boolean;
+  // Set when a legacy /checkout link named a tier that is closed or sold out, so nothing was added.
+  soldOutArrival?: { message: string; url: string } | null;
+  // Filtered against the live cart, so removing a line clears its warning.
+  ownedInCart?: { permalink: string; option_id: string | null; name: string }[];
+  // What the in-app browser notice's "Copy link" copies; the current address when null.
+  shareUrl?: string | null;
 }) => {
+  const ownedLines = cart.items.flatMap((item) => {
+    const owned = ownedInCart.find(
+      ({ permalink, option_id }) =>
+        permalink === item.product.permalink && (option_id ?? null) === (item.option_id ?? null),
+    );
+    return owned ? [{ item, name: owned.name, charged: getDiscountedPrice(cart, item).price !== 0 }] : [];
+  });
+  const ownedNames = [...new Set(ownedLines.map(({ name }) => name))];
+  const chargedNames = [...new Set(ownedLines.filter(({ charged }) => charged).map(({ name }) => name))];
+  const secondChargeNotice =
+    chargedNames.length === 0
+      ? ""
+      : chargedNames.length === ownedNames.length
+        ? " Checking out charges you again."
+        : ` Checking out charges you again for ${joinNames(chargedNames)}.`;
   const [state] = useState();
   const [newDiscountCode, setNewDiscountCode] = React.useState("");
   const [loadingDiscount, setLoadingDiscount] = React.useState(false);
@@ -271,14 +326,22 @@ export const Checkout = ({
     const discount = await computeOfferDiscount({
       code,
       products: Object.fromEntries(
-        cart.items.map((item) => [
-          item.product.permalink,
-          { permalink: item.product.permalink, quantity: item.quantity },
+        cart.items.map((item, index) => [
+          index,
+          { permalink: item.product.permalink, quantity: item.quantity, variant_external_id: item.option_id ?? "" },
         ]),
       ),
     });
     if (discount.valid) {
-      const entries = Object.entries(discount.products_data);
+      const entries = Object.entries(discount.products_data).flatMap(([permalink, value]) => {
+        const applicable = checkoutDiscount(value, isGift);
+        return applicable ? [[permalink, applicable] as const] : [];
+      });
+      if (entries.length === 0 && isGift) {
+        showAlert("This discount code is for existing customers and can't be used on a gift.", "error");
+        setLoadingDiscount(false);
+        return;
+      }
       const pppDiscountGreaterCount = entries.reduce((acc, [permalink, discount]) => {
         const item = cart.items.find(({ product }) => product.permalink === permalink);
         const configuredDiscount = withConfiguredOncePerCartAmount(discount);
@@ -301,6 +364,7 @@ export const Checkout = ({
           discount.notice,
         ].filter(Boolean);
         if (warnings.length > 0) showAlert(warnings.join(" "), "warning");
+        const coveredProducts = new Set(entries.map(([permalink]) => permalink));
         updateCart({
           discountCodes: [
             { code, products: discount.products_data, fromUrl },
@@ -308,7 +372,7 @@ export const Checkout = ({
               .map((item) => ({
                 ...item,
                 products: Object.fromEntries(
-                  Object.entries(item.products).filter(([permalink]) => !(permalink in discount.products_data)),
+                  Object.entries(item.products).filter(([permalink]) => !coveredProducts.has(permalink)),
                 ),
               }))
               .filter((item) => item.code !== code && Object.keys(item.products).length > 0),
@@ -323,11 +387,9 @@ export const Checkout = ({
     setLoadingDiscount(false);
   }
 
-  const hasAddedProduct = !!new URL(useOriginalLocation()).searchParams.get("product");
   useRunOnce(() => {
     const url = new URL(window.location.href);
     const code = url.searchParams.get("code");
-    if (hasAddedProduct) cart.discountCodes.forEach(({ code }) => void applyDiscount(code));
     if (code) {
       void applyDiscount(code, true);
       url.searchParams.delete("code");
@@ -359,20 +421,36 @@ export const Checkout = ({
   // amount, the submitted quote token), so no amount shown from here can be charged.
   const summarySurcharges =
     state.surcharges.type === "loaded" ? state.surcharges.result : (state.buyerCurrencyRemint?.surcharges ?? null);
+  // No quote is requested until the buyer picks a country the cart ships to, and an item that ships
+  // nowhere blocks paying with the country still set (only its quote is refused), so both cases show
+  // the instruction instead of amounts nobody can be charged.
+  const unshippableProductCount = getUnshippableProducts(state).length;
+  const awaitingBuyerAction =
+    unshippableProductCount > 0 || (state.country === "" && getShippingCountryCodes(state).size > 0);
   // Only while a replacement is actually in flight. An errored fetch keeps the snapshot on screen
   // (it is the quote the buyer was returned to) but nothing is coming, so the summary must stop
   // saying it is working.
-  const isRequoting =
-    (state.surcharges.type === "pending" || state.surcharges.type === "loading") && summarySurcharges !== null;
+  const quoteInFlight =
+    !awaitingBuyerAction && (state.surcharges.type === "pending" || state.surcharges.type === "loading");
+  const isRequoting = quoteInFlight && summarySurcharges !== null;
+  // The first quote fills the Subtotal and Total rows. Holding their space while it loads keeps the
+  // payment form below from jumping when it lands, which on phones is mid-tap on the email field.
+  const awaitingFirstQuote = quoteInFlight && summarySurcharges === null;
 
   const total = getTotalPriceFromSurcharges(summarySurcharges);
-  const visibleDiscounts = cart.discountCodes.filter(
-    (code) =>
-      !code.fromUrl ||
-      Object.values(code.products).some((discount) =>
-        discount.type === "fixed" ? (discount.once_per_cart_amount_cents ?? discount.cents) > 0 : discount.percents > 0,
-      ),
-  );
+  const visibleDiscounts = cart.discountCodes.filter((code) => {
+    if (!code.fromUrl && !isGift) return true;
+    return Object.values(code.products).some((value) => {
+      const discount = checkoutDiscount(value, isGift);
+      if (!discount) return false;
+      return (
+        !code.fromUrl ||
+        (discount.type === "fixed"
+          ? (discount.once_per_cart_amount_cents ?? discount.cents) > 0
+          : discount.percents > 0)
+      );
+    });
+  });
 
   const commissionTotal = cart.items
     .filter((item) => item.product.native_type === "commission")
@@ -383,6 +461,15 @@ export const Checkout = ({
   // The full tip amount is charged upfront for installment plans. Shared with the wallet payment
   // sheets (getChargeTodayPrice) so the sheet total always matches the "Payment today" row.
   const futureInstallmentsWithoutTipsTotal = getFutureInstallmentsTotal(state);
+
+  const paymentSplit = getPaymentSplit({
+    total: total ?? 0,
+    serverChargeTotal: summarySurcharges?.charge_canonical_total_cents,
+    serverCommissionCompletionTotal: summarySurcharges?.commission_completion_canonical_total_cents,
+    commissionCompletionTotal,
+    futureInstallmentsTotal: futureInstallmentsWithoutTipsTotal,
+    hasPreorder: state.products.some((item) => item.isPreorder),
+  });
 
   const displayTipSelector = isTippingEnabled(state);
   const configuredDirectListedCurrency = getConfiguredDirectListedCurrency(state);
@@ -402,7 +489,7 @@ export const Checkout = ({
       ? null
       : getCheckoutBuyerCurrencyDisplay(summarySurcharges, {
           cartPermalinks: cart.items.map((item) => item.product.permalink),
-          willSaveCard: state.willSaveCard,
+          willSaveCard: saveCardSuppressesBuyerCurrencyQuote(state),
           paymentMethod: state.paymentMethod,
         });
   // The buyer-currency amounts every row of the table renders from, so the visible numbers
@@ -438,7 +525,7 @@ export const Checkout = ({
       ? !(state.paymentMethod === "card" && displayedBuyerCurrency?.toLowerCase() === "usd")
       : selectableDirectListedCurrency !== null && displayedBuyerCurrency?.toLowerCase() !== "usd");
   const listedCurrency =
-    buyerCurrencyDisplay || !canUseStripePaymentElementClientConfirm(state) || !directListedCurrencySelected
+    buyerCurrencyDisplay || !paySurfaceChargesListedCurrency(state) || !directListedCurrencySelected
       ? null
       : getCheckoutListedCurrencyDisplay(state.checkoutPayment, cart.items, {
           usingSavedCard: displayedUsingSavedCard,
@@ -493,6 +580,181 @@ export const Checkout = ({
     totalCents: number;
   } | null = presentmentAmounts ?? listedAmounts;
 
+  // The amounts the summary card displays, in the currency it displays them in. Rows backed by a
+  // server allocation render that allocation; every other row is converted from canonical USD the
+  // same way the formatters below convert it, so the column's one cents decision matches what it
+  // prints. Rows that are not rendered are left out, since an off-screen amount must not be able to
+  // change what the visible ones look like.
+  const toDisplayedCents = (canonicalCents: number) =>
+    localCurrency ? toBuyerCurrencyCents(Math.floor(canonicalCents), localCurrency) : Math.floor(canonicalCents);
+  const summaryDisplayedCents = [
+    ...cart.items.map((item, index) => {
+      const allocated = localAmounts?.linePriceCents[index];
+      if (allocated != null) return allocated;
+      return toDisplayedCents(convertToUSD(item, hasFreeTrial(item, isGift) ? 0 : item.price * item.quantity));
+    }),
+    // A discounted line prints its post-discount price beside the struck listed one.
+    ...cart.items.flatMap((item, index) => {
+      if (hasFreeTrial(item, isGift) || getDiscountedPrice(cart, item).price >= item.price * item.quantity) return [];
+      const allocated = presentmentAmounts ? buyerCurrencyDisplay?.lineAllocations[index]?.price_cents : undefined;
+      return [allocated ?? toDisplayedCents(convertToUSD(item, getDiscountedPrice(cart, item).price))];
+    }),
+    // A free trial's renewal price prints under its line price in this same column, so it counts
+    // toward the column's one cents decision even though it is not charged today.
+    ...cart.items
+      .filter((item) => hasFreeTrial(item, isGift) && item.recurrence)
+      .map((item) => toDisplayedCents(convertToUSD(item, getDiscountedPrice(cart, item).price))),
+    localAmounts?.subtotalCents ?? toDisplayedCents(subtotal),
+    listedAmounts?.taxIncludedCents ?? toDisplayedCents(summarySurcharges?.tax_included_cents ?? 0),
+    localAmounts?.taxCents ?? toDisplayedCents(summarySurcharges?.tax_cents ?? 0),
+    localAmounts?.shippingCents ?? toDisplayedCents(summarySurcharges?.shipping_rate_cents ?? 0),
+    localAmounts?.discountCents ?? toDisplayedCents(discount),
+    localAmounts?.tipCents ?? toDisplayedCents(computeTip(state)),
+    localAmounts?.totalCents ?? toDisplayedCents(total ?? 0),
+    ...(commissionCompletionTotal > 0 || futureInstallmentsWithoutTipsTotal > 0
+      ? [
+          buyerCurrencyDisplay?.chargePresentmentTotalCents ?? toDisplayedCents(total == null ? 0 : paymentSplit.today),
+          buyerCurrencyDisplay?.futureInstallmentsPresentmentTotalCents ??
+            toDisplayedCents(futureInstallmentsWithoutTipsTotal),
+          toDisplayedCents(paymentSplit.completion),
+        ]
+      : []),
+  ];
+  // The summary is one column of amounts, so one fractional line switches the whole column to cents;
+  // an all-whole cart keeps the compact US$10 look.
+  const noCentsIfWhole = summaryAmountsAreAllWhole(summaryDisplayedCents, localCurrency?.subunitToUnit ?? 100);
+
+  // What the pay button restates. Only a plain one-charge cart gets it: commission deposits, installments
+  // and pre-order splits charge less than the total today, a test purchase charges nothing, and a cart
+  // without a current quote (requoting, a failed requote showing the old one, or a payment setup still
+  // refreshing) has no settled amount.
+  const hasSplitCharge =
+    commissionCompletionTotal > 0 ||
+    futureInstallmentsWithoutTipsTotal > 0 ||
+    state.products.some((item) => item.isPreorder || item.testPurchase);
+  const hasSettledQuote = state.surcharges.type === "loaded" && !state.checkoutPaymentStale;
+  const payRecapAmount =
+    total != null && total > 0 && hasSettledQuote && !awaitingBuyerAction && !isRequoting && !hasSplitCharge
+      ? localAmounts && localCurrency
+        ? formatPresentmentCents(localAmounts.totalCents, localCurrency, { noCentsIfWhole })
+        : formatCheckoutPrice(total, localCurrency, { noCentsIfWhole })
+      : null;
+  // What each line costs today, after discounts, in the displayed currency. Whether a line is free comes
+  // from the cart itself, so it is already current while a requote is in flight.
+  const linePrices = cart.items.map((item, index) => {
+    const trial = hasFreeTrial(item, isGift);
+    const discountedPrice = trial ? 0 : getDiscountedPrice(cart, item).price;
+    const allocatedCents = presentmentAmounts ? buyerCurrencyDisplay?.lineAllocations[index]?.price_cents : undefined;
+    const localCents = allocatedCents ?? (listedAmounts ? discountedPrice : undefined);
+    const canonicalCents = convertToUSD(item, discountedPrice);
+    return {
+      name: item.product.name,
+      isDiscounted: !trial && discountedPrice < item.price * item.quantity,
+      isFree: discountedPrice === 0,
+      price:
+        localCents != null && localCurrency
+          ? formatPresentmentCents(localCents, localCurrency, { noCentsIfWhole })
+          : formatCheckoutPrice(canonicalCents, localCurrency, { noCentsIfWhole }),
+    };
+  });
+  // A mixed free and paid cart names what is paid for. The line stays put while the cart is requoted so the
+  // pay button doesn't jump, but its prices are only shown alongside a settled amount (null means pending),
+  // so it never shows a stale price. A failed quote has nothing coming, so the line goes rather than spin.
+  // Shipping is listed too, since a free physical item can carry it. The line names what is bought, not a
+  // breakdown of the total: tax and tip keep their own rows in the summary just above.
+  const showsPaidLines =
+    !hasSplitCharge &&
+    !awaitingBuyerAction &&
+    (state.surcharges.type === "loaded" || quoteInFlight) &&
+    linePrices.some((line) => line.isFree) &&
+    linePrices.some((line) => !line.isFree);
+  const shippingCents = summarySurcharges?.shipping_rate_cents ?? 0;
+  const paidLines = showsPaidLines
+    ? [
+        ...linePrices.filter((line) => !line.isFree).map(({ name, price }) => ({ name, price })),
+        ...(shippingCents > 0
+          ? [
+              {
+                name: "Shipping",
+                price:
+                  localAmounts && localCurrency
+                    ? formatPresentmentCents(localAmounts.shippingCents, localCurrency, { noCentsIfWhole })
+                    : formatCheckoutPrice(shippingCents, localCurrency, { noCentsIfWhole }),
+              },
+            ]
+          : []),
+      ].map((line) => ({ name: line.name, price: payRecapAmount == null ? null : line.price }))
+    : [];
+  const paidLinesKey = paidLines.map((line) => `${line.name}\u0000${line.price ?? ""}`).join("\u0001");
+  // Keyed on the content so the context value only changes when the recap does.
+  const payRecap = React.useMemo(
+    () => (payRecapAmount == null && paidLines.length === 0 ? null : { amount: payRecapAmount, paidLines }),
+    [payRecapAmount, paidLinesKey],
+  );
+
+  // Recommendations arrive after the page renders. They sit after the payment form in the
+  // single-column (phone) order, so their arrival cannot push the form down. On wide screens the
+  // form spans both grid rows and they sit under the cart.
+  const recommendations =
+    recommendedProducts && recommendedProducts.length > 0 ? (
+      <section
+        className={classNames(
+          "flex flex-col gap-4 @[64rem]:col-start-1 @[64rem]:-mt-2",
+          recommendationsAbovePaymentForm && "order-2 @[64rem]:order-none",
+        )}
+      >
+        <h2>
+          {recommendedProductsHeading(recommendedProducts, cart.items.length === 1 ? "this item" : "these items")}
+        </h2>
+        <ProductCardGrid narrow>
+          {recommendedProducts.map((product, idx) => (
+            // All of this grid is off-screen. so we just eager load the first image
+            <Card key={product.id} product={product} eager={idx === 0} />
+          ))}
+        </ProductCardGrid>
+      </section>
+    ) : null;
+  const recommendationsPlaceholder =
+    recommendationsAbovePaymentForm && recommendedProducts == null ? (
+      <div className="order-2 min-h-96 @[64rem]:hidden" aria-hidden data-testid="recommendations-placeholder" />
+    ) : null;
+
+  const giftForm =
+    state.products.length === 1 && state.products[0]?.canGift && !state.products[0]?.payInInstallments ? (
+      <div className="border-t border-border p-4">
+        <GiftForm isMembership={state.products[0].nativeType === "membership"} />
+      </div>
+    ) : null;
+  const restart =
+    !isGift &&
+    cart.items.find(
+      (item) =>
+        !item.force_new_subscription &&
+        item.product.restart_url &&
+        !(item.product.restarts_lapsed_membership && item.restart_intent),
+    );
+  if (restart && restart.product.restart_url) {
+    return (
+      <div className="mx-auto grid w-full max-w-xl gap-4 px-4 py-8 md:py-16">
+        <h1>Restart your membership?</h1>
+        <CartItemList>
+          <div className="grid gap-4 p-4 sm:p-6">
+            <h2>{restart.product.name}</h2>
+            <p>Review your plan and see what you'll pay today before you restart.</p>
+            {cart.items.length > 1 ? (
+              <p>To pay for the other items separately, remove this membership from your cart.</p>
+            ) : null}
+            <NavigationButton color="accent" href={restart.product.restart_url}>
+              Review membership
+            </NavigationButton>
+            <Button onClick={() => removeCartItem(cart, restart, updateCart)}>Remove from cart</Button>
+          </div>
+          {giftForm}
+        </CartItemList>
+      </div>
+    );
+  }
+
   return (
     // data-checkout-scope bounds PaymentForm's scroll-to-first-error scan: wide enough to reach
     // the tip and gift fields above it, narrow enough to ignore the rest of the page.
@@ -507,27 +769,58 @@ export const Checkout = ({
         }
         showTitleOnMobile
       />
+      {/* In flow, not a floating toast: on a narrow viewport a toast sits on top of the heading
+          above it, and the buyer loses the page title right when the message needs context. */}
+      {soldOutArrival ? (
+        <div className="px-4 pt-4 md:px-16 md:pt-8">
+          <Alert variant="danger">
+            {soldOutArrival.message}{" "}
+            <a href={soldOutArrival.url} className="underline">
+              View the product
+            </a>
+          </Alert>
+        </div>
+      ) : null}
+      {isInAppBrowser() ? (
+        <div className="px-4 pt-4 md:px-16 md:pt-8">
+          <InAppBrowserNotice url={shareUrl} />
+        </div>
+      ) : null}
+      {ownedNames.length > 0 ? (
+        <div className="px-4 pt-4 md:px-16 md:pt-8">
+          <Alert variant="warning">
+            You already own {joinNames(ownedNames)}.{secondChargeNotice} Remove {ownedNames.length > 1 ? "them" : "it"}{" "}
+            from your cart if you don't want to buy again.
+          </Alert>
+        </div>
+      ) : null}
       {isOpenTuple(cart.items, 1) ? (
         <div className="grid gap-8 p-4 md:p-8 md:px-16">
-          <div className="grid grid-cols-1 items-start gap-x-16 gap-y-8 @[64rem]:grid-cols-[2fr_minmax(26rem,1fr)]">
-            <div className="grid gap-6">
+          <div
+            className={classNames(
+              "grid grid-cols-1 items-start gap-x-16 gap-y-8 @[64rem]:grid-cols-[2fr_minmax(26rem,1fr)]",
+              // A flexible second row takes whatever height the spanning form needs beyond the cart,
+              // so the cart row stays its own height and recommendations start right below it.
+              recommendations && "@[64rem]:grid-rows-[auto_1fr]",
+            )}
+          >
+            <div className={classNames("grid gap-6", recommendationsAbovePaymentForm && "order-1 @[64rem]:order-none")}>
               <CartItemList>
                 {cart.items.map((item, index) => (
                   <CartItemComponent
                     key={`${item.product.permalink}${item.option_id ? `_${item.option_id}` : ""}`}
                     item={item}
                     cart={cart}
+                    alreadyOwned={ownedLines.find((line) => line.item === item) ?? null}
                     isGift={isGift}
                     buyerCurrencyDisplay={localCurrency}
                     presentmentPriceCents={localAmounts?.linePriceCents[index] ?? null}
+                    discountedPrice={linePrices[index]?.isDiscounted ? linePrices[index].price : null}
+                    noCentsIfWhole={noCentsIfWhole}
                     updateCart={updateCart}
                   />
                 ))}
-                {state.products.length === 1 && state.products[0]?.canGift && !state.products[0]?.payInInstallments ? (
-                  <div className="border-t border-border p-4">
-                    <GiftForm isMembership={state.products[0]?.nativeType === "membership"} />
-                  </div>
-                ) : null}
+                {giftForm}
               </CartItemList>
               <CartItemList>
                 {displayTipSelector ? (
@@ -536,36 +829,46 @@ export const Checkout = ({
                       buyerCurrencyDisplay={localCurrency}
                       presentmentTipCents={localAmounts?.tipCents ?? null}
                       isListedCurrency={listedCurrency != null}
+                      noCentsIfWhole={noCentsIfWhole}
+                      isRequoting={isRequoting}
                     />
                   </div>
                 ) : null}
                 <div
-                  className={classNames(
-                    "grid gap-4 p-4 transition-opacity sm:px-5",
-                    displayTipSelector && "border-t border-border",
-                    isRequoting && "opacity-50",
-                  )}
+                  className={classNames("grid gap-4 p-4 sm:px-5", displayTipSelector && "border-t border-border")}
                   data-checkout-price-rows="true"
-                  aria-busy={isRequoting}
+                  aria-busy={isRequoting || awaitingFirstQuote}
                 >
-                  {summarySurcharges ? (
+                  {awaitingBuyerAction ? (
+                    <p className="text-sm sm:text-base">
+                      {unshippableProductCount > 0
+                        ? `Remove ${unshippableProductCount === 1 ? "the item" : "the items"} that can't be shipped to see your total.`
+                        : "Choose a delivery country to see shipping and your total."}
+                    </p>
+                  ) : summarySurcharges ? (
                     <>
                       <CartPriceItem
                         title="Subtotal"
                         price={
                           localAmounts && localCurrency
-                            ? formatPresentmentCents(localAmounts.subtotalCents, localCurrency)
-                            : formatCheckoutPrice(subtotal, localCurrency)
+                            ? formatPresentmentCents(localAmounts.subtotalCents, localCurrency, { noCentsIfWhole })
+                            : formatCheckoutPrice(subtotal, localCurrency, { noCentsIfWhole })
                         }
+                        isRequoting={isRequoting}
                       />
                       {summarySurcharges.tax_included_cents ? (
                         <CartPriceItem
                           title={`${nameOfSalesTaxForCountry(state.country)} (included)`}
                           price={
                             listedAmounts && listedCurrency
-                              ? formatPresentmentCents(listedAmounts.taxIncludedCents, listedCurrency)
-                              : formatCheckoutPrice(summarySurcharges.tax_included_cents, localCurrency)
+                              ? formatPresentmentCents(listedAmounts.taxIncludedCents, listedCurrency, {
+                                  noCentsIfWhole,
+                                })
+                              : formatCheckoutPrice(summarySurcharges.tax_included_cents, localCurrency, {
+                                  noCentsIfWhole,
+                                })
                           }
+                          isRequoting={isRequoting}
                         />
                       ) : null}
                       {summarySurcharges.tax_cents ? (
@@ -573,9 +876,10 @@ export const Checkout = ({
                           title={nameOfSalesTaxForCountry(state.country)}
                           price={
                             localAmounts && localCurrency
-                              ? formatPresentmentCents(localAmounts.taxCents, localCurrency)
-                              : formatCheckoutPrice(summarySurcharges.tax_cents, localCurrency)
+                              ? formatPresentmentCents(localAmounts.taxCents, localCurrency, { noCentsIfWhole })
+                              : formatCheckoutPrice(summarySurcharges.tax_cents, localCurrency, { noCentsIfWhole })
                           }
+                          isRequoting={isRequoting}
                         />
                       ) : null}
                       {summarySurcharges.shipping_rate_cents ? (
@@ -583,16 +887,21 @@ export const Checkout = ({
                           title="Shipping rate"
                           price={
                             localAmounts && localCurrency
-                              ? formatPresentmentCents(localAmounts.shippingCents, localCurrency)
-                              : formatCheckoutPrice(summarySurcharges.shipping_rate_cents, localCurrency)
+                              ? formatPresentmentCents(localAmounts.shippingCents, localCurrency, { noCentsIfWhole })
+                              : formatCheckoutPrice(summarySurcharges.shipping_rate_cents, localCurrency, {
+                                  noCentsIfWhole,
+                                })
                           }
+                          isRequoting={isRequoting}
                         />
                       ) : null}
                     </>
+                  ) : awaitingFirstQuote ? (
+                    <CartPriceItem title="Subtotal" price={null} isRequoting />
                   ) : null}
                   {visibleDiscounts.length || discount > 0 ? (
                     <div className="grid grid-flow-col justify-between gap-4">
-                      <h4 className="inline-flex flex-wrap gap-2">
+                      <h4 className="inline-flex flex-wrap items-center gap-2">
                         Discounts
                         {cart.items.some((item) => !!item.product.ppp_details && item.price !== 0) &&
                         !cart.rejectPppDiscount ? (
@@ -600,7 +909,7 @@ export const Checkout = ({
                             tip="This discount is applied based on the cost of living in your country."
                             position="top"
                           >
-                            <Pill asChild size="small" className="font-inherit cursor-pointer">
+                            <Pill asChild size="small" className="font-inherit cursor-pointer items-center">
                               <button
                                 onClick={() => updateCart({ rejectPppDiscount: true })}
                                 aria-label="Purchasing power parity discount"
@@ -611,30 +920,49 @@ export const Checkout = ({
                             </Pill>
                           </WithTooltip>
                         ) : null}
-                        {visibleDiscounts.map((code) => (
-                          <Pill
-                            size="small"
-                            className="cursor-pointer"
-                            onClick={() =>
-                              updateCart({ discountCodes: cart.discountCodes.filter((item) => item !== code) })
-                            }
-                            key={code.code}
-                            aria-label="Discount code"
-                          >
-                            {code.code}
-                            <X className="ml-2 size-5" />
-                          </Pill>
-                        ))}
+                        {visibleDiscounts.map((code) =>
+                          code.automatic ? (
+                            <Pill size="small" key={code.code} aria-label="Discount code">
+                              {code.code}
+                            </Pill>
+                          ) : (
+                            <Pill
+                              size="small"
+                              className="cursor-pointer items-center"
+                              onClick={() =>
+                                updateCart({ discountCodes: cart.discountCodes.filter((item) => item !== code) })
+                              }
+                              key={code.code}
+                              aria-label="Discount code"
+                            >
+                              {code.code}
+                              <X className="ml-2 size-5" />
+                            </Pill>
+                          ),
+                        )}
                       </h4>
                       {discount > 0 ? (
                         <div>
-                          {localAmounts && localCurrency
-                            ? formatPresentmentCents(-localAmounts.discountCents, localCurrency)
-                            : formatCheckoutPrice(-discount, localCurrency)}
+                          {isRequoting ? (
+                            <PendingAmount />
+                          ) : localAmounts && localCurrency ? (
+                            formatPresentmentCents(-localAmounts.discountCents, localCurrency, { noCentsIfWhole })
+                          ) : (
+                            formatCheckoutPrice(-discount, localCurrency, { noCentsIfWhole })
+                          )}
                         </div>
                       ) : null}
                     </div>
                   ) : null}
+                  {/* The discount is shown before the server knows who the buyer is, so say who it is for. */}
+                  {visibleDiscounts
+                    .filter((code) => Object.values(code.products).some((discount) => discount.new_customers_only))
+                    .map((code) => (
+                      <p key={code.code}>
+                        {code.code.toUpperCase()} is for new customers of this store. We check previous purchases when
+                        you pay.
+                      </p>
+                    ))}
                   {cart.items.some((item) => item.product.has_offer_codes) ? (
                     <form
                       className="flex! gap-2"
@@ -656,23 +984,18 @@ export const Checkout = ({
                     </form>
                   ) : null}
                 </div>
-                {total != null ? (
+                {awaitingBuyerAction ? null : total != null ? (
                   <>
-                    <footer
-                      className={classNames(
-                        "grid gap-4 border-t border-border p-4 transition-opacity sm:px-5",
-                        isRequoting && "opacity-50",
-                      )}
-                      aria-busy={isRequoting}
-                    >
+                    <footer className="grid gap-4 border-t border-border p-4 sm:px-5" aria-busy={isRequoting}>
                       <CartPriceItem
                         title="Total"
                         price={
                           localAmounts && localCurrency
-                            ? formatPresentmentCents(localAmounts.totalCents, localCurrency)
-                            : formatCheckoutPrice(total, localCurrency)
+                            ? formatPresentmentCents(localAmounts.totalCents, localCurrency, { noCentsIfWhole })
+                            : formatCheckoutPrice(total, localCurrency, { noCentsIfWhole })
                         }
                         variant="large"
+                        isRequoting={isRequoting}
                       />
                     </footer>
                     <CurrencyPicker
@@ -692,17 +1015,17 @@ export const Checkout = ({
                               ? formatPresentmentCents(
                                   buyerCurrencyDisplay.chargePresentmentTotalCents,
                                   buyerCurrencyDisplay,
+                                  { noCentsIfWhole },
                                 )
-                              : formatCheckoutPrice(
-                                  total - commissionCompletionTotal - futureInstallmentsWithoutTipsTotal,
-                                  localCurrency,
-                                )
+                              : formatCheckoutPrice(paymentSplit.today, localCurrency, { noCentsIfWhole })
                           }
+                          isRequoting={isRequoting}
                         />
                         {commissionCompletionTotal > 0 ? (
                           <CartPriceItem
                             title="Payment after completion"
-                            price={formatCheckoutPrice(commissionCompletionTotal, localCurrency)}
+                            price={formatCheckoutPrice(paymentSplit.completion, localCurrency, { noCentsIfWhole })}
+                            isRequoting={isRequoting}
                           />
                         ) : null}
                         {futureInstallmentsWithoutTipsTotal > 0 ? (
@@ -713,32 +1036,41 @@ export const Checkout = ({
                                 ? formatPresentmentCents(
                                     buyerCurrencyDisplay.futureInstallmentsPresentmentTotalCents,
                                     buyerCurrencyDisplay,
+                                    { noCentsIfWhole },
                                   )
-                                : formatCheckoutPrice(futureInstallmentsWithoutTipsTotal, localCurrency)
+                                : formatCheckoutPrice(futureInstallmentsWithoutTipsTotal, localCurrency, {
+                                    noCentsIfWhole,
+                                  })
                             }
+                            isRequoting={isRequoting}
                           />
                         ) : null}
                       </div>
                     ) : null}
                   </>
+                ) : awaitingFirstQuote ? (
+                  <footer className="grid gap-4 border-t border-border p-4 sm:px-5" aria-busy>
+                    <CartPriceItem title="Total" price={null} variant="large" isRequoting />
+                  </footer>
                 ) : null}
               </CartItemList>
-              {recommendedProducts && recommendedProducts.length > 0 ? (
-                <section className="flex flex-col gap-4">
-                  <h2>Customers who bought {cart.items.length === 1 ? "this item" : "these items"} also bought</h2>
-                  <ProductCardGrid narrow>
-                    {recommendedProducts.map((product, idx) => (
-                      // All of this grid is off-screen. so we just eager load the first image
-                      <Card key={product.id} product={product} eager={idx === 0} />
-                    ))}
-                  </ProductCardGrid>
-                </section>
-              ) : null}
             </div>
-            <PaymentForm />
-            <NavigationButton className="@[64rem]:hidden" href={cart.returnUrl ?? discoverUrl}>
+            <PayRecapContext.Provider value={payRecap}>
+              <PaymentForm
+                className={classNames(
+                  recommendations && "@[64rem]:row-span-2",
+                  recommendationsAbovePaymentForm && "order-3 @[64rem]:order-none",
+                )}
+              />
+            </PayRecapContext.Provider>
+            <NavigationButton
+              className={classNames("@[64rem]:hidden", recommendationsAbovePaymentForm && "order-4")}
+              href={cart.returnUrl ?? discoverUrl}
+            >
               Continue shopping
             </NavigationButton>
+            {recommendations}
+            {recommendationsPlaceholder}
           </div>
         </div>
       ) : (
@@ -750,6 +1082,11 @@ export const Checkout = ({
             <Button asChild color="accent">
               <a href={discoverUrl}>Discover products</a>
             </Button>
+            {cart.returnUrl ? (
+              <NavigationButton className="@[64rem]:hidden" href={cart.returnUrl}>
+                Continue shopping
+              </NavigationButton>
+            ) : null}
           </Placeholder>
         </div>
       )}
@@ -761,12 +1098,16 @@ const TipSelector = ({
   buyerCurrencyDisplay,
   presentmentTipCents,
   isListedCurrency = false,
+  noCentsIfWhole = true,
+  isRequoting = false,
 }: {
   buyerCurrencyDisplay?: CheckoutLocalCurrencyFormat | null;
   presentmentTipCents?: number | null;
   // True while checkout displays the listed-currency lane. The listed lane preserves fixed tips
   // exactly as typed instead of round-tripping them through canonical USD cents.
   isListedCurrency?: boolean;
+  noCentsIfWhole?: boolean;
+  isRequoting?: boolean;
 }) => {
   const [state, dispatch] = useState();
   const errors = getErrors(state);
@@ -807,16 +1148,18 @@ const TipSelector = ({
         title="Add a tip?"
         price={
           presentmentTipCents != null && buyerCurrencyDisplay
-            ? formatPresentmentCents(presentmentTipCents, buyerCurrencyDisplay)
-            : formatCheckoutPrice(computeTip(state), buyerCurrencyDisplay)
+            ? formatPresentmentCents(presentmentTipCents, buyerCurrencyDisplay, { noCentsIfWhole })
+            : formatCheckoutPrice(computeTip(state), buyerCurrencyDisplay, { noCentsIfWhole })
         }
         variant="tip"
+        isRequoting={isRequoting}
       />
       <div className="grid grid-cols-1 gap-4 @[52rem]:grid-cols-5">
         {showPercentageOptions ? (
           <Tabs
             variant="buttons"
             role="radiogroup"
+            aria-label="Tip percentage"
             className="col-span-full grid-cols-1! @3xs:grid-cols-2! @sm:grid-cols-4! @[52rem]:col-span-4!"
           >
             {tipPercentages.map((percentage) => (
@@ -881,14 +1224,22 @@ const TipSelector = ({
   );
 };
 
+// A summary amount while its re-quote is in flight. The figure still on screen belongs to the
+// currency the buyer just left, and a dimmed wrong-currency number reads as the new price, so the
+// amount is replaced rather than faded. Sized like a typical amount so the row does not jump when
+// the real one lands.
+const PendingAmount = () => <Skeleton className="h-5 w-16" aria-hidden="true" />;
+
 const CartPriceItem = ({
   title,
   price,
   variant = "default",
+  isRequoting = false,
 }: {
   title: React.ReactNode;
   price: string | number | null;
   variant?: "default" | "large" | "tip";
+  isRequoting?: boolean;
 }) => {
   const isLarge = variant === "large";
   const isDefault = variant === "default";
@@ -903,21 +1254,29 @@ const CartPriceItem = ({
       >
         {title}
       </h4>
-      <div className={classNames("text-base sm:text-lg", !isDefault && "font-bold")}>{price}</div>
+      <div className={classNames("text-base sm:text-lg", !isDefault && "font-bold")}>
+        {isRequoting ? <PendingAmount /> : price}
+      </div>
     </div>
   );
 };
 
+const cartActionButtonClasses = "h-8 w-15 !p-0 !text-xs";
+
 const CartItemComponent = ({
   item,
   cart,
+  alreadyOwned = null,
   updateCart,
   isGift,
   buyerCurrencyDisplay,
   presentmentPriceCents,
+  discountedPrice = null,
+  noCentsIfWhole,
 }: {
   item: CartItemProps;
   cart: CartState;
+  alreadyOwned?: { charged: boolean } | null;
   updateCart: (update: Partial<CartState>) => void;
   isGift: boolean;
   buyerCurrencyDisplay?: CheckoutLocalCurrencyFormat | null;
@@ -926,6 +1285,9 @@ const CartItemComponent = ({
   // amount later persisted for the receipt; converting the USD price here instead can be a
   // cent off from both.
   presentmentPriceCents?: number | null;
+  // The line's price after discounts, already formatted in the displayed currency; null when no discount applies.
+  discountedPrice?: string | null;
+  noCentsIfWhole: boolean;
 }) => {
   const [editPopoverOpen, setEditPopoverOpen] = React.useState(false);
   const [selection, setSelection] = React.useState<PriceSelection>({
@@ -965,7 +1327,8 @@ const CartItemComponent = ({
     item.product,
     discount.discount && discount.discount.type !== "ppp" ? discount.discount.value : null,
     selection,
-    { preserveOncePerCartAllocation: true },
+    // Checkout has already checked discount eligibility across the cart.
+    { preserveOncePerCartAllocation: true, discountConditionsVerified: true },
   );
 
   const saveChanges = () => {
@@ -990,41 +1353,63 @@ const CartItemComponent = ({
   };
 
   const option = item.product.options.find((option) => option.id === item.option_id);
-  const price = hasFreeTrial(item, isGift) ? 0 : item.price * item.quantity;
+  const freeTrial = !!hasFreeTrial(item, isGift);
+  const price = freeTrial ? 0 : item.price * item.quantity;
+  // Rendered below the row, across the whole line: the details column is too
+  // narrow for it at phone widths.
+  const renewalNotice =
+    item.recurrence && !isGift && !isSingleChargeDuration(item.recurrence, item.product.duration_in_months)
+      ? renewalReminderNotice(item.product.recurrences, item.recurrence, { freeTrial })
+      : null;
+  const bundleContents =
+    item.product.bundle_products.length > 0 ? (
+      <div className="flex flex-col gap-3">
+        <h4>This bundle contains...</h4>
+        <CartItemList className="overflow-hidden">
+          {item.product.bundle_products.map((bundleProduct) => (
+            <CartItem key={bundleProduct.product_id} isBundleItem>
+              <CartItemMedia className="h-20 w-20">
+                <a href={bundleProduct.url}>
+                  <Thumbnail url={bundleProduct.thumbnail_url} nativeType={bundleProduct.native_type} />
+                </a>
+              </CartItemMedia>
+              <span className="sr-only">Qty: {bundleProduct.quantity || item.quantity}</span>
+              <CartItemMain className="h-20">
+                <CartItemTitle className="line-clamp-1">{bundleProduct.name}</CartItemTitle>
+                {bundleProduct.variant ? (
+                  <CartItemFooter className="line-clamp-1">
+                    <span>
+                      <strong>{variantLabel(bundleProduct.native_type)}:</strong> {bundleProduct.variant.name}
+                    </span>
+                  </CartItemFooter>
+                ) : null}
+              </CartItemMain>
+            </CartItem>
+          ))}
+        </CartItemList>
+      </div>
+    ) : null;
 
   return (
     <CartItem
       extra={
-        item.product.bundle_products.length > 0 ? (
-          <div className="flex flex-col gap-3">
-            <h4>This bundle contains...</h4>
-            <CartItemList className="overflow-hidden">
-              {item.product.bundle_products.map((bundleProduct) => (
-                <CartItem key={bundleProduct.product_id} isBundleItem>
-                  <CartItemMedia className="h-20 w-20">
-                    <a href={bundleProduct.url}>
-                      <Thumbnail url={bundleProduct.thumbnail_url} nativeType={bundleProduct.native_type} />
-                    </a>
-                  </CartItemMedia>
-                  <span className="sr-only">Qty: {bundleProduct.quantity || item.quantity}</span>
-                  <CartItemMain className="h-20">
-                    <CartItemTitle className="line-clamp-1">{bundleProduct.name}</CartItemTitle>
-                    {bundleProduct.variant ? (
-                      <CartItemFooter className="line-clamp-1">
-                        <span>
-                          <strong>{variantLabel(bundleProduct.native_type)}:</strong> {bundleProduct.variant.name}
-                        </span>
-                      </CartItemFooter>
-                    ) : null}
-                  </CartItemMain>
-                </CartItem>
-              ))}
-            </CartItemList>
-          </div>
+        alreadyOwned || renewalNotice || bundleContents ? (
+          <>
+            {alreadyOwned ? (
+              <span className="text-sm">
+                {alreadyOwned.charged
+                  ? "You already own this. Checking out charges you again."
+                  : "You already own this."}
+              </span>
+            ) : null}
+            {renewalNotice ? <span className="text-sm">{renewalNotice}</span> : null}
+            {bundleContents}
+          </>
         ) : null
       }
     >
-      <div className="relative inline-flex">
+      {/* shrink-0 goes on this wrapper, the row's flex item: a shrunk wrapper crops the thumbnail. */}
+      <div className="relative inline-flex shrink-0">
         <CartItemMedia className="h-16 w-16 sm:h-30 sm:w-30">
           <a href={item.product.url}>
             <Thumbnail url={item.product.thumbnail_url} nativeType={item.product.native_type} />
@@ -1033,11 +1418,11 @@ const CartItemComponent = ({
         <CartItemQuantity>{item.quantity}</CartItemQuantity>
       </div>
 
-      {/* min-w-2/5 keeps the title/tier column at least 40% of the row on narrow
-          viewports. Without a real floor, a wide CartItemEnd (long price strings on
-          free-trial memberships) squeezes this zero-basis column down to one letter
-          per line. */}
-      <CartItemMain className="min-w-2/5">
+      {/* From sm up, min-w-33 = two cartActionButtonClasses widths (w-15) plus the gap-3 between
+          them. Without it, a wide CartItemEnd (long price strings on free-trial
+          memberships) squeezes this zero-basis column until the buttons stack. Below sm the floor is
+          dropped so the nowrap price keeps its width and the title truncates instead. */}
+      <CartItemMain className="min-w-0 sm:min-w-33">
         <CartItemTitle>
           {/* dir="auto" lets RTL product names render right-to-left (gumroad-private#1259). */}
           <a href={item.product.url} className="no-underline" dir="auto">
@@ -1068,8 +1453,9 @@ const CartItemComponent = ({
             isPWYW ? (
               <Popover open={editPopoverOpen} onOpenChange={setEditPopoverOpen}>
                 <PopoverAnchor>
+                  {/* PopoverTrigger merges all-unset into the button, which drops box-sizing to content-box. */}
                   <PopoverTrigger asChild>
-                    <Button className="h-8 w-15 !p-0 !text-xs">Edit</Button>
+                    <Button className={classNames("box-border", cartActionButtonClasses)}>Edit</Button>
                   </PopoverTrigger>
                 </PopoverAnchor>
                 <PopoverContent className="max-h-[var(--radix-popover-content-available-height,80vh)] overflow-auto">
@@ -1096,24 +1482,7 @@ const CartItemComponent = ({
                 </PopoverContent>
               </Popover>
             ) : null}
-            <Button
-              className="h-8 w-15 !p-0 !text-xs"
-              onClick={() => {
-                const newItems = cart.items.filter((i) => i !== item);
-                updateCart({
-                  discountCodes: cart.discountCodes.filter(({ products }) =>
-                    Object.keys(products).some((permalink) =>
-                      newItems.some((item) => item.product.permalink === permalink),
-                    ),
-                  ),
-                  items: newItems.map(({ accepted_offer, ...rest }) => ({
-                    ...rest,
-                    accepted_offer:
-                      accepted_offer?.original_product_id === item.product.id ? null : (accepted_offer ?? null),
-                  })),
-                });
-              }}
-            >
+            <Button className={cartActionButtonClasses} onClick={() => removeCartItem(cart, item, updateCart)}>
               Remove
             </Button>
           </CartItemActions>
@@ -1124,12 +1493,28 @@ const CartItemComponent = ({
           second line on narrow viewports instead of squeezing the title column
           down to one letter per line. */}
       <CartItemEnd className="max-w-1/2 text-right">
-        <span className="current-price text-base font-bold sm:text-lg" aria-label="Price">
-          {presentmentPriceCents != null && buyerCurrencyDisplay
-            ? formatPresentmentCents(presentmentPriceCents, buyerCurrencyDisplay)
-            : formatCheckoutPrice(convertToUSD(item, price), buyerCurrencyDisplay)}
-        </span>
-        {hasFreeTrial(item, isGift) && item.product.free_trial ? (
+        {(() => {
+          const listedPrice =
+            presentmentPriceCents != null && buyerCurrencyDisplay
+              ? formatPresentmentCents(presentmentPriceCents, buyerCurrencyDisplay, { noCentsIfWhole })
+              : formatCheckoutPrice(convertToUSD(item, price), buyerCurrencyDisplay, { noCentsIfWhole });
+          return discountedPrice != null ? (
+            // Wraps the struck price under the discounted one when the half-width column is too narrow.
+            <span className="flex flex-wrap items-baseline justify-end gap-x-2">
+              <s className="text-sm font-normal text-muted" aria-label="Original price">
+                {listedPrice}
+              </s>
+              <span className="current-price text-base font-bold whitespace-nowrap sm:text-lg" aria-label="Price">
+                {discountedPrice}
+              </span>
+            </span>
+          ) : (
+            <span className="current-price text-base font-bold whitespace-nowrap sm:text-lg" aria-label="Price">
+              {listedPrice}
+            </span>
+          );
+        })()}
+        {freeTrial && item.product.free_trial ? (
           <>
             <span className="text-sm">
               {item.product.free_trial.duration.amount === 1
@@ -1144,7 +1529,9 @@ const CartItemComponent = ({
                     always a canonical USD amount. */}
                 {formatAmountPerRecurrence(
                   item.recurrence,
-                  formatCheckoutPrice(convertToUSD(item, discount.price), buyerCurrencyDisplay),
+                  formatCheckoutPrice(convertToUSD(item, discount.price), buyerCurrencyDisplay, {
+                    noCentsIfWhole,
+                  }),
                 )}{" "}
                 after
               </span>

@@ -35,6 +35,9 @@ module Product::Searchable
     "display_product_reviews" => ["display_product_reviews", "is_recommendable"],
     "is_adult" => "rated_as_adult",
     "native_type" => ["is_call", "native_type"],
+    # A bundle-to-digital conversion only flips this flags bit, so without it the index keeps
+    # is_bundle: true and the product is filtered out of every bundle selector.
+    "is_bundle" => "is_bundle",
     "price_currency_type" => "price_currency_type",
     "customizable_price" => "customizable_price",
   }.freeze
@@ -69,6 +72,7 @@ module Product::Searchable
   DEFAULT_SALES_VOLUME_RECENTNESS = 3.months
   HOT_AND_NEW_PRODUCT_RECENTNESS = 90.days
   TOP_CREATORS_SIZE = 6
+  MAX_TOP_CREATORS_SIZE = 50
 
   included do
     include Elasticsearch::Model
@@ -184,6 +188,9 @@ module Product::Searchable
       tags_aggregation_size = params[:user_id].present? && is_alive_on_profile ? MAX_NUMBER_OF_PROFILE_TAGS : MAX_NUMBER_OF_TAGS
       min_price_cents = price_filter_cents(params[:min_price], rounding: :ceil) if params[:min_price].present?
       max_price_cents = price_filter_cents(params[:max_price], rounding: :floor) if params[:max_price].present?
+      # Integer only: public search endpoints pass request params (strings, arrays) straight through,
+      # so only server-side callers can change the size.
+      top_creators_size = params[:top_creators_size].is_a?(Integer) ? params[:top_creators_size].clamp(1, MAX_TOP_CREATORS_SIZE) : TOP_CREATORS_SIZE
       search_options = Elasticsearch::DSL::Search.search do
         size params.fetch(:size, RECOMMENDED_PRODUCTS_PER_PAGE).to_i
         from (params[:from].to_i - 1).clamp(0, MAX_RESULT_WINDOW - size)
@@ -254,8 +261,12 @@ module Product::Searchable
             end
 
             if params[:tags]
+              # A tag name can carry a hyphen, and Discover/profile URLs spell spaces as hyphens, so
+              # the two spellings are indistinguishable once normalized. `tags.keyword` keeps the
+              # spelling the tag was saved with, so query both — `terms` ORs them.
+              tag_terms = Array.wrap(params[:tags]).flat_map { |tag| [tag.to_s, tag.to_s.tr(" ", "-")] }.uniq
               must do
-                terms "tags.keyword" => Array.wrap(params[:tags])
+                terms "tags.keyword" => tag_terms
               end
             end
 
@@ -396,7 +407,7 @@ module Product::Searchable
           aggregation "top_creators" do
             terms do
               field "user_id"
-              size TOP_CREATORS_SIZE
+              size top_creators_size
               order sales_volume_sum: :desc
 
               aggregation "sales_volume_sum" do
@@ -414,21 +425,34 @@ module Product::Searchable
 
       if (params[:ids].present? || params[:section].is_a?(SellerProfileSection)) && params[:sort] == ProductSortKey::PAGE_LAYOUT
         product_ids = Array(params[:ids] || params[:section].shown_products)
-        search_options[:query][:bool][:should] ||= []
-        product_ids.each_with_index do |id, i|
-          search_options[:query][:bool][:should] << { term: { _id: { value: id, boost: product_ids.size - i } } }
-        end
+        search_options[:query] = id_ordered_query(search_options[:query], product_ids) if product_ids.any?
       end
 
       if params[:curated_product_ids].present? && params[:sort] == ProductSortKey::CURATED
-        search_options[:query][:bool][:should] ||= []
-        params[:curated_product_ids].each_with_index do |id, i|
-          search_options[:query][:bool][:should] << { term: { _id: { value: id, boost: params[:curated_product_ids].size - i } } }
-        end
+        search_options[:query] = id_ordered_query(search_options[:query], params[:curated_product_ids])
       end
 
       search_options
     end
+
+    # Id ordering used to be one `should` term per id. Elasticsearch caps a bool query at
+    # `indices.query.bool.max_clause_count` clauses (20000 in production), so a profile section
+    # with more shown products than that answered 400 `too_many_clauses` on every page layout
+    # render. `function_score` filters are not counted against that cap; summing weights keeps
+    # the ids in the requested order by score. A doc matching no filter gets the default weight 1,
+    # so the weights start at 2 (n - i + 1): a hits' base score plus its weight is always above
+    # any doc the id filters did not match, and the list order is never broken by a tie.
+    def id_ordered_query(query, product_ids)
+      {
+        function_score: {
+          query:,
+          functions: product_ids.each_with_index.map { |id, i| { filter: { term: { _id: { value: id } } }, weight: product_ids.size - i + 1 } },
+          score_mode: "sum",
+          boost_mode: "sum",
+        }
+      }
+    end
+    private :id_ordered_query
 
     def price_filter_cents(value, rounding:)
       value = value.to_s
@@ -546,7 +570,7 @@ module Product::Searchable
       when "average_rating"    then average_rating
       when "reviews_count"     then reviews_count
       when "price_cents"       then price_cents
-      when "available_price_cents" then available_price_cents
+      when "available_price_cents" then discover_price_cents
       when "is_physical"       then is_physical
       when "is_subscription"   then is_recurring_billing
       when "is_bundle"         then is_bundle

@@ -34,6 +34,7 @@ describe ProfileSectionsPresenter do
       {
         **common_props(products_section),
         default_product_sort: "page_layout",
+        pagination: "button",
         search_results: {
           total: 2,
           filetypes_data: [],
@@ -43,7 +44,7 @@ describe ProfileSectionsPresenter do
         },
         show_filters: false,
       },
-      common_props(posts_section),
+      { **common_props(posts_section), layout: "list" },
       {
         **common_props(featured_product_section),
         featured_product_id: products.first.external_id
@@ -70,6 +71,61 @@ describe ProfileSectionsPresenter do
     end
   end
 
+  describe "single-flight cache rebuild" do
+    before { Rails.cache.clear }
+
+    it "builds once when concurrent requests miss the same cold entry, with a request-local cache" do
+      store = ActiveSupport::Cache::MemoryStore.new
+      store.singleton_class.prepend(ActiveSupport::Cache::Strategy::LocalCache)
+      allow(Rails).to receive(:cache).and_return(store)
+      stub_const("#{described_class}::BUILD_WAIT_INTERVAL", 0.01)
+      builds = Concurrent::AtomicFixnum.new(0)
+      waiting = Queue.new
+      release = Queue.new
+
+      threads = Array.new(4) do
+        Thread.new do
+          store.send(:with_local_cache) do
+            subject.send(:fetch_single_flight, "sections-key") do
+              builds.increment
+              3.times { waiting.pop }
+              release.pop
+              :built
+            end
+          end
+        end
+      end
+      # Each waiter has read the cold entry (local-cache miss) before the builder finishes.
+      3.times { waiting.push(true) }
+      sleep 0.2
+      release.push(true)
+
+      expect(threads.map(&:value)).to all(eq(:built))
+      expect(builds.value).to eq(1)
+    end
+
+    it "builds itself when the lock holder never finishes" do
+      stub_const("#{described_class}::BUILD_WAIT_TIMEOUT", 0.2)
+      Rails.cache.write("sections-key-build-lock", true, expires_in: 30.seconds)
+
+      expect(subject.send(:fetch_single_flight, "sections-key") { :built }).to eq(:built)
+    end
+
+    it "builds when the entry exists but reads back empty after the lock is taken" do
+      Rails.cache.write("sections-key", :stale)
+      allow(Rails.cache).to receive(:read).and_return(nil)
+
+      expect(subject.send(:fetch_single_flight, "sections-key") { :built }).to eq(:built)
+    end
+
+    it "lets a second request reuse the value the first one wrote" do
+      builds = 0
+      2.times { subject.send(:fetch_single_flight, "sections-key") { builds += 1 } }
+
+      expect(builds).to eq(1)
+    end
+  end
+
   describe "#props" do
     def common_sections_props
       sections = cached_sections_props
@@ -79,19 +135,21 @@ describe ProfileSectionsPresenter do
       sections
     end
 
-    def post_data(post)
-      {
+    def post_data(post, with_previews: false)
+      data = {
         id: post.external_id,
         name: post.name,
         slug: post.slug,
         published_at: post.published_at,
       }
+      data.merge!(featured_image_url: post.featured_image_url, message_snippet: post.message_snippet) if with_previews
+      data
     end
 
     it "returns the correct props for the seller" do
       sections = common_sections_props
       sections[0].merge!({ hide_header: false, shown_products: products.map(&:external_id), add_new_products: true })
-      sections[1].merge!({ shown_posts: posts.map(&:external_id), hide_header: false })
+      sections[1].merge!({ shown_posts: posts.map(&:external_id), hide_header: false, add_new_posts: false, layout: "list" })
       sections[2].merge!({ hide_header: false })
       sections[3].merge!({ hide_header: false })
       sections[4].merge!({ hide_header: true, header: subscribe_section.header })
@@ -102,7 +160,7 @@ describe ProfileSectionsPresenter do
                                                                                                                  show_ratings_filter: true,
                                                                                                                  creator_profile: ProfilePresenter.new(seller:, pundit_user: pundit_user_seller).creator_profile,
                                                                                                                  products: products.map { { id: ObfuscateIds.encrypt(_1.id), name: _1.name } },
-                                                                                                                 posts: posts.map(&method(:post_data)),
+                                                                                                                 posts: posts.map { post_data(_1, with_previews: true) },
                                                                                                                  wishlist_options: wishlists.map { { id: _1.external_id, name: _1.name } },
                                                                                                                  sections:,
                                                                                                                })
@@ -120,6 +178,28 @@ describe ProfileSectionsPresenter do
                                                                                               creator_profile: ProfilePresenter.new(seller:, pundit_user:).creator_profile,
                                                                                               sections:
                                                                                             })
+    end
+
+    it "sends a grid section's posts with their cover image and excerpt" do
+      with_image = posts.first
+      with_image.update!(message: %(<figure><img src="https://example.com/cover.jpg"></figure><p>Opening line</p>))
+      posts.second.update!(message: "<p>First paragraph</p><p>Second paragraph</p>")
+      posts_section.update!(layout: "grid")
+
+      section = subject.props(request:, pundit_user:, seller_custom_domain_url: nil)[:sections].find { _1[:id] == posts_section.external_id }
+
+      expect(section[:layout]).to eq("grid")
+      expect(section[:posts]).to contain_exactly(
+        a_hash_including(id: with_image.external_id, featured_image_url: "https://example.com/cover.jpg"),
+        a_hash_including(id: posts.second.external_id, featured_image_url: nil, message_snippet: "First paragraph Second paragraph"),
+      )
+    end
+
+    it "keeps a list section's posts to the row fields" do
+      section = subject.props(request:, pundit_user:, seller_custom_domain_url: nil)[:sections].find { _1[:id] == posts_section.external_id }
+
+      expect(section[:layout]).to eq("list")
+      expect(section[:posts].first.keys).to contain_exactly(:id, :name, :slug, :published_at)
     end
 
     it "clears featured_product_id from the section when the product is deleted via Link#delete!" do
@@ -148,6 +228,46 @@ describe ProfileSectionsPresenter do
 
       featured_section_props = result[:sections].find { _1[:type] == "SellerProfileFeaturedProductSection" }
       expect(featured_section_props[:props]).to be_nil
+    end
+  end
+
+  describe "card product loading" do
+    it "loads card products with a fixed number of queries no matter how many products sections there are" do
+      count_queries = lambda do |presenter|
+        queries = 0
+        callback = ->(*, payload) { queries += 1 if payload[:sql].include?("FROM `links`") }
+        ActiveSupport::Notifications.subscribed(callback, "sql.active_record") do
+          presenter.props(request:, pundit_user:, seller_custom_domain_url: nil)
+        end
+        queries
+      end
+
+      one_section = described_class.new(seller:, query: seller.seller_profile_sections.where(id: products_section.id))
+      one_section.cached_sections
+      baseline = count_queries.call(one_section)
+
+      # Give each section its own products — a shared set is served from the memoized map after the
+      # first section loads it, so the count would stay flat even without the upfront batch load.
+      # `add_new_products: false` stops `Link#add_to_profile_sections` appending these to every section.
+      products_section.update!(add_new_products: false)
+      extra_products = {}
+      more = 4.times.map do
+        section_product = create(:product, user: seller)
+        section = create(:seller_profile_products_section, seller:, add_new_products: false, shown_products: [section_product.id])
+        extra_products[section.external_id] = [section_product.external_id]
+        section
+      end
+      Link.import(force: true, refresh: true)
+
+      many_sections = described_class.new(seller:, query: seller.seller_profile_sections.where(id: [products_section.id, *more.map(&:id)]))
+      many_sections.cached_sections
+      expect(count_queries.call(many_sections)).to eq(baseline)
+
+      props = many_sections.props(request:, pundit_user:, seller_custom_domain_url: nil)
+      expect(props[:sections].size).to eq(5)
+      props[:sections].each do |section|
+        expect(section[:search_results][:products].map { _1[:id] }).to eq(extra_products.fetch(section[:id], products.map(&:external_id)))
+      end
     end
   end
 
@@ -193,6 +313,34 @@ describe ProfileSectionsPresenter do
         .to eq(other_seller.links.alive.any?(&:display_product_reviews?))
       expect(other_seller.links.alive.display_product_reviews.to_sql)
         .to include("`flags` & 65536")
+    end
+  end
+
+  describe "limited product inventory on grid cards" do
+    let!(:sections) { [products_section] }
+    let!(:limited_product) { create(:product, user: seller, tags:, name: "Limited Product", max_purchase_count: 1) }
+    let(:products_section) { create(:seller_profile_products_section, seller:, header: "Section!", shown_products: (products + [limited_product]).map(&:id)) }
+
+    before { Link.import(force: true, refresh: true) }
+
+    it "uses the inventory counts loaded with the cards" do
+      products.each { _1.update!(max_purchase_count: 10) }
+      queries = []
+      record = ->(*, payload) { queries << payload[:sql] if payload[:sql].match?(/SELECT `(links|base_variants)`\.`sales_count_for_inventory_cache` FROM/i) }
+      ActiveSupport::Notifications.subscribed(record, "sql.active_record") do
+        subject.props(request:, pundit_user:, seller_custom_domain_url: nil)
+      end
+
+      expect(queries).to be_empty
+    end
+
+    it "includes the remaining count and sales-limited flag on the product card" do
+      result = subject.props(request:, pundit_user:, seller_custom_domain_url: nil)
+      product_section = result[:sections].find { _1[:type] == "SellerProfileProductsSection" }
+      card = product_section[:search_results][:products].find { _1[:id] == limited_product.external_id }
+
+      expect(card[:quantity_remaining]).to eq(1)
+      expect(card[:is_sales_limited]).to eq(true)
     end
   end
 
@@ -357,6 +505,7 @@ describe ProfileSectionsPresenter do
             type: "SellerProfileProductsSection",
             show_filters: false,
             default_product_sort: ProductSortKey::PAGE_LAYOUT,
+            pagination: "button",
             search_results: {
               total: 2,
               filetypes_data: [],
@@ -386,6 +535,24 @@ describe ProfileSectionsPresenter do
         expect(props).to have_key(:products)
         expect(props).to have_key(:posts)
         expect(props).to have_key(:wishlist_options)
+      end
+    end
+
+    context "when the seller runs a shop-wide auto-applied sale" do
+      let!(:new_seller_products) { create_list(:product, 2, user: new_seller, price_cents: 2000) }
+      let!(:sale) { new_seller.offer_codes.create!(code: "BF30", amount_percentage: 30, universal: true, products: [], auto_apply: true, sale_label: "Black Friday") }
+
+      before do
+        Link.import(force: true, refresh: true)
+        Current.reset
+      end
+
+      it "prices every profile card with the sale and labels it" do
+        props = presenter.props(request:, pundit_user: visitor_pundit_user, seller_custom_domain_url: nil, editing: false, include_default_products_section: true)
+
+        cards = props[:sections].first[:search_results][:products]
+        expect(cards.size).to eq(2)
+        expect(cards).to all(include(price_cents: 1400, original_price_cents: 2000, sale_label: "Black Friday"))
       end
     end
 

@@ -131,7 +131,7 @@ describe("Email Creation Flow", :js, type: :system) do
     expect(installment.not_bought_variants).to be_nil
     expect(installment.affiliate_products).to be_nil
     expect(installment.send_emails).to be(true)
-    expect(installment.shown_on_profile).to be(true)
+    expect(installment.shown_on_profile).to be(false)
     expect(installment.paid_more_than_cents).to eq(100)
     expect(installment.paid_less_than_cents).to eq(1000)
     expect(installment.created_after).to be_present
@@ -202,7 +202,6 @@ describe("Email Creation Flow", :js, type: :system) do
 
     fill_in "Title", with: "Hello"
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-    sleep 0.5 # wait for the message editor to update
     click_on "Save"
     wait_for_ajax
     expect(page).to have_alert(text: "Email created!")
@@ -222,7 +221,7 @@ describe("Email Creation Flow", :js, type: :system) do
     expect(installment.not_bought_variants).to be_nil
     expect(installment.affiliate_products).to be_nil
     expect(installment.send_emails).to be(true)
-    expect(installment.shown_on_profile).to be(true)
+    expect(installment.shown_on_profile).to be(false)
     expect(installment.paid_more_than_cents).to be_nil
     expect(installment.paid_less_than_cents).to be_nil
     expect(installment.created_after).to be_nil
@@ -265,7 +264,6 @@ describe("Email Creation Flow", :js, type: :system) do
 
     fill_in "Title", with: "Hello"
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-    sleep 0.5 # wait for the message editor to update
     click_on "Save"
     wait_for_ajax
     expect(page).to have_alert(text: "Email created!")
@@ -317,7 +315,6 @@ describe("Email Creation Flow", :js, type: :system) do
 
     fill_in "Title", with: "Hello"
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-    sleep 0.5 # wait for the message editor to update
     click_on "Save"
     expect(page).to have_alert(text: "Email created!")
 
@@ -330,6 +327,42 @@ describe("Email Creation Flow", :js, type: :system) do
     click_on "Cancel"
     expect(page).to have_current_path("#{emails_path}/drafts")
     expect(page).to have_table_row({ "Subject" => "Hello", "Sent to" => "Your followers", "Audience" => "2" })
+  end
+
+  it "creates a follower-type email for the people on a product's waitlist" do
+    product = create(:product, name: "Snooze Bar", user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current)
+    create(:product, name: "Sample product", user: seller)
+    on_waitlist = create(:active_follower, user: seller)
+    create(:waitlist_entry, follower: on_waitlist, product:)
+    create(:active_follower, user: seller)
+    index_audience_members_into_elasticsearch
+
+    visit emails_path
+    click_on "New email", match: :first
+
+    expect(page).not_to have_combo_box("Joined the waitlist for")
+    choose "Followers only"
+    expect(page).to have_text("Audience 2 / 2", normalize_ws: true)
+
+    find(:combo_box, "Joined the waitlist for").click
+    expect(page).to have_combo_box("Joined the waitlist for", expanded: true, with_options: ["Snooze Bar"])
+    select_combo_box_option "Snooze Bar", from: "Joined the waitlist for"
+    expect(page).to have_text("Audience 1 / 2", normalize_ws: true)
+
+    fill_in "Title", with: "Snooze Bar is out"
+    set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "It launched today.")
+    click_on "Save"
+    expect(page).to have_alert(text: "Email created!")
+
+    installment = Installment.last
+    expect(installment.follower_type?).to be(true)
+    expect(installment.waitlisted_products).to eq([product.unique_permalink])
+    expect(installment.audience_members_count).to eq(1)
+
+    visit current_path
+    within :fieldset, "Joined the waitlist for" do
+      expect(page).to have_button("Snooze Bar")
+    end
   end
 
   it "creates an affiliate-type email" do
@@ -389,7 +422,6 @@ describe("Email Creation Flow", :js, type: :system) do
     expect(page).to_not have_select("From")
     fill_in "Title", with: "Hello"
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-    sleep 0.5 # wait for the message editor to update
 
     click_on "Save"
     wait_for_ajax
@@ -409,7 +441,7 @@ describe("Email Creation Flow", :js, type: :system) do
     expect(installment.not_bought_variants).to be_nil
     expect(installment.affiliate_products).to match_array([product.unique_permalink, another_product.unique_permalink])
     expect(installment.send_emails).to be(true)
-    expect(installment.shown_on_profile).to be(true)
+    expect(installment.shown_on_profile).to be(false)
     expect(installment.paid_more_than_cents).to be_nil
     expect(installment.paid_less_than_cents).to be_nil
     expect(installment.created_after).to be_nil
@@ -448,6 +480,21 @@ describe("Email Creation Flow", :js, type: :system) do
 
     find(:combo_box, fieldset: "Affiliated products").click
     expect(page).to have_combo_box(fieldset: "Affiliated products", expanded: true, with_options: ["Sample product"])
+  end
+
+  it "saves the message typed right before clicking Save" do
+    visit "#{emails_path}/new"
+
+    fill_in "Title", with: "Hello"
+    # Type and click Save in one browser task, so the click always lands before the
+    # editor's 500ms debounce copies the message into the form.
+    page.execute_script(<<~JS, find("[aria-label='Email message']"))
+      arguments[0].editor.commands.insertContent("Hello, world!");
+      Array.from(document.querySelectorAll("button")).find((button) => button.textContent.trim() === "Save").click();
+    JS
+    expect(page).to have_alert(text: "Email created!")
+
+    expect(Installment.last.message).to eq("<p>Hello, world!</p>")
   end
 
   it "does not upload unsupported file as a subtitle" do
@@ -497,7 +544,6 @@ describe("Email Creation Flow", :js, type: :system) do
       expect(page).to have_text("I have recently updated some files associated with Sample product. They're yours for free.")
     end
 
-    sleep 0.5 # wait for the message editor to update
     click_on "Save"
     wait_for_ajax
     expect(page).to have_alert(text: "Email created!")
@@ -545,7 +591,6 @@ describe("Email Creation Flow", :js, type: :system) do
         expect(page).to have_link("Get your bundle", href: short_link_url(product, host: DOMAIN))
         expect(page).to have_text("Thanks for your support!")
       end
-      sleep 0.5 # wait for the message editor to update
 
       click_on "Save"
       wait_for_ajax
@@ -589,7 +634,6 @@ describe("Email Creation Flow", :js, type: :system) do
     expect(page).to have_checked_field("Send email")
     fill_in "Title", with: "Hello"
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-    sleep 0.5 # wait for the message editor to update
 
     # Does not create an email if the schedule date is invalid while scheduling it
     select_disclosure "Publish" do
@@ -646,7 +690,6 @@ describe("Email Creation Flow", :js, type: :system) do
 
     # Creates and publishes an email if all required fields are present and valid
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-    sleep 1 # wait for the message editor to update
 
     select_disclosure "Publish" do
       click_on "Publish now"
@@ -697,6 +740,31 @@ describe("Email Creation Flow", :js, type: :system) do
     expect(Installment.count).to eq(0)
   end
 
+  it "refuses to publish a has-opened email that matches fewer customers than the floor" do
+    product = create(:product, name: "Sample product", user: seller)
+    buyers = create_list(:purchase, 6, link: product)
+    opened_post = create(:seller_post, :published, seller:, name: "October update")
+    allow(EmailEngagementDynamoStore).to receive(:opened_recipient_purchase_ids).with(opened_post.id).and_return(buyers.first(4).map(&:id))
+    index_audience_members_into_elasticsearch
+
+    visit emails_path
+    click_on "New email", match: :first
+    fill_in "Title", with: "Hello"
+    set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
+    choose "Customers only"
+    select "October update", from: "Has opened (approximate)"
+    wait_for_ajax
+    expect(page).to have_text("Audience Hidden for privacy / 6", normalize_ws: true)
+
+    select_disclosure "Send" do
+      click_on "Send now"
+    end
+    wait_for_ajax
+
+    expect(page).to have_alert(text: "Fewer than 5 customers match these filters. Remove a filter to send this email.")
+    expect(seller.installments.where(name: "Hello")).to be_empty
+  end
+
   context "when both 'Send email' and 'Post to profile' channels are selected" do
     it "creates and previews the email" do
       product = create(:product, name: "Sample product", user: seller)
@@ -711,7 +779,6 @@ describe("Email Creation Flow", :js, type: :system) do
       expect(page).to have_checked_field("Send email")
       fill_in "Title", with: "Hello"
       set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-      sleep 0.5 # wait for the message editor to update
 
       # Sends the preview email
       select_disclosure "Preview" do
@@ -737,7 +804,6 @@ describe("Email Creation Flow", :js, type: :system) do
       # Creates and opens the post in a new window
       fill_in "Title", with: "My post"
       set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-      sleep 0.5 # wait for the message editor to update
 
       new_window = window_opened_by do
         select_disclosure "Preview" do
@@ -787,7 +853,6 @@ describe("Email Creation Flow", :js, type: :system) do
 
       fill_in "Title", with: "Hello"
       set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-      sleep 0.5 # wait for the message editor to update
 
       click_on "Preview"
       wait_for_ajax
@@ -821,7 +886,6 @@ describe("Email Creation Flow", :js, type: :system) do
       expect(page).to_not have_disclosure("Preview")
       fill_in "Title", with: "My post"
       set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-      sleep 0.5 # wait for the message editor to update
 
       new_window = window_opened_by do
         click_on "Preview"
@@ -860,10 +924,6 @@ describe("Email Creation Flow", :js, type: :system) do
     uncheck "Allow comments"
     fill_in "Title", with: "Hello"
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-    # The editor pushes its content into the form state through a 500ms debounce
-    # (see handleMessageChange in EmailForm.tsx), so publishing sooner than that
-    # submits an empty message and trips the "Please include a message" validation.
-    sleep 1 # wait for the message editor to update
     # Allows attaching files to the email
     upload_attachment("thing.mov")
     select_disclosure "Publish" do
@@ -918,8 +978,6 @@ describe("Email Creation Flow", :js, type: :system) do
     fill_in "Title", with: "Test Email"
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "This is a test email.")
 
-    sleep 0.5 # wait for the message editor to update
-
     click_on "Save"
     expect(page).to have_alert(text: "Email created!")
 
@@ -956,7 +1014,6 @@ describe("Email Creation Flow", :js, type: :system) do
       expect(page).to have_text("$10 $9")
     end
 
-    sleep 1
     click_on "Save"
     expect(page).to have_alert(text: "Email created!")
 
@@ -976,9 +1033,7 @@ describe("Email Creation Flow", :js, type: :system) do
     expect(installment.message).to eq("<p>Hi there!</p><upsell-card productid=\"#{product.external_id}\" discount='{\"type\":\"fixed\",\"cents\":100}' id=\"#{upsell.external_id}\"></upsell-card>")
 
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "")
-    sleep 0.5 # wait for the message editor to update
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Hello, world!")
-    sleep 0.5 # wait for the message editor to update
     click_on "Save"
     expect(page).to have_alert(text: "Changes saved!")
 

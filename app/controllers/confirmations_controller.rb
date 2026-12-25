@@ -12,19 +12,35 @@ class ConfirmationsController < Devise::ConfirmationsController
     @user = User.find_or_initialize_with_error_by(:confirmation_token, params[:confirmation_token])
 
     if @user.errors.present?
-      flash[:alert] = "You have already been confirmed."
+      # A token that resolves to no user is a superseded or mistyped link, not an
+      # already-confirmed account — that case lands in the branch below.
+      flash[:alert] = "This confirmation link is no longer valid. If you requested a new confirmation email, please use the link in the most recent one."
       return redirect_to root_url
     end
 
     if @user.confirm
-      sign_in @user
-      logged_in_user.reload
+      if user_signed_in? && logged_in_user != @user
+        # Confirming an address must not take over someone else's session: a creator confirming a brand
+        # account they administer is signed in as themselves, and that account has no memberships to
+        # switch back from. The confirmed account's browser sessions still go.
+        @user.invalidate_browser_sessions!
+      else
+        sign_in @user
+        logged_in_user.reload
 
-      invalidate_active_sessions_except_the_current_session!(revoke_mobile_tokens: false)
+        invalidate_active_sessions_except_the_current_session!(revoke_mobile_tokens: false)
+      end
 
       flash[:notice] = "Your account has been successfully confirmed!"
-      redirect_to after_confirmation_path_for(:user, @user)
+      redirect_to after_confirmation_path_for(:user, logged_in_user)
     else
+      # The token resolved, so the link is current; the failure is in applying the
+      # pending address (already confirmed, or the address was taken since).
+      flash[:alert] = if @user.errors.added?(:email, :already_confirmed)
+        "You have already been confirmed."
+      else
+        @user.errors.full_messages.to_sentence
+      end
       redirect_to root_url
     end
   end

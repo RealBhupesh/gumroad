@@ -167,9 +167,9 @@ class CustomerLowPriorityMailer < ApplicationMailer
       else
         "Upcoming automatic membership renewal"
       end
-    @date = @subscription.end_time_of_subscription.strftime("%B %e, %Y")
+    @date = @subscription.renews_at.strftime("%B %e, %Y")
     original_purchase = @subscription.original_purchase
-    @price = original_purchase.format_price_in_currency(@subscription.current_subscription_price_cents)
+    @price = original_purchase.format_displayed_price_cents(@subscription.next_charge_price_cents(as_of: @subscription.renews_at))
     @delivery_options = { reply_to: @subscription.seller.support_or_form_email }
   end
 
@@ -188,8 +188,8 @@ class CustomerLowPriorityMailer < ApplicationMailer
       ) + "You can modify or cancel your membership at any time."
     @next_payment_date = @subscription.end_time_of_subscription.strftime("%B %e, %Y")
     original_purchase = @subscription.original_purchase
-    @previous_price = original_purchase.format_price_in_currency(original_purchase.displayed_price_cents)
-    @new_price = original_purchase.format_price_in_currency(new_price)
+    @previous_price = original_purchase.format_displayed_price_cents(original_purchase.displayed_price_cents)
+    @new_price = original_purchase.format_displayed_price_cents(new_price)
     if original_purchase.has_tax_label?
       @previous_price += " (plus taxes)"
       @new_price += " (plus taxes)"
@@ -385,6 +385,8 @@ class CustomerLowPriorityMailer < ApplicationMailer
     @title = "Liked #{@product_name}? Give it a review!"
     @unsub_link = review_reminder_unsubscribe_url(@purchase.purchaser, @purchase.email, purchase: @purchase)
     @purchaser_name = @purchase.full_name.presence || @purchase.purchaser&.name&.presence
+    @seller_message = @purchase.seller.review_reminder_message.presence
+    @seller_name = @purchase.seller.name_or_username
 
     # For a bundle, the reminder is about reviewing the bundle itself. The bundle's
     # download page can't be used here because it redirects to the library, which has
@@ -427,6 +429,10 @@ class CustomerLowPriorityMailer < ApplicationMailer
     @title = "Liked your order? Leave some reviews!"
     @purchaser_name = recipient_purchase.full_name.presence || purchaser&.name&.presence
     @review_url = reviews_url
+    # An order can mix sellers; one seller's note would read as if it spoke for the others.
+    sellers = reviewable.map(&:seller).uniq
+    @seller_message = sellers.one? ? sellers.first.review_reminder_message.presence : nil
+    @seller_name = sellers.first.name_or_username
     email = purchaser&.email || recipient_purchase.email
     @unsub_link = review_reminder_unsubscribe_url(purchaser, email, purchase: recipient_purchase)
 
@@ -471,7 +477,56 @@ class CustomerLowPriorityMailer < ApplicationMailer
     )
   end
 
+  # Replies go to the creator, who is the one deciding.
+  def refund_request_received(refund_request_id)
+    return unless load_refund_request(refund_request_id, status: "requested")
+    # A late send would quote a date already gone; the escalation notice follows instead.
+    return if @refund_request.escalation_deadline.past?
+
+    @respond_by = @refund_request.escalation_deadline.strftime(PurchaseRefundRequest::DATE_FORMAT)
+    @reason_copy = PurchaseRefundRequest::REASON_LABELS[@refund_request.reason]
+    send_refund_request_email(
+      subject: "Your refund request for #{@purchase.link.name} was sent to #{@seller_name}",
+      reply_to: @purchase.seller.support_or_form_email
+    )
+  end
+
+  # Replies go to support, who now owns the request.
+  def refund_request_escalated(refund_request_id)
+    return unless load_refund_request(refund_request_id, status: "escalated")
+
+    send_refund_request_email(
+      subject: "Gumroad support is reviewing your refund request for #{@purchase.link.name}",
+      reply_to: ApplicationMailer::SUPPORT_EMAIL
+    )
+  end
+
   private
+    # Skips the send when the purchase was refunded or disputed before this delivered.
+    def load_refund_request(refund_request_id, status:)
+      # Queued right after the row changes, before a replica may have it.
+      ApplicationRecord.connected_to(role: :writing) do
+        @refund_request = PurchaseRefundRequest.find_by(id: refund_request_id)
+        @purchase = @refund_request&.purchase
+      end
+      return false if @purchase.nil? || !EmailFormatValidator.valid?(@refund_request.email)
+      return false unless PurchaseRefundRequest.flow_enabled?(@purchase)
+      return false unless @refund_request.status == status
+
+      @seller_name = @purchase.seller.name_or_username
+      @page_link = PurchaseRefundRequest.page_link(@purchase)
+      true
+    end
+
+    def send_refund_request_email(subject:, reply_to:)
+      mail(
+        to: @refund_request.email,
+        reply_to:,
+        subject:,
+        delivery_method_options: MailerInfo.random_delivery_method_options(domain: :customers, seller: @purchase.seller, to: @refund_request.email)
+      )
+    end
+
     # The token is a sessionless capability over the purchaser account's preference, so it may
     # only travel to that account's own address. A purchase can be claimed into a different
     # account (Users#add_purchase_to_library, UrlRedirects, support reassignment) while

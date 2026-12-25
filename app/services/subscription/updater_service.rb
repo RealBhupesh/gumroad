@@ -3,15 +3,26 @@
 class Subscription::UpdaterService
   include CurrencyHelper
 
-  attr_reader :subscription, :gumroad_guid, :params, :logged_in_user, :remote_ip
+  MANDATE_PENDING_RESTART_MESSAGE = "Your bank is still confirming this card for recurring payments. You haven't been charged, and your membership hasn't restarted yet. Please try again later."
+  MANDATE_PENDING_RENEWAL_MESSAGE = "Your bank is still confirming this card for recurring payments. We saved the card and haven't charged you. Your membership stays active, and automatic renewals resume once your bank confirms."
+  MANDATE_PENDING_PLAN_CHANGE_MESSAGE = "Your bank is still confirming this card for recurring payments. You haven't been charged, and your plan hasn't changed. Please try again once your bank confirms."
+  MANDATE_PENDING_SAVED_CARD_MESSAGE = "Your bank is still confirming your saved card for recurring payments. You haven't been charged, and nothing was changed. Your membership stays active, and automatic renewals resume once your bank confirms."
+  MANDATE_PENDING_SAVED_CARD_RETRY_MESSAGE = "Your bank is still confirming your saved card for recurring payments. You haven't been charged, and nothing was changed. Please try again once your bank confirms."
+  HELD_MANDATE_ENDED_MESSAGE = "We could not verify this card for recurring payments. Please use a different payment method."
+  PRICE_TOO_LARGE_MESSAGE = "Sorry, the price entered is too large."
+  # Buyer-submitted amounts, coerced to Integer in #initialize, that can end up on the new purchase's price_cents.
+  PRICE_PARAMS = %i[price_range perceived_price_cents perceived_upgrade_price_cents submitted_pre_discount_price_cents].freeze
+
+  attr_reader :subscription, :gumroad_guid, :params, :logged_in_user, :remote_ip, :manage_cookie_verified
   attr_accessor :original_purchase, :original_price, :new_purchase, :upgrade_purchase,
                 :overdue_for_charge, :is_resubscribing, :is_pending_cancellation,
                 :calculate_upgrade_cost_as_of, :prorated_discount_price_cents,
                 :card_data_handling_mode, :card_data_handling_error, :chargeable,
-                :api_notification_sent
+                :api_notification_sent, :indian_card_mandate_pending, :had_indian_card_mandate_stop
 
-  def initialize(subscription:, params:, logged_in_user:, gumroad_guid:, remote_ip:)
+  def initialize(subscription:, params:, logged_in_user:, gumroad_guid:, remote_ip:, manage_cookie_verified: false)
     @subscription = subscription
+    @manage_cookie_verified = manage_cookie_verified
     @params = params
     @logged_in_user = logged_in_user
     @gumroad_guid = gumroad_guid
@@ -34,7 +45,14 @@ class Subscription::UpdaterService
     end
   end
 
-  def perform
+  def perform(inventory_locked: false)
+    # Keep checkout and Manage under the same lock until the inventory callbacks run after commit.
+    if !inventory_locked && product.is_legacy_subscription? && !product.allow_parallel_purchases?
+      inventory = Purchase::CreateService.inventory_lock_for(product)
+      token = inventory.lock
+      return { success: false, error_message: "Sorry, something went wrong. Please try again." } unless token
+    end
+
     error_message = validate_params
     return { success: false, error_message: } if error_message.present?
 
@@ -51,6 +69,11 @@ class Subscription::UpdaterService
       return { success: false, error_message: "This product is no longer available, so this membership can't be restarted." }
     end
 
+    # A pending cancellation is still the member's current term. Only an ended membership is a restart.
+    if is_resubscribing && !is_pending_cancellation && restart_tiers.any?(&:closed_to_new_buyers?)
+      return { success: false, error_message: "Sold out, please go back and pick another option." }
+    end
+
     if is_resubscribing && subscription.cancelled_by_seller? && use_existing_card?
       return {
         success: false,
@@ -65,7 +88,15 @@ class Subscription::UpdaterService
 
     result = nil
     terminated_or_scheduled_for_termination = subscription.termination_date.present?
-    had_indian_card_mandate_stop = subscription.renewal_disabled_due_to_indian_card_mandate?
+    self.had_indian_card_mandate_stop = subscription.renewal_disabled_due_to_indian_card_mandate?
+    # Resume a held mandate on the unchanged plan first, so a plan change below is checked like any active mandate.
+    pre_resumed = false
+    if use_existing_card? && !is_resubscribing && subscription.indian_card_mandate_held?
+      pre_resumed = subscription.resume_held_indian_card_mandate!
+      return { success: false, error_message: HELD_MANDATE_ENDED_MESSAGE } if subscription.indian_card_mandate_requires_reauthorization?
+      # Resuming reloads the subscription, so drop the stale copy before contact edits are written to it.
+      self.original_purchase = subscription.original_purchase
+    end
     replacement_card = nil
     had_saved_card = false
     seller_price_changed = is_resubscribing && price_changed?
@@ -101,7 +132,7 @@ class Subscription::UpdaterService
       ActiveRecord::Base.transaction do
         # Update subscription contact info
         if params[:contact_info].present?
-          params[:contact_info][:country] = ISO3166::Country[params[:contact_info][:country]]&.common_name
+          params[:contact_info][:country] = ISO3166::Country[params[:contact_info][:country]]&.common_name if params[:contact_info].key?(:country)
           original_purchase.is_updated_original_subscription_purchase = true
           original_purchase.update!(params[:contact_info])
         end
@@ -136,6 +167,7 @@ class Subscription::UpdaterService
         end
 
         if !same_plan_and_price? || (is_resubscribing && discount_changed) || seller_price_changed
+          archive_other_unarchived_originals! if is_resubscribing
           self.new_purchase = subscription.update_current_plan!(
             new_variants: variants,
             new_price: price,
@@ -157,9 +189,6 @@ class Subscription::UpdaterService
           # price and ongoing subscription price. Skip this step if the plan is not
           # changing.
           validate_perceived_prices_match
-
-          # delete pending plan changes
-          subscription.subscription_plan_changes.alive.update_all(deleted_at: Time.current)
         end
 
         if replacement_card.present?
@@ -191,6 +220,16 @@ class Subscription::UpdaterService
           validate_saved_indian_card_mandate! if use_existing_card?
         end
 
+        # Keep the card, with renewal stopped, but neither restart nor charge until the bank confirms the mandate.
+        if indian_card_mandate_pending
+          log_mandate_pending_hold(subscription.stripe_mandate_id, card: "new")
+          result = { success: false, error_message: mandate_pending_message }
+          next
+        end
+
+        # delete pending plan changes
+        subscription.subscription_plan_changes.alive.update_all(deleted_at: Time.current) if !same_plan_and_price? || overdue_for_charge
+
         if !apply_plan_change_immediately?
           # If not an upgrade or changing plans during trial period, roll back changes
           # made by `Subscription#update_current_plan!`
@@ -213,8 +252,10 @@ class Subscription::UpdaterService
             discount_changed:,
             seller_price_changed:
           )
-        # Restart subscription if necessary
-        subscription.resubscribe! if is_resubscribing
+        if is_resubscribing
+          check_restart_inventory! if subscription.deactivated? && product.is_legacy_subscription?
+          subscription.resubscribe!
+        end
 
         if saved_card_mandate_terms_changed && !should_charge_user?
           subscription.require_indian_card_mandate_reauthorization!
@@ -253,6 +294,14 @@ class Subscription::UpdaterService
       result = { success: false, error_message: e.message }
     end
 
+    # The rollback undid ending the hold, so end it again outside the transaction for the reauthorization and email to commit.
+    subscription.reload.resume_held_indian_card_mandate! if @held_indian_card_mandate_ended
+
+    # Charge a membership the failed update left resumed: the scan skips unpaid ones and those whose last charge failed.
+    if pre_resumed && !result[:success] && subscription.reload.overdue_for_charge?
+      RecurringChargeWorker.perform_async(subscription.id)
+    end
+
     subscription.update_flag!(:is_resubscription_pending_confirmation, true, true) if is_resubscribing && result[:requires_card_action]
 
     if apply_plan_change_immediately? && !same_variants? && result[:success] && !result[:requires_card_action]
@@ -261,14 +310,65 @@ class Subscription::UpdaterService
 
     subscription.send_restart_notifications! if is_resubscribing && result[:success] && !result[:requires_card_action] && terminated_or_scheduled_for_termination
 
+    # A restart that still needs card approval is logged by Purchase::ConfirmService once the buyer approves.
+    subscription.log_indian_card_mandate_restart if is_resubscribing && result[:success] && !result[:requires_card_action]
+
     result
+  ensure
+    inventory.unlock(token) if token
+  end
+
+  def selected_plan_indian_card_mandate_terms(billing_info:)
+    error_message = validate_params
+    raise Subscription::UpdateFailed, error_message if error_message.present?
+
+    self.original_purchase = subscription.original_purchase
+    self.original_price = subscription.price
+    self.is_resubscribing = !subscription.alive?(include_pending_cancellation: false)
+    return if same_plan_and_price?
+
+    terms_with_rate = nil
+    ActiveRecord::Base.transaction do
+      archive_other_unarchived_originals! if is_resubscribing
+      subscription.update_current_plan!(
+        new_variants: variants,
+        new_price: price,
+        new_quantity: params[:quantity],
+        perceived_price_cents: purchase_perceived_price_cents(original_purchase.purchase_offer_code_discount),
+        clear_deleted_discount: should_clear_original_discount?,
+        authenticated_offer_code_buyer: logged_in_user,
+        submitted_pre_discount_price_cents: params[:submitted_pre_discount_price_cents] || params[:price_range],
+        skip_preparing_for_charge: true,
+      )
+      terms_with_rate = subscription.reload.indian_card_mandate_terms_with_rate(billing_info:, authenticated_offer_code_buyer: logged_in_user)
+      raise ActiveRecord::Rollback
+    end
+    terms_with_rate
+  ensure
+    subscription.reload
   end
 
   private
     def validate_params
+      price_error = submitted_price_range_error
+      return price_error if price_error.present?
+
+      return version_selection_error if product.is_legacy_subscription? && params[:variants].present?
+
       return if !tiered_membership? || (variants.present? && price.present?)
 
       "Please select a valid tier and payment option."
+    end
+
+    # The submitted prices are integers the client controls, and a plan change writes them into the new
+    # purchase's price_cents. A value past the 4-byte column therefore raised ActiveModel::RangeError out of
+    # the INSERT and 500ed the request (Sentry GUMROAD-2BS). Reject it here, the way BasePrice::Shared does
+    # for a product price, so the buyer sees a normal message instead.
+    def submitted_price_range_error
+      submitted = params.slice(*PRICE_PARAMS).values.compact
+      return unless submitted.any? { |cents| cents > BasePrice::Shared::MAX_PRICE_CENTS }
+
+      PRICE_TOO_LARGE_MESSAGE
     end
 
     def validate_perceived_prices_match
@@ -335,15 +435,41 @@ class Subscription::UpdaterService
       customer_matches = setup_intent&.customer_id == credit_card.stripe_customer_id
       binding_matches = setup_intent&.payment_method_id == payment_method_id &&
         StripeChargeProcessor.mandate_matches_payment_method?(mandate, payment_method_id)
-      terms_match = indian_card_setup_intent_terms_match?(setup_intent)
+      terms_match = subscription.indian_card_setup_intent_terms_match?(
+        setup_intent,
+        billing_info: params[:contact_info],
+        authenticated_offer_code_buyer: logged_in_user
+      )
+      # Resume ends a hold whose mandate currency is not the in-force fixing's (or, unfixed, the listing's), so never create one.
+      fixing = subscription.current_later_charge_presentment
+      mandate_currency = setup_intent&.card_mandate_options&.currency.to_s.downcase
+      hold_resumable = if fixing.present?
+        subscription.indian_card_presentment_in_force?(fixing) && mandate_currency == fixing.presentment_currency
+      else
+        mandate_currency == subscription.indian_card_mandate_listing_currency
+      end
+      pending = status == "pending" && mandate_pending_hold_allowed? && (is_resubscribing || hold_resumable)
 
-      unless status == "active" && customer_matches && binding_matches && terms_match
+      unless (status == "active" || pending) && customer_matches && binding_matches && terms_match
         ErrorNotifier.notify(
           "Indian card update rejected without an active e-mandate",
           subscription: subscription.external_id,
-          mandate_status: status
+          mandate_status: status,
+          is_resubscribing:,
+          renewal_paused_for_mandate: had_indian_card_mandate_stop,
+          new_purchase_present: new_purchase.present?,
+          member_verified: member_verified?,
+          customer_matches:,
+          binding_matches:,
+          terms_match:,
+          hold_resumable:
         )
         raise Subscription::UpdateFailed, "We could not verify this card for recurring payments. Please try the card again or use a different payment method."
+      end
+
+      if pending
+        self.indian_card_mandate_pending = true
+        return { clear_mandate_stop: true, stripe_mandate_id: mandate.id, mandate_pending: true }
       end
 
       stripe_chargeable = chargeable&.get_chargeable_for(StripeChargeProcessor.charge_processor_id)
@@ -360,47 +486,47 @@ class Subscription::UpdaterService
         credit_card.requires_mandate?
     end
 
-    def indian_card_setup_intent_terms_match?(setup_intent)
-      return false unless setup_intent&.usage == "off_session"
-      return false unless setup_intent.metadata[:gumroad_subscription_id] == subscription.external_id
-
-      mandate_options = setup_intent.card_mandate_options
-      return false if mandate_options.blank?
-
-      # Recompute the terms with the rate stamped when the setup intent was created, so a
-      # cached-rate refresh between setup and this validation cannot reject the mandate the
-      # buyer just approved. The stamp is server-authored metadata; a missing or unusable
-      # value falls back to the live rate (intents created before the stamp existed).
-      fixed_rate = BigDecimal(setup_intent.metadata[:gumroad_mandate_rate].to_s, exception: false)
-      fixed_rate = nil unless fixed_rate&.positive?
-      expected_terms = subscription.indian_card_mandate_terms(
-        billing_info: params[:contact_info],
-        authenticated_offer_code_buyer: logged_in_user,
-        fixed_rate:
-      )
-      return false if expected_terms.blank?
-
-      mandate_options.amount_type == "maximum" &&
-        mandate_options.amount.to_i == expected_terms[:amount] &&
-        mandate_options.currency.to_s.downcase == expected_terms[:currency] &&
-        StripeChargeProcessor.indian_card_mandate_reference_for_subscription?(
-          mandate_options.reference,
-          subscription.external_id
-        ) &&
-        mandate_options.interval == expected_terms[:interval] &&
-        mandate_options.interval_count == expected_terms[:interval_count] &&
-        Array(mandate_options.supported_types).include?("india")
+    # A plain restart, or a card update on a membership whose renewals the mandate paused, can wait for the bank.
+    # A plan, price or discount change is applied only with its charge, so it still needs an active mandate.
+    # The hold saves the card and contact details, so only the member may hold.
+    def mandate_pending_hold_allowed?
+      new_purchase.nil? && member_verified? && mandate_pending_hold_applies?
     end
 
-    def update_subscription_credit_card!(credit_card, clear_mandate_stop: false, stripe_mandate_id: nil)
+    def mandate_pending_hold_applies?
+      (is_resubscribing || had_indian_card_mandate_stop) && subscription.india_card_mandate_pending_restart_enabled?
+    end
+
+    def mandate_pending_message(saved_card: false)
+      return MANDATE_PENDING_RESTART_MESSAGE if is_resubscribing
+      # A plan change rolls back with the pending card, so the renewal message would promise a change that never happens.
+      return MANDATE_PENDING_PLAN_CHANGE_MESSAGE if new_purchase.present?
+
+      return MANDATE_PENDING_RENEWAL_MESSAGE unless saved_card
+
+      # Only a hold is rechecked in the background; any other paused membership must come back and retry.
+      subscription.indian_card_mandate_held? ? MANDATE_PENDING_SAVED_CARD_MESSAGE : MANDATE_PENDING_SAVED_CARD_RETRY_MESSAGE
+    end
+
+    def log_mandate_pending_hold(mandate_id, card:)
+      subscription.log_indian_card_mandate_hold_event("held", mandate_id:, path: is_resubscribing ? "restart" : "live", card:)
+    end
+
+    def member_verified?
+      manage_cookie_verified || (logged_in_user.present? && logged_in_user.id == subscription.user_id)
+    end
+
+    def update_subscription_credit_card!(credit_card, clear_mandate_stop: false, stripe_mandate_id: nil, mandate_pending: false)
       subscription.credit_card = credit_card
       if clear_mandate_stop
         subscription.stripe_mandate_id = stripe_mandate_id
-        subscription.renewal_disabled_due_to_indian_card_mandate = false
+        subscription.renewal_disabled_due_to_indian_card_mandate = mandate_pending
+        # A restart hold waits for the buyer to retry; only a live membership resumes renewals by itself.
+        subscription.indian_card_mandate_hold_pending = mandate_pending && !is_resubscribing
         subscription.indian_card_mandate_requires_reauthorization = false
       end
       subscription.save!
-      return if stripe_mandate_id.blank?
+      return if stripe_mandate_id.blank? || mandate_pending
 
       # The validated setup intent carried the subscription's own mandate terms, so a mandate
       # here is in the terms currency. The fixing must exist before any charge below — an
@@ -438,8 +564,25 @@ class Subscription::UpdaterService
       end
 
       mandate, status, = subscription.indian_card_mandate_for(credit_card.id)
+      if status == "pending" && mandate_pending_hold_applies?
+        log_mandate_pending_hold(mandate&.id, card: "saved")
+        raise Subscription::UpdateFailed, mandate_pending_message(saved_card: true)
+      end
       unless status == "active"
         raise Subscription::UpdateFailed, "We could not verify this card for recurring payments. Please update the payment method before you restart this subscription."
+      end
+
+      if !is_resubscribing && subscription.indian_card_mandate_held?
+        # Resuming checks the fixing against the plan, so never resume off a plan this update already changed.
+        raise Subscription::UpdateFailed, "There is a temporary problem, please try again (your card was not charged)." if new_purchase.present?
+        unless subscription.resume_held_indian_card_mandate!(mandate:, status:)
+          if subscription.indian_card_mandate_requires_reauthorization?
+            @held_indian_card_mandate_ended = true
+            raise Subscription::UpdateFailed, HELD_MANDATE_ENDED_MESSAGE
+          end
+          raise Subscription::UpdateFailed, "There is a temporary problem, please try again (your card was not charged)."
+        end
+        return
       end
 
       subscription.update_renewal_for_indian_card_mandate!(
@@ -447,6 +590,9 @@ class Subscription::UpdaterService
         expected_credit_card_id: credit_card.id,
         mandate_id: mandate.id
       )
+      # A restart held on a pending mandate saved the card without its price fixing. Recording the fixing during
+      # the hold would size a checkout retry's reuse check off it instead of the rate stamped on the SetupIntent.
+      subscription.record_indian_card_mandate_presentment! if is_resubscribing && subscription.india_card_mandate_pending_restart_enabled?
     rescue ChargeProcessorError => e
       ErrorNotifier.notify(e, subscription: subscription.external_id)
       raise Subscription::UpdateFailed, "We could not verify this card for recurring payments. Please update the payment method before you restart this subscription."
@@ -479,8 +625,14 @@ class Subscription::UpdaterService
     end
 
     def record_plan_change!
+      # A deferred change can store only one replacement version.
+      changed = variants - original_purchase.variant_attributes.to_a
+      if product.is_legacy_subscription? && changed.size > 1
+        raise Subscription::UpdateFailed, "To change versions at renewal, select one new version at a time."
+      end
+
       subscription.subscription_plan_changes.create!(
-        tier: new_tier,
+        tier: changed.first || new_tier,
         recurrence: price.recurrence,
         quantity: new_purchase.quantity,
         perceived_price_cents: new_price_cents,
@@ -502,7 +654,32 @@ class Subscription::UpdaterService
         Rails.logger.info("Destroyed purchase #{new_purchase.id}")
       end
       original_purchase.update_flag!(:is_archived_original_subscription_purchase, false, true)
+      @other_archived_originals&.each { _1.update_flag!(:is_archived_original_subscription_purchase, false, true) }
       subscription.last_payment_option.update!(price: original_price)
+    end
+
+    # `update_current_plan!` archives only the original it read. Any other unarchived original would still be
+    # resolvable as `Subscription#original_purchase` after the restart, setting the charge floor and renewal price.
+    def archive_other_unarchived_originals!
+      @other_archived_originals = subscription.purchases.is_original_subscription_purchase
+                                              .not_is_archived_original_subscription_purchase
+                                              .where.not(id: original_purchase.id).to_a
+      @other_archived_originals.each { _1.update_flag!(:is_archived_original_subscription_purchase, true, true) }
+      reindex_original_flags_after_commit(@other_archived_originals.map(&:id))
+    end
+
+    # `update_flag!` skips callbacks, so mirror the purchase's own flags reindex. The worker reads the
+    # committed row, which also covers a deferred restart that unarchived these again.
+    def reindex_original_flags_after_commit(purchase_ids)
+      return if purchase_ids.empty?
+
+      AfterCommitEverywhere.after_commit do
+        purchase_ids.each do |id|
+          options = { "record_id" => id, "class_name" => "Purchase", "fields" => Purchase::ATTRIBUTE_TO_SEARCH_FIELDS["flags"] }
+          ElasticsearchIndexerWorker.perform_in(4.seconds, "update", options)
+          ElasticsearchIndexerWorker.perform_in(3.minutes, "update", options)
+        end
+      end
     end
 
     def charge_user!
@@ -612,8 +789,49 @@ class Subscription::UpdaterService
 
     def variants
       @variants ||= (params[:variants] || []).map do |id|
-        product.base_variants.find_by_external_id(id)
+        product.base_variants.find_by_external_id(id.is_a?(BaseVariant) ? id.external_id : id)
       end.compact
+    end
+
+    def version_selection_error
+      unavailable = "This version isn't available. Choose another version."
+      return unavailable unless variants.size == params[:variants].size
+      current = subscription.original_purchase.variant_attributes
+      return if variants.map(&:id).sort == current.map(&:id).sort
+      return unavailable unless variants.all?(Variant)
+
+      categories = variants.map(&:variant_category_id)
+      existing = current.map(&:variant_category_id)
+      if categories.one?
+        unless existing.empty? || existing.include?(categories.first)
+          return unavailable unless subscription.deactivated? && subscription.overdue_for_charge? && product.option_records.include?(variants.first)
+        end
+      elsif categories.uniq.size != categories.size
+        return "Choose one version per category."
+      elsif categories.sort != existing.sort
+        return unavailable
+      end
+
+      quantity = params[:quantity] || subscription.original_purchase.quantity
+      (variants - current).each do |version|
+        return unavailable unless version.variant_category&.alive? && version.available?
+        if quantity > 1 && version.max_purchase_count && version.quantity_left < quantity
+          return "This version doesn't have enough seats. Choose fewer seats or another version."
+        end
+      end
+      nil
+    end
+
+    def check_restart_inventory!
+      # A lapse frees the seats. A deferred change restores the old purchase until renewal.
+      purchase = new_purchase&.persisted? ? new_purchase : original_purchase
+      product_full = product.max_purchase_count && product.sales_count_for_inventory.to_i + purchase.quantity > product.max_purchase_count
+      version_full = purchase.variant_attributes.any? { |version| version.max_purchase_count && version.quantity_left < purchase.quantity }
+      raise Subscription::UpdateFailed, "Sold out, please go back and pick another option." if product_full || version_full
+    end
+
+    def restart_tiers
+      variants.presence || subscription.original_purchase.variant_attributes
     end
 
     def new_tier
@@ -664,7 +882,7 @@ class Subscription::UpdaterService
     end
 
     def same_variants?
-      variant_ids = variants.map(&:id)
+      variant_ids = subscription.variants_for_plan_change(variants).map(&:id)
       if tiered_membership? && original_purchase.variant_attributes.empty?
         # Handle older subscriptions whose original purchases don't have tiers associated.
         # We should allow these to update to the default tier without being charged.
@@ -687,10 +905,7 @@ class Subscription::UpdaterService
     end
 
     def price_changed?
-      return false if pwyw?
-      tier_price = subscription.send(:tier_price)
-      return false unless tier_price.present?
-      current_subscription_price_cents / original_purchase.quantity != tier_price.price_cents
+      !pwyw? && subscription.changed_tier_price_cents(authenticated_offer_code_buyer: logged_in_user).present?
     end
 
     def same_pwyw_price?

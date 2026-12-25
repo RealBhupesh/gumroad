@@ -4,20 +4,90 @@ class BankAccount < ApplicationRecord
   include ExternalId
   include Deletable
 
+  # Form examples Stripe refuses in live mode ("Known test bank accounts cannot be used in live mode.").
+  # The check skips Stripe test mode, which accepts these codes and whose fixtures use them.
+  EXAMPLE_BANK_CODES = {
+    "TaiwanBankAccount" => "AAAATWTXXXX",
+    "MoroccoBankAccount" => "AAAAMAMAXXX",
+    "AntiguaAndBarbudaBankAccount" => "AAAAAGAGXYZ",
+    "SaintLuciaBankAccount" => "AAAALCLCXYZ",
+    "TanzaniaBankAccount" => "AAAATZTXXXX",
+    "NamibiaBankAccount" => "AAAANANXXYZ",
+    "RwandaBankAccount" => "AAAARWRWXXX",
+    "EcuadorBankAccount" => "AAAAECE1XXX",
+    "BotswanaBankAccount" => "AAAABWBWXXX",
+    "OmanBankAccount" => "AAAAOMOMXXX",
+    "MadagascarBankAccount" => "AAAAMGMGXXX",
+    "MoldovaBankAccount" => "AAAAMDMDXXX",
+    "PanamaBankAccount" => "AAAAPAPAXXX",
+    "NigeriaBankAccount" => "AAAANGLAXXX",
+    "ArmeniaBankAccount" => "AAAAAMNNXXX",
+    "EthiopiaBankAccount" => "AAAAETETXXX",
+    "BruneiBankAccount" => "AAAABNBBXXX",
+    "NorthMacedoniaBankAccount" => "AAAAMK2XXXX",
+    "BhutanBankAccount" => "AAAABTBTXXX",
+    "LaosBankAccount" => "AAAALALAXXX",
+    "MozambiqueBankAccount" => "AAAAMZMXXXX",
+    "GabonBankAccount" => "AAAAGAGAXXX",
+    "BahamasBankAccount" => "AAAABSNSXXX",
+    "MongoliaBankAccount" => "AAAAMNUBXXX",
+    "AlgeriaBankAccount" => "AAAADZDZXXX",
+    "MacaoBankAccount" => "AAAAMOMXXXX",
+    "ElSalvadorBankAccount" => "AAAASVS1XXX",
+    "PakistanBankAccount" => "AAAAPKKAXXX",
+    "GuatemalaBankAccount" => "AAAAGTGCXYZ",
+    "MauritiusBankAccount" => "AAAAMUMUXYZ",
+    "KazakhstanBankAccount" => "AAAAKZKZXXX",
+    "AlbaniaBankAccount" => "AAAAALTXXXX",
+    "BahrainBankAccount" => "AAAABHBMXYZ",
+    "JordanBankAccount" => "AAAAJOJOXXX",
+    "AngolaBankAccount" => "AAAAAOAOXXX",
+    "KuwaitBankAccount" => "AAAAKWKWXYZ",
+    "TurkeyBankAccount" => "AAAAPKKAXXX",
+  }.freeze
+
+  # Example account numbers the payout form shows, so many unrelated sellers type them. They never identify a
+  # person. Keep in sync with COUNTRY_ACCOUNT_NUMBER_HINTS in payoutAccountNumbers.ts (checked by a spec).
+  GENERIC_EXAMPLE_ACCOUNT_NUMBER = "1234567890"
+  EXAMPLE_ACCOUNT_NUMBERS = {
+    "MoroccoBankAccount" => "MA64011519000001205000534921",
+    "SenegalBankAccount" => "SN08SN0100152000048500003035",
+    "SerbiaBankAccount" => "RS35908000000001650142",
+    "MoldovaBankAccount" => "MD24AG000225100013104168",
+    "GambiaBankAccount" => "000123000456000789",
+    "MozambiqueBankAccount" => "001234567890123456789",
+    "QatarBankAccount" => "QA87CITI123456789012345678901",
+    "NorthMacedoniaBankAccount" => "MK49250120000058907",
+    "GabonBankAccount" => "00001234567890123456789",
+    "AlgeriaBankAccount" => "00001234567890123456",
+    "EthiopiaBankAccount" => "0000000012345",
+    "BangladeshBankAccount" => "1234567890123",
+    "ArmeniaBankAccount" => "00001234567890",
+    "ArgentinaBankAccount" => "0110000600000000000000",
+    "PeruBankAccount" => "12345678901234567890",
+    "MexicoBankAccount" => "032180000118359719",
+    "KoreaBankAccount" => "00012345678901",
+    "NewZealandBankAccount" => "1234567890123456",
+    "JapanBankAccount" => "1234567",
+    "GibraltarBankAccount" => "01234567",
+    "TanzaniaBankAccount" => "0123456789",
+    "OmanBankAccount" => "123456789012",
+    "CanadianBankAccount" => "12345678",
+  }.freeze
+
   belongs_to :user, optional: true
   has_many :payments
   belongs_to :credit_card, optional: true
 
-  encrypt_with_public_key :account_number,
-                          symmetric: :never,
-                          public_key: OpenSSL::PKey.read(GlobalConfig.get("STRONGBOX_GENERAL"),
-                                                         GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD")).public_key,
-                          private_key: GlobalConfig.get("STRONGBOX_GENERAL")
+  encrypts :account_number
 
   alias_attribute :stripe_external_account_id, :stripe_bank_account_id
 
   validates_presence_of :user, :account_number, :account_number_last_four, :account_holder_full_name,
                         message: "We could not save your bank account information."
+
+  validate :refuse_example_bank_code, unless: -> { Stripe.api_key.to_s.start_with?("sk_test_") }
+  validate :refuse_example_account_number, unless: -> { Stripe.api_key.to_s.start_with?("sk_test_") }
 
   after_create_commit :handle_stripe_bank_account
   after_create_commit :handle_compliance_info_request
@@ -29,6 +99,23 @@ class BankAccount < ApplicationRecord
     event :mark_verified do
       transition unverified: :verified
     end
+  end
+
+  # Skips example account numbers: sellers who typed the same example share a fingerprint, not a bank account.
+  def self.identifying_stripe_fingerprints
+    where.not(stripe_fingerprint: [nil, ""]).reject(&:example_account_number?).map(&:stripe_fingerprint).uniq
+  end
+
+  # Filters the matching side too: a number can share its Stripe fingerprint with an example it is not equal to
+  # (El Salvador pads both to the same IBAN).
+  def self.user_ids_identified_by(fingerprints)
+    where(stripe_fingerprint: fingerprints).reject(&:example_account_number?).map(&:user_id).uniq
+  end
+
+  # Reads the column, because CardBankAccount#account_number returns the card's masked number.
+  def example_account_number?
+    number = self[:account_number].to_s.strip.upcase
+    number == GENERIC_EXAMPLE_ACCOUNT_NUMBER || number == EXAMPLE_ACCOUNT_NUMBERS[self.class.name]
   end
 
   # Public: The routing transit number that is the identifier used to reference
@@ -67,8 +154,9 @@ class BankAccount < ApplicationRecord
     currency
   end
 
+  # Stripe resolves a BIC case-sensitively; digit-only codes are unaffected by upcase.
   def stripe_external_account_routing_number
-    routing_number
+    routing_number&.strip&.upcase
   end
 
   def to_hash
@@ -82,9 +170,9 @@ class BankAccount < ApplicationRecord
     hash
   end
 
-  def mark_deleted!
+  def mark_deleted!(validate: true)
     self.deleted_at = Time.current
-    save!
+    save!(validate:)
   end
 
   # The routing fields with the labels the payout form puts next to them, so a rejection can quote
@@ -140,6 +228,17 @@ class BankAccount < ApplicationRecord
     %i[bank_code clearing_code].any? { |attribute| respond_to?(attribute) && public_send(attribute).present? }
   end
 
+  # Stripe reports a ba_ id we still hold as gone either way: deleted, or replaced (usually by a
+  # Financial Connections session). Both mean only the seller can re-add the account.
+  STALE_EXTERNAL_ACCOUNT_MESSAGES = [
+    /has been deleted and can no longer be used/,
+    /No such external account/,
+  ].freeze
+
+  def self.stale_external_account_message?(message)
+    STALE_EXTERNAL_ACCOUNT_MESSAGES.any? { |pattern| pattern.match?(message.to_s) }
+  end
+
   def supports_instant_payouts?
     return false unless stripe_connect_account_id.present? && stripe_external_account_id.present?
 
@@ -151,12 +250,27 @@ class BankAccount < ApplicationRecord
 
       external_account.available_payout_methods.include?("instant")
     rescue Stripe::StripeError => e
-      ErrorNotifier.notify(e) unless e.message.to_s.include?("has been deleted and can no longer be used")
+      ErrorNotifier.notify(e) unless BankAccount.stale_external_account_message?(e.message)
       false
     end
   end
 
   private
+    def refuse_example_bank_code
+      example = EXAMPLE_BANK_CODES[self.class.name]
+      return if example.nil? || bank_number.to_s.strip.upcase != example
+      return unless new_record? || will_save_change_to_bank_number?
+
+      errors.add :base, "That is the form's example, not a real code. Enter your own bank's SWIFT / BIC code."
+    end
+
+    def refuse_example_account_number
+      return unless new_record? || will_save_change_to_account_number?
+      return unless example_account_number?
+
+      errors.add :base, "That is the form's example, not a real account number. Enter your own account number."
+    end
+
     def handle_stripe_bank_account
       HandleNewBankAccountWorker.perform_in(5.seconds, id)
     end
@@ -166,7 +280,7 @@ class BankAccount < ApplicationRecord
     end
 
     def account_number_decrypted
-      account_number.decrypt(GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD"))
+      account_number
     end
 
     def update_user_products_search_index

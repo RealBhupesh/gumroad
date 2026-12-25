@@ -120,13 +120,13 @@ module ChargeProcessor
   # Raises error if the setup is declined or there is a technical failure.
   #
   # Returns a SetupIntent object.
-  def self.setup_future_charges!(merchant_account, chargeable, mandate_options: nil)
+  def self.setup_future_charges!(merchant_account, chargeable, mandate_options: nil, seller: nil)
     return unless StripeChargeProcessor.charge_processor_id == merchant_account.charge_processor_id
 
     charge_processor = get_charge_processor(merchant_account.charge_processor_id)
     chargeable_for_charge_processor = chargeable.get_chargeable_for(merchant_account.charge_processor_id)
 
-    charge_processor.setup_future_charges!(merchant_account, chargeable_for_charge_processor, mandate_options:)
+    charge_processor.setup_future_charges!(merchant_account, chargeable_for_charge_processor, mandate_options:, seller:)
   end
 
   # Public: Charges a Chargeable object with funds destined to the merchant account.
@@ -146,7 +146,7 @@ module ChargeProcessor
                                             mandate_expected: false,
                                             processor_amount_cents: nil, processor_currency: nil,
                                             processor_gumroad_amount_cents: nil, stripe_fx_quote_id: nil,
-                                            idempotency_key: nil)
+                                            idempotency_key: nil, seller: nil)
     charge_processor = get_charge_processor(merchant_account.charge_processor_id)
     chargeable_for_charge_processor = chargeable.get_chargeable_for(merchant_account.charge_processor_id)
     charge_options = {
@@ -157,6 +157,7 @@ module ChargeProcessor
       setup_future_charges:,
       mandate_options:,
       mandate_expected:,
+      seller:,
     }
     charge_options[:processor_amount_cents] = processor_amount_cents unless processor_amount_cents.nil?
     charge_options[:processor_currency] = processor_currency unless processor_currency.nil?
@@ -199,16 +200,20 @@ module ChargeProcessor
   # If refund fails an error is raised.
   def self.refund!(charge_processor_id, charge_id, amount_cents: nil, merchant_account: nil,
                    paypal_order_purchase_unit_refund: nil,
+                   paypal_request_id: nil,
                    reverse_transfer: true,
                    is_for_fraud: nil,
-                   purchase: nil)
+                   purchase: nil,
+                   cap_to_unrefunded_amount: false)
     get_charge_processor(charge_processor_id).refund!(charge_id,
                                                       amount_cents:,
                                                       merchant_account:,
                                                       paypal_order_purchase_unit_refund:,
+                                                      **(paypal_request_id ? { paypal_request_id: } : {}),
                                                       reverse_transfer:,
                                                       is_for_fraud:,
-                                                      purchase:)
+                                                      purchase:,
+                                                      cap_to_unrefunded_amount:)
   end
 
   # Public: Handles a charge event.
@@ -219,8 +224,9 @@ module ChargeProcessor
   end
 
   # Public: Fights a chargeback by supplying evidence.
-  def self.fight_chargeback(charge_processor_id, charge_id, dispute_evidence)
-    get_charge_processor(charge_processor_id).fight_chargeback(charge_id, dispute_evidence)
+  def self.fight_chargeback(charge_processor_id, charge_id, dispute_evidence, merchant_account: nil)
+    get_charge_processor(charge_processor_id).fight_chargeback(charge_id, dispute_evidence,
+                                                               merchant_account:)
   end
 
   # Public: Returns where the funds are held for this merchant account.
@@ -236,12 +242,6 @@ module ChargeProcessor
 
   def self.transaction_url_for_seller(charge_processor_id, charge_id, charged_using_gumroad_account)
     return if charge_processor_id.blank? || charge_id.blank? || charged_using_gumroad_account
-
-    transaction_url(charge_processor_id, charge_id)
-  end
-
-  def self.transaction_url_for_admin(charge_processor_id, charge_id, charged_using_gumroad_account)
-    return if charge_processor_id.blank? || charge_id.blank? || !charged_using_gumroad_account
 
     transaction_url(charge_processor_id, charge_id)
   end

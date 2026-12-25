@@ -1,6 +1,10 @@
 # frozen_string_literal: true
 
 class SaveInstallmentService
+  # Anything the service does not expect is a bug of ours, so the seller gets this instead of the
+  # Ruby message. The exception still goes to Sentry with its own text.
+  UNEXPECTED_ERROR_MESSAGE = "Something went wrong. Please try again."
+
   attr_reader :seller, :params, :installment, :product, :preview_email_recipient, :error
 
   def initialize(seller:, params:, installment: nil, preview_email_recipient:)
@@ -27,21 +31,28 @@ class SaveInstallmentService
       ActiveRecord::Base.transaction do
         installment.message = SaveContentUpsellsService.new(seller:, content: installment.message, old_content: installment.message_was).from_html
         save_installment
+        ensure_behavior_segment_reaches_floor if params[:to_be_published_at].present? || params[:publish].present?
 
         if params[:to_be_published_at].present?
           schedule_installment
         elsif params[:publish].present?
           publish_installment
         elsif params[:send_preview_email].present?
-          installment.send_preview_email(preview_email_recipient)
+          # A failed save leaves the post without an id, so a preview would render from an unsaved record.
+          installment.send_preview_email(preview_email_recipient) unless error.present?
         end
 
         raise ActiveRecord::Rollback if error.present?
       end
     rescue Installment::InstallmentInvalid, Installment::PreviewEmailError => e
       @error = e.message
+    rescue ActiveRecord::RecordInvalid => e
+      # A validation message is written for the seller ("Content contains invalid upsell data."),
+      # so it stays; the failure is still ours to see.
+      @error ||= e.record&.errors&.full_messages&.first || UNEXPECTED_ERROR_MESSAGE
+      ErrorNotifier.notify(e)
     rescue => e
-      @error ||= e.message
+      @error ||= UNEXPECTED_ERROR_MESSAGE
       ErrorNotifier.notify(e)
     end
 
@@ -72,7 +83,15 @@ class SaveInstallmentService
       installment.save
     end
 
+    # Only the sections the seller picked change. The post editor starts those switches from each
+    # section's "add new posts by default" flag, so a section the seller unticked there keeps the
+    # post out even though the flag is on.
     def update_profile_posts_sections!
+      # A caller that never mentions the sections must leave them alone. An absent key permits to nil,
+      # and `nil.in?` raises; an empty list is a real instruction to remove the post from every section,
+      # so the two cannot be folded together.
+      return unless installment_params.key?(:shown_in_profile_sections)
+
       seller.with_profile_sections_lock do
         seller.seller_profile_posts_sections.reload.each do |section|
           shown_posts = Set.new(section.shown_posts)
@@ -84,6 +103,12 @@ class SaveInstallmentService
           section.update!(shown_posts: shown_posts.to_a)
         end
       end
+    end
+
+    def ensure_behavior_segment_reaches_floor
+      return if error.present?
+
+      @error = Installment::BEHAVIOR_SEGMENT_TOO_SMALL_MESSAGE if installment.behavior_segment_below_floor?
     end
 
     def schedule_installment
@@ -156,11 +181,12 @@ class SaveInstallmentService
 
     def installment_params
       params.require(:installment).permit(:name, :message, :installment_type, :link_id,
-                                          :paid_more_than_cents, :paid_less_than_cents, :created_after, :created_before,
+                                          :paid_more_than_cents, :paid_less_than_cents, :created_after, :created_before, :not_purchased_since,
                                           :bought_from, :active_customers_only, :minimum_license_uses,
-                                          :shown_on_profile, :send_emails, :allow_comments,
+                                          :shown_on_profile, :send_emails, :allow_comments, :not_clicked_post_id, :opened_post_id,
                                           bought_products: [], bought_variants: [], affiliate_products: [],
-                                          not_bought_products: [], not_bought_variants: [], shown_in_profile_sections: [])
+                                          not_bought_products: [], not_bought_variants: [], waitlisted_products: [],
+                                          shown_in_profile_sections: [])
     end
 
     def installment_attrs

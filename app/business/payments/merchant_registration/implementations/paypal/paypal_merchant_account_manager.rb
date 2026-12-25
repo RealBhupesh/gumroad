@@ -7,6 +7,7 @@ class PaypalMerchantAccountManager
   COUNTRY_CODES_NOT_SUPPORTED_BY_PCP = [
     Compliance::Countries::DZA,
     Compliance::Countries::BRA,
+    Compliance::Countries::CHN,
     Compliance::Countries::EGY,
     Compliance::Countries::IND,
     Compliance::Countries::ISR,
@@ -16,10 +17,13 @@ class PaypalMerchantAccountManager
     Compliance::Countries::TUR,
   ].map(&:alpha2).freeze
 
-  def create_partner_referral(user, return_url)
+  # Unlike the rest of the list, sellers here keep PayPal Connect enabled while they still have a connected account.
+  COUNTRY_CODES_WITH_GRANDFATHERED_PCP = [Compliance::Countries::CHN].map(&:alpha2).freeze
+
+  def create_partner_referral(user, return_url, tracking_id: nil)
     payment_integration_api = PaypalIntegrationRestApi.new(user, authorization_header:)
 
-    @response = payment_integration_api.create_partner_referral(return_url)
+    @response = payment_integration_api.create_partner_referral(return_url, tracking_id:)
 
     if post_partner_referral_success?
       partner_referral_success_response_data
@@ -73,6 +77,7 @@ class PaypalMerchantAccountManager
     parsed_response = nil
 
     unless already_verified
+      notify_shared_paypal_account(merchant_account, user)
       parsed_response = merchant_account.paypal_account_details
       connected_email = parsed_response&.dig("primary_email")
 
@@ -132,6 +137,11 @@ class PaypalMerchantAccountManager
           ma.delete_charge_processor_account!
         end
         "You have successfully connected your PayPal account with Gumroad."
+      elsif parsed_response["primary_email_confirmed"] && parsed_response["payments_receivable"] == false
+        merchant_account.charge_processor_alive_at = nil
+        merchant_account.charge_processor_verified_at = nil
+        merchant_account.save!
+        "PayPal reports that your account cannot receive payments right now. Please resolve the restriction or outstanding requirement on your PayPal account, then try connecting again."
       elsif parsed_response["primary_email_confirmed"]
         merchant_account.charge_processor_alive_at = nil
         merchant_account.charge_processor_verified_at = nil
@@ -195,6 +205,7 @@ class PaypalMerchantAccountManager
     #   PERMISSION_DENIED
     #   DATA_RETRIEVAL
     #   CONNECTION_ERROR
+    # A PayPal-side fault comes back as INTERNAL_SERVER_ERROR, not the documented INTERNAL_SERVICE_ERROR.
     def partner_referral_error_message
       case response_error_name
       when "VALIDATION_ERROR"
@@ -209,9 +220,24 @@ class PaypalMerchantAccountManager
     end
 
     def notify_partner_referral_error
-      return if %w[INTERNAL_SERVICE_ERROR PERMISSION_DENIED CONNECTION_ERROR].include?(response_error_name)
+      return if %w[INTERNAL_SERVICE_ERROR INTERNAL_SERVER_ERROR PERMISSION_DENIED CONNECTION_ERROR].include?(response_error_name)
 
       notify_error
+    end
+
+    # One PayPal account backing several sellers is allowed on purpose (gumroad-old#15743, 2020; ruled
+    # again 2026-12-06, gumroad-private#5412). It is only recorded, never refused, so a takeover shows up.
+    def notify_shared_paypal_account(merchant_account, user)
+      other_seller_ids = MerchantAccount.paypal.charge_processor_alive
+                                        .where(charge_processor_merchant_id: merchant_account.charge_processor_merchant_id)
+                                        .where.not(user_id: user.id)
+                                        .limit(50).pluck(:user_id)
+      return if other_seller_ids.empty?
+
+      ErrorNotifier.notify("PayPal account connected to more than one seller",
+                           user_id: user.id,
+                           paypal_merchant_id: merchant_account.charge_processor_merchant_id,
+                           other_seller_ids:)
     end
 
     def notify_error

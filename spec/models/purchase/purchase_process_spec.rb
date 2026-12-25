@@ -479,6 +479,61 @@ describe "Purchase Process", :vcr do
               end
             end
           end
+
+          describe "PayPal chargeable rejected by the processor" do
+            let(:chargeable) { Chargeable.new([PaypalChargeable.new("B-38D505255T217912K", "buyer@example.com", "US")]) }
+            let(:purchase) { build(:purchase_with_balance, chargeable:) }
+            let(:processor_error_code) { "COMPLIANCE_VIOLATION" }
+
+            before do
+              allow(chargeable).to receive(:prepare!).and_return(true)
+              expect(ChargeProcessor).to receive(:create_payment_intent_or_charge!).and_raise(
+                ChargeProcessorInvalidRequestError.new(
+                  "422|#<OpenStruct name=\"UNPROCESSABLE_ENTITY\", details=[#<OpenStruct issue=\"#{processor_error_code}\">]>",
+                  processor_error_code:
+                )
+              )
+              purchase.process!
+            end
+
+            it "stores the compliance violation error code and keeps the raw PayPal issue" do
+              expect(purchase.error_code).to eq PurchaseErrorCode::PAYPAL_PAYEE_COMPLIANCE_VIOLATION
+              expect(purchase.stripe_error_code).to eq "COMPLIANCE_VIOLATION"
+            end
+
+            it "shows the buyer the compliance violation message" do
+              expect(purchase.errors.full_messages).to eq [PurchaseErrorCode.buyer_facing_message(PurchaseErrorCode::PAYPAL_PAYEE_COMPLIANCE_VIOLATION)]
+            end
+
+            context "when the PayPal issue is not a named cause" do
+              let(:processor_error_code) { "INVALID_PARAMETER_VALUE" }
+
+              it "keeps the invalid request code and shows the platform failure message" do
+                expect(purchase.error_code).to eq PurchaseErrorCode::PROCESSOR_INVALID_REQUEST
+                expect(purchase.stripe_error_code).to eq "INVALID_PARAMETER_VALUE"
+                expect(purchase.errors.full_messages).to eq [PurchaseErrorCode::PLATFORM_REQUEST_FAILURE_MESSAGE]
+              end
+            end
+
+            context "when PayPal declines the buyer's funding source" do
+              let(:processor_error_code) { "INSTRUMENT_DECLINED" }
+
+              it "keeps the invalid request code and tells the buyer PayPal declined" do
+                expect(purchase.error_code).to eq PurchaseErrorCode::PROCESSOR_INVALID_REQUEST
+                expect(purchase.stripe_error_code).to eq "INSTRUMENT_DECLINED"
+                expect(purchase.errors.full_messages).to eq [PurchaseErrorCode::PAYPAL_PAYER_DECLINED_MESSAGE]
+              end
+            end
+
+            context "when the buyer pays with the creator's own PayPal account" do
+              let(:processor_error_code) { "CANNOT_PAY_SELF" }
+
+              it "tells the buyer to use a different PayPal account" do
+                expect(purchase.error_code).to eq PurchaseErrorCode::PROCESSOR_INVALID_REQUEST
+                expect(purchase.errors.full_messages).to eq [PurchaseErrorCode::PAYPAL_PAYER_IS_PAYEE_MESSAGE]
+              end
+            end
+          end
         end
       end
     end
@@ -1081,6 +1136,42 @@ describe "Purchase Process", :vcr do
       purchase.process!
       expect(purchase.card_visual).to eq "**** **** **** 4242"
       expect(purchase.card_type).to eq "visa"
+    end
+  end
+
+  describe "the seller sent to the charge processor" do
+    let(:seller) { create(:user) }
+    let(:merchant_account) do
+      MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id) ||
+        create(:merchant_account, user: nil, charge_processor_id: StripeChargeProcessor.charge_processor_id)
+    end
+    let(:purchase) { create(:purchase, link: create(:product, user: seller), merchant_account:) }
+    let(:chargeable) { instance_double(Chargeable) }
+
+    it "is the purchase's seller, not the shared merchant account's user, when the card is saved for future charges" do
+      captured = nil
+      allow(ChargeProcessor).to receive(:setup_future_charges!) do |account, card, **kwargs|
+        captured = { account:, card:, **kwargs }
+        nil
+      end
+
+      purchase.send(:create_setup_intent, chargeable)
+
+      expect(merchant_account.user).to be_nil
+      expect(captured).to include(account: merchant_account, card: chargeable, seller:)
+    end
+
+    it "is the purchase's seller, not the shared merchant account's user, when the buyer is charged" do
+      captured = nil
+      allow(ChargeProcessor).to receive(:create_payment_intent_or_charge!) do |account, card, *, **kwargs|
+        captured = { account:, card:, **kwargs }
+        raise ChargeProcessorCardError, "card_declined"
+      end
+
+      purchase.send(:create_charge_intent, chargeable, off_session: false)
+
+      expect(merchant_account.user).to be_nil
+      expect(captured).to include(account: merchant_account, card: chargeable, off_session: false, seller:)
     end
   end
 end

@@ -11,33 +11,38 @@ import {
 import cx from "classnames";
 import { throttle } from "lodash-es";
 import * as React from "react";
-import typia from "typia";
 
 import { createConsumptionEvent } from "$app/data/consumption_analytics";
 import { trackMediaLocationChanged } from "$app/data/media_location";
+import { trackUserActionEvent } from "$app/data/user_action_event";
+import { cast } from "$app/utils/cast";
 import { classNames } from "$app/utils/classNames";
 import { humanizedDuration } from "$app/utils/duration";
 import FileUtils from "$app/utils/file";
-import { createJWPlayer } from "$app/utils/jwPlayer";
 import { dispatchMediaPlaybackState } from "$app/utils/media_playback";
+import { isFinishedMediaLocation, isResumableMediaLocation, persistableMediaLocation } from "$app/utils/mediaLocation";
 import { asyncVoid } from "$app/utils/promise";
 import { assertResponseError, request, ResponseError } from "$app/utils/request";
-import { videoFrameIsPortrait, videoFrameStyle, videoPlayerAspectRatio } from "$app/utils/videoFrame";
+import { videoFrameIsPortrait, videoFrameStyle } from "$app/utils/videoFrame";
+import { createPlayer, type VideoPlayer } from "$app/utils/videoPlayer";
 
 import { Button, NavigationButton } from "$app/components/Button";
 import { AudioPlayerContainer } from "$app/components/DownloadPage/AudioPlayerContainer";
 import { useIsMobileAppView, useMediaUrls, usePurchaseInfo } from "$app/components/DownloadPage/WithContent";
-import { FileRowContent } from "$app/components/FileRowContent";
+import { FileKindIcon, FileRowContent } from "$app/components/FileRowContent";
 import { LoadingSpinner } from "$app/components/LoadingSpinner";
+import { Modal } from "$app/components/Modal";
 import { PlayVideoIcon } from "$app/components/PlayVideoIcon";
 import { ProgressPie } from "$app/components/ProgressPie";
 import { showAlert } from "$app/components/server-components/Alert";
 import { Fieldset, FieldsetDescription } from "$app/components/ui/Fieldset";
+import { InlineList } from "$app/components/ui/InlineList";
 import { Input } from "$app/components/ui/Input";
 import { LinkButton } from "$app/components/ui/LinkButton";
+import { ProductCard, ProductCardFigure, ProductCardHeader } from "$app/components/ui/ProductCard";
 import { Row, RowActions, RowContent, RowDetails, Rows } from "$app/components/ui/Rows";
 import { useOnOutsideClick } from "$app/components/useOnOutsideClick";
-import { useReactNativeMessage } from "$app/components/useReactNativeMessage";
+import { isMobileAppAudioPlayerInfo, useReactNativeMessage } from "$app/components/useReactNativeMessage";
 import { useRefToLatest } from "$app/components/useRefToLatest";
 import { WithTooltip } from "$app/components/WithTooltip";
 
@@ -68,6 +73,13 @@ export type FileItem = {
   duration: number | null;
   content_length: number | null;
   download_url: string | null;
+  // Set on the zip a promoted web build (a game, an interactive course) put in the content, so the
+  // row can say so instead of reading like a file the seller uploaded by hand. Null otherwise.
+  web_build?: { number: number; status: string; playable: boolean } | null;
+  // False when the shared folder ZIP leaves the file out, such as a file downloadable only through a grant.
+  archivable?: boolean;
+  // Set for images a browser can draw; it opens the original file, not the thumbnail.
+  view_url?: string | null;
   latest_media_location: LatestMediaLocation | null;
   stream_url: string | null;
   external_link_url: string | null;
@@ -155,6 +167,8 @@ const FolderRow = ({
   );
 };
 
+export const imageThumbnailUrlFor = (file: FileItem) => (file.view_url ? file.thumbnail_url : null);
+
 export const shouldShowSubtitlesForFile = (file: FileItem) =>
   file.stream_url != null && file.download_url != null && file.subtitle_files != null && file.subtitle_files.length > 0;
 
@@ -165,6 +179,8 @@ export const FileRow = ({
   isEmbed = false,
   isTreeItem = true,
   collapsed: initialCollapsed = false,
+  reserveThumbnailSlot = false,
+  card = false,
   className,
 }: {
   file: FileItem;
@@ -173,6 +189,9 @@ export const FileRow = ({
   isEmbed?: boolean;
   isTreeItem?: boolean;
   collapsed?: boolean;
+  reserveThumbnailSlot?: boolean;
+  // A tile in a grid page: the same controls and drawers as the row, under the file's thumbnail.
+  card?: boolean;
   className?: string | undefined;
 }) => {
   const isMobileAppWebView = useIsMobileAppView();
@@ -184,19 +203,27 @@ export const FileRow = ({
   const closeKindleDrawer = () => setIsShowingKindleDrawer(false);
   const [isShowingAudioDrawer, setIsShowingAudioDrawer] = React.useState(false);
   const toggleAudioDrawer = () => setIsShowingAudioDrawer((current) => !current);
+  const savedLocation = file.latest_media_location?.location;
   const [resumeLocation, setResumeLocation] = React.useState(
-    file.latest_media_location == null || file.latest_media_location.location === file.content_length
-      ? 0
-      : file.latest_media_location.location,
+    isResumableMediaLocation(savedLocation, file.content_length ?? file.duration) ? savedLocation : 0,
   );
+  React.useEffect(() => {
+    setResumeLocation(
+      isResumableMediaLocation(savedLocation, file.content_length ?? file.duration) ? savedLocation : 0,
+    );
+  }, [savedLocation, file.content_length, file.duration]);
   const [isExpanded, setIsExpanded] = React.useState(false);
   const [isCollapsed, setIsCollapsed] = React.useState(initialCollapsed);
+  const [isVideoWide, setIsVideoWide] = React.useState(false);
+  const [isViewingImage, setIsViewingImage] = React.useState(false);
   const downloadUrl = file.download_url;
   const downloadButton = downloadUrl ? (
     <TrackClick eventName="download_click" file={file}>
       <NavigationButton href={downloadUrl}>Download</NavigationButton>
     </TrackClick>
   ) : null;
+  // Saves belong to a purchase, so a link without one (an imported customer's) has no Play.
+  const canPlayWebBuild = Boolean(file.web_build?.playable && purchaseInfo.purchaseId);
   const streamUrl = file.stream_url;
   const externalLinkUrl = file.external_link_url;
   const mediaUrls = allMediaUrls[file.id] ?? [];
@@ -212,7 +239,7 @@ export const FileRow = ({
         accept: "json",
       });
       if (!response.ok) throw new ResponseError();
-      const urls = typia.assert<Record<string, string[]>>(await response.json());
+      const urls = cast<Record<string, string[]>>(await response.json());
       if (!urls[file.id]?.length) throw new ResponseError();
       setAllMediaUrls((prev) => ({ ...prev, ...urls }));
     } finally {
@@ -231,150 +258,147 @@ export const FileRow = ({
   }
 
   const isEmbeddedVideo = isEmbed && !!streamUrl;
+  const viewUrl = file.view_url ?? null;
+  const imageThumbnailUrl = imageThumbnailUrlFor(file);
 
-  return (
-    <Row
-      className={cx({ embed: isEmbed }, className)}
-      role={isTreeItem || shouldShowSubtitlesForFile(file) ? "treeitem" : undefined}
-      aria-expanded={shouldShowSubtitlesForFile(file) ? isExpanded : undefined}
-    >
-      {isEmbeddedVideo && !isCollapsed ? (
-        <RowDetails asChild>
-          <VideoEmbedPreview
-            file={file}
-            resumeLocation={resumeLocation}
-            setResumeLocation={setResumeLocation}
-            fetchMediaUrls={fetchMediaUrls}
-            isFetchingMediaUrls={isFetchingMediaUrls}
-            autoPlay={initialCollapsed}
-          />
-        </RowDetails>
+  const details = (
+    <>
+      {/* A hostable build is a zip a browser runs, not a document to read in place, so the
+          row says what it is before the buyer downloads it. */}
+      {file.web_build ? <li>Web app, version {file.web_build.number}</li> : null}
+
+      {file.extension ? <li>{file.extension}</li> : null}
+
+      {externalLinkUrl ? <li>{externalLinkUrl}</li> : null}
+
+      {file.file_size ? <li>{FileUtils.getFullFileSizeString(file.file_size)}</li> : null}
+
+      {file.pagelength ? (
+        <li>
+          {file.pagelength} {file.pagelength === 1 ? "page" : "pages"}
+        </li>
       ) : null}
-      <RowContent onClick={() => setIsExpanded(!isExpanded)}>
-        {shouldShowSubtitlesForFile(file) ? (
-          isExpanded ? (
-            <ChevronDown className="size-5" />
-          ) : (
-            <ChevronRight className="size-5" />
-          )
-        ) : null}
-        {isEmbeddedVideo && file.thumbnail_url && isCollapsed ? (
-          <div className="thumbnail">
-            <img src={file.thumbnail_url} />
-          </div>
-        ) : null}
-        <FileRowContent
-          extension={file.extension}
-          name={file.file_name}
-          externalLinkUrl={externalLinkUrl}
-          hideIcon={isEmbeddedVideo}
-          details={
-            <>
-              {file.extension ? <li>{file.extension}</li> : null}
 
-              {externalLinkUrl ? <li>{externalLinkUrl}</li> : null}
+      {file.isbn ? <li>ISBN: {file.isbn}</li> : null}
 
-              {file.file_size ? <li>{FileUtils.getFullFileSizeString(file.file_size)}</li> : null}
+      {file.duration ? <li>{humanizedDuration(file.duration)}</li> : null}
+    </>
+  );
 
-              {file.pagelength ? (
-                <li>
-                  {file.pagelength} {file.pagelength === 1 ? "page" : "pages"}
-                </li>
-              ) : null}
+  const actions = (
+    <>
+      {file.latest_media_location && file.content_length ? (
+        <div>
+          <ProgressPie progress={file.latest_media_location.location / file.content_length} />
+        </div>
+      ) : null}
 
-              {file.isbn ? <li>ISBN: {file.isbn}</li> : null}
+      {/* A game wants the whole window and the keyboard, so it gets its own tab, like Watch. Not
+          wrapped in TrackClick: in the mobile apps that hands the tap to native file handling. */}
+      {canPlayWebBuild ? (
+        <NavigationButton
+          color="primary"
+          href={Routes.url_redirect_play_path(purchaseInfo.token)}
+          target="_blank"
+          onClick={() => void trackUserActionEvent("play_click")}
+        >
+          Play
+        </NavigationButton>
+      ) : null}
 
-              {file.duration ? <li>{humanizedDuration(file.duration)}</li> : null}
-            </>
-          }
-        />
-      </RowContent>
+      {downloadButton}
 
-      <RowActions>
-        {file.latest_media_location && file.content_length ? (
-          <div>
-            <ProgressPie progress={file.latest_media_location.location / file.content_length} />
-          </div>
-        ) : null}
+      {viewUrl ? <Button onClick={() => setIsViewingImage(true)}>View</Button> : null}
 
-        {downloadButton}
+      {!isEmbed && streamUrl != null ? (
+        <TrackClick eventName="stream_click" file={file} resumeAt={resumeLocation || 0} contentLength={file.duration}>
+          <NavigationButton color="primary" href={streamUrl} target="_blank">
+            {isFinishedMediaLocation(file.latest_media_location?.location, file.content_length ?? file.duration)
+              ? "Watch again"
+              : "Watch"}
+          </NavigationButton>
+        </TrackClick>
+      ) : null}
 
-        {!isEmbed && streamUrl != null ? (
-          <TrackClick eventName="stream_click" file={file} resumeAt={resumeLocation || 0} contentLength={file.duration}>
-            <NavigationButton color="primary" href={streamUrl} target="_blank">
-              {file.latest_media_location != null && file.latest_media_location.location === file.content_length
-                ? "Watch again"
-                : "Watch"}
-            </NavigationButton>
-          </TrackClick>
-        ) : null}
+      {isEmbeddedVideo && isCollapsed ? (
+        <Button color="primary" onClick={() => setIsCollapsed(false)}>
+          Play
+        </Button>
+      ) : null}
 
-        {isEmbeddedVideo && isCollapsed ? (
-          <Button color="primary" onClick={() => setIsCollapsed(false)}>
-            Play
-          </Button>
-        ) : null}
+      {externalLinkUrl !== null ? (
+        <TrackClick eventName="external_link_click" file={file}>
+          <NavigationButton color="primary" href={externalLinkUrl} target="_blank">
+            Open
+          </NavigationButton>
+        </TrackClick>
+      ) : null}
 
-        {externalLinkUrl !== null ? (
-          <TrackClick eventName="external_link_click" file={file}>
-            <NavigationButton color="primary" href={externalLinkUrl} target="_blank">
-              Open
-            </NavigationButton>
-          </TrackClick>
-        ) : null}
-
-        {FileUtils.isAudioExtension(file.extension) ? (
-          <TrackClick eventName="play_click" file={file}>
-            <Button
-              color={isShowingAudioDrawer ? undefined : "primary"}
-              aria-label="Play Button"
-              disabled={isFetchingMediaUrls}
-              onClick={asyncVoid(async () => {
-                if (mediaUrls.length === 0) {
-                  try {
-                    await fetchMediaUrls();
-                    playAudio();
-                  } catch (e) {
-                    assertResponseError(e);
-                    showAlert("Sorry, something went wrong. Please try again.", "error");
-                  }
-                } else {
+      {FileUtils.isAudioExtension(file.extension) ? (
+        <TrackClick eventName="play_click" file={file}>
+          <Button
+            color={isShowingAudioDrawer ? undefined : "primary"}
+            aria-label="Play Button"
+            disabled={isFetchingMediaUrls}
+            onClick={asyncVoid(async () => {
+              if (mediaUrls.length === 0) {
+                try {
+                  await fetchMediaUrls();
                   playAudio();
+                } catch (e) {
+                  assertResponseError(e);
+                  showAlert("Sorry, something went wrong. Please try again.", "error");
                 }
-              })}
-            >
-              {isShowingAudioDrawer
-                ? "Close"
-                : file.latest_media_location != null && file.latest_media_location.location === file.content_length
-                  ? "Play again"
-                  : "Play"}
-            </Button>
-          </TrackClick>
-        ) : null}
+              } else {
+                playAudio();
+              }
+            })}
+          >
+            {isShowingAudioDrawer
+              ? "Close"
+              : isFinishedMediaLocation(file.latest_media_location?.location, file.content_length ?? file.duration)
+                ? "Play again"
+                : "Play"}
+          </Button>
+        </TrackClick>
+      ) : null}
 
-        {!file.processing ? (
-          <>
-            {file.kindle_data != null ? (
-              <TrackClick eventName="send_to_kindle_click" file={file}>
-                <Button color="kindle" onClick={toggleKindleDrawer}>
-                  <Amazon pack="brands" className="size-5" />
-                  Send to Kindle
-                </Button>
-              </TrackClick>
-            ) : null}
+      {file.kindle_data != null && !file.processing ? (
+        <TrackClick eventName="send_to_kindle_click" file={file}>
+          <Button color="kindle" onClick={toggleKindleDrawer}>
+            <Amazon pack="brands" className="size-5" />
+            Send to Kindle
+          </Button>
+        </TrackClick>
+      ) : null}
 
-            {file.read_url != null ? (
-              <NativeAppLink file={file}>
-                <NavigationButton color="primary" href={file.read_url}>
-                  {file.latest_media_location != null && file.latest_media_location.location === file.content_length
-                    ? "Read again"
-                    : "Read"}
-                </NavigationButton>
-              </NativeAppLink>
-            ) : null}
-          </>
-        ) : null}
-      </RowActions>
+      {/* Reading signs the unstamped original, so it stays clickable while a stamped copy is
+          being prepared — which is the only action a stream_only PDF has. */}
+      {file.read_url != null ? (
+        <NativeAppLink file={file}>
+          <NavigationButton color="primary" href={file.read_url}>
+            {file.latest_media_location != null && file.latest_media_location.location === file.content_length
+              ? "Read again"
+              : "Read"}
+          </NavigationButton>
+        </NativeAppLink>
+      ) : null}
+    </>
+  );
+
+  const drawers = (
+    <>
+      {viewUrl ? (
+        <Modal
+          open={isViewingImage}
+          onClose={() => setIsViewingImage(false)}
+          title={file.file_name}
+          footer={downloadButton}
+          className="max-w-[calc(100vw-2rem)] max-sm:w-[calc(100vw-2rem)]"
+        >
+          <OriginalImage src={viewUrl} alt={file.file_name} />
+        </Modal>
+      ) : null}
 
       {FileUtils.isAudioExtension(file.extension) && isShowingAudioDrawer ? (
         <RowDetails className="drawer">
@@ -399,7 +423,7 @@ export const FileRow = ({
       ) : null}
 
       {shouldShowSubtitlesForFile(file) ? (
-        <RowDetails role="group" className={classNames({ hidden: !isExpanded })}>
+        <RowDetails role="group" className={classNames({ hidden: !isExpanded && !card })}>
           <Rows role="list">
             {file.subtitle_files?.map((subtitleFile) => (
               <SubtitleRow key={subtitleFile.url} subtitleFile={subtitleFile} />
@@ -409,7 +433,116 @@ export const FileRow = ({
       ) : null}
 
       {file.description?.trim() ? <p style={{ whiteSpace: "pre-wrap" }}>{file.description}</p> : null}
+    </>
+  );
+
+  if (card) {
+    // A video's own still counts too; the tile links to the player instead of embedding one.
+    const cardThumbnailUrl = imageThumbnailUrl ?? (streamUrl ? file.thumbnail_url : null);
+    return (
+      <ProductCard role="listitem" className={classNames("h-full hover:shadow-none", className)}>
+        <ProductCardFigure
+          className={classNames(
+            "tailwind-override aspect-4/3",
+            "bg-none",
+            cardThumbnailUrl ? null : "flex items-center justify-center bg-active-bg",
+          )}
+        >
+          {cardThumbnailUrl ? (
+            <img src={cardThumbnailUrl} alt="" />
+          ) : (
+            <FileKindIcon extension={file.extension} className="size-10" />
+          )}
+        </ProductCardFigure>
+        <ProductCardHeader className="border-b-0">
+          <div>
+            <h4 className="line-clamp-2 wrap-anywhere">
+              {file.extension === "URL" && externalLinkUrl ? (
+                <a href={externalLinkUrl} target="_blank" rel="noopener noreferrer">
+                  {file.file_name}
+                </a>
+              ) : (
+                file.file_name
+              )}
+            </h4>
+            <InlineList className="text-sm">{details}</InlineList>
+          </div>
+          {/* Stacked at the card's full width: sized to their labels, the buttons of a narrow card
+              wrapped into a ragged column. */}
+          <RowActions className="mt-auto flex-col flex-nowrap items-stretch">{actions}</RowActions>
+          {drawers}
+        </ProductCardHeader>
+      </ProductCard>
+    );
+  }
+
+  return (
+    <Row
+      className={cx({ embed: isEmbed, "video-wide": isEmbeddedVideo && !isCollapsed && isVideoWide }, className)}
+      role={isTreeItem || shouldShowSubtitlesForFile(file) ? "treeitem" : undefined}
+      aria-expanded={shouldShowSubtitlesForFile(file) ? isExpanded : undefined}
+    >
+      {isEmbeddedVideo && !isCollapsed ? (
+        <RowDetails asChild>
+          <VideoEmbedPreview
+            file={file}
+            resumeLocation={resumeLocation}
+            setResumeLocation={setResumeLocation}
+            fetchMediaUrls={fetchMediaUrls}
+            isFetchingMediaUrls={isFetchingMediaUrls}
+            autoPlay={initialCollapsed}
+            isWide={isVideoWide}
+            onToggleWide={() => setIsVideoWide((wide) => !wide)}
+            onResetWide={() => setIsVideoWide(false)}
+          />
+        </RowDetails>
+      ) : null}
+      <RowContent onClick={() => setIsExpanded(!isExpanded)}>
+        {shouldShowSubtitlesForFile(file) ? (
+          isExpanded ? (
+            <ChevronDown className="size-5" />
+          ) : (
+            <ChevronRight className="size-5" />
+          )
+        ) : null}
+        {isEmbeddedVideo && file.thumbnail_url && isCollapsed ? (
+          <div className="thumbnail">
+            <img src={file.thumbnail_url} />
+          </div>
+        ) : null}
+        <FileRowContent
+          extension={file.extension}
+          name={file.file_name}
+          externalLinkUrl={externalLinkUrl}
+          hideIcon={isEmbeddedVideo}
+          thumbnailUrl={imageThumbnailUrl}
+          reserveThumbnailSlot={reserveThumbnailSlot}
+          details={details}
+        />
+      </RowContent>
+
+      <RowActions className={cx({ "max-sm:flex-col max-sm:items-stretch": canPlayWebBuild })}>{actions}</RowActions>
+
+      {drawers}
     </Row>
+  );
+};
+
+// Shown at 1:1 so texture buyers can judge texel detail; phones fit it to the screen instead.
+const OriginalImage = ({ src, alt }: { src: string; alt: string }) => {
+  const [status, setStatus] = React.useState<"loading" | "loaded" | "failed">("loading");
+  if (status === "failed") return <p>This image could not be shown. Download it to open it.</p>;
+  return (
+    <div className="min-h-0 overflow-auto">
+      {status === "loading" ? <LoadingSpinner className="mx-auto size-8" /> : null}
+      <img
+        src={src}
+        alt={alt}
+        onLoad={() => setStatus("loaded")}
+        onError={() => setStatus("failed")}
+        className={cx("max-w-none max-sm:h-auto max-sm:max-w-full", { hidden: status === "loading" })}
+      />
+    </div>
   );
 };
 
@@ -460,11 +593,6 @@ const useTouchAndHold = ({ onFinish, onCancel }: { onFinish: () => void; onCance
   return { onTouchStart, onTouchEnd };
 };
 
-type MobileAppAudioPlayerInfo = {
-  fileId: string;
-  isPlaying: boolean;
-  latestMediaLocation?: string;
-};
 const MobileAppAudioFileRow = ({ file }: { file: FileItem }) => {
   const [isPlaying, setIsPlaying] = React.useState(false);
   const [latestMediaLocation, setLatestMediaLocation] = React.useState<number | null>(
@@ -473,11 +601,10 @@ const MobileAppAudioFileRow = ({ file }: { file: FileItem }) => {
 
   useGlobalCustomEventListener("mobile_app_audio_player_info", (evt) => {
     if (!(evt instanceof CustomEvent)) return;
-    const data = typia.assert<MobileAppAudioPlayerInfo | null>(evt.detail);
-    if (data?.fileId === file.id) {
-      setIsPlaying(data.isPlaying);
-      setLatestMediaLocation(parseFloat(data.latestMediaLocation ?? "0"));
-    }
+    const data: unknown = evt.detail;
+    if (!isMobileAppAudioPlayerInfo(data) || data.fileId !== file.id) return;
+    setIsPlaying(data.isPlaying);
+    setLatestMediaLocation(parseFloat(data.latestMediaLocation ?? "0"));
   });
 
   useReactNativeMessage((data) => {
@@ -621,6 +748,9 @@ type VideoEmbedPreviewProps = {
   fetchMediaUrls: () => Promise<void>;
   isFetchingMediaUrls: boolean;
   autoPlay?: boolean;
+  isWide: boolean;
+  onToggleWide: () => void;
+  onResetWide: () => void;
   className?: string;
 };
 const VideoEmbedPreview = ({
@@ -630,28 +760,38 @@ const VideoEmbedPreview = ({
   fetchMediaUrls,
   isFetchingMediaUrls,
   autoPlay = false,
+  isWide,
+  onToggleWide,
+  onResetWide,
   className,
 }: VideoEmbedPreviewProps) => {
   const [isVideoPlayerShowing, setIsVideoPlayerShowing] = React.useState(false);
-  const [duration, setDuration] = React.useState(0);
-  const videoPlayerId = `jwplayer-${file.id}`;
-  const { purchaseId, redirectId } = usePurchaseInfo();
+  const [didPlayerFailToLoad, setDidPlayerFailToLoad] = React.useState(false);
+  const duration = React.useRef(0);
+  const videoPlayerId = `video-player-${file.id}`;
+  const { purchaseId, redirectId, token, videoCastingEnabled } = usePurchaseInfo();
   const [allMediaUrls] = useMediaUrls();
   const mediaUrls = allMediaUrls[file.id] ?? [];
   const trackMediaLocation = React.useCallback((position: number) => {
     if (purchaseId === null) return;
-    setResumeLocation(position >= (file.content_length ?? duration) ? 0 : position);
+    const length = file.content_length ?? file.duration ?? duration.current;
+    setResumeLocation(isFinishedMediaLocation(position, length) ? 0 : position);
     void trackMediaLocationChanged({
       urlRedirectId: redirectId,
       productFileId: file.id,
       purchaseId,
-      location: file.content_length !== null && position > file.content_length ? file.content_length : position,
+      location: persistableMediaLocation(position, file.content_length ?? file.duration ?? duration.current),
     });
   }, []);
   const throttledTrackMediaLocation = React.useCallback(throttle(trackMediaLocation, LOCATION_TRACK_EVENT_DELAY), []);
+
+  // lodash throttle's trailing call stays queued for up to 10s, so without this a position from an
+  // embed that is already gone lands after a newer one and moves the saved position backwards.
+  React.useEffect(() => () => throttledTrackMediaLocation.cancel(), [throttledTrackMediaLocation]);
+
   React.useEffect(() => {
     if (!mediaUrls.length || !isVideoPlayerShowing) return;
-    // Setting up the player is asynchronous (the library is fetched on first use), so the embed
+    // Setting up the player is asynchronous (its code is fetched on first use), so the embed
     // can be hidden or unmounted before setup finishes. Anything that runs after that point
     // belongs to a player the buyer can no longer see, and must not tell the page a video is
     // playing — that would leave the page's position poll stopped with nothing playing.
@@ -660,8 +800,9 @@ const VideoEmbedPreview = ({
       if (!isCurrentPlayer) return;
       dispatchMediaPlaybackState(videoPlayerId, isPlaying);
     };
-    void createJWPlayer(videoPlayerId, {
-      ...videoPlayerAspectRatio(file),
+    let player: VideoPlayer | null = null;
+    void createPlayer(videoPlayerId, {
+      showQualityControl: true,
       playlist: [
         {
           sources: mediaUrls.map((url) => ({ file: url })),
@@ -673,54 +814,75 @@ const VideoEmbedPreview = ({
             label: subtitleFile.language,
             kind: "captions",
           })),
+          castSourceUrl: videoCastingEnabled ? Routes.url_redirect_cast_source_path(token, file.id) : undefined,
         },
       ],
-    }).then((player) => {
-      // A player finished loading after its embed went away: throw it away instead of wiring
-      // up callbacks that would report playback for something nobody is watching.
-      if (!isCurrentPlayer) return;
-      let initialSeekDone = false;
-      player
-        .on("ready", () => player.play())
-        .on("play", () => {
-          // Tells the page a video is playing so it can pause its own position poll — the
-          // player already reports the position below. See utils/media_playback.ts.
-          publishPlaybackState(true);
+    })
+      .then((createdPlayer) => {
+        // A player finished loading after its embed went away: throw it away instead of wiring
+        // up callbacks that would report playback for something nobody is watching.
+        if (!isCurrentPlayer) {
+          createdPlayer.remove();
+          return;
+        }
+        player = createdPlayer;
+        let initialSeekDone = false;
+        createdPlayer
+          .on("ready", () => createdPlayer.play())
+          .on("play", () => {
+            // Tells the page a video is playing so it can pause its own position poll — the
+            // player already reports the position below. See utils/media_playback.ts.
+            publishPlaybackState(true);
 
-          if (initialSeekDone) return;
+            if (initialSeekDone) return;
 
-          void createConsumptionEvent({
-            eventType: "watch",
-            urlRedirectId: redirectId,
-            productFileId: file.id,
-            purchaseId,
+            void createConsumptionEvent({
+              eventType: "watch",
+              urlRedirectId: redirectId,
+              productFileId: file.id,
+              purchaseId,
+            });
+            duration.current = createdPlayer.getDuration();
+            createdPlayer.seek(
+              isResumableMediaLocation(resumeLocation, file.content_length ?? file.duration ?? duration.current)
+                ? resumeLocation
+                : 0,
+            );
+            initialSeekDone = true;
+          })
+          .on("pause", () => publishPlaybackState(false))
+          .on("error", () => publishPlaybackState(false))
+          .on("seek", (event) => trackMediaLocation(event.offset))
+          .on("time", (event) => throttledTrackMediaLocation(event.position))
+          .on("complete", () => {
+            throttledTrackMediaLocation.cancel();
+            const length = file.content_length ?? file.duration ?? duration.current;
+            if (length > 0) trackMediaLocation(length);
+            publishPlaybackState(false);
+            setIsVideoPlayerShowing(false);
+            onResetWide();
           });
-          setDuration(player.getDuration());
-          player.seek(resumeLocation);
-          initialSeekDone = true;
-        })
-        .on("pause", () => publishPlaybackState(false))
-        .on("error", () => publishPlaybackState(false))
-        .on("seek", (event) => trackMediaLocation(event.offset))
-        .on("time", (event) => throttledTrackMediaLocation(event.position))
-        .on("complete", () => {
-          throttledTrackMediaLocation.cancel();
-          trackMediaLocation(file.content_length ?? duration);
-          publishPlaybackState(false);
-          setIsVideoPlayerShowing(false);
-        });
-    });
+      })
+      .catch(() => {
+        // A player that cannot be set up must not leave the embed blank with no explanation: hand
+        // the frame back to the still and say what happened.
+        if (!isCurrentPlayer) return;
+        setDidPlayerFailToLoad(true);
+        setIsVideoPlayerShowing(false);
+      });
 
     // The player is torn down whenever this embed stops being shown (and on unmount), so make
     // sure the page never stays in the "video playing" state with no player around.
     return () => {
       isCurrentPlayer = false;
+      player?.remove();
       dispatchMediaPlaybackState(videoPlayerId, false);
     };
   }, [isVideoPlayerShowing]);
 
   const startPlaying = async () => {
     if (isFetchingMediaUrls) return;
+    setDidPlayerFailToLoad(false);
     if (mediaUrls.length === 0) {
       try {
         await fetchMediaUrls();
@@ -743,8 +905,13 @@ const VideoEmbedPreview = ({
   const frameStyle = videoFrameStyle(file);
 
   return isVideoPlayerShowing ? (
-    <div className={classNames("preview", className)} style={frameStyle}>
+    <div className={classNames("preview video-playing", className)} style={frameStyle}>
       <div id={videoPlayerId}></div>
+      {!videoFrameIsPortrait(file) ? (
+        <button type="button" className="video-size-toggle" aria-pressed={isWide} onClick={onToggleWide}>
+          {isWide ? "Normal size" : "Larger player"}
+        </button>
+      ) : null}
     </div>
   ) : (
     <figure className={classNames("preview", className)} style={frameStyle}>
@@ -766,21 +933,32 @@ const VideoEmbedPreview = ({
           borderRadius: "var(--border-radius-1) var(--border-radius-1) 0 0",
         }}
       />
-      <TrackClick eventName="watch" file={file} resumeAt={resumeLocation || 0} contentLength={file.duration}>
-        <LinkButton
-          style={{
-            position: "absolute",
-            top: "50%",
-            left: "50%",
-            transform: "translate(-50%, -50%)",
-          }}
-          disabled={isFetchingMediaUrls}
-          onClick={() => void startPlaying()}
-          aria-label="Watch"
-        >
-          {isFetchingMediaUrls ? <LoadingSpinner className="size-16" /> : <PlayVideoIcon />}
-        </LinkButton>
-      </TrackClick>
+      {didPlayerFailToLoad ? (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 p-4 text-center">
+          <p role="alert" className="text-white">
+            The video player could not load. Please try again.
+          </p>
+          <LinkButton className="text-white" onClick={() => void startPlaying()}>
+            Try again
+          </LinkButton>
+        </div>
+      ) : (
+        <TrackClick eventName="watch" file={file} resumeAt={resumeLocation || 0} contentLength={file.duration}>
+          <LinkButton
+            style={{
+              position: "absolute",
+              top: "50%",
+              left: "50%",
+              transform: "translate(-50%, -50%)",
+            }}
+            disabled={isFetchingMediaUrls}
+            onClick={() => void startPlaying()}
+            aria-label="Watch"
+          >
+            {isFetchingMediaUrls ? <LoadingSpinner className="size-16" /> : <PlayVideoIcon />}
+          </LinkButton>
+        </TrackClick>
+      )}
     </figure>
   );
 };
@@ -808,7 +986,7 @@ const SendToKindleContainer = ({
         data: { email: emailEntry, file_external_id: fileId },
       });
 
-      const json = typia.assert<{ success: boolean; error?: string }>(await response.json());
+      const json = cast<{ success: boolean; error?: string }>(await response.json());
       if (!json.success) throw new ResponseError(json.error ?? "Something went wrong.");
 
       showAlert("It's been sent to your Kindle.", "success");

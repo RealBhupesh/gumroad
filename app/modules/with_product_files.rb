@@ -38,6 +38,8 @@ module WithProductFiles
   end
 
   def has_files?
+    return product_files.any?(&:alive?) if association(:product_files).loaded?
+
     product_files.alive.exists?
   end
 
@@ -47,28 +49,48 @@ module WithProductFiles
   # editor's save contract (Product::SaveContract, gumroad-private#1379) passes
   # false: under the contract, omission never deletes; deletion happens only
   # through explicit operations applied by the caller (SaveFilesService).
-  def save_files!(files_params, rich_content_params = [], delete_missing: true)
-    files_to_keep = []
+  def save_files!(files_params, rich_content_params = [], delete_missing: true, unreusable_external_ids: [], preserved_file_ids: [])
     new_product_files = []
     # dup: rows created below are appended to this list, and `alive_product_files`
     # is memoized — mutating it in place grows callers' own snapshots of what was
     # alive before the save (SaveFilesService's clear-all target).
     existing_files = alive_product_files.dup
+    # The other tab can add a file to a page the stale editor never changed.
+    files_to_keep = existing_files.select { preserved_file_ids.include?(_1.id) }
     existing_files_by_external_id = existing_files.index_by(&:external_id)
     # Rows the payload names by their canonical id are off-limits as dedupe
     # targets: a retry can't name an id the client never received, so a named
     # row means the client wants BOTH — the picker re-embedding a file already
     # on the product, or a sibling version attaching it.
     directly_addressed_files = files_params.filter_map { existing_files_by_external_id[_1[:external_id] || _1[:id]] }
+    unreusable_files = existing_files.select { unreusable_external_ids.include?(_1.external_id) } | files_to_keep
     should_check_pdf_stampability = false
+    backfill_enqueued = false
     file_id_mappings = {}
 
     files_params.each do |file_params|
       next unless file_params[:url].present?
 
+      # The client sends the storage URL, so it can name the object in the other Unicode
+      # normalization form than S3 holds it under; storing that key verbatim points the row at an
+      # object that does not exist, which stamping cannot recover from (see S3Retrievable).
+      file_params[:url] = storage_url_with_existing_key(file_params[:url])
+
       begin
-        external_id = file_params.delete(:external_id) || file_params.delete(:id)
-        product_file = existing_files_by_external_id[external_id] || reusable_product_file_for(file_params, existing_files - directly_addressed_files) || product_files.build(url: file_params[:url])
+        # Both keys are client identifiers, never writable attributes: delete both
+        # unconditionally, or a surviving :id reaches update! as `id = client.to_i`
+        # and renumbers the row's primary key.
+        client_external_id = file_params.delete(:external_id)
+        client_id = file_params.delete(:id)
+        external_id = client_external_id || client_id
+        addressed_file = existing_files_by_external_id[external_id]
+        next if addressed_file && preserved_file_ids.include?(addressed_file.id)
+
+        product_file = addressed_file || reusable_product_file_for(file_params, existing_files - directly_addressed_files - unreusable_files)
+        # An editor tab keeps the URL it loaded, so after a rename moved the object it still sends the old one.
+        file_params[:url] = addressed_file.url if addressed_file && stale_storage_url?(file_params[:url], addressed_file)
+        ensure_storage_url_owned!(file_params[:url], product_file)
+        product_file ||= product_files.build(url: file_params[:url])
         files_to_keep << product_file
 
         # Defaults to true so that usage sites of this function continue
@@ -77,18 +99,26 @@ module WithProductFiles
 
         next unless modified
 
-        if product_file.new_record?
+        new_file = product_file.new_record?
+        if new_file
           new_product_files << product_file
           file_params[:is_linked_to_existing_file] = true if link && link.user.alive_product_files_excluding_product.where("product_files.url = ? AND product_files.link_id != ?", file_params[:url], link.id).any?
           WithProductFiles.associate_dropbox_file_and_product_file(product_file)
+        else
+          file_params.delete(:size)
         end
         file_params.delete(:folder_id) if file_params[:folder_id].nil? && !(product_file.folder&.alive?)
         # TODO(product_edit_react) remove fallback
-        subtitle_files_params = file_params.delete(:subtitle_files) || file_params.delete(:subtitles)&.values
-        thumbnail_signed_id = file_params.delete(:thumbnail)&.dig(:signed_id) || file_params.delete(:thumbnail_signed_id)
+        subtitle_files_params = extract_subtitle_files_params!(file_params)
+        thumbnail_signed_id = extract_thumbnail_signed_id!(file_params)
         product_file.update!(file_params)
 
-        should_check_pdf_stampability = true if product_file.saved_change_to_pdf_stamp_enabled? && product_file.pdf_stamp_enabled?
+        if product_file.saved_change_to_pdf_stamp_enabled? && product_file.pdf_stamp_enabled?
+          should_check_pdf_stampability = true
+          # An updated file already enqueued its own backfill in
+          # ProductFile#stamp_existing_pdfs_if_needed; a created one did not.
+          backfill_enqueued = true unless new_file
+        end
 
         if external_id.present? && external_id != product_file.external_id
           file_id_mappings[external_id] = product_file.external_id
@@ -99,7 +129,13 @@ module WithProductFiles
           existing_files_by_external_id[product_file.external_id] = product_file
         end
         save_subtitle_files(product_file, subtitle_files_params)
-        product_file.thumbnail.attach thumbnail_signed_id if thumbnail_signed_id.present?
+        if thumbnail_signed_id.present?
+          # A tab left open across a thumbnail purge echoes a signed id whose blob is gone. attach()
+          # resolves it with find_signed!, whose RecordNotFound reaches the editor's catch-all 422
+          # with no actionable field; skip the dangling reference instead.
+          blob = ActiveStorage::Blob.find_signed(thumbnail_signed_id)
+          product_file.thumbnail.attach(blob) if blob
+        end
       rescue ActiveRecord::RecordInvalid => e
         link&.errors&.add(:base, "#{file_params[:url]} is not a valid URL.") if e.message.include?("#{file_params[:url]} is not a valid URL.")
         link&.errors&.add(:base, "Please upload a thumbnail in JPG, PNG, or GIF format.") if e.message.include?("Please upload a thumbnail in JPG, PNG, or GIF format.")
@@ -114,10 +150,9 @@ module WithProductFiles
 
     (existing_files - files_to_keep).each(&:mark_deleted) if delete_missing
     self.cached_alive_product_files = nil
-    generate_entity_archive! if is_a?(Installment) && needs_updated_entity_archive?
 
     link.content_updated_at = Time.current if new_product_files.any?(&:link_id?)
-    PdfUnstampableNotifierJob.perform_in(5.seconds, link.id) if is_a?(Link) && should_check_pdf_stampability
+    PdfUnstampableNotifierJob.perform_in(5.seconds, link.id, backfill_enqueued) if is_a?(Link) && should_check_pdf_stampability
     link&.enqueue_index_update_for(["filetypes"])
     file_id_mappings
   end
@@ -188,27 +223,40 @@ module WithProductFiles
     end
   end
 
-  def generate_folder_archives!(for_files: [])
-    archives = product_files_archives.folder_archives.alive
-    archived_folders = archives.pluck(:folder_id)
-    folder_to_files = folder_to_files_mapping
+  # Only the level that holds the product's content (product or version) gets folder ZIPs.
+  def folder_archive_level?
+    false
+  end
 
-    rich_content_folders = folder_to_files.keys
-    existing_folders = archived_folders & rich_content_folders
-    deleted_folders = archived_folders - rich_content_folders
-    new_folders = rich_content_folders - archived_folders
-    folders_need_updating = existing_folders.select do |folder_id|
-      for_files.any? { folder_to_files[folder_id]&.include?(_1.id) } || archives.find_by(folder_id:)&.needs_updating?(product_files.alive)
-    end
+  def archivable_files_in_folder(folder_id)
+    file_ids = folder_to_files_mapping[folder_id] || []
+    alive_product_files.select { |file| file_ids.include?(file.id) && file.archivable? }
+  end
+
+  def folder_archive_buildable?(folder_id)
+    folder_archive_level? && archivable_files_in_folder(folder_id).size > 1
+  end
+
+  # Any alive row for the folder (queued, building, ready, too large) means there is nothing to do,
+  # except a failed one whose cooldown has passed.
+  def folder_archive_build_blocked?(folder_id)
+    product_files_archives.folder_archives.alive.where(folder_id:).any? { !_1.failed_rebuild_due? }
+  end
+
+  def generate_folder_archive!(folder_id)
+    return if folder_archive_build_blocked?(folder_id)
+    return unless folder_archive_buildable?(folder_id)
+
+    product_files_archives.folder_archives.alive.where(folder_id:).find_each(&:mark_deleted!)
+    create_archive!(archivable_files_in_folder(folder_id), folder_id)
+  end
+
+  # Runs inside the save transaction so no stale ready archive outlives the commit.
+  def invalidate_stale_folder_archives!(for_files: [])
+    archives = product_files_archives.folder_archives.alive
+    folders_need_updating, deleted_folders = stale_folder_archive_changes(archives, folder_to_files_mapping, for_files:)
 
     archives.where(folder_id: (folders_need_updating + deleted_folders)).find_each(&:mark_deleted!)
-
-    (folders_need_updating + new_folders).each do |folder_id|
-      files_to_archive = alive_product_files.select { |file| folder_to_files[folder_id]&.include?(file.id) && file.archivable? }
-      next if files_to_archive.count <= 1
-
-      create_archive!(files_to_archive, folder_id)
-    end
   end
 
   def generate_entity_archive!
@@ -243,21 +291,106 @@ module WithProductFiles
     true
   end
 
-  def needs_updated_entity_archive?
-    return false unless is_downloadable?
-
-    archive = product_files_archives.latest_ready_entity_archive
-
-    archive.nil? || archive.needs_updating?(product_files.alive)
-  end
-
   private
+    FOREIGN_STORAGE_URL_MESSAGE = "Please provide a valid file URL."
+
+    # The bucket is shared by every seller, and ProductFile only checks that a URL is in it. A save may
+    # point a row at a storage URL only when the owner or a collaborator on the product uploaded it (their own attachments/ folder) or
+    # already holds it (a file on another of their products or posts, or a Dropbox import). Rows that
+    # keep the URL they have are not checked, so files saved before this check keep working.
+    def ensure_storage_url_owned!(url, product_file)
+      return unless url.is_a?(String) && url.start_with?(S3_BASE_URL)
+      return if product_file && same_storage_url?(product_file.url, url)
+
+      owner = is_a?(Installment) ? user : link&.user
+      return if owner.nil?
+      return if storage_url_owned_by?(owner, url)
+
+      product_file ||= ProductFile.new(url:)
+      product_file.errors.add(:base, FOREIGN_STORAGE_URL_MESSAGE)
+      link&.errors&.add(:base, FOREIGN_STORAGE_URL_MESSAGE)
+      raise ActiveRecord::RecordInvalid.new(product_file)
+    end
+
+    # ProductFile#rename_in_storage moves a file to a key under a random folder (attachments/<guid>/),
+    # which the row then holds and the old URL no longer names. A URL the owner cannot use, sent for a
+    # row named by its id, is such a leftover when its key is in no account's upload folder: the row
+    # keeps the URL it has and the rest of the save goes through. A key in another account's folder,
+    # or outside attachments/, is never left by a rename and is still rejected.
+    def stale_storage_url?(url, product_file)
+      return false unless url.is_a?(String) && url.start_with?(S3_BASE_URL)
+      return false if product_file.url.blank? || same_storage_url?(product_file.url, url)
+
+      owner = is_a?(Installment) ? user : link&.user
+      return false if owner.nil? || storage_url_owned_by?(owner, url)
+
+      folder = storage_upload_folder(url)
+      folder.present? && !User.exists?(external_id: folder)
+    end
+
+    # The second segment of a well-formed attachments/ key: the uploader's external id, or a random
+    # guid for transfers, renames and older uploads.
+    def storage_upload_folder(url)
+      S3UploadFolder.from_url(url)
+    end
+
+    def storage_url_owned_by?(owner, url)
+      uploader_external_id = storage_upload_folder(url)
+      if uploader_external_id
+        return true if uploader_external_id == owner.external_id
+        # A collaborator edits the product from their own account, so their uploads sit in their own folder.
+        return true if link && collaborator_upload?(uploader_external_id)
+      end
+
+      ProductFile.where(url:).where(link_id: owner.links.select(:id)).or(ProductFile.where(url:).where(installment_id: owner.installments.select(:id))).exists? ||
+        owner.dropbox_files.where(s3_url: url).exists?
+    end
+
+    def collaborator_upload?(uploader_external_id)
+      uploader = User.alive.find_by(external_id: uploader_external_id)
+      uploader.present? && uploader.collaborator_for?(link)
+    end
+
+    def same_storage_url?(current_url, url)
+      current_url.present? && current_url.unicode_normalize(:nfc) == url.unicode_normalize(:nfc)
+    end
+
+    # A submitted URL whose key is not in storage but whose other Unicode normalization form is:
+    # keep the form that exists, so a differently-encoded filename cannot leave the row pointing
+    # at nothing. Plain-ASCII keys have no variants, so they cost no storage lookup.
+    def storage_url_with_existing_key(url)
+      return url unless url.start_with?(S3_BASE_URL)
+
+      s3_key = url.delete_prefix(S3_BASE_URL)
+      return url if S3KeyUnicodeNormalization.variants(s3_key).empty?
+      return url if Aws::S3::Resource.new.bucket(S3_BUCKET).object(s3_key).exists?
+
+      normalized_key = S3KeyUnicodeNormalization.existing_variant(s3_key)
+      normalized_key ? S3_BASE_URL + normalized_key : url
+    rescue Aws::Errors::ServiceError, Seahorse::Client::NetworkingError => e
+      # Unreachable storage is not evidence the key is wrong; save what the client sent.
+      Rails.logger.warn("WithProductFiles#storage_url_with_existing_key could not check #{s3_key}: #{e.class} => #{e.message}")
+      url
+    end
+
     def create_archive!(files_to_archive, folder_id = nil)
       product_files_archive = product_files_archives.new(folder_id:)
       product_files_archive.product_files = files_to_archive
       product_files_archive.save!
       product_files_archive.set_url_if_not_present
       product_files_archive.save!
+    end
+
+    def stale_folder_archive_changes(archives, folder_to_files, for_files:)
+      archived_folders = archives.pluck(:folder_id)
+      rich_content_folders = folder_to_files.keys
+      existing_folders = archived_folders & rich_content_folders
+      deleted_folders = archived_folders - rich_content_folders
+      folders_need_updating = existing_folders.select do |folder_id|
+        for_files.any? { folder_to_files[folder_id]&.include?(_1.id) } || archives.find_by(folder_id:)&.needs_updating?(product_files.alive)
+      end
+
+      [folders_need_updating, deleted_folders]
     end
 
     def rich_content_mapping(page:, folder: nil, file:)
@@ -269,11 +402,88 @@ module WithProductFiles
         file_name: file.name_displayable }
     end
 
+    # A thumbnail arrives either as an object carrying signed_id (v2 API, editor) or as the
+    # raw thumbnail_signed_id param (reviews, older callers). Any other JSON type would reach
+    # String#dig, and a non-string signed id would reach ActiveStorage::Blob.find_signed, each
+    # raising NoMethodError after the file write; refuse the shape with a message instead.
+    def extract_thumbnail_signed_id!(file_params)
+      thumbnail = file_params.delete(:thumbnail)
+      unless thumbnail.nil? || thumbnail.respond_to?(:key?)
+        reject_file_shape!("Thumbnail must be sent as an object with a signed_id.")
+      end
+      thumbnail_signed_id = thumbnail&.dig(:signed_id)
+      thumbnail_signed_id = file_params.delete(:thumbnail_signed_id) if thumbnail_signed_id.blank?
+      file_params.delete(:thumbnail_signed_id)
+      unless thumbnail_signed_id.nil? || thumbnail_signed_id.is_a?(String)
+        reject_file_shape!("thumbnail_signed_id must be a string.")
+      end
+
+      thumbnail_signed_id
+    end
+
+    # subtitle_files is the editor's list of subtitle objects; subtitles is an older mapping
+    # key the v2 API normalizes to that same list. Any other shape (a string, a number) has no
+    # #values and raised NoMethodError; refuse it with the message save_subtitle_files uses.
+    def extract_subtitle_files_params!(file_params)
+      # Both keys are client-only, so delete both on every path: a surviving :subtitles reaches
+      # update! as an unknown attribute and raises ActiveModel::UnknownAttributeError.
+      subtitle_files = file_params.delete(:subtitle_files)
+      subtitles = file_params.delete(:subtitles)
+      return subtitle_files unless subtitle_files.nil?
+
+      return subtitles if subtitles.nil? || subtitles.is_a?(Array)
+      return subtitles.values if subtitles.respond_to?(:values)
+
+      reject_file_shape!("Subtitle files must be sent as a list.")
+    end
+
+    # A file param whose shape cannot be applied fails the whole save and rolls it back. The
+    # message is carried on the exception too so the v2 API, which renders e.message, answers
+    # with the same text the editor reads off errors.full_messages.
+    def reject_file_shape!(message)
+      errors.add(:base, message)
+      raise Link::LinkInvalid, message
+    end
+
     def save_subtitle_files(product_file, subtitle_files_params)
-      product_file.save_subtitle_files!(subtitle_files_params || {})
-    rescue ActiveRecord::RecordInvalid => e
-      errors.add(:base, e.message)
-      raise e
+      # Arrays also respond to to_h, but only an attribute map supports entry[:url].
+      entries = subtitle_files_params.presence
+      unless entries.nil? || (entries.is_a?(Array) && entries.all? { _1.respond_to?(:key?) })
+        reject_file_shape!("Subtitle files must be sent as a list.")
+      end
+      ensure_subtitle_urls_owned!(product_file, entries) if entries
+      begin
+        product_file.save_subtitle_files!(entries || {})
+      rescue ActiveRecord::RecordInvalid => e
+        errors.add(:base, e.message)
+        raise e
+      end
+    end
+
+    # Subtitles sit in the same shared bucket as the files they caption, so a new subtitle URL has to
+    # pass the same rule as a new file URL (see ensure_storage_url_owned!), or be a subtitle the owner
+    # already has on another file. A subtitle the file already has keeps its URL unchecked.
+    def ensure_subtitle_urls_owned!(product_file, entries)
+      owner = is_a?(Installment) ? user : link&.user
+      return if owner.nil?
+
+      kept_urls = product_file.subtitle_files.alive.map(&:url)
+      entries.each do |entry|
+        url = entry[:url]
+        next unless url.is_a?(String) && url.start_with?(S3_BASE_URL)
+        next if kept_urls.include?(url)
+        next if storage_url_owned_by?(owner, url) || subtitle_url_held_by?(owner, url)
+
+        subtitle_file = SubtitleFile.new(url:)
+        subtitle_file.errors.add(:base, FOREIGN_STORAGE_URL_MESSAGE)
+        errors.add(:base, FOREIGN_STORAGE_URL_MESSAGE)
+        raise ActiveRecord::RecordInvalid.new(subtitle_file)
+      end
+    end
+
+    def subtitle_url_held_by?(owner, url)
+      owner_files = ProductFile.where(link_id: owner.links.select(:id)).or(ProductFile.where(installment_id: owner.installments.select(:id)))
+      SubtitleFile.where(url:, product_file_id: owner_files.select(:id)).exists?
     end
 
     def reusable_product_file_for(file_params, existing_files)
@@ -329,7 +539,8 @@ module WithProductFiles
     end
 
     def s3_etag_for(product_file)
-      product_file.s3_object.etag
+      s3_object = product_file.s3_object
+      s3_object.etag if s3_object.respond_to?(:etag)
     rescue Aws::S3::Errors::ServiceError, Seahorse::Client::NetworkingError
       nil
     end

@@ -30,7 +30,7 @@ describe Bundles::ContentController, inertia: true do
   describe "PUT update" do
     let(:product) { create(:product, user: seller) }
     let(:versioned_product) { create(:product_with_digital_versions, user: seller) }
-    let!(:purchase) { create(:purchase, link: bundle) }
+    let!(:purchase) { create(:purchase, link: bundle, is_bundle_purchase: true) }
 
     it_behaves_like "authorize called for action", :put, :update do
       let(:policy_klass) { LinkPolicy }
@@ -88,6 +88,33 @@ describe Bundles::ContentController, inertia: true do
       expect(new_bundle_products.third.bundle).to eq(bundle)
       expect(new_bundle_products.third.quantity).to eq(2)
       expect(new_bundle_products.third.deleted_at).to be_nil
+    end
+
+    it "returns an error instead of raising when products is keyed by index" do
+      expect do
+        put :update, params: {
+          bundle_id: bundle.external_id,
+          products: {
+            "0" => { product_id: product.external_id, quantity: 1 }
+          }
+        }
+      end.to_not change { bundle.reload.bundle_products.alive.count }
+
+      expect(response).to redirect_to(edit_bundle_content_path(bundle.external_id))
+      expect(flash[:alert]).to eq("Products must be an array.")
+    end
+
+    it "does not raise when a keyed products param arrives for a bundle with no products yet" do
+      converting_product = create(:product, user: seller, price_cents: 2000, is_bundle: true, native_type: Link::NATIVE_TYPE_BUNDLE)
+
+      put :update, params: {
+        bundle_id: converting_product.external_id,
+        products: { "0" => { product_id: product.external_id, quantity: 1 } }
+      }
+
+      expect(response).to redirect_to(edit_bundle_content_path(converting_product.external_id))
+      expect(flash[:alert]).to eq("Products must be an array.")
+      expect(converting_product.reload.bundle_products.count).to eq(0)
     end
 
     it "keeps a supplied redirect on the Gumroad host" do
@@ -168,6 +195,61 @@ describe Bundles::ContentController, inertia: true do
         expect(flash[:alert]).to eq("Bundles must have at least one product.")
       end
     end
+
+    it "does not publish a bundle Gumroad has put on a sales hold" do
+      bundle.hold_sales!(seller:, held_by: create(:admin_user))
+
+      put :update, params: {
+        bundle_id: bundle.external_id,
+        products: [{ product_id: bundle.bundle_products.first.product.external_id, quantity: 1 }],
+        publish: true
+      }
+
+      expect(response).to redirect_to(edit_bundle_content_path(bundle.external_id))
+      expect(flash[:alert]).to eq(Link::UNPUBLISHED_BY_ADMIN_MESSAGE)
+      expect(bundle.reload.purchase_disabled_at).to be_present
+    end
+
+    context "when the product is not a bundle" do
+      let(:product) { create(:product, user: seller) }
+      let(:member_product) { bundle.bundle_products.first.product }
+
+      def convert(product, to: member_product)
+        put :update, params: {
+          bundle_id: product.external_id,
+          products: [{ product_id: to.external_id, quantity: 1 }]
+        }
+      end
+
+      context "when its only membership belongs to a deleted bundle" do
+        let(:deleted_bundle) { create(:product, :bundle, user: seller) }
+        let!(:stale_membership) { create(:bundle_product, bundle: deleted_bundle, product:) }
+
+        before { deleted_bundle.delete! }
+
+        # The seller has no route to a deleted bundle's editor, so the membership it left behind can
+        # never be released; treating it as a live one blocks the conversion permanently.
+        it "converts the product to a bundle" do
+          convert(product)
+
+          expect(response).to redirect_to(edit_bundle_content_path(product.external_id))
+          expect(flash[:notice]).to eq("Changes saved!")
+          expect(product.reload.is_bundle).to eq(true)
+          expect(product.native_type).to eq(Link::NATIVE_TYPE_BUNDLE)
+        end
+      end
+
+      context "when its membership belongs to a live bundle" do
+        let!(:membership) { create(:bundle_product, bundle:, product:) }
+
+        it "refuses the conversion" do
+          convert(product)
+
+          expect(flash[:alert]).to eq("This product cannot be converted to a bundle because it is already part of a bundle.")
+          expect(product.reload.is_bundle).to eq(false)
+        end
+      end
+    end
   end
 
   describe "PUT update_purchases_content" do
@@ -177,7 +259,28 @@ describe Bundles::ContentController, inertia: true do
       expect(bundle.reload.has_outdated_purchases).to be(false)
       expect(response).to redirect_to(edit_bundle_content_path(bundle.external_id))
       expect(flash[:notice]).to eq("Queued an update to the content of all outdated purchases.")
-      expect(UpdateBundlePurchasesContentJob).to have_enqueued_sidekiq_job(bundle.id)
+      expect(UpdateBundlePurchasesContentJob).to have_enqueued_sidekiq_job(bundle.id, false)
+    end
+
+    it "lets the seller include earlier buyers after a normal update" do
+      create(:purchase, link: bundle, created_at: 1.year.ago)
+      bundle.update!(has_outdated_purchases: false)
+
+      put :update_purchases_content, params: { bundle_id: bundle.external_id, include_pre_bundle_purchases: true }
+
+      expect(UpdateBundlePurchasesContentJob).to have_enqueued_sidekiq_job(bundle.id, true)
+    end
+
+    it "does not treat an unknown option as consent" do
+      bundle.update!(has_outdated_purchases: true)
+      put :update_purchases_content, params: { bundle_id: bundle.external_id, include_pre_bundle_purchases: "no" }
+      expect(UpdateBundlePurchasesContentJob).to have_enqueued_sidekiq_job(bundle.id, false)
+    end
+
+    it "includes customers from before the bundle when the seller chooses to" do
+      bundle.update!(has_outdated_purchases: true)
+      put :update_purchases_content, params: { bundle_id: bundle.external_id, include_pre_bundle_purchases: true }
+      expect(UpdateBundlePurchasesContentJob).to have_enqueued_sidekiq_job(bundle.id, true)
     end
   end
 end

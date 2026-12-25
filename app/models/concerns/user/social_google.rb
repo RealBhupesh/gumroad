@@ -49,16 +49,39 @@ module User::SocialGoogle
           return nil
         end
 
-        user = User.where(google_uid: data["uid"]).first
+        # The redirect below copies a deleted row's uid onto the live account without clearing it
+        # on the deleted row, so a live match must win or a later email change strands the user.
+        user = User.alive.find_by(google_uid: data["uid"]) || User.find_by(google_uid: data["uid"])
+
+        # A closed account keeps its google_uid after support frees its email to a
+        # `@deleted.invalid` placeholder. Prefer the live account holding the Google address; never
+        # create one, so a freed address stays locked.
+        if user&.deleted? && user.email.to_s.downcase.end_with?("@#{User::DELETED_ACCOUNT_EMAIL_DOMAIN}")
+          email = verified_google_email(data)
+          live_user = EmailFormatValidator.valid?(email) ? User.alive.find_by(email:) : nil
+          user = live_user if live_user
+        end
+
+        # A console update_column frees the email onto @deleted.invalid and leaves
+        # google_uid set, so skip that husk. Login must not write either row.
+        if deleted_google_placeholder?(user)
+          live_user = live_user_for_google_email(data)
+          return live_user if live_user
+
+          return user
+        end
 
         if user.nil?
-          email = data["info"]["email"] || data["extra"]["raw_info"]["email"]
+          email = verified_google_email(data)
+          # An address Google has not verified must not create an account that would then hold the identity.
+          return nil if email.nil? && reported_google_email(data).present?
+
           user = User.where(email:).first if EmailFormatValidator.valid?(email)
 
           if user.nil?
             user = User.new
             user.provider = :google_oauth2
-            user.password = Devise.friendly_token[0, 20]
+            user.password = Devise.friendly_token(User::RANDOM_PASSWORD_LENGTH)
             query_google(user, data, new_user: true)
 
             if user.email.present?
@@ -95,7 +118,17 @@ module User::SocialGoogle
     def query_google(user, data, new_user: false)
       return if data.blank? || data.is_a?(String)
 
-      email = data["info"]["email"] || data["extra"]["raw_info"]["email"]
+      email = verified_google_email(data)
+
+      # A password signup proves nothing about the address, and a confirmed row is no proof either (it
+      # can be confirmed without mailbox access). A sign-in that brings the first Google identity for
+      # such a row is adopting it, so the password and the sessions the signup left behind go with it.
+      adopting = user.provider.blank? && user.google_uid.blank?
+      if adopting
+        user.password = Devise.friendly_token(User::RANDOM_PASSWORD_LENGTH)
+        user.invalidate_active_sessions!
+        user.revoke_unproven_access! unless user.confirmed?
+      end
 
       # Don't set user properties if they already have values
       user.google_uid ||= data["uid"]
@@ -122,9 +155,37 @@ module User::SocialGoogle
 
       user.skip_confirmation_notification!
       user.save!
-      user.confirm if user.has_unconfirmed_email?
+      # Google proves only the current address, so a pending change waits for its emailed link. Applying it
+      # here would also strand the next sign-in when the uid is shared with a deleted row.
+      user.confirm if user.has_unconfirmed_email? && !user.pending_reconfirmation?
 
       user
     end
+
+    private
+      # An unverified Google address proves nothing about the mailbox, so it must never match or create a row.
+      def verified_google_email(data)
+        verified = data.dig("info", "email_verified")
+        verified = data.dig("extra", "raw_info", "email_verified") if verified.nil?
+        return unless ActiveModel::Type::Boolean.new.cast(verified)
+
+        reported_google_email(data)
+      end
+
+      def reported_google_email(data)
+        data.dig("info", "email").presence || data.dig("extra", "raw_info", "email")
+      end
+
+      # Support writes this placeholder with update_column. It is not an app email domain.
+      def deleted_google_placeholder?(user)
+        user&.deleted? && user.email.to_s.downcase.end_with?("@deleted.invalid")
+      end
+
+      def live_user_for_google_email(data)
+        email = verified_google_email(data)
+        return unless EmailFormatValidator.valid?(email)
+
+        User.alive.where(email:).first
+      end
   end
 end

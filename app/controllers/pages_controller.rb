@@ -10,14 +10,18 @@
 class PagesController < Sellers::BaseController
   include RendersCustomHtmlPages
   include CurrencyHelper
+  include PageMeta::User
 
   layout "inertia"
+
+  SEO_MAX_LENGTHS = { title: Page::MAX_SEO_TITLE_LENGTH, description: Page::MAX_SEO_DESCRIPTION_LENGTH }.freeze
+  SHARE_IMAGE_UPLOAD_MISSING_MESSAGE = "That image upload could not be found or has expired. Please choose the file again."
 
   before_action :set_page, only: [:edit, :update, :destroy, :preview, :products]
   # The seller reaches the preview straight off a save, so a replica read can serve a slice
   # that disagrees with the freshly-rendered first page — same reason the public landing
   # endpoints pin.
-  before_action :stick_to_primary_for_landing_iframe, only: [:products]
+  around_action :use_primary_for_landing_iframe, only: [:products]
 
   def index
     authorize :page
@@ -40,19 +44,22 @@ class PagesController < Sellers::BaseController
     authorize :page
 
     render inertia: "Pages/Edit", props: {
-      page: { slug: nil, title: "", content: "", custom_html: false },
+      page: { slug: nil, title: "", content: "", custom_html: false, seo_title: "", seo_description: "", share_image_url: nil,
+              default_seo_title: current_seller.name_or_username, default_seo_description: nil },
       is_profile: false,
       is_new: true,
       username: current_seller.username.to_s,
       profile_url: current_seller.profile_url,
       products_page_limit: Pages::ProfileData::MAX_ITEMS,
+      seo_max_lengths: SEO_MAX_LENGTHS,
+      seller_name: current_seller.name_or_username,
     }
   end
 
   def create
     authorize :page
 
-    page = current_seller.pages.build(title: params[:title].to_s.strip, content: params[:content].to_s)
+    page = current_seller.pages.build(title: params[:title].to_s.strip, content: params[:content].to_s, **seo_params)
     page.slug = generate_slug(page.title)
 
     if page.save
@@ -75,12 +82,24 @@ class PagesController < Sellers::BaseController
       # shouldn't change names between the list, the editor header, and the
       # preview pane.
       render inertia: "Pages/Edit", props: {
-        page: { slug: "profile", title: "Home", content: "", custom_html: current_seller.custom_html.present? },
+        page: {
+          slug: "profile",
+          title: "Home",
+          content: "",
+          custom_html: current_seller.custom_html.present?,
+          seo_title: current_seller.seller_profile.seo_title.to_s,
+          seo_description: current_seller.seller_profile.seo_description.to_s,
+          share_image_url: current_seller.seller_profile.share_image_url,
+          default_seo_title: current_seller.name_or_username,
+          default_seo_description: profile_meta_description(current_seller),
+        },
         is_profile: true,
         is_new: false,
         username: current_seller.username.to_s,
         profile_url: current_seller.profile_url,
         products_page_limit: Pages::ProfileData::MAX_ITEMS,
+        seo_max_lengths: SEO_MAX_LENGTHS,
+        seller_name: current_seller.name_or_username,
       }
       return
     end
@@ -92,6 +111,8 @@ class PagesController < Sellers::BaseController
       username: current_seller.username.to_s,
       profile_url: current_seller.profile_url,
       products_page_limit: Pages::ProfileData::MAX_ITEMS,
+      seo_max_lengths: SEO_MAX_LENGTHS,
+      seller_name: current_seller.name_or_username,
     }
   end
 
@@ -99,23 +120,42 @@ class PagesController < Sellers::BaseController
     authorize :page
 
     if @profile_page
-      # The only edit the profile entry supports here is removing a custom HTML
-      # takeover, which restores the default storefront template. Everything
-      # else about the profile is edited in profile settings.
+      # The profile entry supports two edits here: removing a custom HTML
+      # takeover, which restores the default storefront template, and its
+      # search fields. Everything else about the profile is edited in profile
+      # settings.
       if params[:remove_custom_html]
         current_seller.custom_html = nil
         current_seller.save!
         return redirect_to edit_page_path("profile"), notice: "Custom page removed — your profile is back on the default template.", status: :see_other
       end
-      return redirect_to pages_path
+      # The share image is changed the same way as the search fields: a blank
+      # `share_image_signed_blob_id` removes it, so the editor's Remove button
+      # and an API `null` reach the same path. An absent key leaves it alone.
+      return redirect_to pages_path if seo_params.empty? && !params.key?(:share_image_signed_blob_id)
+
+      # Same lock as profile settings, so a first profile save can't create a
+      # second row for the seller.
+      seller_profile = nil
+      saved = current_seller.with_locked_seller_profile do |profile|
+        seller_profile = profile
+        if (share_image_error = assign_share_image(profile))
+          profile.errors.add(:base, share_image_error)
+          raise ActiveRecord::Rollback
+        end
+        profile.assign_attributes(seo_params)
+        profile.save
+      end
+      return redirect_to edit_page_path("profile"), notice: "Changes saved!", status: :see_other if saved
+
+      return redirect_to edit_page_path("profile"), inertia: { errors: page_errors(seller_profile) }
     end
 
     # A custom HTML page is authored by the seller's agent/CLI; the in-app
-    # editor never writes over it (the UI doesn't offer to, this is the
-    # server-side backstop).
-    return redirect_to edit_page_path(@page.slug) if @page.custom_html.present?
-
-    if @page.update(title: params[:title].to_s.strip, content: params[:content].to_s)
+    # editor never writes over its title or content (the UI doesn't offer to,
+    # this is the server-side backstop). Its SEO fields are editable here.
+    attributes = @page.custom_html.present? ? {} : { title: params[:title].to_s.strip, content: params[:content].to_s }
+    if @page.update(attributes.merge(seo_params))
       redirect_to edit_page_path(@page.slug), notice: "Changes saved!", status: :see_other
     else
       redirect_to edit_page_path(@page.slug), inertia: { errors: page_errors(@page) }
@@ -232,7 +272,43 @@ class PagesController < Sellers::BaseController
         title: page.title.to_s,
         content: page.content.to_s,
         custom_html: page.custom_html.present?,
+        seo_title: page.seo_title.to_s,
+        seo_description: page.seo_description.to_s,
+        # A slugged page has no storefront share image; only the profile does.
+        share_image_url: nil,
+        # What the page shows when the seller leaves a field blank. The editor
+        # recomputes the title default from seller_name while the title changes.
+        default_seo_title: Pages::DocumentTitle.for(page_title: page.title, seller_name: current_seller.name_or_username),
+        default_seo_description: nil,
       }
+    end
+
+    def seo_params
+      params.permit(:seo_title, :seo_description).to_h.symbolize_keys
+    end
+
+    # Stages the share image change with the assignment setter rather than
+    # `attach`, which writes immediately on a persisted profile, so a rejected
+    # search title keeps the image as it was. Returns a message when the signed
+    # blob id cannot be used, so a tampered or expired one is a form error.
+    def assign_share_image(profile)
+      return unless params.key?(:share_image_signed_blob_id)
+
+      signed_blob_id = params[:share_image_signed_blob_id]
+      if signed_blob_id.blank?
+        profile.share_image = nil
+        return
+      end
+
+      blob = signed_blob_id.is_a?(String) ? ActiveStorage::Blob.find_signed(signed_blob_id) : nil
+      return SHARE_IMAGE_UPLOAD_MISSING_MESSAGE if blob.nil?
+
+      # Assigning identifies the blob from its stored bytes, which an
+      # interrupted upload never wrote.
+      profile.share_image = blob
+      nil
+    rescue ActiveStorage::FileNotFoundError
+      SHARE_IMAGE_UPLOAD_MISSING_MESSAGE
     end
 
     def page_errors(page)

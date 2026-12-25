@@ -19,6 +19,65 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       login_as user
     end
 
+    it "keeps the PayPal Connect email live until the seller edits the payout address" do
+      user.update!(payment_address: "")
+      create(:user_compliance_info, user:, birthday: Date.new(1990, 1, 1))
+      create(:merchant_account_paypal, user:, charge_processor_merchant_id: "B66YJBBNCRW6L")
+      allow_any_instance_of(MerchantAccount).to receive(:paypal_account_details).and_return({ "primary_email" => "connected@example.com" })
+
+      visit settings_payments_path
+      expect(page).to have_field("PayPal Email", with: "connected@example.com")
+
+      fill_in "Minimum payout threshold", with: "150", fill_options: { clear: :backspace }
+      click_on "Update settings"
+      expect(page).to have_alert(text: "Thanks! You're all set.")
+      expect(user.reload.payout_threshold_cents).to eq(15_000)
+      expect(user.payment_address).to be_blank
+
+      refresh
+      fill_in "PayPal Email", with: "payouts@example.com"
+      click_on "Update settings"
+      expect(page).to have_alert(text: "Thanks! You're all set.")
+      expect(user.reload.payment_address).to eq("payouts@example.com")
+    end
+
+    it "shows and enforces the minimum in the seller's payout currency once local minimums are on" do
+      Redis::Namespace.new(:currencies, redis: $redis).set("INR", "92.82")
+      user.update!(payment_address: "seller@example.com", payout_threshold_cents: 100_00)
+      create(:user_compliance_info, user:, country: "India", state: "Karnataka", zip_code: "560001")
+      Feature.activate_user(:local_payout_minimums, user)
+
+      visit settings_payments_path
+      expect(page).to have_field("Minimum payout threshold", with: "10")
+      expect(page).to have_text("once the minimum balance of $10 (based on ₹1,000) is reached.")
+      expect(page).to have_text("The minimum payout threshold for India is $10 (based on ₹1,000).")
+
+      fill_in "Minimum payout threshold", with: "5", fill_options: { clear: :backspace }
+      expect(page).to have_button("Update settings", disabled: true)
+
+      fill_in "Minimum payout threshold", with: "25", fill_options: { clear: :backspace }
+      click_on "Update settings"
+      expect(page).to have_alert(text: "Thanks! You're all set.")
+      expect(User.find(user.id).minimum_payout_amount_cents).to eq(25_00)
+    end
+
+    it "keeps a chosen threshold when the seller saves another setting while local minimums are off" do
+      Redis::Namespace.new(:currencies, redis: $redis).set("INR", "92.82")
+      user.update!(payment_address: "seller@example.com", payout_threshold_cents: 12_00, payout_threshold_chosen_by_seller: true)
+      create(:user_compliance_info, user:, country: "India", state: "Karnataka", zip_code: "560001")
+
+      visit settings_payments_path
+      expect(page).to have_field("Minimum payout threshold", with: "12")
+      select "Monthly", from: "Schedule"
+      click_on "Update settings"
+      expect(page).to have_alert(text: "Thanks! You're all set.")
+      expect(user.reload.payout_frequency).to eq("monthly")
+      expect(user.minimum_payout_amount_cents).to eq(100_00)
+
+      Feature.activate_user(:local_payout_minimums, user)
+      expect(User.find(user.id).minimum_payout_amount_cents).to eq(12_00)
+    end
+
     it "renders Payments tab navigation" do
       visit settings_payments_path
 
@@ -52,6 +111,52 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         visit settings_payments_path
         expect(page).not_to have_text("VAT")
       end
+    end
+  end
+
+  describe "sticky header" do
+    let(:user) { create(:named_user, payment_address: nil) }
+
+    before do
+      create(:user_compliance_info, user:)
+      login_as user
+    end
+
+    def scroll_to_bottom
+      find_field("Address") # the form has rendered, so the page is at its full height
+      page.execute_script("const main = document.querySelector('main'); main.scrollTo(0, main.scrollHeight)")
+    end
+
+    it "keeps Update settings on screen after scrolling to the bottom of the page" do
+      visit settings_payments_path
+      scroll_to_bottom
+
+      expect(page).to have_button("Update settings", obscured: false)
+    end
+
+    it "stops a field reached with Shift+Tab below the header rather than underneath it" do
+      visit settings_payments_path
+      # Park Address just above the scrolled area, with City (the next field) focused.
+      page.execute_script(<<~JS, find_field("Address"), find_field("City"))
+        const [address, city] = arguments;
+        const main = address.closest("main");
+        main.scrollTop += address.getBoundingClientRect().bottom - main.getBoundingClientRect().top + 1;
+        city.focus({ preventScroll: true });
+      JS
+      page.driver.browser.action.key_down(:shift).send_keys(:tab).key_up(:shift).perform
+
+      expect(page).to have_field("Address", focused: true, obscured: false)
+    end
+
+    it "shows a server-side save error when saving from the bottom of the page" do
+      create(:ach_account, user:)
+      user.update_columns(unconfirmed_email: user.email, email: nil)
+
+      visit settings_payments_path
+      scroll_to_bottom
+      click_on "Update settings"
+
+      expect(page).to have_status(text: "You have to confirm your email address before you can do that.", obscured: false)
     end
   end
 
@@ -103,7 +208,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       expect(compliance_info.zip_code).to eq("12345")
       expect(compliance_info.phone).to eq("+15022541982")
       expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
-      expect(compliance_info.individual_tax_id.decrypt("1234")).to eq("1235")
+      expect(compliance_info.individual_tax_id).to eq("1235")
       expect(@user.active_ach_account.routing_number).to eq("110000000")
       expect(@user.active_ach_account.account_number_visual).to eq("******6789")
       expect(@user.stripe_account).to be_present
@@ -193,13 +298,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       fill_in("Last 4 digits of SSN", with: "0000")
       fill_in("Phone number", with: "5022-541-982")
 
-      within_fieldset "Card information" do
-        within_frame do
-          fill_in "Card number", with: "5200828282828210"
-          fill_in "MM / YY", with: StripePaymentMethodHelper::EXPIRY_MMYY
-          fill_in "CVC", with: "123"
-        end
-      end
+      fill_in_credit_card(number: "5200828282828210")
 
       click_on "Update settings"
 
@@ -212,7 +311,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       expect(compliance_info.state).to eq("CA")
       expect(compliance_info.zip_code).to eq("10110")
       expect(compliance_info.birthday).to eq(Date.new(1901, 1, 1))
-      expect(compliance_info.individual_tax_id.decrypt("1234")).to eq("0000")
+      expect(compliance_info.individual_tax_id).to eq("0000")
       bank_account = @user.bank_accounts.alive.last
       expect(bank_account.type).to eq("CardBankAccount")
       expect(bank_account.account_number_last_four).to eq("8210")
@@ -245,6 +344,8 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       Feature.activate_user(:merchant_migration, @user)
       refresh
       choose "Stripe"
+      expect(page).to have_text("You pay a 0% Gumroad fee on all sales.")
+      expect(page).not_to have_selector("dt", text: "Direct sales")
       expect(page).to have_content("This feature is available in all countries where Stripe operates, except India, Indonesia, Malaysia, Mexico, Philippines, and Thailand.")
       expect(page).to have_link("all countries where Stripe operates", href: "https://stripe.com/en-in/global")
       OmniAuth.config.test_mode = true
@@ -253,6 +354,18 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
       expect(page).to have_alert(text: "You have successfully connected your Stripe account!")
       expect(page).to have_button("Disconnect")
+      expect(page).not_to have_text("This feature is available in all countries where Stripe operates")
+    end
+
+    it "lists the sales fees for the selected payout method" do
+      visit settings_payments_path
+
+      choose "Debit Card"
+      expect(page).to have_text("Your fees depend on how buyers find your product:")
+      expect(page).to have_selector("dt", text: "Direct sales")
+      expect(page).to have_selector("dd", text: "10% + 50¢ Gumroad fee + 2.9% + 30¢ processing fee")
+      expect(page).to have_selector("dt", text: "Discover sales")
+      expect(page).to have_selector("dd", text: "30%, processing fee included")
     end
 
     it "does not show the deprecated Stripe Connect option even if the can_connect_stripe flag is enabled" do
@@ -273,6 +386,9 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
       visit settings_payments_path
 
+      expect(page).to have_field("Stripe account", with: @user.stripe_connect_account.charge_processor_merchant_id, disabled: true)
+      within_fieldset("Stripe account") { expect(page).to have_css(".text-success") }
+      expect(page).not_to have_text("Card sales don't go to this Stripe account")
       click_on "Disconnect Stripe account"
 
       expect(page).to have_content("Pay to the order of")
@@ -295,6 +411,23 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       expect(page).to have_content("You cannot disconnect your Stripe account because it is being used for active subscription or preorder payments.")
 
       expect(find_button("Disconnect Stripe account", disabled: true)[:disabled]).to eq "true"
+    end
+
+    it "shows a linked Stripe account that is not receiving card sales and keeps it manageable" do
+      create(:user_compliance_info_business, user: @user, country: "Chile")
+      Feature.activate_user(:merchant_migration, @user)
+      merchant_account = create(:merchant_account_stripe_connect, user: @user)
+      expect(@user.has_stripe_account_connected?).to be false
+
+      visit settings_payments_path
+
+      expect(page).to have_field("Stripe account", with: merchant_account.charge_processor_merchant_id, disabled: true)
+      within_fieldset("Stripe account") { expect(page).not_to have_css(".text-success") }
+      note = find("[role=status]", exact_text: "Card sales don't go to this Stripe account right now. They go to your Gumroad balance, and we pay them out on your regular payout schedule. Once a payout is scheduled, the Payouts page shows where it goes.")
+      expect(note.evaluate_script("getComputedStyle(this).color")).to eq(find("legend", text: "Stripe account").evaluate_script("getComputedStyle(this).color"))
+      expect(note).to have_link("Payouts page", href: balance_path)
+      expect(page).to have_button("Disconnect Stripe account")
+      expect(page).not_to have_button("Connect with Stripe")
     end
 
     it "allows Stripe Connect users to update payout schedule without compliance validation" do
@@ -367,7 +500,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
       choose("Business")
       fill_in("Legal business name", with: "Acme")
-      select("LLC", from: "Type")
+      select("LLC (single member)", from: "Type")
       find_field("Address", match: :first).set("123 North street")
       find_field("City", match: :first).set("Barnesville")
       find_field("State", match: :first).select("State")
@@ -431,7 +564,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
         old_ach_account = @user.active_ach_account
 
-        fill_in("Address", with: "address_full_match")
+        fill_in("Address", with: "address_full_match", fill_options: { clear: :backspace })
         click_on("Update settings")
 
         expect(page).to have_alert(text: "Thanks! You're all set.")
@@ -443,7 +576,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.state).to eq("CA")
         expect(compliance_info.zip_code).to eq("12345")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
-        expect(compliance_info.individual_tax_id.decrypt("1234")).to eq("1234")
+        expect(compliance_info.individual_tax_id).to eq("1234")
         expect(@user.active_ach_account).to eq(old_ach_account)
       end
 
@@ -495,7 +628,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.state).to eq("CA")
         expect(compliance_info.zip_code).to eq("12345")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
-        expect(compliance_info.individual_tax_id.decrypt("1234")).to eq("1234")
+        expect(compliance_info.individual_tax_id).to eq("1234")
         expect(@user.active_ach_account).to eq(old_ach_account)
       end
 
@@ -523,7 +656,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.state).to eq("CA")
         expect(compliance_info.zip_code).to eq("12345")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
-        expect(compliance_info.individual_tax_id.decrypt("1234")).to eq("1234")
+        expect(compliance_info.individual_tax_id).to eq("1234")
         expect(@user.active_ach_account.routing_number).to eq("110000000")
         expect(@user.active_ach_account.account_number_visual).to eq("******1116")
       end
@@ -540,7 +673,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         @user.mark_compliant!(author_id: @user.id)
         visit settings_payments_path
 
-        fill_in "Pay to the order of", with: "Gumhead Moneybags"
+        fill_in "Pay to the order of", with: "Gumhead Moneybags", fill_options: { clear: :backspace }
         click_on("Update settings")
         expect(page).to have_alert(text: "Thanks! You're all set.")
 
@@ -553,7 +686,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         create(:ach_account_stripe_succeed, user:)
         create(:tos_agreement, user:)
 
-        StripeMerchantAccountManager.create_account(user, passphrase: "1234")
+        StripeMerchantAccountManager.create_account(user)
 
         create(:user_compliance_info_request, user:, field_needed: UserComplianceInfoFields::Individual::STRIPE_IDENTITY_DOCUMENT_ID)
         expect(user.user_compliance_info_requests.requested.
@@ -571,7 +704,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         create(:ach_account_stripe_succeed, user:)
         create(:tos_agreement, user:)
 
-        StripeMerchantAccountManager.create_account(user, passphrase: "1234")
+        StripeMerchantAccountManager.create_account(user)
 
         expect(user.user_compliance_info_requests.requested.count).to eq(0)
 
@@ -589,7 +722,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         create(:ach_account_stripe_succeed, user:)
         create(:tos_agreement, user:)
 
-        merchant_account = StripeMerchantAccountManager.create_account(user, passphrase: "1234")
+        merchant_account = StripeMerchantAccountManager.create_account(user)
 
         create(:user_compliance_info_request, user:, field_needed: UserComplianceInfoFields::Individual::TAX_ID)
         expect(user.user_compliance_info_requests.requested.
@@ -614,7 +747,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           create(:tos_agreement, user:)
         end
 
-        let!(:merchant_account) { StripeMerchantAccountManager.create_account(user, passphrase: "1234") }
+        let!(:merchant_account) { StripeMerchantAccountManager.create_account(user) }
 
         before do
           expect(user.merchant_accounts.alive.count).to eq(1)
@@ -676,7 +809,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
         choose "Business"
         fill_in "Legal business name", with: "Acme"
-        select "LLC", from: "Type"
+        select "LLC (single member)", from: "Type"
         find_field("Address", match: :first).set("PO Box 123 North street")
         find_field("City", match: :first).set("Barnesville")
         find_field("State", match: :first).select("California")
@@ -699,6 +832,13 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           click_on "Update settings"
           expect(page).to have_status(text: "We require a valid physical US address. We cannot accept a P.O. Box as a valid address.")
         end.to_not change { @user.alive_user_compliance_info.reload.street_address }
+        find(:css, "input[id$='creator-street-address']").set("123 North street, Post Office Box 95")
+        expect(UpdateUserComplianceInfo).not_to receive(:new)
+        expect do
+          click_on "Update settings"
+          expect(page).to have_status(text: "We require a valid physical US address. We cannot accept a P.O. Box as a valid address.")
+        end.to_not change { @user.alive_user_compliance_info.reload.street_address }
+        expect(find(:css, "input[id$='creator-street-address']")["aria-invalid"]).to eq "true"
       end
     end
 
@@ -721,7 +861,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         choose "Business"
 
         fill_in("Legal business name", with: "US LLC with Brazilian rep")
-        select("LLC", from: "Type")
+        select("LLC (single member)", from: "Type")
         find_field("Address", match: :first).set("address_full_match")
         find_field("City", match: :first).set("NY")
         find_field("State", match: :first).select("New York")
@@ -765,8 +905,8 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.business_country).to eq("United States")
         expect(compliance_info.business_zip_code).to eq("10110")
         expect(compliance_info.business_phone).to eq("+15052426789")
-        expect(compliance_info.business_type).to eq("llc")
-        expect(compliance_info.business_tax_id.decrypt("1234")).to eq("000000000")
+        expect(compliance_info.business_type).to eq("single_member_llc")
+        expect(compliance_info.business_tax_id).to eq("000000000")
         expect(compliance_info.first_name).to eq("Brazilian")
         expect(compliance_info.last_name).to eq("Creator")
         expect(compliance_info.street_address).to eq("address_full_match")
@@ -780,6 +920,49 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(@user.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
         expect(@user.stripe_account.charge_processor_merchant_id).to be_present
       end
+
+      it "saves without a tax ID from a representative who has no US one" do
+        visit settings_payments_path
+
+        choose "Business"
+
+        fill_in("Legal business name", with: "US LLC with Algerian rep")
+        select("LLC (single member)", from: "Type")
+        find_field("Address", match: :first).set("address_full_match")
+        find_field("City", match: :first).set("NY")
+        find_field("State", match: :first).select("New York")
+        find_field("ZIP code", match: :first).set("10110")
+        fill_in("Business phone number", with: "5052426789")
+        fill_in("Business Tax ID (EIN, or SSN for sole proprietors)", with: "000000000")
+
+        fill_in("First name", with: "Algerian")
+        fill_in("Last name", with: "Creator")
+        all('select[id$="creator-country"]').last.select("Algeria")
+        all('input[id$="creator-street-address"]').last.set("address_full_match")
+        all('input[id$="creator-city"]').last.set("Algiers")
+        find_field("Postal code").set("16000")
+        fill_in("Phone number", with: "551234567")
+        expect(find_field("Personal tax ID").value).to eq("")
+
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1980", from: "Year")
+
+        fill_in("Pay to the order of", with: "US LLC Algerian Rep")
+        fill_in("Routing number", with: "110000000")
+        fill_in("Account number", with: "000123456789")
+        fill_in("Confirm account number", with: "000123456789")
+
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+
+        compliance_info = @user.alive_user_compliance_info
+        expect(compliance_info.business_country).to eq("United States")
+        expect(compliance_info.country).to eq("Algeria")
+        expect(compliance_info.individual_tax_id).to be_blank
+        expect(@user.reload.stripe_account.charge_processor_merchant_id).to be_present
+      end
     end
 
     describe "US business with EIN already saved, editing non-EIN fields" do
@@ -790,6 +973,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           create(
             :user_compliance_info_business,
             user: @user,
+            business_type: UserComplianceInfo::BusinessTypes::SINGLE_MEMBER_LLC,
             business_phone: "+15052426789",
             phone: "+15022541982",
             birthday: Date.new(1980, 1, 1),
@@ -808,7 +992,29 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
         compliance_info = @user.reload.alive_user_compliance_info
         expect(compliance_info.business_street_address).to eq("456 Updated Business Lane")
-        expect(compliance_info.business_tax_id.decrypt("1234")).to eq("000000000")
+        expect(compliance_info.business_tax_id).to eq("000000000")
+      end
+      it "requires a legacy LLC to choose its member count before saving" do
+        previous_info = @user.alive_user_compliance_info
+        legacy_info = previous_info.dup
+        legacy_info.business_type = UserComplianceInfo::BusinessTypes::LLC
+        ActiveRecord::Base.transaction do
+          previous_info.mark_deleted!
+          legacy_info.save!
+        end
+
+        visit settings_payments_path
+        expect(page).to have_select("Type", selected: "Select a type")
+        expect(page).to have_text("Your saved type is no longer offered. Choose a new one before saving.")
+        click_on("Update settings")
+        expect(page).to have_text("Please complete the required fields below: Type.")
+        expect(@user.reload.alive_user_compliance_info.business_type).to eq("llc")
+
+        select "LLC (multi-member)", from: "Type"
+        click_on("Update settings")
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        expect(@user.reload.alive_user_compliance_info.business_type).to eq("multi_member_llc")
+        expect(@user.alive_user_compliance_info.business_tax_id).to eq("000000000")
       end
     end
 
@@ -877,7 +1083,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.business_zip_code).to eq("M4C 1T2")
         expect(compliance_info.business_phone).to eq("+15052426789")
         expect(compliance_info.business_type).to eq("private_corporation")
-        expect(compliance_info.business_tax_id.decrypt("1234")).to eq("111111111")
+        expect(compliance_info.business_tax_id).to eq("111111111")
         expect(compliance_info.first_name).to eq("CA")
         expect(compliance_info.last_name).to eq("Creator")
         expect(compliance_info.street_address).to eq("address_full_match")
@@ -903,6 +1109,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       @user.update(payment_address: "barny@paypal.com")
       visit settings_payments_path
       expect(page).to have_field("PayPal Email")
+      expect(page).to have_selector("dd", text: "10% + 50¢ Gumroad fee + 2.9% + 30¢ processing fee")
     end
 
     it "warns a Zambian creator that PayPal cannot receive payouts there" do
@@ -950,11 +1157,11 @@ describe("Payments Settings Scenario", type: :system, js: true) do
     it "allows US creator to switch to ACH" do
       @user.update(payment_address: "barny@paypal.com")
       visit settings_payments_path
-      click_on "Switch to direct deposit"
+      click_on "Set up direct deposit"
       expect(page).to_not have_field("PayPal Email")
     end
 
-    it "does not offer direct deposit to an India creator, who cannot complete bank setup" do
+    it "explains why direct deposit is unavailable for an India creator who cannot complete bank setup" do
       @user.update!(payment_address: "barny@paypal.com")
       old_user_compliance_info = @user.alive_user_compliance_info
       new_user_compliance_info = old_user_compliance_info.dup
@@ -967,14 +1174,16 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       visit settings_payments_path
 
       expect(page).to have_field("PayPal Email")
-      expect(page).to_not have_button("Switch to direct deposit")
+      expect(page).to_not have_button("Switch to direct deposit", disabled: :all)
+      expect(page).to_not have_button("Set up direct deposit", disabled: :all)
+      expect(page).to have_content("Switching to direct deposit is unavailable because new bank payout accounts cannot be set up in India.")
     end
 
     it "keeps the creator on PayPal payouts if the bank account info is not entered" do
       @user.update!(payment_address: "paypal-gr-integspecs@gumroad.com")
 
       visit settings_payments_path
-      click_on "Switch to direct deposit"
+      click_on "Set up direct deposit"
       expect(page).to_not have_field("PayPal Email")
       expect(page).to have_field("Pay to the order of")
       expect(@user.reload.payment_address).to eq("paypal-gr-integspecs@gumroad.com")
@@ -983,7 +1192,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       expect(page).to have_field("PayPal Email")
       expect(page).to_not have_field("Pay to the order of")
 
-      click_on "Switch to direct deposit"
+      click_on "Set up direct deposit"
       expect(page).to_not have_field("PayPal Email")
       fill_in("First name", with: "barnabas")
       fill_in("Last name", with: "barnabastein")
@@ -1066,7 +1275,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           click_on "Confirm"
         end
         wait_for_ajax
-        expect(page).to have_alert(text: "Your country has been updated!")
+        expect(flash_message).to eq("Country changed to United Kingdom.")
       end
 
       # The reported bug: the page is one form with one save button, so a seller who corrects
@@ -1086,8 +1295,9 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         within_modal { click_on "Confirm" }
         wait_for_ajax
 
-        expect(page).to have_alert(text: "Your country has been updated to United Kingdom")
-        expect(page).to have_alert(text: "please re-enter your bank account and personal details")
+        expect(page).to have_css("form [role='alert']", text: "Your country is now United Kingdom. We didn’t save your other changes.")
+        expect(page).to have_content("Enter your payout and personal details again. Then select Update settings.")
+        expect(page).to have_no_css("[data-testid='toast-alert']", visible: true)
         expect(@user.reload.active_bank_account).to be_nil
       end
 
@@ -1114,7 +1324,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           end
 
           wait_for_ajax
-          expect(page).to have_alert(text: "Your country has been updated!")
+          expect(flash_message).to eq("Country changed to United Kingdom.")
           expect(balance.reload.unpaid?).to be false
           expect(balance.forfeited?).to be true
           expect(@user.reload.credits.last).to be nil
@@ -1149,7 +1359,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           change_masked_tax_field("Emirates ID")
           fill_in("Emirates ID", with: "000000000000000")
 
-          expect(page).to have_status(text: "PayPal payouts are subject to a 2% processing fee.")
+          expect(page).to have_status(text: "PayPal payouts have a 2% payout fee.")
           fill_in("PayPal Email", with: "uaecr@gumroad.com")
 
           click_on("Update settings")
@@ -1191,7 +1401,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           change_masked_tax_field("Emirates ID")
           fill_in("Emirates ID", with: "000000000000000")
 
-          expect(page).to have_status(text: "PayPal payouts are subject to a 2% processing fee.")
+          expect(page).to have_status(text: "PayPal payouts have a 2% payout fee.")
           fill_in("PayPal Email", with: "uaecr@gumroad.com")
 
           click_on("Update settings")
@@ -1199,7 +1409,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           within_modal do
             expect(page).to have_content "Confirm payout method change"
             expect(page).to have_content "Due to limitations with our payments provider, changing payout method from bank account to PayPal means that you will have to forfeit your existing balance of #{@user.formatted_balance_to_forfeit(:payout_method_change)}"
-            expect(page).to have_content "Please confirm that you're okay forfeiting your balance by typing \"I understand\" below and clicking Confirm."
+            expect(page).to have_content "Please confirm that you understand by typing \"I understand\" below and clicking Confirm."
             click_on "Cancel"
           end
 
@@ -1209,7 +1419,9 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           within_modal do
             expect(page).to have_content "Confirm payout method change"
             expect(page).to have_content "Due to limitations with our payments provider, changing payout method from bank account to PayPal means that you will have to forfeit your existing balance of #{@user.formatted_balance_to_forfeit(:payout_method_change)}"
-            expect(page).to have_content "Please confirm that you're okay forfeiting your balance by typing \"I understand\" below and clicking Confirm."
+            expect(page).to have_content "Your bank account #{@user.active_bank_account.account_number_visual} will also be removed from your payout settings."
+            expect(page).to have_content "Please confirm that you understand by typing \"I understand\" below and clicking Confirm."
+            expect(page).to have_button("Confirm", disabled: true)
             fill_in "I understand", with: "I understand"
             click_on "Confirm"
           end
@@ -1601,7 +1813,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.business_zip_code).to eq("M4C 1T2")
         expect(compliance_info.business_phone).to eq("+15052426789")
         expect(compliance_info.business_type).to eq("private_partnership")
-        expect(compliance_info.business_tax_id.decrypt("1234")).to eq("000000000")
+        expect(compliance_info.business_tax_id).to eq("000000000")
         expect(compliance_info.first_name).to eq("Canadian")
         expect(compliance_info.last_name).to eq("Manager")
         expect(compliance_info.street_address).to eq("address_full_match")
@@ -1913,6 +2125,31 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
       end
+
+      it "allows to enter the 8-character SWIFT / BIC code a Korean bank publishes" do
+        visit settings_payments_path
+
+        fill_in("First name", with: "barnabas")
+        fill_in("Last name", with: "barnabastein")
+        fill_in("Address", with: "address_full_match")
+        fill_in("City", with: "barnabasville")
+        fill_in("Phone number", with: "23123456")
+        fill_in("Postal code", with: "10169")
+
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1980", from: "Year")
+
+        fill_in("Pay to the order of", with: "barnabas ngagy")
+        fill_in("Bank code", with: "NACFKRSE")
+        fill_in("Account #", with: "000123456789")
+        fill_in("Confirm account #", with: "000123456789")
+
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        expect(@user.reload.active_bank_account.routing_number).to eq("NACFKRSE")
+      end
     end
 
     describe "AE business" do
@@ -1975,13 +2212,52 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("AE070331234567890123456")
       end
 
+      it "sends Stripe all 15 digits of an Emirates ID typed with the dashes printed on the card" do
+        visit settings_payments_path
+
+        choose "Bank Account"
+
+        fill_in("Legal business name", with: "uae biz")
+        select("LLC", from: "Type")
+        find_field("Address", match: :first).set("address_full_match")
+        find_field("City", match: :first).set("Dubai")
+        find_field("Province", match: :first).select("Dubai")
+        find_field("Postal code", match: :first).set("51133")
+        fill_in("Business phone number", with: "98765432")
+        fill_in("Company tax ID", with: "000000000")
+
+        check "Same as business"
+        fill_in("First name", with: "uae")
+        fill_in("Last name", with: "creator")
+        fill_in("Phone number", with: "98765432")
+        select("India", from: "Nationality")
+        change_masked_tax_field("Emirates ID")
+        fill_in("Emirates ID", with: "784-1990-1234567-1")
+        expect(page).to have_field("Emirates ID", with: "784-1990-1234567-1")
+
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1980", from: "Year")
+
+        fill_in("Pay to the order of", with: "uae biz")
+        fill_in("IBAN", with: "AE070331234567890123456")
+        fill_in("Confirm IBAN", with: "AE070331234567890123456")
+
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        expect(@user.alive_user_compliance_info.individual_tax_id).to eq("784199012345671")
+        expect(Stripe::Account).to have_received(:create_person)
+          .with(anything, hash_including(id_number: "784199012345671", relationship: hash_including(representative: true)))
+      end
+
       it "allows the creator to enter their business vat number and updates it on stripe connect account" do
         user = create(:user, username: nil, payment_address: nil)
         create(:user_compliance_info_uae_business, user:, birthday: Date.new(1901, 1, 2))
         create(:uae_bank_account, user:)
         create(:tos_agreement, user:)
 
-        StripeMerchantAccountManager.create_account(user, passphrase: "1234")
+        StripeMerchantAccountManager.create_account(user)
         expect(user.merchant_accounts.alive.count).to eq(1)
         expect(user.merchant_accounts.alive.last.charge_processor_merchant_id).to be_present
 
@@ -2019,7 +2295,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         change_masked_tax_field("Emirates ID")
         fill_in("Emirates ID", with: "000000000000000")
 
-        expect(page).to have_status(text: "PayPal payouts are subject to a 2% processing fee.")
+        expect(page).to have_status(text: "PayPal payouts have a 2% payout fee.")
         fill_in("PayPal Email", with: "uaecr@gumroad.com")
 
         click_on("Update settings")
@@ -2048,6 +2324,44 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         end
       end
 
+      it "keeps a typed or pasted Emirates ID whole, stores its 15 digits, and rejects a truncated one" do
+        visit settings_payments_path
+
+        fill_in("First name", with: "barnabas")
+        fill_in("Last name", with: "barnabastein")
+        fill_in("Address", with: "address_full_match")
+        fill_in("City", with: "barnabasville")
+        select("Abu Dhabi", from: "Province")
+        fill_in("Phone number", with: "98765432")
+        fill_in("Postal code", with: "51133")
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1980", from: "Year")
+        select("India", from: "Nationality")
+        fill_in("PayPal Email", with: "uaecr@example.com")
+
+        change_masked_tax_field("Emirates ID")
+        emirates_id = find_field("Emirates ID")
+        ["784-1990-1234567-1", " 784 1990 1234567 1", "784-1990-1234567-1\u00a0"].each do |pasted|
+          emirates_id.set("")
+          emirates_id.click
+          page.execute_script("document.execCommand('insertText', false, arguments[0])", pasted)
+          expect(emirates_id.value).to eq(pasted)
+        end
+
+        emirates_id.set("784-1990-123456")
+        click_on("Update settings")
+
+        expect(page).to have_status(text: "Your Emirates ID must be 15 digits")
+        expect(emirates_id["aria-invalid"]).to eq("true")
+
+        emirates_id.set("784-1990-1234567-1")
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        expect(@user.alive_user_compliance_info.individual_tax_id).to eq("784199012345671")
+      end
+
       it "allows entering KYC info and PayPal email" do
         visit settings_payments_path
 
@@ -2066,7 +2380,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         change_masked_tax_field("Emirates ID")
         fill_in("Emirates ID", with: "000000000000000")
 
-        expect(page).to have_status(text: "PayPal payouts are subject to a 2% processing fee.")
+        expect(page).to have_status(text: "PayPal payouts have a 2% payout fee.")
         fill_in("PayPal Email", with: "uaecr@gumroad.com")
 
         click_on("Update settings")
@@ -2103,7 +2417,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         change_masked_tax_field("Emirates ID")
         fill_in("Emirates ID", with: "000000000000000")
 
-        expect(page).not_to have_status(text: "PayPal payouts are subject to a 2% processing fee.")
+        expect(page).not_to have_status(text: "PayPal payouts have a 2% payout fee.")
         fill_in("PayPal Email", with: "uaecr@gumroad.com")
 
         click_on("Update settings")
@@ -2244,6 +2558,8 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "barnabas ngagy")
+        expect(page).to have_field("Bank Identifier Code (BIC)", placeholder: "BOPIPHMM")
+        expect(page).to have_content("Your bank's 8 or 11 character SWIFT/BIC code, using letters and numbers.")
         fill_in("Bank Identifier Code (BIC)", with: "BCDEPHM1123")
         fill_in("Account #", with: "01567890123456789")
         fill_in("Confirm account #", with: "01567890123456789")
@@ -2406,7 +2722,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.zip_code).to eq("01000")
         expect(compliance_info.phone).to eq("+529876543210")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
-        expect(compliance_info.individual_tax_id.decrypt("1234")).to eq("0000000000000")
+        expect(compliance_info.individual_tax_id).to eq("0000000000000")
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000000001234567897")
       end
     end
@@ -2453,7 +2769,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(page).to have_alert(text: "Thanks! You're all set.")
         expect(page).to have_content("Bank code")
         compliance_info = @user.alive_user_compliance_info
-        expect(compliance_info.individual_tax_id.decrypt("1234")).to eq("482913")
+        expect(compliance_info.individual_tax_id).to eq("482913")
         expect(compliance_info.first_name).to eq("barnabas")
         expect(compliance_info.last_name).to eq("barnabastein")
         expect(compliance_info.street_address).to eq("address_full_match")
@@ -2543,6 +2859,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         fill_in("DNI number", with: "00000000-0")
 
         fill_in("Pay to the order of", with: "barnabas ngagy")
+        select("Savings", from: "Account Type")
         fill_in("Account number", with: "99934500012345670024")
         fill_in("Confirm account number", with: "99934500012345670024")
 
@@ -2562,6 +2879,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+5114213365")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("99934500012345670024")
+        expect(@user.reload.active_bank_account.account_type).to eq("savings")
       end
     end
 
@@ -2757,6 +3075,124 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+6298761234")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
+      end
+
+      it "collects the state Stripe asks for, sends it to Stripe, and keeps it after a reload" do
+        state_request = create(:user_compliance_info_request, user: @user, field_needed: UserComplianceInfoFields::Individual::Address::STATE)
+
+        visit settings_payments_path
+
+        fill_in("First name", with: "barnabas")
+        fill_in("Last name", with: "barnabastein")
+        fill_in("Address", with: "address_full_match")
+        fill_in("City", with: "Bandung")
+        fill_in("State / region", with: "Jawa Barat")
+        fill_in("Phone number", with: "98761234")
+        fill_in("Postal code", with: "40111")
+
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1980", from: "Year")
+
+        fill_in("Pay to the order of", with: "barnabas ngagy")
+        fill_in("Bank code", with: "000")
+        fill_in("Account #", with: "000123456789")
+        fill_in("Confirm account #", with: "000123456789")
+
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        expect(@user.alive_user_compliance_info.state).to eq("Jawa Barat")
+        expect(state_request.reload).to be_provided
+        expect(Stripe::Account).to have_received(:create)
+          .with(hash_including(individual: hash_including(address: hash_including(state: "Jawa Barat", country: "ID"))), anything)
+
+        visit settings_payments_path
+
+        expect(page).to have_field("State / region", with: "Jawa Barat")
+
+        find_field("State / region").set("", clear: :backspace)
+        expect(page).to have_field("State / region", with: "")
+        fill_in("State / region", with: "Jawa Tengah")
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        expect(@user.alive_user_compliance_info.state).to eq("Jawa Tengah")
+
+        visit settings_payments_path
+
+        expect(page).to have_field("State / region", with: "Jawa Tengah")
+      end
+
+      it "collects the business and representative states Stripe asks an Indonesian company for" do
+        create(:user_compliance_info_request, user: @user, field_needed: UserComplianceInfoFields::LegalEntity::Address::STATE)
+        create(:user_compliance_info_request, user: @user, field_needed: UserComplianceInfoFields::Individual::Address::STATE)
+
+        visit settings_payments_path
+
+        choose "Business"
+
+        fill_in("Legal business name", with: "PT Example")
+        select("LLC", from: "Type")
+        find_field("Address", match: :first).set("address_full_match")
+        find_field("City", match: :first).set("Bandung")
+        find('input[id$="business-state"]').set("Jawa Barat")
+        find_field("Postal code", match: :first).set("40111")
+        fill_in("Business phone number", with: "98761234")
+        fill_in("Company tax ID", with: "000000000")
+
+        fill_in("First name", with: "barnabas")
+        fill_in("Last name", with: "barnabastein")
+        all('input[id$="creator-street-address"]').last.set("address_full_match")
+        all('input[id$="creator-city"]').last.set("Surabaya")
+        find('input[id$="creator-state"]').set("Jawa Timur")
+        all('input[id$="creator-zip-code"]').last.set("60111")
+        fill_in("Phone number", with: "98761234")
+
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1980", from: "Year")
+
+        fill_in("Pay to the order of", with: "PT Example")
+        fill_in("Bank code", with: "000")
+        fill_in("Account #", with: "000123456789")
+        fill_in("Confirm account #", with: "000123456789")
+
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        compliance_info = @user.alive_user_compliance_info
+        expect(compliance_info.is_business).to be true
+        expect(compliance_info.business_state).to eq("Jawa Barat")
+        expect(compliance_info.state).to eq("Jawa Timur")
+        expect(@user.user_compliance_info_requests.requested.count).to eq(0)
+        expect(Stripe::Account).to have_received(:create)
+          .with(hash_including(company: hash_including(address: hash_including(state: "Jawa Barat", country: "ID"))), anything)
+        expect(Stripe::Account).to have_received(:create_person)
+          .with(anything, hash_including(address: hash_including(state: "Jawa Timur"), relationship: hash_including(representative: true)))
+
+        visit settings_payments_path
+
+        expect(find('input[id$="business-state"]').value).to eq("Jawa Barat")
+        expect(find('input[id$="creator-state"]').value).to eq("Jawa Timur")
+
+        find('input[id$="business-state"]').set("", clear: :backspace)
+        find('input[id$="creator-state"]').set("", clear: :backspace)
+        expect(find('input[id$="business-state"]').value).to eq("")
+        expect(find('input[id$="creator-state"]').value).to eq("")
+        find('input[id$="business-state"]').set("Jawa Tengah")
+        find('input[id$="creator-state"]').set("Bali")
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        compliance_info = @user.alive_user_compliance_info
+        expect(compliance_info.business_state).to eq("Jawa Tengah")
+        expect(compliance_info.state).to eq("Bali")
+
+        visit settings_payments_path
+
+        expect(find('input[id$="business-state"]').value).to eq("Jawa Tengah")
+        expect(find('input[id$="creator-state"]').value).to eq("Bali")
       end
     end
 
@@ -3115,7 +3551,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("January", from: "Month")
         select("1980", from: "Year")
 
-        expect(page).to have_status(text: "PayPal payouts are subject to a 2% processing fee.")
+        expect(page).to have_status(text: "PayPal payouts have a 2% payout fee.")
         fill_in("PayPal Email", with: "egycr@example.com")
 
         click_on("Update settings")
@@ -3211,7 +3647,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "barnabas ngagy")
-        fill_in("SWIFT / BIC Code", with: "AAAAMAMAXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKMAMAXXX")
         fill_in("IBAN", with: "MA64011519000001205000534921")
         fill_in("Confirm IBAN", with: "MA64011519000001205000534921")
 
@@ -3231,7 +3667,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+212537721072")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("MA64011519000001205000534921")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAMAMAXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKMAMAXXX")
       end
     end
 
@@ -3313,7 +3749,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "barnabas ngagy")
-        fill_in("SWIFT / BIC Code", with: "AAAAKZKZXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKKZKZXXX")
         fill_in("IBAN", with: "KZ221251234567890123")
         fill_in("Confirm IBAN", with: "KZ221251234567890123")
 
@@ -3335,7 +3771,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+77012345678")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("KZ221251234567890123")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAKZKZXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKKZKZXXX")
       end
 
       it "allows to enter PayPal details" do
@@ -3354,7 +3790,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("January", from: "Month")
         select("1980", from: "Year")
 
-        expect(page).to have_status(text: "PayPal payouts are subject to a 2% processing fee.")
+        expect(page).to have_status(text: "PayPal payouts have a 2% payout fee.")
         fill_in("PayPal Email", with: "kzcr@example.com")
 
         click_on("Update settings")
@@ -3400,7 +3836,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "barnabas ngagy")
-        fill_in("SWIFT / BIC Code", with: "AAAAECE1XXX")
+        fill_in("SWIFT / BIC Code", with: "BANKECE1XXX")
         fill_in("Account #", with: "000123456789")
         fill_in("Confirm account #", with: "000123456789")
 
@@ -3420,7 +3856,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+593991234567")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAECE1XXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKECE1XXX")
       end
     end
 
@@ -3450,7 +3886,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Antigua and Barbuda Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAAGAGXYZ")
+        fill_in("SWIFT / BIC Code", with: "BANKAGAGXYZ")
         fill_in("Account #", with: "000123456789")
         fill_in("Confirm account #", with: "000123456789")
 
@@ -3470,7 +3906,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+12681234567")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAAGAGXYZ")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKAGAGXYZ")
       end
     end
 
@@ -3500,7 +3936,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Tanzanian Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAATZTXXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKTZTXXXX")
         fill_in("Account #", with: "0000123456789")
         fill_in("Confirm account #", with: "0000123456789")
 
@@ -3520,7 +3956,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+255201234567")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("0000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAATZTXXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKTZTXXXX")
       end
     end
 
@@ -3550,7 +3986,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Namibian Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAANANXXYZ")
+        fill_in("SWIFT / BIC Code", with: "BANKNANXXYZ")
         fill_in("Account #", with: "000123456789")
         fill_in("Confirm account #", with: "000123456789")
 
@@ -3570,7 +4006,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+26463123456")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAANANXXYZ")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKNANXXYZ")
       end
     end
 
@@ -3600,7 +4036,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Albanian Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAALTXXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKALTXXXX")
         fill_in("IBAN", with: "AL35202111090000000001234567")
         fill_in("Confirm IBAN", with: "AL35202111090000000001234567")
 
@@ -3620,7 +4056,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+35541234567")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.active_bank_account.send(:account_number_decrypted)).to eq("AL35202111090000000001234567")
-        expect(@user.active_bank_account.routing_number).to eq("AAAAALTXXXX")
+        expect(@user.active_bank_account.routing_number).to eq("BANKALTXXXX")
       end
     end
 
@@ -3650,7 +4086,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Bahraini Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAABHBMXYZ")
+        fill_in("SWIFT / BIC Code", with: "BANKBHBMXYZ")
         fill_in("IBAN", with: "BH29BMAG1299123456BH00")
         fill_in("Confirm IBAN", with: "BH29BMAG1299123456BH00")
 
@@ -3670,7 +4106,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+97366312345")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("BH29BMAG1299123456BH00")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAABHBMXYZ")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKBHBMXYZ")
       end
     end
 
@@ -3699,7 +4135,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Rwandan Creator")
-        fill_in("SWIFT / BIC", with: "AAAARWRWXXX")
+        fill_in("SWIFT / BIC", with: "BANKRWRWXXX")
         fill_in("Account #", with: "000123456789")
         fill_in("Confirm account #", with: "000123456789")
 
@@ -3719,7 +4155,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+250783123456")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAARWRWXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKRWRWXXX")
       end
     end
 
@@ -3750,7 +4186,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Jordanian Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAJOJOXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKJOJOXXX")
         fill_in("IBAN", with: "JO32ABCJ0010123456789012345678")
         fill_in("Confirm IBAN", with: "JO32ABCJ0010123456789012345678")
 
@@ -3770,7 +4206,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+962799999999")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("JO32ABCJ0010123456789012345678")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAJOJOXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKJOJOXXX")
       end
     end
 
@@ -3800,7 +4236,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Nigerian Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAANGLAXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKNGLAXXX")
         fill_in("Account #", with: "1111111112")
         fill_in("Confirm account #", with: "1111111112")
 
@@ -3820,7 +4256,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+2342011234567")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("1111111112")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAANGLAXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKNGLAXXX")
       end
     end
 
@@ -3850,8 +4286,8 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Azerbaijani Creator")
-        fill_in("Bank code", with: "123456")
-        fill_in("Branch code", with: "123456")
+        fill_in("Bank code", with: "200004")
+        fill_in("Branch code", with: "200004")
         fill_in("IBAN", with: "AZ77ADJE12345678901234567890")
         fill_in("Confirm IBAN", with: "AZ77ADJE12345678901234567890")
 
@@ -3871,7 +4307,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+994124980335")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("AZ77ADJE12345678901234567890")
-        expect(@user.reload.active_bank_account.routing_number).to eq("123456-123456")
+        expect(@user.reload.active_bank_account.routing_number).to eq("200004-200004")
       end
     end
 
@@ -4147,7 +4583,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "botswana creator")
-        fill_in("SWIFT / BIC Code", with: "AAAABWBWXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKBWBWXXX")
         fill_in("Account #", with: "000123456789")
         fill_in("Confirm account #", with: "000123456789")
 
@@ -4166,7 +4602,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+26771123456")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAABWBWXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKBWBWXXX")
       end
     end
 
@@ -4248,7 +4684,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "mauritian creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAMUMUXYZ")
+        fill_in("SWIFT / BIC Code", with: "BANKMUMUXYZ")
         fill_in("IBAN", with: "MU17BOMM0101101030300200000MUR")
         fill_in("Confirm IBAN", with: "MU17BOMM0101101030300200000MUR")
 
@@ -4267,7 +4703,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.zip_code).to eq("11324")
         expect(compliance_info.phone).to eq("+23051234567")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAMUMUXYZ")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKMUMUXYZ")
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("MU17BOMM0101101030300200000MUR")
       end
     end
@@ -4321,6 +4757,30 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
       end
 
+      it "refuses the bank code 123456 before saving" do
+        visit settings_payments_path
+
+        fill_in("First name", with: "ghanaian")
+        fill_in("Last name", with: "creator")
+        fill_in("Address", with: "address_full_match")
+        fill_in("City", with: "Accra")
+        fill_in("Phone number", with: "302213850")
+        fill_in("Postal code", with: "00233")
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1980", from: "Year")
+        fill_in("Pay to the order of", with: "ghanaian creator")
+        expect(find_field("Bank code")[:placeholder]).to be_blank
+        fill_in("Bank code", with: "123456")
+        fill_in("Account #", with: "000123456789")
+        fill_in("Confirm account #", with: "000123456789")
+
+        click_on("Update settings")
+
+        expect(page).to have_status(text: "Enter the 6-digit sort code of your own bank branch.")
+        expect(@user.reload.active_bank_account).to be_nil
+      end
+
       it "allows saving unrelated changes when a legacy individual P.O. Box address is unchanged" do
         allow_any_instance_of(User).to receive(:can_setup_paypal_payouts?).and_return(true)
         @user.update!(payment_address: "ghanaian@example.com")
@@ -4336,7 +4796,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
         visit settings_payments_path
 
-        fill_in("First name", with: "newfirst")
+        fill_in("First name", with: "newfirst", fill_options: { clear: :backspace })
         click_on("Update settings")
 
         expect(page).to have_alert(text: "Thanks! You're all set.")
@@ -4360,7 +4820,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
         visit settings_payments_path
 
-        fill_in("First name", with: "newfirst")
+        fill_in("First name", with: "newfirst", fill_options: { clear: :backspace })
         click_on("Update settings")
 
         expect(page).to have_alert(text: "Thanks! You're all set.")
@@ -4494,7 +4954,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "omani creator")
-        fill_in("SWIFT / BIC", with: "AAAAOMOMXXX")
+        fill_in("SWIFT / BIC", with: "BANKOMOMXXX")
         fill_in("Account #", with: "000123456789")
         fill_in("Confirm account #", with: "000123456789")
 
@@ -4514,7 +4974,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+96896896896")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAOMOMXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKOMOMXXX")
       end
     end
 
@@ -4617,6 +5077,86 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       end
     end
 
+    describe "Pakistan creator" do
+      let(:cnic_label) { "National Identity Card Number (SNIC or CNIC)" }
+      let(:padded_pastes) { ["12345-1234567-1", " 12345-1234567-1", "12345-1234567-1\u00a0", "\u00a012345-1234567-1 "] }
+
+      def paste_each_into(field)
+        padded_pastes.each do |pasted|
+          field.set("")
+          field.click
+          page.execute_script("document.execCommand('insertText', false, arguments[0])", pasted)
+          expect(field.value).to eq(pasted)
+        end
+      end
+
+      before do
+        old_user_compliance_info = @user.alive_user_compliance_info
+        new_user_compliance_info = old_user_compliance_info.dup
+        new_user_compliance_info.country = "Pakistan"
+        ActiveRecord::Base.transaction do
+          old_user_compliance_info.mark_deleted!
+          new_user_compliance_info.save!
+        end
+      end
+
+      it "saves a CNIC typed with the dashes printed on the card" do
+        visit settings_payments_path
+
+        fill_in("First name", with: "Pakistan")
+        fill_in("Last name", with: "Creator")
+        fill_in("Address", with: "address_full_match")
+        fill_in("City", with: "Lahore")
+        fill_in("Phone number", with: "3001234567")
+        fill_in("Postal code", with: "54000")
+
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1980", from: "Year")
+        select("Pakistan", from: "Nationality")
+
+        fill_in("Pay to the order of", with: "Pakistan Creator")
+        fill_in("SWIFT / BIC Code", with: "BANKPKKAXXX")
+        fill_in("IBAN", with: "PK36SCBL0000001123456702")
+        fill_in("Confirm IBAN", with: "PK36SCBL0000001123456702")
+        fill_in(cnic_label, with: "12345-1234567-1")
+
+        expect(page).to have_field(cnic_label, with: "12345-1234567-1")
+
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        expect(@user.alive_user_compliance_info.individual_tax_id).to eq("1234512345671")
+        expect(Stripe::Account).to have_received(:create)
+          .with(hash_including(country: "PK", individual: hash_including(id_number: "1234512345671")), anything)
+      end
+
+      it "keeps a pasted CNIC whole, spaces included, and rejects a malformed one" do
+        visit settings_payments_path
+
+        cnic = find_field(cnic_label)
+        paste_each_into(cnic)
+
+        cnic.set("P1234512345671")
+        click_on("Update settings")
+
+        expect(page).to have_status(text: "Your CNIC must be 13 digits")
+        expect(cnic["aria-invalid"]).to eq("true")
+      end
+
+      it "keeps a CNIC pasted into the beneficial owner form whole" do
+        @user.alive_user_compliance_info.mark_deleted!
+        create(:user_compliance_info_business, user: @user, business_country: "Pakistan", country: "Pakistan")
+        create(:merchant_account, user: @user)
+        allow(Stripe::Account).to receive(:list_persons).and_return({ "data" => [] })
+
+        visit settings_payments_path
+        click_on("Add beneficial owner")
+
+        within("[role=dialog]") { paste_each_into(find_field(cnic_label)) }
+      end
+    end
+
     describe "Uzbekistan creator" do
       before do
         old_user_compliance_info = @user.alive_user_compliance_info
@@ -4694,7 +5234,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1901", from: "Year")
 
         fill_in("Pay to the order of", with: "Chuck Bartowski")
-        fill_in("Bank code", with: "040")
+        select("Cooperativa San Joaquín", from: "Bank")
         fill_in("Account #", with: "000123456789")
         fill_in("Confirm account #", with: "000123456789")
         fill_in("Cédula de Identidad (CI)", with: "00123456")
@@ -4705,7 +5245,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         click_on("Update settings")
 
         expect(page).to have_alert(text: "Thanks! You're all set.")
-        expect(page).to have_content("Bank code")
+        expect(page).to have_field("Bank", with: "Cooperativa San Joaquín", disabled: true)
         compliance_info = @user.alive_user_compliance_info
         expect(compliance_info.first_name).to eq("Bolivian")
         expect(compliance_info.last_name).to eq("Creator")
@@ -4745,7 +5285,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Gabonese Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAGAGAXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKGAGAXXX")
         fill_in("Account #", with: "00001234567890123456789")
         fill_in("Confirm account #", with: "00001234567890123456789")
 
@@ -4765,7 +5305,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+2416123456")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("00001234567890123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAGAGAXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKGAGAXXX")
       end
     end
 
@@ -4897,7 +5437,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1901", from: "Year")
 
         fill_in("Pay to the order of", with: "Moldova Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAMDMDXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKMDMDXXX")
         fill_in("IBAN", with: "MD07AG123456789012345678")
         fill_in("Confirm IBAN", with: "MD07AG123456789012345678")
 
@@ -4917,7 +5457,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+37371234567")
         expect(compliance_info.birthday).to eq(Date.new(1901, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("MD07AG123456789012345678")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAMDMDXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKMDMDXXX")
       end
     end
 
@@ -4949,7 +5489,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         fill_in("Pay to the order of", with: "barnabas ngagy")
         fill_in("IBAN", with: "MK49250120000058907")
         fill_in("Confirm IBAN", with: "MK49250120000058907")
-        fill_in("SWIFT / BIC Code", with: "AAAAMK2XXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKMK2XXXX")
 
         expect(page).to have_content("Must exactly match the name on your bank account")
         expect(page).to have_content("Payouts will be made in MKD.")
@@ -4967,7 +5507,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+38923456789")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("MK49250120000058907")
-        expect(@user.active_bank_account.routing_number).to eq("AAAAMK2XXXX")
+        expect(@user.active_bank_account.routing_number).to eq("BANKMK2XXXX")
       end
     end
 
@@ -4997,7 +5537,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1901", from: "Year")
 
         fill_in("Pay to the order of", with: "Ethiopia Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAETETXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKETETXXX")
         fill_in("Account #", with: "0000000012345")
         fill_in("Confirm account #", with: "0000000012345")
 
@@ -5017,7 +5557,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+251912345678")
         expect(compliance_info.birthday).to eq(Date.new(1901, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("0000000012345")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAETETXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKETETXXX")
       end
     end
 
@@ -5047,7 +5587,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1901", from: "Year")
 
         fill_in("Pay to the order of", with: "Brunei Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAABNBBXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKBNBBXXX")
         fill_in("Account #", with: "0000123456789")
         fill_in("Confirm account #", with: "0000123456789")
 
@@ -5067,7 +5607,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+6732294567")
         expect(compliance_info.birthday).to eq(Date.new(1901, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("0000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAABNBBXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKBNBBXXX")
       end
     end
 
@@ -5148,7 +5688,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1901", from: "Year")
 
         fill_in("Pay to the order of", with: "Guatemala Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAGTGCXYZ")
+        fill_in("SWIFT / BIC Code", with: "BANKGTGCXYZ")
         fill_in("IBAN", with: "GT82TRAJ01020000001210029690")
         fill_in("Confirm IBAN", with: "GT82TRAJ01020000001210029690")
 
@@ -5170,7 +5710,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+50231234567")
         expect(compliance_info.birthday).to eq(Date.new(1901, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("GT82TRAJ01020000001210029690")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAGTGCXYZ")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKGTGCXYZ")
       end
     end
 
@@ -5202,7 +5742,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         fill_in("Pay to the order of", with: "Panamanian creator")
         fill_in("Account #", with: "000123456789")
         fill_in("Confirm account #", with: "000123456789")
-        fill_in("SWIFT / BIC Code", with: "AAAAPAPAXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKPAPAXXX")
 
         expect(page).to have_content("Must exactly match the name on your bank account")
         expect(page).to have_content("Payouts will be made in USD.")
@@ -5220,7 +5760,34 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+50761234567")
         expect(compliance_info.birthday).to eq(Date.new(1901, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAPAPAXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKPAPAXXX")
+      end
+
+      it "allows to enter the 8-character SWIFT / BIC code a Panamanian bank publishes" do
+        visit settings_payments_path
+
+        fill_in("First name", with: "Panamanian")
+        fill_in("Last name", with: "Creator")
+        fill_in("Address", with: "address_full_match")
+        fill_in("City", with: "Panama City")
+        fill_in("Phone number", with: "61234567")
+        fill_in("Postal code", with: "00000")
+
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1901", from: "Year")
+
+        fill_in("Pay to the order of", with: "Panamanian creator")
+        fill_in("Account #", with: "000123456789")
+        fill_in("Confirm account #", with: "000123456789")
+        fill_in("SWIFT / BIC Code", with: "BAGEPAPA")
+
+        expect(page).to have_content("Your bank's SWIFT/BIC code, 8 or 11 characters")
+
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BAGEPAPA")
       end
     end
 
@@ -5253,7 +5820,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("Bangladesh", from: "Nationality")
 
         fill_in("Pay to the order of", with: "Bangladesh Creator")
-        fill_in("Bank Code", with: "110000000")
+        fill_in("Bank code", with: "110000000")
         fill_in("Account #", with: "0000123456789")
         fill_in("Confirm account #", with: "0000123456789")
 
@@ -5272,7 +5839,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.zip_code).to eq("1100")
         expect(compliance_info.phone).to eq("+8801312345678")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
-        expect(compliance_info.individual_tax_id.decrypt("1234")).to eq("000000000")
+        expect(compliance_info.individual_tax_id).to eq("000000000")
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("0000123456789")
         expect(@user.reload.active_bank_account.routing_number).to eq("110000000")
       end
@@ -5304,7 +5871,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Bhutan Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAABTBTXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKBTBTXXX")
         fill_in("Account #", with: "0000123456789")
         fill_in("Confirm account #", with: "0000123456789")
 
@@ -5324,7 +5891,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+97512345678")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("0000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAABTBTXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKBTBTXXX")
       end
     end
 
@@ -5354,7 +5921,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Laos Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAALALAXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKLALAXXX")
         fill_in("Account #", with: "000123456789")
         fill_in("Confirm account #", with: "000123456789")
 
@@ -5375,7 +5942,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(compliance_info.country).to eq("Lao People's Democratic Republic")
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAALALAXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKLALAXXX")
       end
     end
 
@@ -5407,7 +5974,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         fill_in("Mozambique Taxpayer Single ID Number (NUIT)", with: "000000000")
 
         fill_in("Pay to the order of", with: "Mozambique Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAMZMXXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKMZMXXXX")
         fill_in("Account #", with: "001234567890123456789")
         fill_in("Confirm account #", with: "001234567890123456789")
 
@@ -5426,9 +5993,9 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.zip_code).to eq("43200")
         expect(compliance_info.phone).to eq("+258811234567")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
-        expect(compliance_info.individual_tax_id.decrypt("1234")).to eq("000000000")
+        expect(compliance_info.individual_tax_id).to eq("000000000")
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("001234567890123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAMZMXXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKMZMXXXX")
       end
 
       # The account-number inputs carry a per-country `pattern`, but this page saves through Inertia
@@ -5452,7 +6019,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         fill_in("Mozambique Taxpayer Single ID Number (NUIT)", with: "000000000")
 
         fill_in("Pay to the order of", with: "Mozambique Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAMZMXXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKMZMXXXX")
         # The generic example the form used to show every non-IBAN country. MozambiqueBankAccount
         # requires exactly 21 characters, so this can never save.
         fill_in("Account #", with: "1234567890")
@@ -5493,7 +6060,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         fill_in("Pay to the order of", with: "El Salvadorian Creator")
         fill_in("Account number", with: "12345678901234")
         fill_in("Confirm account number", with: "12345678901234")
-        fill_in("SWIFT / BIC Code", with: "AAAASVS1XXX")
+        fill_in("SWIFT / BIC Code", with: "BANKSVS1XXX")
 
         expect(page).to have_content("Must exactly match the name on your bank account")
         expect(page).to have_content("Payouts will be made in USD.")
@@ -5511,7 +6078,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+50368765432")
         expect(compliance_info.birthday).to eq(Date.new(1901, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("12345678901234")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAASVS1XXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKSVS1XXX")
       end
     end
 
@@ -5592,7 +6159,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Armenian Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAAMNNXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKAMNNXXX")
         fill_in("Account #", with: "00001234567")
         fill_in("Confirm account #", with: "00001234567")
 
@@ -5612,7 +6179,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+37477123456")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("00001234567")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAAMNNXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKAMNNXXX")
       end
     end
 
@@ -5642,7 +6209,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "malagasy creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAMGMGXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKMGMGXXX")
         fill_in("IBAN", with: "MG4800005000011234567890123")
         fill_in("Confirm IBAN", with: "MG4800005000011234567890123")
 
@@ -5662,7 +6229,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+261321234567")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("MG4800005000011234567890123")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAMGMGXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKMGMGXXX")
       end
     end
 
@@ -5743,7 +6310,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Kuwaiti Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAKWKWXYZ")
+        fill_in("SWIFT / BIC Code", with: "BANKKWKWXYZ")
         fill_in("IBAN", with: "KW81CBKU0000000000001234560101")
         fill_in("Confirm IBAN", with: "KW81CBKU0000000000001234560101")
 
@@ -5763,7 +6330,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+96550123456")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("KW81CBKU0000000000001234560101")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAKWKWXYZ")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKKWKWXYZ")
       end
     end
 
@@ -5862,6 +6429,31 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("QA87CITI123456789012345678901")
         expect(@user.reload.active_bank_account.routing_number).to eq("AAAAQAQAXXX")
       end
+
+      it "accepts the 8-character SWIFT / BIC code a Qatari bank publishes" do
+        visit settings_payments_path
+
+        fill_in("First name", with: "Qatar")
+        fill_in("Last name", with: "Creator")
+        fill_in("Address", with: "address_full_match")
+        fill_in("City", with: "Doha")
+        fill_in("Phone number", with: "33123456")
+        fill_in("Postal code", with: "12345")
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1980", from: "Year")
+        fill_in("Pay to the order of", with: "Qatar Creator")
+        fill_in("SWIFT / BIC Code", with: "QNBAQAQA")
+        fill_in("IBAN", with: "QA87CITI123456789012345678901")
+        fill_in("Confirm IBAN", with: "QA87CITI123456789012345678901")
+
+        expect(page).to have_content("Your bank's SWIFT/BIC code, 8 or 11 characters")
+
+        click_on("Update settings")
+
+        expect(page).to have_alert(text: "Thanks! You're all set.")
+        expect(@user.reload.active_bank_account.routing_number).to eq("QNBAQAQA")
+      end
     end
 
     describe "Bahamas creator" do
@@ -5890,7 +6482,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Bahamas Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAABSNSXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKBSNSXXX")
         fill_in("Account #", with: "0001234")
         fill_in("Confirm account #", with: "0001234")
 
@@ -5910,7 +6502,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+12421234567")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("0001234")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAABSNSXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKBSNSXXX")
       end
     end
 
@@ -5940,7 +6532,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Saint Lucia Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAALCLCXYZ")
+        fill_in("SWIFT / BIC Code", with: "BANKLCLCXYZ")
         fill_in("Account #", with: "000123456789")
         fill_in("Confirm account #", with: "000123456789")
 
@@ -5960,7 +6552,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+17581234567")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("000123456789")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAALCLCXYZ")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKLCLCXYZ")
       end
     end
 
@@ -6038,7 +6630,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         select("1980", from: "Year")
 
         fill_in("Pay to the order of", with: "Angola Creator")
-        fill_in("SWIFT / BIC Code", with: "AAAAAOAOXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKAOAOXXX")
         fill_in("IBAN", with: "AO06004400006729503010102")
         fill_in("Confirm IBAN", with: "AO06004400006729503010102")
 
@@ -6058,7 +6650,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+244923123456")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("AO06004400006729503010102")
-        expect(@user.reload.active_bank_account.send(:routing_number)).to eq("AAAAAOAOXXX")
+        expect(@user.reload.active_bank_account.send(:routing_number)).to eq("BANKAOAOXXX")
       end
     end
 
@@ -6239,7 +6831,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         fill_in("Pay to the order of", with: "Mongolia Creator")
         fill_in("Account #", with: "0002222001")
         fill_in("Confirm account #", with: "0002222001")
-        fill_in("SWIFT / BIC Code", with: "AAAAMNUBXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKMNUBXXX")
 
         expect(page).to have_content("Must exactly match the name on your bank account")
         expect(page).to have_content("Payouts will be made in MNT.")
@@ -6257,7 +6849,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+976124980335")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("0002222001")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAMNUBXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKMNUBXXX")
       end
     end
 
@@ -6289,7 +6881,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         fill_in("Pay to the order of", with: "Algeria Creator")
         fill_in("Account #", with: "00001234567890123456")
         fill_in("Confirm account #", with: "00001234567890123456")
-        fill_in("SWIFT / BIC Code", with: "AAAADZDZXXX")
+        fill_in("SWIFT / BIC Code", with: "EPALDZAL")
 
         expect(page).to have_content("Must exactly match the name on your bank account")
         expect(page).to have_content("Payouts will be made in DZD.")
@@ -6307,7 +6899,32 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+213555123456")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("00001234567890123456")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAADZDZXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("EPALDZAL")
+      end
+
+      it "refuses the form's old example SWIFT / BIC code" do
+        visit settings_payments_path
+
+        fill_in("First name", with: "Algeria")
+        fill_in("Last name", with: "Creator")
+        fill_in("Address", with: "address_full_match")
+        fill_in("City", with: "Algiers")
+        fill_in("Phone number", with: "555123456")
+        fill_in("Postal code", with: "16000")
+
+        select("1", from: "Day")
+        select("January", from: "Month")
+        select("1980", from: "Year")
+
+        fill_in("Pay to the order of", with: "Algeria Creator")
+        fill_in("Account #", with: "00001234567890123456")
+        fill_in("Confirm account #", with: "00001234567890123456")
+        fill_in("SWIFT / BIC Code", with: "AAAADZDZXXX")
+
+        click_on("Update settings")
+
+        expect(page).to have_status(text: "That is the form's example, not a real code. Enter your own bank's SWIFT / BIC code.")
+        expect(@user.reload.active_bank_account).to be_nil
       end
     end
 
@@ -6339,7 +6956,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         fill_in("Pay to the order of", with: "Macao Creator")
         fill_in("Account #", with: "0000000001234567897")
         fill_in("Confirm account #", with: "0000000001234567897")
-        fill_in("SWIFT / BIC Code", with: "AAAAMOMXXXX")
+        fill_in("SWIFT / BIC Code", with: "BANKMOMXXXX")
 
         expect(page).to have_content("Must exactly match the name on your bank account")
         expect(page).to have_content("Payouts will be made in MOP.")
@@ -6357,7 +6974,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(compliance_info.phone).to eq("+85366123456")
         expect(compliance_info.birthday).to eq(Date.new(1980, 1, 1))
         expect(@user.reload.active_bank_account.send(:account_number_decrypted)).to eq("0000000001234567897")
-        expect(@user.reload.active_bank_account.routing_number).to eq("AAAAMOMXXXX")
+        expect(@user.reload.active_bank_account.routing_number).to eq("BANKMOMXXXX")
       end
     end
 
@@ -6470,7 +7087,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           expect(find(:select, "Country")).not_to have_selector(:option, "Cuba")
           expect(find(:select, "Country")).not_to have_selector(:option, "Syrian Arab Republic")
           select "United States", from: "Country"
-          check "I have a valid, government-issued photo ID"
+          check "I can provide a valid, government-issued photo ID when my payouts are due"
           expect(page).to have_button "Save", disabled: true
           check "I can provide proof of residence in the country above, or my business is registered there"
           expect(page).to have_button "Save", disabled: false
@@ -6675,13 +7292,13 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
         visit settings_payments_path
 
-        expect(page).to have_status(text: "We're holding 25% of your balance in reserve while your chargeback rate is above 1.5%. The rest pays out on the normal weekly schedule.")
+        expect(page).to have_status(text: "We hold 25% in reserve because your chargeback rate exceeded 1.5%. You can still receive eligible payouts.")
         expect(page).not_to have_text("paused for a security review")
 
         within_section "Payout schedule", section_element: :section do
-          toggle = find_field("Pause payouts", disabled: true, checked: true)
-          toggle.hover
-          expect(toggle).to have_tooltip(text: "Payout pausing is managed automatically while the reserve hold is active.")
+          # The creator can still pause on top of the reserve hold, and the switch says what is
+          # true of their own pause rather than standing in for the hold.
+          expect(page).to have_field("Pause payouts", disabled: false, checked: false)
         end
       end
 
@@ -6698,7 +7315,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         visit settings_payments_path
 
         expect(page).to have_status(text: "You have paused your payouts.")
-        expect(page).to have_status(text: "Your account is under review and payouts are on hold until it's resolved.")
+        expect(page).to have_status(text: "Your account is under review and payouts are on hold until it's resolved. We're reviewing it because our team is looking at activity on your account before releasing your payouts.")
         expect(page).not_to have_text("Use the pause payouts toggle below to resume.")
       end
     end
@@ -6741,12 +7358,68 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         expect(user.reload.payouts_paused_by_user?).to be false
       end
 
+      context "when a chargeback-rate hold applies" do
+        before do
+          user.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+          user.comments.create!(
+            content: "Payouts automatically paused due to chargeback rate.",
+            comment_type: Comment::COMMENT_TYPE_ON_PROBATION,
+            author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate]
+          )
+        end
+
+        it "lets a seller who also paused their payouts turn their own pause off" do
+          user.update!(payouts_paused_by_user: true)
+          visit settings_payments_path
+
+          expect(page).to have_status(text: "turn off Pause payouts below and select Update settings")
+          within_section "Payout schedule", section_element: :section do
+            uncheck "Pause payouts", checked: true
+          end
+          click_on "Update settings"
+
+          expect(page).to have_alert(text: "Thanks! You're all set.")
+          expect(user.reload.payouts_paused_by_user?).to be false
+          expect(user.chargeback_rate_payout_reserve_active?).to be true
+
+          refresh
+
+          expect(page).to have_status(text: "We hold 25% in reserve")
+          within_section "Payout schedule", section_element: :section do
+            expect(page).to have_field("Pause payouts", disabled: false, checked: false)
+          end
+        end
+
+        it "lets the seller set their own pause on top of the hold, shown off until they do" do
+          visit settings_payments_path
+
+          within_section "Payout schedule", section_element: :section do
+            expect(page).to have_field("Pause payouts", disabled: false, checked: false)
+            check "Pause payouts"
+          end
+          click_on "Update settings"
+
+          expect(page).to have_alert(text: "Thanks! You're all set.")
+          expect(user.reload.payouts_paused_by_user?).to be true
+          expect(user.chargeback_rate_payout_reserve_active?).to be false
+        end
+      end
+
+      it "keeps the toggle locked for a security hold even when the seller also paused their payouts" do
+        user.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM, payouts_paused_by_user: true)
+        visit settings_payments_path
+
+        within_section "Payout schedule", section_element: :section do
+          expect(page).to have_field("Pause payouts", disabled: true, checked: true)
+        end
+      end
+
       it "disables the toggle when payouts are paused internally by admin" do
         user.update!(payouts_paused_internally: true)
         visit settings_payments_path
 
         within_section "Payout schedule", section_element: :section do
-          toggle = find_field("Pause payouts", disabled: true, checked: true)
+          toggle = find_field("Pause payouts", disabled: true, checked: false)
           toggle.hover
           expect(toggle).to have_tooltip(text: "Your payouts have been paused by Gumroad.")
         end
@@ -6763,7 +7436,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         visit settings_payments_path
 
         within_section "Payout schedule", section_element: :section do
-          toggle = find_field("Pause payouts", disabled: true, checked: true)
+          toggle = find_field("Pause payouts", disabled: true, checked: false)
           toggle.hover
           expect(toggle).to have_tooltip(text: "Your payouts have been paused by Gumroad.")
           expect(toggle).not_to have_tooltip(text: "Chargeback rate is too high")
@@ -6775,7 +7448,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         visit settings_payments_path
 
         within_section "Payout schedule", section_element: :section do
-          toggle = find_field("Pause payouts", disabled: true, checked: true)
+          toggle = find_field("Pause payouts", disabled: true, checked: false)
           toggle.hover
           expect(toggle).to have_tooltip(text: "Your payouts have been paused by Stripe.")
         end
@@ -6786,7 +7459,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         visit settings_payments_path
 
         within_section "Payout schedule", section_element: :section do
-          toggle = find_field("Pause payouts", disabled: true, checked: true)
+          toggle = find_field("Pause payouts", disabled: true, checked: false)
           toggle.hover
           expect(toggle).to have_tooltip(text: "Your payouts have been paused for a security review.")
         end
@@ -6798,7 +7471,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         visit settings_payments_path
 
         field = find_field("Minimum payout threshold", with: "100")
-        field.fill_in(with: "50")
+        field.fill_in(with: "50", fill_options: { clear: :backspace })
 
         expect(field["aria-invalid"]).to eq("true")
         expect(page).to have_text("The minimum payout threshold for United States is $100.")
@@ -6820,13 +7493,15 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         before do
           user.active_bank_account.mark_deleted!
           create(:korea_bank_account, user:)
+          # Saving settings creates the Stripe account; test-mode Stripe rejects the recipient agreement for KR.
+          allow(StripeMerchantAccountManager).to receive(:create_account)
         end
 
         it "shows the minimum payout threshold for the country" do
           visit settings_payments_path
 
           field = find_field("Minimum payout threshold", with: "100")
-          field.fill_in(with: "50")
+          field.fill_in(with: "50", fill_options: { clear: :backspace })
 
           expect(field["aria-invalid"]).to eq("true")
           expect(page).to have_text("The minimum payout threshold for South Korea is $100.")

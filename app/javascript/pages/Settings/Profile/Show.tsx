@@ -1,15 +1,9 @@
-import { FontFamily, Instagram, TwitterX, Youtube } from "@boxicons/react";
+import { FontFamily } from "@boxicons/react";
 import { Link, router, usePage } from "@inertiajs/react";
-import { isEqual } from "lodash-es";
+import { capitalize, isEqual } from "lodash-es";
 import * as React from "react";
-import typia from "typia";
 
-import {
-  updateProfileSettings as saveProfileSettings,
-  unlinkInstagram,
-  unlinkTwitter,
-  unlinkYoutube,
-} from "$app/data/profile_settings";
+import { updateProfileSettings as saveProfileSettings } from "$app/data/profile_settings";
 import {
   ProfileSettingsForm,
   changedProfileSettings,
@@ -17,8 +11,9 @@ import {
   rebaseProfileSettings,
 } from "$app/pages/Settings/Profile/profileSettingsForm";
 import { CreatorProfile } from "$app/parsers/profile";
+import { cast } from "$app/utils/cast";
 import { classNames } from "$app/utils/classNames";
-import { asyncVoid } from "$app/utils/promise";
+import { selectAdjacentRadio } from "$app/utils/radioGroupKeyboard";
 import { assertResponseError } from "$app/utils/request";
 
 import { Button, NavigationButton } from "$app/components/Button";
@@ -36,7 +31,6 @@ import { showAlert } from "$app/components/server-components/Alert";
 import { ToggleSettingRow } from "$app/components/SettingRow";
 import { postToMobileApp } from "$app/components/Settings/Layout";
 import { ShareButtons } from "$app/components/ShareButtons";
-import { SocialAuthButton } from "$app/components/SocialAuthButton";
 import { AgentSupportFallbackNote } from "$app/components/Support/AgentSupportFallbackNote";
 import { Alert } from "$app/components/ui/Alert";
 import { ColorPicker } from "$app/components/ui/ColorPicker";
@@ -46,6 +40,7 @@ import { Label } from "$app/components/ui/Label";
 import { PageHeader } from "$app/components/ui/PageHeader";
 import { Tab, Tabs } from "$app/components/ui/Tabs";
 import { Textarea } from "$app/components/ui/Textarea";
+import { usePageHeaderOffset } from "$app/components/ui/usePageHeaderOffset";
 import { useReactNativeMessage } from "$app/components/useReactNativeMessage";
 
 type ProfileSettingsTab = "about" | "design" | "pages" | "share";
@@ -68,19 +63,26 @@ const FONT_DESCRIPTIONS: Record<string, string> = {
   "Roboto Mono": "Technical and monospace",
 };
 
+// Shortcuts for the two color pickers. A preset is selected while both pickers match it.
+// "Default" mirrors the SellerProfile after_initialize defaults.
+const COLOR_PRESETS = [
+  { name: "Default", background_color: "#ffffff", highlight_color: "#ff90e8" },
+  { name: "Black and white", background_color: "#ffffff", highlight_color: "#000000" },
+  { name: "Dark", background_color: "#000000", highlight_color: "#ffffff" },
+];
+
+// Keys are the values SellerProfile stores. "none" reads as "no corners" under a Corners title.
+const BORDER_RADIUS_LABELS: Record<string, string> = { none: "Square" };
+
 type ProfilePageProps = {
   profile_settings: ProfileSettingsForm;
   editable_profile: ProfileEditorProps;
   profile_version: string;
+  known_product_id_limit: number;
   custom_html_pages_enabled: boolean;
-  youtube_connect_enabled: boolean;
-  youtube_connected: boolean;
-  youtube_handle: string | null;
-  instagram_connect_enabled: boolean;
-  instagram_connected: boolean;
-  instagram_handle: string | null;
   has_custom_landing_page: boolean;
   seller_fonts_css_source: string;
+  theme_options: { border_radii: Record<string, string>; button_hover_offsets: Record<string, string> };
   username: string;
   email_confirmation?: EmailConfirmation | null;
 } & ProfileProps;
@@ -91,18 +93,14 @@ export default function SettingsPage() {
     profile_settings,
     editable_profile,
     profile_version,
+    known_product_id_limit,
     custom_html_pages_enabled,
-    youtube_connect_enabled,
-    youtube_connected,
-    youtube_handle,
-    instagram_connect_enabled,
-    instagram_connected,
-    instagram_handle,
     has_custom_landing_page,
     seller_fonts_css_source,
+    theme_options,
     username,
     email_confirmation,
-  } = typia.assert<ProfilePageProps>(usePage().props);
+  } = cast<ProfilePageProps>(usePage().props);
   const loggedInUser = useLoggedInUser();
   const [creatorProfile, setCreatorProfile] = React.useState(creator_profile);
   React.useEffect(() => setCreatorProfile(creator_profile), [creator_profile]);
@@ -171,6 +169,7 @@ export default function SettingsPage() {
 
   const isDirtyRef = React.useRef(isDirty);
   isDirtyRef.current = isDirty;
+  const headerRef = usePageHeaderOffset();
   // Remembers the user's most recent answer to the unsaved-changes prompt so that a burst of
   // navigation attempts (for example a caller that retries after being blocked, or several visits
   // queued while the dialog was open) reuses that answer instead of opening one dialog per attempt.
@@ -240,7 +239,15 @@ export default function SettingsPage() {
     try {
       await saveProfileSettings({
         ...changedSettings,
-        ...(profileChanged ? { tabs, sections, profileVersion: profile_version } : {}),
+        ...(profileChanged
+          ? {
+              tabs,
+              sections,
+              displayedPostIds: editableProfile.posts.map((post) => post.id),
+              profileVersion: profile_version,
+              knownProductIdLimit: known_product_id_limit,
+            }
+          : {}),
       });
       lastSavedSettings.current = settings;
       lastSavedProfile.current = { sections, tabs };
@@ -271,36 +278,18 @@ export default function SettingsPage() {
   // Pin the chosen background too: #ffffff is a saved theme value, not an instruction to inherit
   // the dashboard's colour scheme. The preview must match the buyer-facing stylesheet.
   const profileColors = profileThemeColors(profileSettings.background_color, profileSettings.highlight_color);
-
-  const handleUnlinkTwitter = asyncVoid(async () => {
-    try {
-      await unlinkTwitter();
-      router.reload();
-    } catch (e) {
-      assertResponseError(e);
-      showAlert(e.message, "error");
-    }
-  });
-
-  const handleUnlinkYoutube = asyncVoid(async () => {
-    try {
-      await unlinkYoutube();
-      router.reload();
-    } catch (e) {
-      assertResponseError(e);
-      showAlert(e.message, "error");
-    }
-  });
-
-  const handleUnlinkInstagram = asyncVoid(async () => {
-    try {
-      await unlinkInstagram();
-      router.reload();
-    } catch (e) {
-      assertResponseError(e);
-      showAlert(e.message, "error");
-    }
-  });
+  // --radius-sm is derived from --radius on :root, so the preview has to restate it.
+  const previewRadius = theme_options.border_radii[profileSettings.border_radius];
+  const previewHoverOffset = theme_options.button_hover_offsets[profileSettings.button_hover];
+  // Stored six-digit colors keep the case they were saved with; only shorthand is lowercased.
+  const selectedColorPreset = COLOR_PRESETS.find(
+    (preset) =>
+      preset.background_color === profileSettings.background_color.toLowerCase() &&
+      preset.highlight_color === profileSettings.highlight_color.toLowerCase(),
+  );
+  // A stored font that is no longer one of the choices matches none; the first choice then takes
+  // the group's tab stop.
+  const hasChosenFont = FONT_CHOICES.includes(profileSettings.font);
 
   const customLandingPageActive = custom_html_pages_enabled && has_custom_landing_page;
   const showPagesTab = !customLandingPageActive;
@@ -376,6 +365,8 @@ export default function SettingsPage() {
             style={{
               fontFamily: profileSettings.font === DEFAULT_PROFILE_FONT ? undefined : profileSettings.font,
               ...profileColors,
+              ...(previewRadius !== undefined ? { "--radius": previewRadius, "--radius-sm": previewRadius } : {}),
+              ...(previewHoverOffset !== undefined ? { "--button-hover-offset": previewHoverOffset } : {}),
               "--primary": "var(--color)",
               "--body-bg": "rgb(var(--filled))",
               "--contrast-filled": "var(--color)",
@@ -424,7 +415,8 @@ export default function SettingsPage() {
         <div className="border-b border-border p-4 md:p-8">{tabBar}</div>
       ) : (
         <PageHeader
-          className="sticky-top"
+          ref={headerRef}
+          className="sticky top-0 z-10 bg-body"
           title="Profile settings"
           actions={
             <Button color="accent" onClick={() => void save()} disabled={!canSave}>
@@ -517,50 +509,6 @@ export default function SettingsPage() {
                   from Pages.
                 </FieldsetDescription>
               </Fieldset>
-              {loggedInUser?.policies.settings_profile.manage_social_connections ? (
-                <Fieldset>
-                  <FieldsetTitle>Social links</FieldsetTitle>
-                  {creatorProfile.twitter_handle ? (
-                    <Button type="button" color="twitter" onClick={handleUnlinkTwitter}>
-                      <TwitterX pack="brands" className="size-5" />
-                      Disconnect {creatorProfile.twitter_handle} from X
-                    </Button>
-                  ) : (
-                    <SocialAuthButton
-                      provider="twitter"
-                      href={Routes.user_twitter_omniauth_authorize_path({
-                        state: "link_twitter_account",
-                        x_auth_access_type: "read",
-                      })}
-                    >
-                      <TwitterX pack="brands" className="size-5" />
-                      Connect to X
-                    </SocialAuthButton>
-                  )}
-                  {youtube_connected ? (
-                    <Button type="button" color="youtube" onClick={handleUnlinkYoutube}>
-                      <Youtube pack="brands" className="size-5" />
-                      Disconnect {youtube_handle ? `${youtube_handle} from YouTube` : "YouTube"}
-                    </Button>
-                  ) : youtube_connect_enabled ? (
-                    <SocialAuthButton provider="youtube" href={Routes.user_youtube_omniauth_authorize_path()}>
-                      <Youtube pack="brands" className="size-5" />
-                      Connect to YouTube
-                    </SocialAuthButton>
-                  ) : null}
-                  {instagram_connected ? (
-                    <Button type="button" color="instagram" onClick={handleUnlinkInstagram}>
-                      <Instagram pack="brands" className="size-5" />
-                      Disconnect {instagram_handle ? `${instagram_handle} from Instagram` : "Instagram"}
-                    </Button>
-                  ) : instagram_connect_enabled ? (
-                    <SocialAuthButton provider="instagram" href={Routes.user_instagram_omniauth_authorize_path()}>
-                      <Instagram pack="brands" className="size-5" />
-                      Connect to Instagram
-                    </SocialAuthButton>
-                  ) : null}
-                </Fieldset>
-              ) : null}
             </section>
           ) : tab === "design" ? (
             <section className="grid gap-8 p-4! md:p-8!">
@@ -572,14 +520,21 @@ export default function SettingsPage() {
               ) : null}
               <Fieldset>
                 <FieldsetTitle>Font</FieldsetTitle>
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3" role="radiogroup">
-                  {FONT_CHOICES.map((font) => {
+                <div
+                  className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-3"
+                  role="radiogroup"
+                  aria-label="Font"
+                  onKeyDown={selectAdjacentRadio}
+                >
+                  {FONT_CHOICES.map((font, index) => {
                     const isSelected = font === profileSettings.font;
+                    const isTabStop = hasChosenFont ? isSelected : index === 0;
                     return (
                       <Button
                         role="radio"
                         key={font}
                         aria-checked={isSelected}
+                        tabIndex={isTabStop ? 0 : -1}
                         onClick={() => updateProfileSettings({ font })}
                         style={{ fontFamily: font === DEFAULT_PROFILE_FONT ? undefined : font }}
                         disabled={!canUpdate}
@@ -601,33 +556,116 @@ export default function SettingsPage() {
                   })}
                 </div>
               </Fieldset>
-              <div className="grid w-fit grid-cols-[max-content_max-content] gap-y-4">
-                <Label className="col-span-2 grid! grid-cols-subgrid items-center" htmlFor={`${uid}-backgroundColor`}>
-                  Background color
-                  <ColorPicker
-                    id={`${uid}-backgroundColor`}
-                    value={profileSettings.background_color}
-                    onChange={(evt) => updateProfileSettings({ background_color: evt.target.value })}
-                    disabled={!canUpdate}
-                  />
-                </Label>
-                <Label className="col-span-2 grid! grid-cols-subgrid items-center" htmlFor={`${uid}-highlightColor`}>
-                  Highlight color
-                  <ColorPicker
-                    id={`${uid}-highlightColor`}
-                    value={profileSettings.highlight_color}
-                    onChange={(evt) => updateProfileSettings({ highlight_color: evt.target.value })}
-                    disabled={!canUpdate}
-                  />
-                </Label>
-              </div>
+              <Fieldset>
+                <FieldsetTitle>Colors</FieldsetTitle>
+                <div
+                  className="grid grid-cols-1 gap-4 sm:grid-cols-3"
+                  role="radiogroup"
+                  aria-label="Color presets"
+                  onKeyDown={selectAdjacentRadio}
+                >
+                  {COLOR_PRESETS.map((preset, index) => {
+                    const isSelected = preset === selectedColorPreset;
+                    // Custom colors match no preset; the first one then takes the group's tab stop.
+                    const isTabStop = selectedColorPreset ? isSelected : index === 0;
+                    return (
+                      <Button
+                        role="radio"
+                        key={preset.name}
+                        aria-checked={isSelected}
+                        tabIndex={isTabStop ? 0 : -1}
+                        onClick={() =>
+                          updateProfileSettings({
+                            background_color: preset.background_color,
+                            highlight_color: preset.highlight_color,
+                          })
+                        }
+                        disabled={!canUpdate}
+                        className={classNames("justify-start!", isSelected && "border-accent! ring-1 ring-accent")}
+                      >
+                        <span
+                          aria-hidden
+                          className="size-5 shrink-0 rounded-full border border-border"
+                          style={{
+                            background: `linear-gradient(135deg, ${preset.background_color} 50%, ${preset.highlight_color} 50%)`,
+                          }}
+                        />
+                        {preset.name}
+                      </Button>
+                    );
+                  })}
+                </div>
+                <div className="mt-4 grid w-fit grid-cols-[max-content_max-content] gap-y-4">
+                  <Label className="col-span-2 grid! grid-cols-subgrid items-center" htmlFor={`${uid}-backgroundColor`}>
+                    Background color
+                    <ColorPicker
+                      id={`${uid}-backgroundColor`}
+                      value={profileSettings.background_color}
+                      onChange={(evt) => updateProfileSettings({ background_color: evt.target.value })}
+                      disabled={!canUpdate}
+                    />
+                  </Label>
+                  <Label className="col-span-2 grid! grid-cols-subgrid items-center" htmlFor={`${uid}-highlightColor`}>
+                    Highlight color
+                    <ColorPicker
+                      id={`${uid}-highlightColor`}
+                      value={profileSettings.highlight_color}
+                      onChange={(evt) => updateProfileSettings({ highlight_color: evt.target.value })}
+                      disabled={!canUpdate}
+                    />
+                  </Label>
+                </div>
+              </Fieldset>
+              <Fieldset>
+                <FieldsetTitle>Corners</FieldsetTitle>
+                <div
+                  className="grid grid-cols-1 gap-4 sm:grid-cols-4"
+                  role="radiogroup"
+                  aria-label="Corners"
+                  onKeyDown={selectAdjacentRadio}
+                >
+                  {Object.entries(theme_options.border_radii).map(([value, radius], index) => {
+                    const isSelected = value === profileSettings.border_radius;
+                    const isTabStop = previewRadius === undefined ? index === 0 : isSelected;
+                    return (
+                      <Button
+                        role="radio"
+                        key={value}
+                        aria-checked={isSelected}
+                        tabIndex={isTabStop ? 0 : -1}
+                        onClick={() => updateProfileSettings({ border_radius: value })}
+                        disabled={!canUpdate}
+                        className={classNames("justify-start!", isSelected && "border-accent! ring-1 ring-accent")}
+                      >
+                        <span
+                          aria-hidden
+                          className="size-5 shrink-0 border-t-2 border-l-2 border-current"
+                          style={{ borderTopLeftRadius: radius }}
+                        />
+                        {BORDER_RADIUS_LABELS[value] ?? capitalize(value)}
+                      </Button>
+                    );
+                  })}
+                </div>
+              </Fieldset>
+              <Fieldset>
+                <ToggleSettingRow
+                  value={profileSettings.button_hover === "lift"}
+                  onChange={(value) => updateProfileSettings({ button_hover: value ? "lift" : "none" })}
+                  disabled={!canUpdate}
+                  label="Button hover effect"
+                />
+                <FieldsetDescription>
+                  Buttons lift and show a shadow when a visitor points at them. Turn this off for static buttons.
+                </FieldsetDescription>
+              </Fieldset>
             </section>
           ) : tab === "pages" && showPagesTab ? (
             <>
               <section className="grid gap-8 p-4! md:p-8!">
                 <Alert role="status" variant="info">
                   Use this editor to lay out your profile with sections. You can also build a fully custom page with
-                  your own agent or Gumroad's Agent tab. Open your{" "}
+                  your own agent. Open your{" "}
                   <Link href={Routes.edit_page_path("profile")} className="underline">
                     Home page under Pages
                   </Link>{" "}

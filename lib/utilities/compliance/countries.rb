@@ -29,9 +29,23 @@ module Compliance
       end
     end
 
+    # The gem's any-name lookup scans every country's names and translations, and
+    # UserComplianceInfo#country_code runs it several times per record. Only found names are
+    # kept, and the cache starts over at the limit, so arbitrary input cannot grow it.
+    FIND_BY_NAME_CACHE_LIMIT = 1_000
+    @find_by_name_cache = Concurrent::Map.new
+
     def self.find_by_name(country_name)
       return if country_name.blank?
-      ISO3166::Country.find_country_by_any_name(country_name)
+      cached = @find_by_name_cache[country_name]
+      return cached if cached
+
+      country = ISO3166::Country.find_country_by_any_name(country_name)
+      if country
+        @find_by_name_cache.clear if @find_by_name_cache.size >= FIND_BY_NAME_CACHE_LIMIT
+        @find_by_name_cache[country_name] = country
+      end
+      country
     end
 
     def self.historical_names(country_name)
@@ -117,6 +131,12 @@ module Compliance
     # which left those four with no payout path at all — this restores it.
     US_OUTLYING_AREAS_AS_STATES = %w[PR].freeze
 
+    # French overseas departments Stripe onboards as French businesses (Stripe: "register for a Stripe
+    # account with France selected as the Country"). They have no payout rail as their own country, so
+    # they are filtered out of the seller country dropdown and rejected as a compliance country: a
+    # seller there picks France. Réunion is deliberately absent — it has a PayPal receiving rail.
+    FRENCH_OVERSEAS_DEPARTMENTS_AS_FRANCE = %w[GF GP MQ YT MF].freeze
+
     # Stripe's restricted-businesses list still names Syria after OFAC revoked the
     # comprehensive program. Checkout (and other for_select consumers) must not offer it.
     def self.hidden_from_select?(alpha2)
@@ -131,13 +151,20 @@ module Compliance
       end.sort_by { |pair| pair.last }
     end
 
-    # Same shape as `for_select`, but excludes the outlying areas we model as US states (PR), so a
+    # A business representative's own residence is not the legal country, so French overseas
+    # departments stay listed. PR is still excluded: it is entered as United States + state PR.
+    def self.for_select_for_business_representative
+      for_select.reject { |alpha2, _name| US_OUTLYING_AREAS_AS_STATES.include?(alpha2) }
+    end
+
+    # Same shape as `for_select`, but excludes the outlying areas we model as US states (PR) and the
+    # French overseas departments we treat as France, so a
     # seller cannot pick one as their country and end up in the issue #394 catch-22. The other outlying
     # areas stay listed because they are valid PayPal payout countries. Buyer-facing flows (checkout,
     # invoice, customer addresses) continue to use `for_select` because billing addresses to any
     # territory can be legitimate.
     def self.for_select_for_seller_compliance
-      for_select.reject { |alpha2, _name| US_OUTLYING_AREAS_AS_STATES.include?(alpha2) }
+      for_select_for_business_representative.reject { |alpha2, _name| FRENCH_OVERSEAS_DEPARTMENTS_AS_FRANCE.include?(alpha2) }
     end
 
     GLOBE_SHOWING_AMERICAS_EMOJI = [127758].pack("U*")
@@ -323,6 +350,8 @@ module Compliance
       CAN, # Canada
     ].map(&:alpha2).freeze
 
+    # Some countries are left out of these lists on purpose (e.g. Uganda): Gumroad registers only
+    # where it can do so directly. See "Where Gumroad Does Not Register" in docs/taxes.md.
     COUNTRIES_THAT_COLLECT_TAX_ON_ALL_PRODUCTS = [
       Compliance::Countries::ISL.alpha2, # Iceland
       Compliance::Countries::JPN.alpha2, # Japan

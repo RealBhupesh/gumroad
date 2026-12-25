@@ -2,9 +2,9 @@ import { XSquare } from "@boxicons/react";
 import { router, usePage } from "@inertiajs/react";
 import { parseISO } from "date-fns";
 import * as React from "react";
-import typia from "typia";
 
 import { SettingPage } from "$app/parsers/settings";
+import { cast } from "$app/utils/cast";
 
 import { Button } from "$app/components/Button";
 import { Modal } from "$app/components/Modal";
@@ -39,11 +39,13 @@ type Scope =
   | "view_public"
   | "view_sales"
   | "view_payouts"
+  | "view_library"
   | "view_tax_data"
   | "revenue_share"
   | "mobile_api"
   | "helper_api"
-  | "creator_api";
+  | "creator_api"
+  | "partner_api";
 
 const SCOPE_DESCRIPTIONS: Record<Scope, string> = {
   account: "Full access to your account.",
@@ -59,11 +61,14 @@ const SCOPE_DESCRIPTIONS: Record<Scope, string> = {
   view_public: "See your public information (name, bio).",
   view_sales: "See your sales data.",
   view_payouts: "See your payouts data.",
+  view_library: "See the products you bought.",
   view_tax_data: "See your tax forms and annual earnings summary.",
   revenue_share: "Revenue Share",
   mobile_api: "Mobile API",
   helper_api: "Helper API",
   creator_api: "Creator API",
+  partner_api:
+    "Link your Gumroad account to your account on this application. It can then list your published products and send you products to import, which you confirm first.",
 };
 
 type Props = {
@@ -72,7 +77,7 @@ type Props = {
 };
 
 export default function AuthorizedApplicationsPage() {
-  const props = typia.assert<Props>(usePage().props);
+  const props = cast<Props>(usePage().props);
   const userAgentInfo = useUserAgentInfo();
   const [applications, setApplications] = React.useState(props.authorized_applications);
   const [revokingAccessForApp, setRevokingAccessForApp] = React.useState<{ id: string; revoking?: boolean } | null>(
@@ -84,7 +89,7 @@ export default function AuthorizedApplicationsPage() {
     router.delete(Routes.oauth_authorized_application_path(id), {
       only: ["authorized_applications"],
       onSuccess: (page) => {
-        const updatedProps = typia.assert<Props>(page.props);
+        const updatedProps = cast<Props>(page.props);
         setApplications(updatedProps.authorized_applications);
         showAlert("Authorized application revoked", "success");
         setRevokingAccessForApp(null);

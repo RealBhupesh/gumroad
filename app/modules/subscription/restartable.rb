@@ -1,6 +1,20 @@
 # frozen_string_literal: true
 
 module Subscription::Restartable
+  def checkout_restart_for_buyer(product:, buyer:)
+    return unless buyer
+
+    membership = restartable_for_product_and_buyer(product:, buyer:)
+    return unless membership&.original_purchase
+    return if active_for_product_and_buyer(product:, buyer:)
+
+    membership
+  end
+
+  def restarts_at_checkout_for_buyer?(product:, buyer:)
+    checkout_restart_for_buyer(product:, buyer:)&.overdue_for_charge? == true
+  end
+
   def restartable_for_product_and_buyer(product:, buyer:)
     return nil unless product.is_recurring_billing && product.alive?
 
@@ -26,6 +40,27 @@ module Subscription::Restartable
       .not_cancelled_by_admin
       .order(created_at: :desc)
       .first
+  end
+
+  # Every deactivated subscription the buyer holds for the product, including the ones
+  # `restartable_for_*` skips (ended, cancelled by an admin).
+  def lapsed_for_product_and_buyer(product:, buyer:)
+    return none unless product.is_recurring_billing
+
+    where(link_id: product.id)
+      .where(user_id: buyer.id)
+      .where.not(deactivated_at: nil)
+      .not_is_test_subscription
+  end
+
+  def lapsed_for_product_and_email(product:, email:)
+    return none unless product.is_recurring_billing
+
+    where(link_id: product.id)
+      .joins(:original_purchase)
+      .where(purchases: { email: email.to_s.downcase.strip })
+      .where.not(deactivated_at: nil)
+      .not_is_test_subscription
   end
 
   def active_for_product_and_buyer(product:, buyer:)

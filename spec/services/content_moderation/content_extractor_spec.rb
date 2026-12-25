@@ -39,7 +39,9 @@ RSpec.describe ContentModeration::ContentExtractor do
     it "extracts product text and image URLs" do
       result = extractor.extract_from_product(product)
 
-      expect(result.text).to include("Name: Moderated Product")
+      expect(result.text).to start_with("Moderated Product ")
+      expect(result.text).not_to include("Name:")
+      expect(result.text).not_to include("Description:")
       expect(result.text).to include("Main description")
       expect(result.text).to include("Rich content body")
       expect(result.image_urls).to include(cover_preview.url(style: :original))
@@ -147,6 +149,16 @@ RSpec.describe ContentModeration::ContentExtractor do
     # are the input to.
     def page_for(custom_html: nil, content: nil, title: "About my studio", pageable: seller)
       Page.new(pageable:, slug: "about", title:, custom_html:, content:)
+    end
+
+    it "includes the SEO title and description in the moderated text" do
+      page = page_for(content: "<p>Body</p>")
+      page.seo_title = "Search title"
+      page.seo_description = "Search description"
+
+      result = extractor.extract_from_page(page)
+
+      expect(result.text).to include("Search title", "Search description")
     end
 
     it "moderates a video's poster image without sending the video file to the image endpoint" do
@@ -716,6 +728,36 @@ RSpec.describe ContentModeration::ContentExtractor do
       expect(result.image_urls).to eq(["https://cdn.example.com/post.png"])
     end
 
+    it "collects an anchor's destination when the anchor wraps an image, leaving no visible text" do
+      # The image was the post's only visible content, so the href was the sole
+      # signal moderation had to read.
+      post.message = '<div><a href="https://signin-o2.example/verify"><img src="https://cdn.example.com/post.png"></a></div>'
+
+      result = extractor.extract_from_post(post)
+
+      expect(result.text).to include("https://signin-o2.example/verify")
+    end
+
+    it "ignores anchors whose href is not a remote URL" do
+      post.message = %(<div><a href="/checkout">Buy</a><a href="mailto:hi@example.com">Mail</a><a href="">Empty</a></div>)
+
+      result = extractor.extract_from_post(post)
+
+      expect(result.text).not_to include("/checkout")
+      expect(result.text).not_to include("mailto:")
+    end
+
+    it "bounds the link targets it moderates, so a long link list cannot grow the call without limit" do
+      links = (1..1_000).map { |n| %(<a href="https://linkfarm.example/#{n}"></a>) }.join
+      post.message = "<div>#{links}</div>"
+
+      result = extractor.extract_from_post(post)
+
+      expect(result.text).to include("https://linkfarm.example/1")
+      expect(result.text).not_to include("https://linkfarm.example/1000")
+      expect(result.text.length).to be <= described_class::MAX_POST_LINK_TEXT_LENGTH + "Name: Moderated Post Message: ".length
+    end
+
     context "when the message links to the seller's own first-party storefront" do
       let(:seller) { create(:user, username: "xinnxsya") }
       let(:post) do
@@ -770,6 +812,15 @@ RSpec.describe ContentModeration::ContentExtractor do
         expect(result.text).not_to include(seller.subdomain)
         expect(result.text).to include("forbidden-term")
         expect(result.text).to include("alsoflagged")
+      end
+
+      it "strips the seller's own host from a link target while keeping a third-party destination" do
+        post.message = %(<p><a href="#{seller.subdomain_with_protocol}/new">Our drop</a> <a href="https://evil.example.com/scam">Deal</a></p>)
+
+        result = extractor.extract_from_post(post)
+
+        expect(result.text).not_to include(seller.subdomain)
+        expect(result.text).to include("https://evil.example.com/scam")
       end
     end
   end

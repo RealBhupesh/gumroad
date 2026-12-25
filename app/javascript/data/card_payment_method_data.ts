@@ -1,5 +1,4 @@
 import { PaymentRequestPaymentMethodEvent, Stripe, StripeCardElement, StripeElements } from "@stripe/stripe-js";
-import typia from "typia";
 
 import {
   CardPaymentMethodParams,
@@ -10,6 +9,7 @@ import {
   StripeErrorParams,
   WalletPaymentMethodDetails,
 } from "$app/data/payment_method_params";
+import { cast } from "$app/utils/cast";
 import { request } from "$app/utils/request";
 import { getStripeInstance } from "$app/utils/stripe_loader";
 
@@ -350,7 +350,7 @@ export const preparePaymentRequestPaymentMethodData = (
     card_country_source: "stripe",
     email: paymentMethod.billing_details.email,
     zip_code: paymentMethod.billing_details.address ? paymentMethod.billing_details.address.postal_code : null,
-    wallet_type: typia.assert<string>(paymentMethod.card?.wallet?.type),
+    wallet_type: cast<string>(paymentMethod.card?.wallet?.type),
   };
 };
 
@@ -422,15 +422,17 @@ export const prepareFutureCharges = async <
         subscription_id: product.subscription_id,
         permalink: product.permalink,
         force_new_subscription: product.forceNewSubscription ?? false,
+        ...product.subscriptionPlan,
       })),
     },
   });
 
   if (response.ok) {
-    const responseData = typia.assert<CreateSetupIntentSuccessResponse>(await response.json());
+    const responseData = cast<CreateSetupIntentSuccessResponse>(await response.json());
     return {
       cardParams: {
         ...data.cardParams,
+        ...("payment_method_id" in responseData ? { stripe_payment_method_id: responseData.payment_method_id } : {}),
         stripe_customer_id: responseData.reusable_token,
         ...("setup_intent_id" in responseData ? { stripe_setup_intent_id: responseData.setup_intent_id } : {}),
         status: "success",
@@ -439,7 +441,7 @@ export const prepareFutureCharges = async <
       requiresCardSetup: "requires_card_setup" in responseData ? { client_secret: responseData.client_secret } : false,
     };
   }
-  const responseData = typia.assert<CreateSetupIntentErrorResponse>(await response.json());
+  const responseData = cast<CreateSetupIntentErrorResponse>(await response.json());
   return {
     cardParams: {
       stripe_error: {
@@ -455,5 +457,6 @@ export const prepareFutureCharges = async <
 type CreateSetupIntentSuccessResponse =
   | { success: true; reusable_token: string; setup_intent_id: string; requires_card_setup: true; client_secret: string }
   | { success: true; reusable_token: string; setup_intent_id: string }
+  | { success: true; reusable_token: string; setup_intent_id: string; payment_method_id: string }
   | { success: true; reusable_token: string; setup_intent_skipped: true };
 type CreateSetupIntentErrorResponse = { success: false; error_message: string; error_code?: string };

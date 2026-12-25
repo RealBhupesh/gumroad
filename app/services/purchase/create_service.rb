@@ -6,21 +6,39 @@ class Purchase::CreateService < Purchase::BaseService
   RESERVED_URL_PARAMETERS = %w[code wanted referrer email as_modal as_embed debug affiliate_id].freeze
   INVENTORY_LOCK_ACQUISITION_TIMEOUT = 50.seconds
 
+  # The checkout receipt renders line errors as HTML, so the link is built with an escaping helper.
+  # Opens in a new tab so the receipt for the rest of the order stays on screen.
+  def self.restart_not_requested_message(product)
+    link = ActionController::Base.helpers.link_to("product page", product.long_url, target: "_blank", rel: "noopener noreferrer")
+    "You weren't charged for this membership. To rejoin, visit its #{link}.".html_safe
+  end
+
+  def self.inventory_lock_for(product)
+    options = { acquisition_timeout: INVENTORY_LOCK_ACQUISITION_TIMEOUT }
+    return SuoSemaphore.seller_call_inventory(product.user_id, options) if product.native_type == Link::NATIVE_TYPE_CALL
+
+    # A version switch can charge the card before inventory updates. Cover the full 120-second request.
+    options[:stale_lock_expiration] = 3.minutes.to_i if product.is_legacy_subscription?
+    SuoSemaphore.product_inventory(product.id, options)
+  end
+
   attr_reader :product, :params, :purchase_params, :gift_params, :buyer
   attr_accessor :purchase, :gift
 
-  def initialize(product:, params:, buyer: nil)
+  def initialize(product:, params:, buyer: nil, manage_cookie_verifier: nil)
     @product = product
+    @manage_cookie_verifier = manage_cookie_verifier
     @params = params
     @purchase_params = params[:purchase]
     @gift_params = params[:gift].presence
     @buyer = buyer
     @force_new_subscription = !!params[:force_new_subscription]
+    @restart_intent = params[:restart_intent]
   end
 
   def perform
     unless @product.allow_parallel_purchases?
-      inventory_semaphore = inventory_lock_client
+      inventory_semaphore = self.class.inventory_lock_for(@product)
       inventory_lock_token = inventory_semaphore.lock
       if inventory_lock_token.nil?
         Rails.logger.warn("Could not acquire lock for product_inventory semaphore (product id: #{@product.id})")
@@ -39,6 +57,7 @@ class Purchase::CreateService < Purchase::BaseService
       # build primary (non-gift) purchase
       self.purchase = build_purchase(purchase_params.merge(gift_given: gift))
       purchase.submitted_pre_discount_price_cents = params[:submitted_pre_discount_price_cents]
+      purchase.pre_discount_unit_price_cents = submitted_pre_discount_unit_price_cents if purchase.customizable_price?
       purchase.once_per_cart_discount_allocation = params[:once_per_cart_discount_allocation]
       if purchase.once_per_cart_discount_allocation.present?
         purchase.offer_code = OfferCode.find_by(id: purchase.once_per_cart_discount_allocation[:offer_code_id])
@@ -89,7 +108,7 @@ class Purchase::CreateService < Purchase::BaseService
 
         # Check for existing subscriptions (active or restartable)
         if should_check_for_restartable_subscription?
-          existing_purchase, error, sca_response = handle_existing_subscription
+          existing_purchase, error, sca_response = handle_existing_subscription(inventory_locked: inventory_lock_token.present?)
           return nil, nil, sca_response if sca_response.present?
           return existing_purchase, error if existing_purchase.present? || error.present?
         end
@@ -98,10 +117,23 @@ class Purchase::CreateService < Purchase::BaseService
       if purchase.offer_code&.minimum_amount_cents.present?
         valid_items = params[:cart_items]
         valid_items = if purchase.offer_code.universal
+          # A universal code scopes to the code owner's catalogue, so a multi-seller cart must not
+          # let another creator's lines reach this seller's minimum.
+          seller_links = Link.where(unique_permalink: valid_items.map { _1[:permalink] })
+            .where(user_id: purchase.offer_code.user_id)
+            .index_by(&:unique_permalink)
           excluded_permalinks = purchase.offer_code.excluded_products.pluck(:unique_permalink)
-          valid_items.reject { excluded_permalinks.include?(_1[:permalink]) }
+          valid_items.select do |item|
+            link = seller_links[item[:permalink]]
+            link.present? &&
+              !excluded_permalinks.include?(item[:permalink]) &&
+              purchase.offer_code.applicable_to_variants?(link, item[:variants])
+          end
         else
-          valid_items.filter { purchase.offer_code.products.find_by(unique_permalink: _1[:permalink]).present? }
+          valid_items = valid_items.filter do |item|
+            link = purchase.offer_code.products.find_by(unique_permalink: item[:permalink])
+            link.present? && purchase.offer_code.applicable_to_variants?(link, item[:variants])
+          end
         end
         if valid_items.map { _1[:price_cents].to_i }.sum < purchase.offer_code.minimum_amount_cents
           raise Purchase::PurchaseInvalid, "Sorry, you have not met the offer code's minimum amount."
@@ -110,11 +142,15 @@ class Purchase::CreateService < Purchase::BaseService
 
       if params[:accepted_offer].present?
         upsell = Upsell.available_to_customers.find_by_external_id(params[:accepted_offer][:id])
-        raise Purchase::PurchaseInvalid, "Sorry, this offer is no longer available." unless upsell.present?
+        unless upsell.present?
+          purchase.error_code = PurchaseErrorCode::ACCEPTED_OFFER_UNAVAILABLE
+          raise Purchase::PurchaseInvalid, "Sorry, this offer is no longer available."
+        end
         if upsell.cross_sell?
           if upsell.not_replace_selected_products?
             cart_product_permalinks = params[:cart_items].reject { _1[:permalink] == product.unique_permalink }.map { _1[:permalink] }
             if upsell.not_is_content_upsell? && (upsell.universal ? product.user.products : upsell.selected_products).where(unique_permalink: cart_product_permalinks).empty?
+              purchase.error_code = PurchaseErrorCode::ACCEPTED_OFFER_UNAVAILABLE
               raise Purchase::PurchaseInvalid, "The cart does not have any products to which the upsell applies."
             end
           end
@@ -123,7 +159,8 @@ class Purchase::CreateService < Purchase::BaseService
           # discount. The client can't automatically set the upsell discount
           # because it doesn't have a "code". Thus, upsell discount should only
           # be applied when the purchase does not already have a discount code.
-          if purchase.offer_code.blank? && upsell.offer_code&.evaluate_for_buyer(buyer, product: purchase.link).present? &&
+          # A gift gets no ownership-based discount (see Purchase#resolved_offer_code_discount_for_buyer).
+          if purchase.offer_code.blank? && upsell.offer_code&.evaluate_for_buyer(is_gift? ? nil : buyer, product: purchase.link).present? &&
              (!params[:is_purchasing_power_parity_discounted] || perceived_price_matches_accepted_offer?(upsell.offer_code))
             purchase.offer_code = upsell.offer_code
           end
@@ -137,29 +174,38 @@ class Purchase::CreateService < Purchase::BaseService
             ) :
             nil
         )
-        raise Purchase::PurchaseInvalid, purchase.upsell_purchase.errors.first.message unless purchase.upsell_purchase.valid?
+        unless purchase.upsell_purchase.valid?
+          purchase.error_code = PurchaseErrorCode::ACCEPTED_OFFER_UNAVAILABLE
+          raise Purchase::PurchaseInvalid, purchase.upsell_purchase.errors.first.message
+        end
       end
 
       locked_listed_rate = listed_currency_rate_hint(purchase)
 
-      if params[:tip_cents].present? && params[:tip_cents] > 0
+      # Some clients submit cents as strings ("100"); normalize before the numeric comparisons below.
+      submitted_tip_cents = params[:tip_cents].to_i
+
+      if submitted_tip_cents > 0
         raise Purchase::PurchaseInvalid, "Tip is not allowed for this product" unless purchase.seller.tipping_enabled? && product.not_is_tiered_membership?
 
-        raise Purchase::PurchaseInvalid, "Tip is too large for this purchase" if (purchase_params[:perceived_price_cents].ceil - params[:tip_cents].floor) < purchase.minimum_paid_price_cents
+        raise Purchase::PurchaseInvalid, "Tip is too large for this purchase" if (purchase_params[:perceived_price_cents].ceil - submitted_tip_cents) < purchase.minimum_paid_price_cents
 
         # Listed-currency tip_cents must convert at the quote's locked rate, the same
         # rate prepare_for_charge! uses. A live-rate read here makes the submitted USD
         # tip miss the signed split by more than rounding slack and fail-closes as
         # buyer_currency_quote_invalid.
         purchase.build_tip(
-          value_cents: params[:tip_cents],
-          value_usd_cents: get_usd_cents(product.price_currency_type, params[:tip_cents], rate: locked_listed_rate)
+          value_cents: submitted_tip_cents,
+          value_usd_cents: get_usd_cents(product.price_currency_type, submitted_tip_cents, rate: locked_listed_rate)
         )
       end
       purchase.buyer_currency_quote_canonical_components = buyer_currency_quote_canonical_components_hint(purchase)
 
       validate_bundle_products
 
+      purchase.wallet_payment = params[:wallet_type].present?
+      purchase.tax_location_check_deferred = params[:confirmation_token].present?
+      record_withdrawal_consent
       purchase.prepare_for_charge!(locked_rate: locked_listed_rate)
 
       purchase.build_purchase_wallet_type(wallet_type: params[:wallet_type]) if params[:wallet_type].present?
@@ -293,20 +339,11 @@ class Purchase::CreateService < Purchase::BaseService
       !!params[:is_gift]
     end
 
-    def inventory_lock_client
-      extra = { acquisition_timeout: INVENTORY_LOCK_ACQUISITION_TIMEOUT }
-      if @product.native_type == Link::NATIVE_TYPE_CALL
-        SuoSemaphore.seller_call_inventory(@product.user_id, extra)
-      else
-        SuoSemaphore.product_inventory(@product.id, extra)
-      end
-    end
-
     def should_check_for_restartable_subscription?
       product.is_recurring_billing && !is_gift? && !(buyer.present? && @force_new_subscription)
     end
 
-    def handle_existing_subscription
+    def handle_existing_subscription(inventory_locked: false)
       return nil if buyer.blank? && purchase_params[:email].blank?
 
       active_subscription = buyer.present? ?
@@ -360,19 +397,48 @@ class Purchase::CreateService < Purchase::BaseService
         end
       end
 
-      # Then check for restartable subscriptions
+      # Then check for lapsed subscriptions. Every deactivated one counts, not only restartable
+      # ones: an ended or admin-cancelled membership would otherwise fall through and charge a
+      # brand-new subscription from a stale cart line.
+      lapsed_subscription = (
+        buyer.present? ?
+          Subscription.lapsed_for_product_and_buyer(product:, buyer:) :
+          Subscription.lapsed_for_product_and_email(product:, email: purchase_params[:email])
+      ).order(:deactivated_at, :id).last
+      return nil unless lapsed_subscription.present?
+
+      # Skipping the restart is not enough: the line would fall through and buy a second
+      # subscription at today's price, so the line is refused before anything is charged.
+      unless Checkout::RestartIntentToken.restart_intended?(@restart_intent, product:, buyer:, lapsed_at: lapsed_subscription.deactivated_at)
+        Rails.logger.info(
+          "Refused cart checkout of lapsed membership: subscription_id=#{lapsed_subscription.id} product_id=#{product.id}"
+        )
+        return nil, self.class.restart_not_requested_message(product)
+      end
+
       restartable_subscription = buyer.present? ?
         Subscription.restartable_for_product_and_buyer(product:, buyer:) :
         Subscription.restartable_for_product_and_email(product:, email: purchase_params[:email])
 
       return nil unless restartable_subscription.present?
 
+      if params[:perceived_free_trial_duration].present?
+        if buyer.blank? && !restartable_subscription.gift?
+          restartable_subscription.reusable_token
+          CustomerMailer.subscription_magic_link(restartable_subscription.id, restartable_subscription.original_purchase.email).deliver_later(queue: "critical")
+          return nil, "You weren't charged for this membership. Check your email to review the price and restart."
+        end
+
+        return nil, "You weren't charged for this membership. To restart it, select Manage membership in your receipt."
+      end
+
       result = Subscription::RestartAtCheckoutService.new(
         subscription: restartable_subscription,
         product: product,
         params: params,
-        buyer: buyer
-      ).perform
+        buyer: buyer,
+        manage_cookie_verified: !!@manage_cookie_verifier&.call(restartable_subscription)
+      ).perform(inventory_locked:)
 
       if result[:success]
         if result[:requires_card_action]
@@ -389,6 +455,10 @@ class Purchase::CreateService < Purchase::BaseService
     end
 
     def create_gift
+      # `is_gift` can arrive with none of the gift fields set (hand-built or stale clients), and
+      # `gift_params` is nil in that case while the lookups below read it as a hash.
+      raise Purchase::PurchaseInvalid, "This gift is missing the recipient details. Please refresh the page and try again." if gift_params.blank?
+
       # A seller buying their own product can only ever be a test purchase, and test purchases were
       # never built for gifts, so this case has to be rejected. The message names what the seller
       # actually did and points at the supported way to give a product away, because the old wording
@@ -399,7 +469,13 @@ class Purchase::CreateService < Purchase::BaseService
       raise Purchase::PurchaseInvalid, "Gift purchases cannot be on installment plans." if params[:pay_in_installments]
 
       if product.can_gift?
-        gift = product.gifts.build(giftee_email:, gift_note: gift_params[:gift_note], gifter_email: params[:purchase][:email], is_recipient_hidden: gift_params[:giftee_email].blank?)
+        gift = product.gifts.build(
+          giftee_email:,
+          gift_note: gift_params[:gift_note],
+          gifter_email: params[:purchase][:email],
+          is_recipient_hidden: gift_params[:giftee_email].blank?,
+          is_gifter_hidden: ActiveRecord::Type::Boolean.new.cast(gift_params[:hide_gifter]),
+        )
         error_message = gift.save ? nil : gift.errors.full_messages[0]
         raise Purchase::PurchaseInvalid, error_message if error_message.present?
 
@@ -410,10 +486,39 @@ class Purchase::CreateService < Purchase::BaseService
       end
     end
 
+    def submitted_pre_discount_unit_price_cents
+      submitted_total = Integer(purchase_params[:price_cents], exception: false)
+      return if submitted_total.nil?
+
+      unit_total = submitted_total - params[:tip_cents].to_i
+      quantity = purchase.quantity.to_i
+      return if unit_total.negative? || quantity <= 0 || unit_total % quantity != 0
+
+      unit_total / quantity
+    end
+
     def validate_perceived_price
       if purchase_params[:perceived_price_cents] && !Purchase::MAX_PRICE_RANGE.cover?(purchase_params[:perceived_price_cents])
         raise Purchase::PurchaseInvalid, "Purchase price is invalid. Please check the price."
       end
+    end
+
+    # Records nothing unless the consent applied to this sale, whatever the client sent.
+    def record_withdrawal_consent
+      return unless product.requires_withdrawal_consent?
+      return unless Product::WithdrawalConsent::WITHDRAWAL_CONSENT_COUNTRY_CODES.include?(Compliance::Countries.find_by_name(purchase.country)&.alpha2)
+
+      # Only the final price reflects this product's share of a cart discount. A tip alone needs no consent.
+      return unless purchase.calculate_display_price_with_discounts > purchase.tip&.value_cents.to_i
+
+      version = params[:withdrawal_consent_version]
+      unless Product::WithdrawalConsent::WITHDRAWAL_CONSENT_STATEMENTS.key?(version) &&
+             params[:immediate_supply_consent].to_s == "true" && params[:loss_of_right_acknowledged].to_s == "true"
+        raise Purchase::PurchaseInvalid, "Please confirm immediate delivery before you pay. If you don't see the checkboxes, refresh the page."
+      end
+
+      purchase.withdrawal_consent_at = Time.current.iso8601
+      purchase.withdrawal_consent_version = version
     end
 
     def validate_zip_code
@@ -435,11 +540,19 @@ class Purchase::CreateService < Purchase::BaseService
       purchase.offer_code = original_offer_code if purchase
     end
 
+    # The trial may be left out only by a quote for a line that restarts the signed-in buyer's lapsed
+    # membership, which is charged at once with no trial.
+    def restart_quoted_without_trial?
+      should_check_for_restartable_subscription? && Subscription.restarts_at_checkout_for_buyer?(product:, buyer:)
+    end
+
     def validate_perceived_free_trial_params
       return if is_gift?
 
       free_trial_params = params[:perceived_free_trial_duration]
       if product.free_trial_enabled?
+        return if free_trial_params.blank? && restart_quoted_without_trial?
+
         if !free_trial_params.present? || !free_trial_params[:amount].present? || !free_trial_params[:unit].present?
           raise Purchase::PurchaseInvalid, "Invalid free trial information provided. Please try again."
         elsif free_trial_params[:amount].to_i != product.free_trial_duration_amount || free_trial_params[:unit] != product.free_trial_duration_unit
@@ -453,9 +566,25 @@ class Purchase::CreateService < Purchase::BaseService
     def validate_bundle_products
       return unless product.is_bundle?
 
-      product.bundle_products.alive.each do |bundle_product|
-        if params[:bundle_products].none? { _1[:product_id] == bundle_product.product.external_id && _1[:variant_id] == bundle_product.variant&.external_id && _1[:quantity].to_i == bundle_product.quantity }
+      # Not every client echoes the bundle contents back (the checkout page always does), so an
+      # absent key is a contents mismatch, not a reason to raise.
+      submitted_bundle_products = params[:bundle_products] || []
+      bundle_products = product.bundle_products.alive.to_a
+      # One read per validation, never answered from the request's query cache.
+      held_product_ids = ProductSalesHold.uncached do
+        ProductSalesHold.active.where(product_id: bundle_products.map(&:product_id)).distinct.pluck(:product_id).to_set
+      end
+
+      bundle_products.each do |bundle_product|
+        if submitted_bundle_products.none? { _1[:product_id] == bundle_product.product.external_id && _1[:variant_id] == bundle_product.variant&.external_id && _1[:quantity].to_i == bundle_product.quantity }
           raise Purchase::PurchaseInvalid, "The bundle's contents have changed. Please refresh the page!"
+        end
+
+        # Refused here, before the charge: once the bundle is paid, its member purchases are created
+        # whether or not the member is for sale.
+        if held_product_ids.include?(bundle_product.product_id)
+          purchase.error_code = PurchaseErrorCode::NOT_FOR_SALE
+          raise Purchase::PurchaseInvalid, "#{bundle_product.product.name} is not currently for sale."
         end
 
         validate_bundle_component_inventory(bundle_product)
@@ -490,6 +619,9 @@ class Purchase::CreateService < Purchase::BaseService
 
       purchase = product.sales.build(params_for_purchase)
       purchase.authenticated_offer_code_buyer = buyer
+      # A collab product credits its collaborator through `affiliate`. The direct affiliate who
+      # referred the sale (vetted by OrdersController#fetch_affiliates) is kept as a second credit.
+      referring_affiliate = purchase.affiliate
       purchase.affiliate = product.collaborator if product.collaborator.present?
       should_ship = product.is_physical || product.require_shipping
       purchase.country = nil unless should_ship
@@ -499,6 +631,7 @@ class Purchase::CreateService < Purchase::BaseService
       purchase.installment_plan = product.installment_plan if purchase.is_installment_payment
       purchase.save_card = !!params_for_purchase[:save_card] || (product.is_recurring_billing && !is_gift?) || purchase.is_preorder_authorization || purchase.is_installment_payment
       purchase.seller = product.user
+      purchase.assign_direct_affiliate_for_collab(referring_affiliate) if referring_affiliate.present? && referring_affiliate != purchase.affiliate
       purchase.is_gift_sender_purchase = is_gift? unless params_for_purchase.has_key?(:is_gift_receiver_purchase)
       purchase.offer_code = product.find_offer_code(code: purchase.discount_code.downcase.strip) if purchase.discount_code.present?
       if purchase.offer_code.present? && product.default_offer_code.present? && purchase.offer_code.id == product.default_offer_code.id
@@ -577,7 +710,13 @@ class Purchase::CreateService < Purchase::BaseService
     end
 
     def giftee_purchaser
-      @_giftee_purchaser ||= gift_params[:giftee_id].present? ? User.alive.find_by_external_id(gift_params[:giftee_id]) : User.alive.by_email(gift_params[:giftee_email]).last
+      @_giftee_purchaser ||= if gift_params[:giftee_id].present?
+        User.alive.find_by_external_id(gift_params[:giftee_id])
+      else
+        # Same rule as set_purchaser_for: an unconfirmed account may not own the address.
+        user = User.alive.by_email(gift_params[:giftee_email]).last
+        user if user&.confirmed?
+      end
     end
 
     def giftee_email
@@ -612,6 +751,9 @@ class Purchase::CreateService < Purchase::BaseService
         purchase.purchaser = buyer unless purchase.is_gift_receiver_purchase
       else
         user_from_email = User.find_by(email: purchase_email)
+        # Anyone can sign up with an address they do not own. Confirmation attaches these
+        # purchases later through AttachPastPurchasesToUserWorker.
+        user_from_email = nil unless user_from_email&.confirmed?
         # This limits test purchase to be done in logged out mode
         if purchase.link.user != user_from_email
           purchase.purchaser = user_from_email

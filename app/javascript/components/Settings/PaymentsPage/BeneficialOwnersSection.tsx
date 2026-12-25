@@ -1,14 +1,39 @@
 import * as React from "react";
-import typia from "typia";
 
+import {
+  CANADA_SIN_DIGITS,
+  CANADA_SIN_ERROR_MESSAGE,
+  CANADA_SIN_HELP_TEXT,
+  isValidCanadaSin,
+} from "$app/utils/canadaSin";
+import { cast } from "$app/utils/cast";
 import {
   COLOMBIA_ID_MAX_INPUT_LENGTH,
   COLOMBIA_ID_MIN_DIGITS,
   COLOMBIA_ID_NUMBER_ERROR_MESSAGE,
   isValidColombiaIdNumber,
 } from "$app/utils/colombiaIdNumbers";
+import { DOMINICAN_REPUBLIC_CIE_ERROR_MESSAGE, isValidDominicanRepublicCie } from "$app/utils/dominicanRepublicCie";
+import {
+  isValidPakistanCnic,
+  PAKISTAN_CNIC_DIGITS,
+  PAKISTAN_CNIC_ERROR_MESSAGE,
+  PAKISTAN_CNIC_HELP_TEXT,
+} from "$app/utils/pakistanCnic";
+import {
+  HONG_KONG_PASSPORT_ID_CONFIG,
+  PERSONAL_ID_NUMBER_CONFIG,
+  stripeRequirementLabel,
+  type TaxIdConfig,
+} from "$app/utils/personalTaxId";
 import { countryRequiresPostalCode } from "$app/utils/postalCodes";
 import { request, ResponseError } from "$app/utils/request";
+import {
+  isValidUaeEmiratesId,
+  UAE_EMIRATES_ID_DIGITS,
+  UAE_EMIRATES_ID_ERROR_MESSAGE,
+  UAE_EMIRATES_ID_HELP_TEXT,
+} from "$app/utils/uaeEmiratesId";
 
 import { Button } from "$app/components/Button";
 import { Modal } from "$app/components/Modal";
@@ -76,6 +101,7 @@ type BeneficialOwner = {
   nationality: string | null;
   verification_status: string | null;
   requirements_currently_due: string[];
+  requirements_alternatives?: { original_fields_due: string[]; alternative_fields_due: string[] }[];
 };
 
 const NATIONALITY_REQUIRED_COUNTRIES = ["AE", "SG", "BD", "PK"];
@@ -133,14 +159,6 @@ const STATE_LIST_LABEL: Record<string, string> = {
   IE: "County",
 };
 
-type TaxIdConfig = {
-  label: string;
-  placeholder: string;
-  minLength?: number;
-  maxLength?: number;
-  idSuffix: string;
-};
-
 const FALLBACK_TAX_ID_CONFIG: TaxIdConfig = {
   label: "Personal ID number",
   placeholder: "Government-issued ID number",
@@ -155,19 +173,15 @@ const SSN_LAST_4_CONFIG: TaxIdConfig = {
   idSuffix: "social-security-number",
 };
 
-const PERSONAL_ID_NUMBER_CONFIG: TaxIdConfig = {
-  label: "Personal ID number",
-  placeholder: "Government-issued ID number",
-  idSuffix: "personal-id-number",
-};
-
 const TAX_ID_CONFIGS: Record<string, TaxIdConfig> = {
   US: SSN_LAST_4_CONFIG,
   CA: {
     label: "Social Insurance Number",
-    placeholder: "•••••••••",
-    minLength: 9,
-    maxLength: 9,
+    placeholder: "123-456-789",
+    minLength: CANADA_SIN_DIGITS,
+    // No maxLength: the SIN is printed with two dashes, so a 9-character cap cuts it to 7 digits,
+    // which Stripe refuses. isValidCanadaSin and the server check the actual shape.
+    helpText: CANADA_SIN_HELP_TEXT,
     idSuffix: "social-insurance-number",
   },
   HK: {
@@ -184,7 +198,15 @@ const TAX_ID_CONFIGS: Record<string, TaxIdConfig> = {
     maxLength: 9,
     idSuffix: "singapore-id-number",
   },
-  AE: { label: "Emirates ID", placeholder: "123456789123456", minLength: 15, maxLength: 15, idSuffix: "uae-id-number" },
+  AE: {
+    label: "Emirates ID",
+    placeholder: "784-1234-1234567-1",
+    minLength: UAE_EMIRATES_ID_DIGITS,
+    // No maxLength: the ID is printed with three dashes, so a 15-character cap cuts it to 13 digits.
+    // isValidUaeEmiratesId and the server check the actual shape.
+    helpText: UAE_EMIRATES_ID_HELP_TEXT,
+    idSuffix: "uae-id-number",
+  },
   MX: {
     label: "Personal RFC",
     placeholder: "1234567891234",
@@ -203,9 +225,11 @@ const TAX_ID_CONFIGS: Record<string, TaxIdConfig> = {
   PE: { label: "DNI number", placeholder: "12345678-9", minLength: 10, maxLength: 10, idSuffix: "peru-id-number" },
   PK: {
     label: "National Identity Card Number (SNIC or CNIC)",
-    placeholder: "•••••••••",
-    minLength: 13,
-    maxLength: 13,
+    placeholder: "12345-1234567-1",
+    minLength: PAKISTAN_CNIC_DIGITS,
+    // No maxLength: a cap cuts a CNIC pasted with its dashes and a stray space. isValidPakistanCnic
+    // and the server check the actual shape.
+    helpText: PAKISTAN_CNIC_HELP_TEXT,
     idSuffix: "snic",
   },
   CR: {
@@ -247,9 +271,11 @@ const TAX_ID_CONFIGS: Record<string, TaxIdConfig> = {
     idSuffix: "dominican-republic-id-number",
   },
   BO: {
+    // 7 or 8 characters: Stripe takes a seven-digit Cédula de Identidad. Mirror of the bounds in
+    // personalTaxId.ts, measured against live BO custom accounts 2026-11-24 (UTC).
     label: "Cédula de Identidad (CI)",
     placeholder: "12345678",
-    minLength: 8,
+    minLength: 7,
     maxLength: 8,
     idSuffix: "bolivia-id-number",
   },
@@ -275,9 +301,12 @@ const TAX_ID_CONFIGS: Record<string, TaxIdConfig> = {
     idSuffix: "mozambique-id-number",
   },
   GT: {
+    // Same 7-character floor as isValidGuatemalaNit: a short SAT NIT like "805813-K" (6 digits
+    // plus the check letter) is accepted by Stripe now, and this form's native submit runs the
+    // browser's own length check, so an 8-character floor here would block it silently.
     label: "Número de Identificación Tributaria (NIT)",
-    placeholder: "1234567-8",
-    minLength: 8,
+    placeholder: "805813-K",
+    minLength: 7,
     maxLength: 12,
     idSuffix: "guatemala-id-number",
   },
@@ -422,12 +451,14 @@ const BeneficialOwnersSection = ({
   defaultCountry,
   minDobYear,
   isFormDisabled,
+  onIdDocumentAlternativeChange,
 }: {
   countries: Record<string, string>;
   states: StatesByCountry;
   defaultCountry: string | null;
   minDobYear: number;
   isFormDisabled: boolean;
+  onIdDocumentAlternativeChange?: (available: boolean) => void;
 }) => {
   const [owners, setOwners] = React.useState<BeneficialOwner[]>([]);
   const [isLoading, setIsLoading] = React.useState(true);
@@ -457,7 +488,7 @@ const BeneficialOwnersSection = ({
         accept: "json",
       });
       if (!response.ok) throw new ResponseError(`Request failed (${response.status})`);
-      const data = typia.assert<{ beneficial_owners: BeneficialOwner[] }>(await response.json());
+      const data = cast<{ beneficial_owners: BeneficialOwner[] }>(await response.json());
       setOwners(data.beneficial_owners);
     } catch (error) {
       setLoadError(error instanceof Error ? error.message : "Couldn't load beneficial owners.");
@@ -469,6 +500,21 @@ const BeneficialOwnersSection = ({
   React.useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  React.useEffect(() => {
+    onIdDocumentAlternativeChange?.(
+      owners.some(
+        (owner) =>
+          owner.relationship.representative &&
+          owner.requirements_currently_due.includes("id_number") &&
+          owner.requirements_alternatives?.some(
+            (alternative) =>
+              alternative.original_fields_due.includes("id_number") &&
+              alternative.alternative_fields_due.includes("verification.document"),
+          ),
+      ),
+    );
+  }, [owners, onIdDocumentAlternativeChange]);
 
   const openCreate = () => {
     setEditState({ mode: "create" });
@@ -493,6 +539,11 @@ const BeneficialOwnersSection = ({
   };
 
   const updateForm = (patch: Partial<FormState>) => setFormState((prev) => ({ ...prev, ...patch }));
+
+  // A person of a Hong Kong company who lives abroad has no HKID, so they give a passport number
+  // and the country that issued it (sent to Stripe as the nationality).
+  const hongKongPassport =
+    defaultCountry === "HK" && formState.address_country !== "" && formState.address_country !== "HK";
 
   const validateJpKanaFields = (): string | null => {
     if (editState?.mode === "edit" && editState.owner.relationship.representative) return null;
@@ -524,12 +575,43 @@ const BeneficialOwnersSection = ({
     return null;
   };
 
+  const validateCanadaSin = (): string | null => {
+    if (defaultCountry !== "CA") return null;
+    if (formState.address_country !== "" && formState.address_country !== "CA") return null;
+    if (editState?.mode === "edit" && editState.owner.relationship.representative) return null;
+    if (!formState.id_number.trim()) return null;
+    return isValidCanadaSin(formState.id_number) ? null : CANADA_SIN_ERROR_MESSAGE;
+  };
+
+  const validateUaeEmiratesId = (): string | null => {
+    if (defaultCountry !== "AE") return null;
+    if (formState.address_country !== "" && formState.address_country !== "AE") return null;
+    if (editState?.mode === "edit" && editState.owner.relationship.representative) return null;
+    if (!formState.id_number.trim()) return null;
+    return isValidUaeEmiratesId(formState.id_number) ? null : UAE_EMIRATES_ID_ERROR_MESSAGE;
+  };
+
   const validateColombiaIdNumber = (): string | null => {
     if (defaultCountry !== "CO") return null;
     if (editState?.mode === "edit" && editState.owner.relationship.representative) return null;
     // An edit that leaves the stored ID untouched submits a blank field; only judge what was typed.
     if (!formState.id_number.trim()) return null;
     return isValidColombiaIdNumber(formState.id_number) ? null : COLOMBIA_ID_NUMBER_ERROR_MESSAGE;
+  };
+
+  const validateDominicanRepublicCie = (): string | null => {
+    if (defaultCountry !== "DO") return null;
+    if (editState?.mode === "edit" && editState.owner.relationship.representative) return null;
+    if (!formState.id_number.trim()) return null;
+    return isValidDominicanRepublicCie(formState.id_number) ? null : DOMINICAN_REPUBLIC_CIE_ERROR_MESSAGE;
+  };
+
+  const validatePakistanCnic = (): string | null => {
+    if (defaultCountry !== "PK") return null;
+    if (formState.address_country !== "" && formState.address_country !== "PK") return null;
+    if (editState?.mode === "edit" && editState.owner.relationship.representative) return null;
+    if (!formState.id_number.trim()) return null;
+    return isValidPakistanCnic(formState.id_number) ? null : PAKISTAN_CNIC_ERROR_MESSAGE;
   };
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -540,9 +622,14 @@ const BeneficialOwnersSection = ({
       setFormError(kanaError);
       return;
     }
-    const colombiaIdError = validateColombiaIdNumber();
-    if (colombiaIdError) {
-      setFormError(colombiaIdError);
+    const idNumberError =
+      validateCanadaSin() ??
+      validateUaeEmiratesId() ??
+      validateColombiaIdNumber() ??
+      validateDominicanRepublicCie() ??
+      validatePakistanCnic();
+    if (idNumberError) {
+      setFormError(idNumberError);
       return;
     }
     setIsSaving(true);
@@ -559,7 +646,7 @@ const BeneficialOwnersSection = ({
         data: isRepresentative ? representativePayload(formState) : formStatePayload(formState),
       });
       if (!response.ok) {
-        const body = typia.assert<{ error?: string }>(await response.json().catch(() => ({})));
+        const body = cast<{ error?: string }>(await response.json().catch(() => ({})));
         throw new ResponseError(body.error || `Request failed (${response.status})`);
       }
       showAlert(isEdit ? "Beneficial owner updated." : "Beneficial owner added.", "success");
@@ -582,7 +669,7 @@ const BeneficialOwnersSection = ({
         accept: "json",
       });
       if (!response.ok) {
-        const body = typia.assert<{ error?: string }>(await response.json().catch(() => ({})));
+        const body = cast<{ error?: string }>(await response.json().catch(() => ({})));
         throw new ResponseError(body.error || `Request failed (${response.status})`);
       }
       showAlert("Beneficial owner removed.", "success");
@@ -599,6 +686,39 @@ const BeneficialOwnersSection = ({
     () => [...owners].sort((a, b) => Number(b.relationship.representative) - Number(a.relationship.representative)),
     [owners],
   );
+
+  // A Hong Kong company's foreign representative types the passport number before the country that
+  // issued it, so the issuing country renders after the number instead of above it.
+  const issuingCountryField =
+    NATIONALITY_REQUIRED_COUNTRIES.includes(defaultCountry ?? "") || hongKongPassport ? (
+      <Fieldset>
+        <FieldsetTitle>
+          <Label htmlFor={`${uid}-nationality`}>{hongKongPassport ? "Passport issuing country" : "Nationality"}</Label>
+        </FieldsetTitle>
+        <Select
+          id={`${uid}-nationality`}
+          required={!hongKongPassport || editState?.mode !== "edit"}
+          disabled={isFormDisabled}
+          aria-describedby={`${uid}-nationality-note`}
+          value={formState.nationality || ""}
+          onChange={(event) => updateForm({ nationality: event.target.value })}
+        >
+          <option value="" disabled>
+            {hongKongPassport ? "Select country" : "Nationality"}
+          </option>
+          {Object.entries(countries).map(([code, name]) => (
+            <option key={code} value={code} disabled={name.includes("(not supported)")}>
+              {name}
+            </option>
+          ))}
+        </Select>
+        <FieldsetDescription id={`${uid}-nationality-note`}>
+          {hongKongPassport
+            ? "Nationals of Cuba, Iran, North Korea and Syria cannot be verified, so those countries are not listed."
+            : "Nationals of Cuba, Iran, North Korea and Syria cannot be verified, so their nationalities are not listed."}
+        </FieldsetDescription>
+      </Fieldset>
+    ) : null;
 
   return (
     <section className="grid gap-4">
@@ -638,11 +758,15 @@ const BeneficialOwnersSection = ({
                   <span className="text-sm text-muted">
                     {ownerRole(owner)}
                     {owner.relationship.percent_ownership != null ? ` · ${owner.relationship.percent_ownership}%` : ""}
-                    {owner.relationship.title ? ` · ${owner.relationship.title}` : ""}
+                    {owner.relationship.title &&
+                    !ownerRole(owner).toLowerCase().split(", ").includes(owner.relationship.title.trim().toLowerCase())
+                      ? ` · ${owner.relationship.title}`
+                      : ""}
                   </span>
                   {owner.requirements_currently_due.length > 0 ? (
                     <span className="text-sm text-warning">
-                      Stripe needs: {owner.requirements_currently_due.join(", ")}
+                      Stripe needs:{" "}
+                      {[...new Set(owner.requirements_currently_due.map(stripeRequirementLabel))].join(", ")}
                     </span>
                   ) : null}
                 </div>
@@ -1144,34 +1268,16 @@ const BeneficialOwnersSection = ({
                   </Select>
                 </Fieldset>
 
-                {NATIONALITY_REQUIRED_COUNTRIES.includes(defaultCountry ?? "") ? (
-                  <Fieldset>
-                    <FieldsetTitle>
-                      <Label htmlFor={`${uid}-nationality`}>Nationality</Label>
-                    </FieldsetTitle>
-                    <Select
-                      id={`${uid}-nationality`}
-                      required
-                      disabled={isFormDisabled}
-                      value={formState.nationality || ""}
-                      onChange={(event) => updateForm({ nationality: event.target.value })}
-                    >
-                      <option value="" disabled>
-                        Nationality
-                      </option>
-                      {Object.entries(countries).map(([code, name]) => (
-                        <option key={code} value={code} disabled={name.includes("(not supported)")}>
-                          {name}
-                        </option>
-                      ))}
-                    </Select>
-                  </Fieldset>
-                ) : null}
+                {hongKongPassport ? null : issuingCountryField}
 
                 {(() => {
                   const isUs = defaultCountry === "US";
                   const taxIdConfig =
-                    isUs && useGovernmentIdForUs ? PERSONAL_ID_NUMBER_CONFIG : taxIdConfigFor(defaultCountry);
+                    isUs && useGovernmentIdForUs
+                      ? PERSONAL_ID_NUMBER_CONFIG
+                      : hongKongPassport
+                        ? HONG_KONG_PASSPORT_ID_CONFIG
+                        : taxIdConfigFor(defaultCountry);
                   // Only creating an owner requires an ID number (the server enforces it via
                   // REQUIRED_CREATE_ONLY_FIELDS). Requiring it on edit stranded sellers completing a
                   // co-director's DOB and address — a third party's ID number they cannot obtain, for
@@ -1187,7 +1293,9 @@ const BeneficialOwnersSection = ({
                           <Label htmlFor={`${uid}-${taxIdConfig.idSuffix}`}>{taxIdConfig.label}</Label>
                         </FieldsetTitle>
                         <FieldsetDescription>
-                          We are required to collect this information to satisfy regulatory obligations.
+                          {hongKongPassport
+                            ? "Enter their passport number instead of a Hong Kong ID number, since they live outside Hong Kong."
+                            : "We are required to collect this information to satisfy regulatory obligations."}
                         </FieldsetDescription>
                         {hasTaxIdOnFile && !isEditingTaxId ? (
                           <div className="flex flex-col gap-2">
@@ -1219,6 +1327,12 @@ const BeneficialOwnersSection = ({
                               value={formState.id_number}
                               onChange={(event) => updateForm({ id_number: event.target.value })}
                             />
+                            {taxIdConfig.helpText ? (
+                              // The muted default measures under 4.5:1 here; this line is the only format guidance.
+                              <FieldsetDescription className="text-foreground">
+                                {taxIdConfig.helpText}
+                              </FieldsetDescription>
+                            ) : null}
                             {isUs ? (
                               <LinkButton
                                 className="self-start text-sm"
@@ -1239,6 +1353,8 @@ const BeneficialOwnersSection = ({
                     </Fieldset>
                   );
                 })()}
+
+                {hongKongPassport ? issuingCountryField : null}
               </>
             )}
 

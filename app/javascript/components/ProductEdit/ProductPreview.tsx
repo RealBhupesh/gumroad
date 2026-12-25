@@ -7,9 +7,10 @@ import { Product, ProductDiscount } from "$app/components/Product";
 import { CoffeeProduct } from "$app/components/Product/CoffeeProduct";
 import { LandingPagePreview } from "$app/components/ProductEdit/LandingPagePreview";
 import { useProductUrl } from "$app/components/ProductEdit/Layout";
-import { RefundPolicyModalPreview } from "$app/components/ProductEdit/RefundPolicy";
+import { previewRefundPolicy, RefundPolicyModalPreview } from "$app/components/ProductEdit/RefundPolicy";
 import { useProductEditContext } from "$app/components/ProductEdit/state";
 import { Layout as ProfileLayout } from "$app/components/Profile/Layout";
+import { useDebouncedValue } from "$app/components/useDebouncedValue";
 
 export const ProductPreview = ({ showRefundPolicyModal }: { showRefundPolicyModal?: boolean }) => {
   const currentSeller = useCurrentSeller();
@@ -33,6 +34,11 @@ export const ProductPreview = ({ showRefundPolicyModal }: { showRefundPolicyModa
   const url = useProductUrl();
   const hasLandingPage = !!product.custom_html?.trim();
 
+  // Every keystroke in the description editor lands in `product`, and the preview re-parses the whole
+  // description when its HTML changes. Hold the value still between keystrokes so the preview parses
+  // once per pause; the stored description still updates on every keystroke.
+  const previewDescription = useDebouncedValue(product.description, 300);
+
   if (!currentSeller) return null;
 
   const defaultRecurrence =
@@ -47,6 +53,8 @@ export const ProductPreview = ({ showRefundPolicyModal }: { showRefundPolicyModa
       discount: product.default_offer_code.discount,
     };
   }, [product.default_offer_code]);
+
+  const showsWaitlist = product.waitlist_enabled && !product.is_published;
 
   const serializedProduct: Product = {
     id,
@@ -78,7 +86,7 @@ export const ProductPreview = ({ showRefundPolicyModal }: { showRefundPolicyModa
     custom_view_content_button_text: null,
     permalink: uniquePermalink,
     preorder: null,
-    description_html: product.description,
+    description_html: previewDescription,
     is_compliance_blocked: false,
     is_published: product.is_published,
     is_stream_only: false,
@@ -87,6 +95,7 @@ export const ProductPreview = ({ showRefundPolicyModal }: { showRefundPolicyModa
     is_multiseat_license: false,
     is_licensed: false,
     hide_sold_out_variants: product.hide_sold_out_variants,
+    waitlist: showsWaitlist ? { recaptcha_site_key: null, count: null } : null,
     sales_count: product.should_show_sales_count ? successfulSalesCount : null,
     custom_button_text_option: product.custom_button_text_option,
     summary: product.custom_summary,
@@ -121,9 +130,11 @@ export const ProductPreview = ({ showRefundPolicyModal }: { showRefundPolicyModa
       price_difference_cents: "price_difference_cents" in variant ? variant.price_difference_cents : 0,
       is_pwyw: "customizable_price" in variant ? variant.customizable_price : product.customizable_price,
       quantity_left:
-        variant.max_purchase_count !== null
-          ? variant.max_purchase_count - (variant.sales_count_for_inventory ?? 0)
-          : null,
+        "closed_to_new_purchases" in variant && variant.closed_to_new_purchases
+          ? 0
+          : variant.max_purchase_count !== null
+            ? variant.max_purchase_count - (variant.sales_count_for_inventory ?? 0)
+            : null,
       recurrence_price_values:
         "recurrence_price_values" in variant
           ? Object.fromEntries(
@@ -142,21 +153,14 @@ export const ProductPreview = ({ showRefundPolicyModal }: { showRefundPolicyModa
     },
     has_third_party_analytics: false,
     ppp_details: null,
-    can_edit: false,
-    refund_policy: seller_refund_policy_enabled
-      ? {
-          title: seller_refund_policy.title,
-          fine_print: seller_refund_policy.fine_print ?? "",
-          updated_at: "",
-        }
-      : {
-          title:
-            product.refund_policy.allowed_refund_periods_in_days.find(
-              ({ key }) => key === product.refund_policy.max_refund_period_in_days,
-            )?.value ?? "",
-          fine_print: product.refund_policy.fine_print ?? "",
-          updated_at: "",
-        },
+    // The seller is the one viewing this preview, so the waitlist form shows inactive, as on their own page.
+    can_edit: showsWaitlist,
+    refund_policy: previewRefundPolicy({
+      sellerRefundPolicyEnabled: seller_refund_policy_enabled,
+      sellerRefundPolicy: seller_refund_policy,
+      productRefundPolicyEnabled: product.product_refund_policy_enabled,
+      productRefundPolicy: product.refund_policy,
+    }),
     bundle_products: [],
     public_files: product.public_files,
   };
@@ -175,31 +179,34 @@ export const ProductPreview = ({ showRefundPolicyModal }: { showRefundPolicyModa
         }}
         hideFollowForm
       >
-        <CoffeeProduct
-          product={{
-            ...serializedProduct,
-            is_published: true,
-            pwyw: {
-              suggested_price_cents: Math.max(
-                ...serializedProduct.options.map(({ price_difference_cents }) => price_difference_cents ?? 0),
+        {/* Supplies the gutter CoffeeProduct no longer carries; must grow like the layout column. */}
+        <div className="flex grow flex-col px-4">
+          <CoffeeProduct
+            product={{
+              ...serializedProduct,
+              is_published: true,
+              pwyw: {
+                suggested_price_cents: Math.max(
+                  ...serializedProduct.options.map(({ price_difference_cents }) => price_difference_cents ?? 0),
+                ),
+              },
+              options: serializedProduct.options.sort(
+                (a, b) => (a.price_difference_cents ?? 0) - (b.price_difference_cents ?? 0),
               ),
-            },
-            options: serializedProduct.options.sort(
-              (a, b) => (a.price_difference_cents ?? 0) - (b.price_difference_cents ?? 0),
-            ),
-          }}
-          purchase={null}
-          selection={{
-            optionId: null,
-            price: {
-              value:
-                serializedProduct.options.length === 1
-                  ? (serializedProduct.options[0]?.price_difference_cents ?? null)
-                  : null,
-              error: false,
-            },
-          }}
-        />
+            }}
+            purchase={null}
+            selection={{
+              optionId: null,
+              price: {
+                value:
+                  serializedProduct.options.length === 1
+                    ? (serializedProduct.options[0]?.price_difference_cents ?? null)
+                    : null,
+                error: false,
+              },
+            }}
+          />
+        </div>
       </ProfileLayout>
     ) : (
       <>

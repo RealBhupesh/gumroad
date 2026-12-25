@@ -29,11 +29,70 @@ describe AffiliatesController, type: :controller, inertia: true do
         expect(inertia.props[:affiliates]).to be_present
       end
 
+      context "when the requested page is below the first page" do
+        before do
+          create(:direct_affiliate, seller:, affiliate_user:)
+          create(:affiliate_request, seller:)
+        end
+
+        it "renders the first page, keeping the pending affiliate requests it shows" do
+          get :index, params: { page: "-1" }
+
+          expect(response).to be_successful
+          expect(inertia.props[:pagination][:page]).to eq(1)
+          expect(inertia.props[:affiliate_requests]).to be_present
+        end
+
+        it "falls back to the first page for a page that is not a number" do
+          get :index, params: { page: "abc" }
+
+          expect(response).to be_successful
+          expect(inertia.props[:pagination][:page]).to eq(1)
+          expect(inertia.props[:affiliate_requests]).to be_present
+        end
+      end
+
+      context "when the requested page is past the last page" do
+        before { create(:direct_affiliate, seller:, affiliate_user:) }
+
+        it "renders the last page" do
+          get :index, params: { page: "2" }
+
+          expect(response).to be_successful
+          expect(inertia.component).to eq("Affiliates/Index")
+          expect(inertia.props[:affiliates]).to be_present
+        end
+
+        it "keeps the pending affiliate requests the first page shows" do
+          create(:affiliate_request, seller:)
+
+          get :index, params: { page: "2" }
+
+          expect(inertia.props[:affiliate_requests]).to be_present
+        end
+
+        it "falls back to the first page when the page param is not a scalar" do
+          get :index, params: { page: { a: "b" } }
+
+          expect(response).to be_successful
+          expect(inertia.props[:affiliates]).to be_present
+        end
+      end
+
       context "when creator does not have any affiliates" do
         it "redirects to the onboarding page" do
           get :index
 
           expect(response).to redirect_to(onboarding_affiliates_path)
+        end
+
+        it "renders the index page when a self-service affiliate product is enabled" do
+          create(:self_service_affiliate_product, seller:, enabled: true)
+
+          get :index
+
+          expect(response).to be_successful
+          expect(inertia.component).to eq("Affiliates/Index")
         end
       end
     end
@@ -213,7 +272,7 @@ describe AffiliatesController, type: :controller, inertia: true do
           }
         }
 
-        expect(response).to redirect_to(edit_affiliate_path(affiliate))
+        expect(response).to redirect_to(edit_affiliate_path(affiliate.external_id))
       end
 
       it "returns 404 for non-existent affiliate" do
@@ -235,6 +294,7 @@ describe AffiliatesController, type: :controller, inertia: true do
         expect(response).to redirect_to(affiliates_path)
         expect(flash[:notice]).to eq("Affiliate deleted successfully")
         expect(affiliate.reload).to be_deleted
+        expect(affiliate.removed_at_request).to be(false)
       end
 
       it "returns 404 for non-existent affiliate" do

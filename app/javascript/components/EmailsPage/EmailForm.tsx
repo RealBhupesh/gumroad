@@ -1,19 +1,22 @@
 import { ChevronDown, Envelope, Eye, FileDetail, X } from "@boxicons/react";
 import { Link, router, useForm, usePage } from "@inertiajs/react";
-import { DirectUpload } from "@rails/activestorage";
 import { Editor, JSONContent } from "@tiptap/core";
 import { addHours, format, startOfDay, startOfHour } from "date-fns";
 import React from "react";
-import typia from "typia";
 
 import { sendSingleCustomerEmail } from "$app/data/customers";
-import { AudienceType, getRecipientCount, InstallmentFormContext, Installment } from "$app/data/installments";
-import { type EmailTab, TYPE_TO_TAB } from "$app/data/installments";
+import {
+  AudienceType,
+  getRecipientCount,
+  InstallmentFormContext,
+  Installment,
+  WITHHELD_COUNT_TEXT,
+} from "$app/data/installments";
+import { type EmailTab, type LargeEmailLimit, TYPE_TO_TAB } from "$app/data/installments";
 import { assertDefined } from "$app/utils/assert";
 import Countdown from "$app/utils/countdown";
-import { ALLOWED_EXTENSIONS } from "$app/utils/file";
 import { asyncVoid } from "$app/utils/promise";
-import { AbortError, assertResponseError, request } from "$app/utils/request";
+import { AbortError, assertResponseError } from "$app/utils/request";
 
 import { Button } from "$app/components/Button";
 import { useCurrentSeller } from "$app/components/CurrentSeller";
@@ -27,10 +30,12 @@ import {
   isFileUploading,
   mapEmailFilesToFileState,
 } from "$app/components/EmailAttachments";
+import { largeEmailLimitWarning } from "$app/components/EmailsPage/largeEmailLimit";
 import { EvaporateUploaderProvider } from "$app/components/EvaporateUploader";
 import { LoadingSpinner } from "$app/components/LoadingSpinner";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { PriceInput } from "$app/components/PriceInput";
+import { useSectionImageUploadSettings } from "$app/components/Profile/EditSections";
 import {
   ImageUploadSettingsContext,
   RichTextEditor,
@@ -80,6 +85,14 @@ type SaveAction =
   | "save_and_preview_post"
   | "save_and_schedule"
   | "save_and_publish";
+
+// A rejected save redirects back with an `alert` flash, which Inertia reports as a successful
+// visit, so the flash is the only signal that nothing was persisted.
+const saveRejected = (page: { props: Record<string, unknown> }) => {
+  const flash = page.props.flash;
+  if (typeof flash !== "object" || flash === null || !("status" in flash)) return false;
+  return flash.status === "danger";
+};
 
 const hasMessageContent = (message: string) => {
   const document = new DOMParser().parseFromString(message, "text/html");
@@ -231,14 +244,22 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
     email: installment?.send_emails ?? hasAudience,
     profile: installment?.shown_on_profile ?? true,
   });
+  // "Post to profile" is only offered to the Everyone audience, so the profile channel is off for
+  // every other audience however the seller last left that checkbox — otherwise a hidden true keeps
+  // driving the primary button, the preview action and the submitted shown_on_profile.
+  const profileChannel = audienceType === "everyone" && channel.profile;
+  // A new post starts in the sections that take new posts by default; the seller can untick them.
   const [shownInProfileSections, setShownInProfileSections] = React.useState(
-    installment?.shown_in_profile_sections ?? [],
+    installment?.shown_in_profile_sections ??
+      context.profile_sections.filter((section) => section.add_new_posts).map((section) => section.id),
   );
   const [affiliatedProducts, setAffiliatedProducts] = React.useState<string[]>(installment?.affiliate_products ?? []);
+  const [waitlisted, setWaitlisted] = React.useState<string[]>(installment?.waitlisted_products ?? []);
   const [recipientCount, setRecipientCount] = React.useState<{
-    count: number;
+    count: number | null;
     total: number;
     loading: boolean;
+    largeEmailLimit?: LargeEmailLimit | null;
   }>({ count: 0, total: 0, loading: false });
   const [singleRecipient, setSingleRecipient] = React.useState<{ purchaseId: string; email: string } | null>(null);
   const activeRecipientCountRequest = React.useRef<{ cancel: () => void } | null>(null);
@@ -265,9 +286,14 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
         ? [installment.unique_permalink]
         : [...(installment.bought_products ?? []), ...(installment.bought_variants ?? [])];
   });
-  const [notBought, setNotBought] = React.useState<string[]>(
-    installment?.not_bought_products ?? installment?.not_bought_variants ?? [],
-  );
+  const [notBought, setNotBought] = React.useState<string[]>([
+    ...(installment?.not_bought_products ?? []),
+    ...(installment?.not_bought_variants ?? []),
+  ]);
+  const [notClickedPostId, setNotClickedPostId] = React.useState(installment?.not_clicked_post_id ?? "");
+  const [openedPostId, setOpenedPostId] = React.useState(installment?.opened_post_id ?? "");
+  const selectedEmailedPost = context.emailed_posts.find((post) => post.external_id === notClickedPostId);
+  const selectedOpenedPost = context.emailed_posts.find((post) => post.external_id === openedPostId);
   const [paidMoreThanCents, setPaidMoreThanCents] = React.useState<number | null>(
     installment?.paid_more_than_cents ?? null,
   );
@@ -276,6 +302,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
   );
   const [afterDate, setAfterDate] = React.useState(installment?.created_after ?? "");
   const [beforeDate, setBeforeDate] = React.useState(installment?.created_before ?? "");
+  const [notPurchasedSince, setNotPurchasedSince] = React.useState(installment?.not_purchased_since ?? "");
   const [fromCountry, setFromCountry] = React.useState(installment?.bought_from ?? "");
   const [activeCustomersOnly, setActiveCustomersOnly] = React.useState(installment?.active_customers_only ?? false);
   const [minimumLicenseUses, setMinimumLicenseUses] = React.useState<number | null>(
@@ -323,42 +350,12 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
   const afterDateRef = React.useRef<HTMLInputElement>(null);
   const publishDateRef = React.useRef<HTMLInputElement>(null);
   const [invalidFields, setInvalidFields] = React.useState(new Set<InvalidFieldName>());
-  const [imagesUploading, setImagesUploading] = React.useState<Set<File>>(new Set());
   const { appDomain } = useDomains();
-  const imageSettings = React.useMemo(
-    () => ({
-      onUpload: (file: File) => {
-        setImagesUploading((prev) => new Set(prev).add(file));
-        return new Promise<string>((resolve, reject) => {
-          const upload = new DirectUpload(file, Routes.rails_direct_uploads_path());
-          upload.create((error, blob) => {
-            setImagesUploading((prev) => {
-              const updated = new Set(prev);
-              updated.delete(file);
-              return updated;
-            });
-
-            if (error) reject(error);
-            // Fetch the CDN URL for the image
-            else
-              request({
-                method: "GET",
-                accept: "json",
-                url: Routes.s3_utility_cdn_url_for_blob_path({ key: blob.key }),
-              })
-                .then((response) => response.json())
-                .then((data) => resolve(typia.assert<{ url: string }>(data).url))
-                .catch((e: unknown) => {
-                  assertResponseError(e);
-                  reject(e);
-                });
-          });
-        });
-      },
-      allowedExtensions: ALLOWED_EXTENSIONS,
-    }),
-    [],
-  );
+  const imageSettings = useSectionImageUploadSettings();
+  // The publish countdown calls `save` from a closure captured when it started, so it reads the
+  // upload state through a ref rather than the render it was created in.
+  const imagesUploadingRef = React.useRef(false);
+  imagesUploadingRef.current = imageSettings.isUploading;
   const { evaporateUploader, s3UploadConfig } = useConfigureEvaporate({
     aws_access_key_id: context.aws_access_key_id,
     s3_url: context.s3_url,
@@ -574,6 +571,10 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
       })),
     [context.affiliate_products],
   );
+  const waitlistProductOptions = React.useMemo(
+    () => context.waitlist_products.map((product) => ({ id: product.permalink, label: product.name })),
+    [context.waitlist_products],
+  );
 
   const filterByType = (type: ProductOrVariantOption["type"], ids: string[]) =>
     productOptions.filter((option) => option.type === type && ids.includes(option.id));
@@ -597,6 +598,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
     installment_type: recipientType,
     created_after: afterDate,
     created_before: beforeDate,
+    not_purchased_since: audienceType === "everyone" || audienceType === "followers" ? notPurchasedSince : "",
     bought_products:
       audienceType === "customers" || audienceType === "followers" ? boughtProducts.map(({ id }) => id) : null,
     bought_variants:
@@ -604,8 +606,11 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
     not_bought_products: audienceType === "affiliates" ? null : notBoughtProducts.map(({ id }) => id),
     not_bought_variants: audienceType === "affiliates" ? null : notBoughtVariants.map(({ id }) => id),
     affiliate_products: audienceType === "affiliates" ? affiliatedProducts : null,
+    waitlisted_products: audienceType === "followers" ? waitlisted : null,
+    not_clicked_post_id: audienceType === "customers" ? notClickedPostId || null : null,
+    opened_post_id: audienceType === "customers" ? openedPostId || null : null,
     send_emails: channel.email,
-    shown_on_profile: channel.profile,
+    shown_on_profile: profileChannel,
     allow_comments: allowComments,
   };
   React.useEffect(() => {
@@ -628,6 +633,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
           count: response.recipient_count,
           total: response.audience_count,
           loading: false,
+          largeEmailLimit: response.large_email_limit ?? null,
         });
         activeRecipientCountRequest.current = null;
       } catch (error) {
@@ -638,6 +644,17 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
     })();
   }, [JSON.stringify(filtersPayload), singleRecipient?.purchaseId]);
   const isPublished = !!(installment?.external_id && installment.published_at);
+  const largeEmailWarning = (sendAt: Date) =>
+    singleRecipient || !channel.email
+      ? null
+      : largeEmailLimitWarning({
+          limit: recipientCount.largeEmailLimit ?? null,
+          recipients: recipientCount.count,
+          sendAt,
+          timeZone: currentSeller.timeZone.name,
+        });
+  const sendNowWarning = largeEmailWarning(new Date());
+  const scheduleWarning = scheduleDate ? largeEmailWarning(scheduleDate) : null;
 
   const validate = (action: SaveAction) => {
     const invalidFieldRefsAndErrors: [React.RefObject<HTMLElement> | null, string][] = [];
@@ -648,7 +665,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
       invalidFieldRefsAndErrors.push([titleRef, "Please set a title."]);
     }
 
-    if (!channel.email && !channel.profile) {
+    if (!channel.email && !profileChannel) {
       invalidFieldNames.add("channel");
       invalidFieldRefsAndErrors.push([sendEmailRef, "Please set at least one channel for your update."]);
     }
@@ -721,7 +738,9 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
   ) => ({
     installment: {
       name: form.data.installment.name,
-      message: form.data.installment.message,
+      // Read the editor directly: form.data gets the message through a 500ms debounce,
+      // so a save right after typing would send an older (or empty) message.
+      message: getCurrentMessage(),
       files: files.map((file, position) => ({
         external_id: file.id,
         position,
@@ -737,7 +756,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
         action !== "save_and_publish"
           ? publishDate
           : null,
-      shown_in_profile_sections: audienceType === "everyone" && channel.profile ? [...shownInProfileSections] : [],
+      shown_in_profile_sections: profileChannel ? [...shownInProfileSections] : [],
       ...installmentFiltersPayload,
     },
     variant_external_id: selectedVariantId,
@@ -749,16 +768,104 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
 
   const save = asyncVoid(async (action: SaveAction = "save") => {
     await Promise.resolve();
+    // Every save path funnels through here, including the countdown, which bypasses the disabled
+    // buttons; a save while an image still has a blob: src would persist the email without it.
+    if (imagesUploadingRef.current) {
+      finishPublishing();
+      showAlert("Please wait for your images to finish uploading.", "error");
+      return;
+    }
     if (!validate(action)) return;
 
     form.transform(() => buildPayload(action));
+    // The baseline has to be what this request sent: every field stays editable while it is in
+    // flight, so the form's values when the response lands may already be newer.
+    const submitted = snapshot();
 
+    const options = {
+      // Before the saved props land, while an edit typed during the request is still distinguishable.
+      onBeforeUpdate: (page: { props: Record<string, unknown> }) => {
+        if (saveRejected(page)) return;
+        if (snapshotRef.current() === submitted) rebaselinePendingRef.current = true;
+        else markClean(submitted);
+      },
+      onFinish: () => finishPublishing(),
+    };
     if (installment?.external_id) {
-      form.put(Routes.email_path(installment.external_id), { onFinish: () => finishPublishing() });
+      form.put(Routes.email_path(installment.external_id), options);
     } else {
-      form.post(Routes.emails_path(), { onFinish: () => finishPublishing() });
+      form.post(Routes.emails_path(), options);
     }
   });
+
+  // Same guard as the Pages editor. The baseline is taken once the editor has mounted and the
+  // template prefill has run, so only seller edits count as unsaved.
+  // Snapshots the whole payload, so a change a save does not carry (the Schedule date) still counts.
+  // The payload's published_at is relative to the saved date, so it would flip to null once a save lands.
+  const snapshot = () => {
+    const payload = buildPayload("save");
+    const fields = { ...payload.installment, published_at: publishDate };
+    return JSON.stringify({ ...payload, installment: fields, to_be_published_at: scheduleDate });
+  };
+  // Save callbacks and timeouts outlive their render, so they read the latest one's state through this.
+  const snapshotRef = React.useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const baselineRef = React.useRef<string | null>(null);
+  const isDirtyRef = React.useRef<() => boolean>(() => false);
+  isDirtyRef.current = () => baselineRef.current !== null && snapshot() !== baselineRef.current;
+  const markClean = (value = snapshotRef.current()) => {
+    baselineRef.current = value;
+  };
+  React.useEffect(() => {
+    if (!messageEditor) return;
+    const timeout = setTimeout(markClean, 0);
+    return () => clearTimeout(timeout);
+  }, [messageEditor]);
+  // A save with no edits in flight is re-baselined from the saved record, which can differ from what
+  // was sent (ids the server gives new upsell cards).
+  const rebaselinePendingRef = React.useRef(false);
+  const [savedRecordsSettled, setSavedRecordsSettled] = React.useState(0);
+  React.useEffect(() => {
+    if (!rebaselinePendingRef.current) return;
+    rebaselinePendingRef.current = false;
+    setSavedRecordsSettled((count) => count + 1);
+  }, [installment]);
+  React.useEffect(() => {
+    if (!savedRecordsSettled) return;
+    // One render after the publish date reset; the timeout also waits out the editor's content reset.
+    const timeout = setTimeout(markClean, 0);
+    return () => clearTimeout(timeout);
+  }, [savedRecordsSettled]);
+  React.useEffect(() => {
+    const beforeUnload = (e: BeforeUnloadEvent) => {
+      if (isDirtyRef.current()) e.preventDefault();
+    };
+    window.addEventListener("beforeunload", beforeUnload);
+
+    const removeInertiaListener = router.on("before", (event) => {
+      const visit = event.detail.visit;
+      if (!isDirtyRef.current() || visit.method !== "get") return;
+      if (visit.prefetch || visit.async || visit.preserveState === true) return;
+      // eslint-disable-next-line no-alert
+      if (!window.confirm("You have unsaved changes. Discard them and leave this page?")) event.preventDefault();
+    });
+
+    return () => {
+      window.removeEventListener("beforeunload", beforeUnload);
+      removeInertiaListener();
+    };
+  }, []);
+  const confirmCancel = (e: React.MouseEvent) => {
+    // Inertia leaves these to the browser, which opens the list in a new tab and keeps this one open.
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    // eslint-disable-next-line no-alert
+    if (isDirtyRef.current() && !window.confirm("You have unsaved changes. Discard them and leave this page?")) {
+      e.preventDefault();
+      return;
+    }
+    // Confirmed: clear the dirty flag so the router listener doesn't prompt a second time.
+    markClean();
+  };
 
   const [isSendingSingleRecipient, setIsSendingSingleRecipient] = React.useState(false);
   const validateSingleRecipientEmail = (message: string) => {
@@ -799,6 +906,8 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
         })),
       });
       showAlert("Email sent", "success");
+      // Sent: the redirect must not ask about discarding what it just delivered.
+      markClean();
       router.visit(Routes.customer_sale_path(singleRecipient.purchaseId));
     } catch (error) {
       assertResponseError(error);
@@ -812,7 +921,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
     form.processing ||
     isPublishing ||
     isSendingSingleRecipient ||
-    imagesUploading.size > 0 ||
+    imageSettings.isUploading ||
     files.some((file) => isFileUploading(file) || file.subtitle_files.some(isFileUploading));
 
   const getCancelPath = () => {
@@ -830,6 +939,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
               <Button asChild>
                 <Link
                   href={Routes.customer_sale_path(singleRecipient.purchaseId)}
+                  onClick={confirmCancel}
                   inert={isBusy ? true : undefined}
                   className={isBusy ? "opacity-30" : undefined}
                 >
@@ -842,7 +952,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
             </>
           ) : (
             <>
-              {channel.email && channel.profile ? (
+              {channel.email && profileChannel ? (
                 <Popover>
                   <PopoverAnchor>
                     <PopoverTrigger disabled={isBusy} asChild>
@@ -869,7 +979,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
               ) : (
                 <Button
                   disabled={isBusy}
-                  onClick={() => save(channel.profile ? "save_and_preview_post" : "save_and_preview_email")}
+                  onClick={() => save(profileChannel ? "save_and_preview_post" : "save_and_preview_email")}
                 >
                   <Eye pack="filled" className="size-5" />
                   Preview
@@ -878,6 +988,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
               <Button asChild>
                 <Link
                   href={getCancelPath()}
+                  onClick={confirmCancel}
                   inert={isBusy ? true : undefined}
                   className={isBusy ? "opacity-30" : undefined}
                 >
@@ -888,18 +999,19 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                 <PopoverAnchor>
                   <PopoverTrigger disabled={isBusy} asChild>
                     <Button>
-                      {channel.profile ? "Publish" : "Send"}
+                      {profileChannel ? "Publish" : "Send"}
                       <ChevronDown className="size-5" />
                     </Button>
                   </PopoverTrigger>
                 </PopoverAnchor>
                 <PopoverContent>
                   <div className="grid gap-3">
+                    {sendNowWarning ? <Alert variant="warning">{sendNowWarning}</Alert> : null}
                     <div style={{ display: "grid", gridTemplateColumns: "1fr max-content" }}>
                       {isPublishing && secondsLeftToPublish > 0 ? (
                         <>
                           <Button color="accent" disabled>
-                            {channel.profile ? "Publishing" : "Sending"} in {secondsLeftToPublish}...
+                            {profileChannel ? "Publishing" : "Sending"} in {secondsLeftToPublish}...
                           </Button>
                           <Button
                             style={{ marginLeft: "var(--spacer-2)" }}
@@ -933,7 +1045,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                             );
                           }}
                         >
-                          {channel.profile ? "Publish now" : "Send now"}
+                          {profileChannel ? "Publish now" : "Send now"}
                         </Button>
                       )}
                     </div>
@@ -951,6 +1063,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                         }}
                       />
                     </Fieldset>
+                    {scheduleWarning && !isPublished ? <Alert variant="warning">{scheduleWarning}</Alert> : null}
                     <Button disabled={isPublished || isBusy} onClick={() => save("save_and_schedule")}>
                       Schedule
                     </Button>
@@ -988,7 +1101,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                             <LoadingSpinner className="size-5" />
                           </div>
                         ) : (
-                          <div aria-label="Recipient count">{`${recipientCount.count.toLocaleString()} / ${recipientCount.total.toLocaleString()}`}</div>
+                          <div aria-label="Recipient count">{`${recipientCount.count === null ? WITHHELD_COUNT_TEXT : recipientCount.count.toLocaleString()} / ${recipientCount.total.toLocaleString()}`}</div>
                         )
                       ) : null}
                     </FieldsetTitle>
@@ -997,6 +1110,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                       <Radio
                         wrapperClassName="ml-auto"
                         id={`${uid}-recipient_everyone`}
+                        name={`${uid}-recipient_audience`}
                         checked={audienceType === "everyone"}
                         disabled={isPublished}
                         onChange={() => setAudienceType("everyone")}
@@ -1008,6 +1122,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                         <Radio
                           wrapperClassName="ml-auto"
                           id={`${uid}-recipient_followers_only`}
+                          name={`${uid}-recipient_audience`}
                           checked={audienceType === "followers"}
                           disabled={isPublished}
                           onChange={() => setAudienceType("followers")}
@@ -1020,6 +1135,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                         <Radio
                           wrapperClassName="ml-auto"
                           id={`${uid}-recipient_customers_only`}
+                          name={`${uid}-recipient_audience`}
                           checked={audienceType === "customers"}
                           disabled={isPublished}
                           onChange={() => setAudienceType("customers")}
@@ -1032,6 +1148,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                         <Radio
                           wrapperClassName="ml-auto"
                           id={`${uid}-recipient_affiliates_only`}
+                          name={`${uid}-recipient_audience`}
                           checked={audienceType === "affiliates"}
                           disabled={isPublished}
                           onChange={() => setAudienceType("affiliates")}
@@ -1080,7 +1197,7 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                         />
                       </Label>
                     ) : null}
-                    {audienceType === "everyone" && channel.profile ? (
+                    {profileChannel ? (
                       context.profile_sections.length > 0 ? (
                         <>
                           {context.profile_sections.map((section) => (
@@ -1157,6 +1274,22 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                     </Fieldset>
                   </CardContent>
                 ) : null}
+                {audienceType === "followers" && (waitlistProductOptions.length > 0 || waitlisted.length > 0) ? (
+                  <CardContent>
+                    <Fieldset className="grow basis-0">
+                      <FieldsetTitle>
+                        <Label htmlFor={`${uid}-waitlisted`}>Joined the waitlist for</Label>
+                      </FieldsetTitle>
+                      <TagInput
+                        inputId={`${uid}-waitlisted`}
+                        tagIds={waitlisted}
+                        tagList={waitlistProductOptions}
+                        onChangeTagIds={setWaitlisted}
+                        isDisabled={isPublished}
+                      />
+                    </Fieldset>
+                  </CardContent>
+                ) : null}
                 {hasAudience && audienceType !== "affiliates" ? (
                   <CardContent>
                     <Fieldset className="grow basis-0">
@@ -1169,9 +1302,68 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                         tagList={selectableProductOptions(productOptions, notBought)}
                         onChangeTagIds={setNotBought}
                         isDisabled={isPublished}
-                        // Displayed as a multi-select for consistency, but supports only one option for now
-                        maxTags={1}
                       />
+                      <FieldsetDescription>Customers who bought any of these won't get this email</FieldsetDescription>
+                    </Fieldset>
+                  </CardContent>
+                ) : null}
+                {audienceType === "customers" && context.emailed_posts.length > 0 ? (
+                  <CardContent>
+                    <Fieldset className="grow basis-0">
+                      <FieldsetTitle>
+                        <Label htmlFor={`${uid}-opened`}>Has opened (approximate)</Label>
+                      </FieldsetTitle>
+                      <Select
+                        id={`${uid}-opened`}
+                        value={openedPostId}
+                        disabled={isPublished}
+                        onChange={(event) => setOpenedPostId(event.target.value)}
+                        style={openedPostId ? undefined : { color: "var(--color-muted)" }}
+                      >
+                        <option value="">Select…</option>
+                        {context.emailed_posts.map((post) => (
+                          <option key={post.external_id} value={post.external_id}>
+                            {post.name}
+                          </option>
+                        ))}
+                      </Select>
+                      {selectedOpenedPost ? (
+                        // Same lg-only caption as "Has not clicked" below, where the sidebar clips the select.
+                        <p className="mt-2 hidden text-sm break-words text-muted lg:block">{selectedOpenedPost.name}</p>
+                      ) : null}
+                    </Fieldset>
+                  </CardContent>
+                ) : null}
+                {audienceType === "customers" && context.emailed_posts.length > 0 ? (
+                  <CardContent>
+                    <Fieldset className="grow basis-0">
+                      <FieldsetTitle>
+                        <Label htmlFor={`${uid}-not_clicked`}>Has not clicked</Label>
+                      </FieldsetTitle>
+                      <Select
+                        id={`${uid}-not_clicked`}
+                        value={notClickedPostId}
+                        disabled={isPublished}
+                        onChange={(event) => setNotClickedPostId(event.target.value)}
+                        // A native select has no placeholder, so the unset option is coloured like the
+                        // one the filters above show rather than like a chosen value.
+                        style={notClickedPostId ? undefined : { color: "var(--color-muted)" }}
+                      >
+                        <option value="">Select…</option>
+                        {context.emailed_posts.map((post) => (
+                          <option key={post.external_id} value={post.external_id}>
+                            {post.name}
+                          </option>
+                        ))}
+                      </Select>
+                      {selectedEmailedPost ? (
+                        // Only where the composer's sidebar is narrow enough to clip the select: at that
+                        // width the value cannot be read in full, and the caption is the only place the
+                        // seller can confirm which email they are excluding clickers of.
+                        <p className="mt-2 hidden text-sm break-words text-muted lg:block">
+                          {selectedEmailedPost.name}
+                        </p>
+                      ) : null}
                     </Fieldset>
                   </CardContent>
                 ) : null}
@@ -1269,6 +1461,23 @@ export const EmailForm = ({ context, installment, singleCustomerRecipient = null
                         <FieldsetDescription>11:59 {context.timezone}</FieldsetDescription>
                       </Fieldset>
                     </div>
+                  </CardContent>
+                ) : null}
+                {audienceType === "everyone" || audienceType === "followers" ? (
+                  <CardContent>
+                    <Fieldset>
+                      <FieldsetTitle>
+                        <Label htmlFor={`${uid}-not_purchased_since`}>Exclude customers who purchased since</Label>
+                      </FieldsetTitle>
+                      <Input
+                        type="date"
+                        id={`${uid}-not_purchased_since`}
+                        value={notPurchasedSince}
+                        disabled={isPublished}
+                        onChange={(event) => setNotPurchasedSince(event.target.value)}
+                      />
+                      <FieldsetDescription>00:00 {context.timezone}</FieldsetDescription>
+                    </Fieldset>
                   </CardContent>
                 ) : null}
                 {audienceType === "customers" ? (

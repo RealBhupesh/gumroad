@@ -1,7 +1,7 @@
 import { router } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
 
+import { cast } from "$app/utils/cast";
 import { assertResponseError, request } from "$app/utils/request";
 
 import { Button } from "$app/components/Button";
@@ -24,7 +24,7 @@ export const CountrySelectionModal = ({ country: initialCountry, countries }: Pr
   // Every seller must be able to truthfully check every item; residence and business registration
   // are alternate ties to the selected country.
   const checkboxes = [
-    "I have a valid, government-issued photo ID",
+    "I can provide a valid, government-issued photo ID when my payouts are due",
     "I can provide proof of residence in the country above, or my business is registered there",
   ];
   const [checked, setChecked] = React.useState<number[]>([]);
@@ -41,7 +41,7 @@ export const CountrySelectionModal = ({ country: initialCountry, countries }: Pr
         data: { country },
       });
       if (response.ok) return window.location.reload();
-      const { error } = typia.assert<{ error: string }>(await response.json());
+      const { error } = cast<{ error: string }>(await response.json());
       setError(error);
     } catch (e) {
       assertResponseError(e);
@@ -55,7 +55,12 @@ export const CountrySelectionModal = ({ country: initialCountry, countries }: Pr
       <Modal
         open
         onClose={() => {
-          const previousRoute = sessionStorage.getItem("inertia_previous_route");
+          let previousRoute: string | null = null;
+          try {
+            previousRoute = sessionStorage.getItem("inertia_previous_route");
+          } catch {
+            // Use the dashboard fallback when the browser blocks session storage.
+          }
           if (previousRoute) {
             window.history.back();
           } else {

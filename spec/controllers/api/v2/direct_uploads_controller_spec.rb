@@ -58,6 +58,17 @@ describe Api::V2::DirectUploadsController do
         expect(response.parsed_body["error"]).to eq("Checksum can't be blank")
       end
 
+      # Same NUL hazard as the engine's direct-upload route: File.extname raises when the blob is
+      # identified, so the reservation is refused instead of stored.
+      it "returns a structured error for a filename containing a null byte" do
+        expect do
+          post @action, params: @params.deep_merge(blob: { filename: "cover\u0000.png" })
+        end.not_to change { ActiveStorage::Blob.count }
+
+        expect(response).to have_http_status(:bad_request)
+        expect(response.parsed_body["error"]).to eq("filename must not contain a null byte")
+      end
+
       it "returns structured errors when required blob parameters are omitted" do
         [:filename, :byte_size, :checksum].each do |field|
           expect do
@@ -67,6 +78,15 @@ describe Api::V2::DirectUploadsController do
           expect(response).to have_http_status(:bad_request)
           expect(response.parsed_body["error"]).to eq("#{field} is required")
         end
+      end
+
+      it "returns a structured error when blob is not an object" do
+        expect do
+          post @action, params: @params.merge(blob: "{'filename': 'cover.png'}")
+        end.not_to change { ActiveStorage::Blob.count }
+
+        expect(response).to have_http_status(:bad_request)
+        expect(response.parsed_body["error"]).to eq("blob must be an object")
       end
 
       it "ignores client-supplied metadata" do
@@ -156,6 +176,15 @@ describe Api::V2::DirectUploadsController do
 
         expect(response).to have_http_status(:bad_request)
         expect(response.parsed_body["error"]).to eq("content_type must be JPEG, PNG, GIF, or video.")
+      end
+
+      it "serves non-inline video subtypes as binary attachments" do
+        post @action, params: @params.deep_merge(blob: { content_type: "video/mp4+xml" })
+
+        expect(response).to be_successful
+        headers = response.parsed_body["direct_upload"]["headers"]
+        expect(headers["Content-Type"]).to eq("application/octet-stream")
+        expect(headers["Content-Disposition"]).to start_with("attachment; filename=\"cover.png\"")
       end
 
       describe "with purpose=media (media library reservations)" do

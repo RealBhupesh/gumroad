@@ -6,6 +6,9 @@ class StripeChargeProcessor
 
   DISPLAY_NAME = "Stripe"
 
+  class NoRefundFeeTransferError < StandardError; end
+  class UnmatchedApplicationFeeRefundError < StandardError; end
+
   # https://stripe.com/docs/api/charges/object#charge_object-status
   VALID_TRANSACTION_STATUSES = %w(succeeded pending).freeze
 
@@ -19,12 +22,24 @@ class StripeChargeProcessor
   # Charge::Refundable#handle_event_refund_updated!.
   HANDLED_REFUND_EVENTS = %w(refund.updated refund.failed).freeze
 
+  # Capital repayments Stripe did not withhold from a sale: started by the seller, or collected by Stripe.
+  MANUAL_CAPITAL_REPAYMENT_REASONS = %w(user_initiated collection).freeze
+  CAPITAL_REPAYMENT_SEARCH_WINDOW = 5.minutes
+
   # https://stripe.com/docs/api/refunds/create#create_refund-reason
   REFUND_REASON_FRAUDULENT = "fraudulent"
+  EXTERNAL_REFUND_REVERSAL_METADATA_KEY = "external_refund_id"
+
+  # Concurrent refunds of one seller can each see room on the same payout transfer; Stripe
+  # refuses whichever reversal no longer fits, and that fee can still come from another transfer.
+  REFUND_FEE_REVERSAL_CAPACITY_ERROR = /remaining to reverse|already fully reversed/i
+  MAX_REFUND_FEE_REVERSAL_TRANSFERS = 3
 
   MANDATE_PREFIX = "Mandate-"
   INDIA_CARD_MANDATE_RELIABILITY_FEATURE = :india_card_mandate_reliability
-  INDIA_CARD_MANDATE_CURRENCIES = %w[inr usd eur gbp sgd cad chf sek aed jpy nok myr hkd].freeze
+  # Stripe's India mandate currency list for non-IN businesses. Every currency here is also
+  # offered to buyers in config/currencies.json, so this list must track the vendor doc.
+  INDIA_CARD_MANDATE_CURRENCIES = %w[inr aud usd eur gbp sgd cad chf sek aed jpy nok myr hkd].freeze
   UPI_PAYMENT_METHOD_UPDATE_MESSAGE = "Your saved UPI payment method can no longer be used. Please update your payment method to continue your membership."
   # Stripe does not echo UPI mandate_options, so finalization validates this server-authored copy.
   UPI_RECURRING_MAX_AMOUNT_METADATA_KEY = "gumroad_upi_max_amount_cents"
@@ -91,17 +106,76 @@ class StripeChargeProcessor
     INDIA_CARD_MANDATE_CURRENCIES.include?(currency.to_s.downcase)
   end
 
-  # Gumroad stores some currencies in non-ISO minor units (e.g. KRW is stored as 1/100 won —
-  # see config/initializers/money.rb) while Stripe charges KRW in whole won. Amounts are
-  # passed to Stripe verbatim, so a charge is only safe when both conventions agree and
-  # Stripe accepts arbitrary amounts in the currency (TWD must be divisible by 100).
+  # KRW is stored as 1/100 won for seller pricing (config/initializers/money.rb) but charged
+  # in whole won, and TWD must be divisible by 100 — presentment converts or rounds first.
   def self.charge_minor_units_compatible?(currency)
     return false if currency.blank?
 
     currency = currency.to_s.downcase
+    return true if currency == Currency::KRW || currency == Currency::TWD
     return false if AMOUNT_DIVISIBLE_BY_100_CURRENCIES.include?(currency)
 
     subunit_to_unit(currency) == (ZERO_DECIMAL_CURRENCIES.include?(currency) ? 1 : 100)
+  end
+
+  # Stripe's charge scale, which diverges from Gumroad's storage scale only for KRW: seller
+  # prices stay 1/100 won, buyer presentment is whole won.
+  def self.charge_subunit_to_unit(currency)
+    currency = currency.to_s.downcase
+    ZERO_DECIMAL_CURRENCIES.include?(currency) ? 1 : subunit_to_unit(currency)
+  end
+
+  # Presentment columns store Stripe charge units; MoneyFormatter and CurrencyHelper read
+  # Gumroad's storage scale, so convert before either of them formats the amount.
+  def self.money_subunits_from_charge_amount(amount_cents, currency)
+    amount = amount_cents.to_i
+    charge_sub = charge_subunit_to_unit(currency)
+    return amount unless charge_sub.positive?
+
+    gumroad_sub = subunit_to_unit(currency)
+    return amount if gumroad_sub == charge_sub
+
+    (BigDecimal(amount) * gumroad_sub / charge_sub).round
+  end
+
+  def self.format_charge_presentment_amount(amount_cents, currency, opts = {})
+    MoneyFormatter.format(
+      money_subunits_from_charge_amount(amount_cents, currency),
+      currency.to_s.downcase.to_sym,
+      { no_cents_if_whole: true, symbol: true }.merge(opts)
+    )
+  end
+
+  # Listed-price cents are Gumroad storage units, so they only match what Stripe charges
+  # when the two scales agree. Currencies Stripe takes only in multiples of 100 never match
+  # either: this lane forwards the stored cents verbatim and Stripe rejects e.g. NT$150.50,
+  # so TWD quotes on the FX lane, where align_charge_amount_cents rounds it.
+  def self.listed_amount_matches_charge_units?(currency)
+    return false if currency.blank?
+
+    normalized = currency.to_s.downcase
+    return false if AMOUNT_DIVISIBLE_BY_100_CURRENCIES.include?(normalized)
+
+    charge_subunit_to_unit(normalized) == subunit_to_unit(normalized)
+  end
+
+  def self.align_charge_amount_cents(amount_cents, currency)
+    amount = amount_cents.to_i
+    return amount unless AMOUNT_DIVISIBLE_BY_100_CURRENCIES.include?(currency.to_s.downcase)
+
+    aligned = (BigDecimal(amount) / 100).round * 100
+    amount.positive? && aligned < 100 ? 100 : aligned
+  end
+
+  def self.presentment_cents_for(canonical_usd_cents, fx_rate, currency)
+    return 0 if canonical_usd_cents.to_i.zero?
+    raise ArgumentError, "FX rate must be positive" unless fx_rate.positive?
+
+    converted = (
+      BigDecimal(canonical_usd_cents.to_s) / subunit_to_unit(Currency::USD) /
+        fx_rate * charge_subunit_to_unit(currency)
+    ).round
+    align_charge_amount_cents(converted, currency)
   end
 
   def merchant_migrated?(merchant_account)
@@ -109,15 +183,17 @@ class StripeChargeProcessor
   end
 
   def get_chargeable_for_params(params, _gumroad_guid)
-    zip_code = params[:cc_zipcode] if params[:cc_zipcode_required]
-    product_permalink = params[:product_permalink]
+    zip_code = string_param(params, :cc_zipcode) if params[:cc_zipcode_required]
+    product_permalink = string_param(params, :product_permalink)
+    stripe_token = string_param(params, :stripe_token)
+    stripe_payment_method_id = string_param(params, :stripe_payment_method_id)
 
-    if params[:stripe_token].present?
-      StripeChargeableToken.new(params[:stripe_token], zip_code, product_permalink:)
-    elsif params[:stripe_payment_method_id].present?
-      StripeChargeablePaymentMethod.new(params[:stripe_payment_method_id], customer_id: params[:stripe_customer_id],
-                                                                           stripe_setup_intent_id: params[:stripe_setup_intent_id],
-                                                                           zip_code:, product_permalink:)
+    if stripe_token.present?
+      StripeChargeableToken.new(stripe_token, zip_code, product_permalink:)
+    elsif stripe_payment_method_id.present?
+      StripeChargeablePaymentMethod.new(stripe_payment_method_id, customer_id: string_param(params, :stripe_customer_id),
+                                                                  stripe_setup_intent_id: string_param(params, :stripe_setup_intent_id),
+                                                                  zip_code:, product_permalink:)
     end
   end
 
@@ -291,7 +367,7 @@ class StripeChargeProcessor
     end
   end
 
-  def setup_future_charges!(merchant_account, chargeable, mandate_options: nil)
+  def setup_future_charges!(merchant_account, chargeable, mandate_options: nil, seller: nil)
     params = {
       payment_method_types: ["card"],
       usage: "off_session"
@@ -302,6 +378,7 @@ class StripeChargeProcessor
     # Request 3DS manually when preparing future charges for all Indian cards. Ref: https://github.com/gumroad/web/issues/20783
     chargeable.prepare! # loads the payment method's info, including card country
     params.deep_merge!(REQUEST_MANUAL_3DS_PARAMS) if chargeable.country == Compliance::Countries::IND.alpha2
+    params.deep_merge!(Checkout::ThreeDSecure::REQUEST_PARAMS) if Checkout::ThreeDSecure.request?(three_d_secure_seller(merchant_account, seller))
 
     with_stripe_error_handler do
       if merchant_migrated? merchant_account
@@ -333,7 +410,8 @@ class StripeChargeProcessor
                                        transfer_group: nil, off_session: true, setup_future_charges: false, mandate_options: nil,
                                        mandate_expected: false,
                                        processor_amount_cents: nil, processor_currency: nil,
-                                       processor_gumroad_amount_cents: nil, stripe_fx_quote_id: nil, idempotency_key: nil)
+                                       processor_gumroad_amount_cents: nil, stripe_fx_quote_id: nil, idempotency_key: nil,
+                                       seller: nil)
     should_setup_future_usage = setup_future_charges && !off_session # attempting to set up future usage during an off-session charge will result in an invalid request
     charge_amount_cents = processor_amount_cents || amount_cents
     charge_currency = processor_currency || Currency::USD
@@ -365,13 +443,20 @@ class StripeChargeProcessor
       # A PaymentMethod chargeable carries the SetupIntent submitted for this checkout. A
       # stored CreditCard carries historical intent IDs that can describe another subscription.
       elsif mandate_options.blank? || chargeable.is_a?(StripeChargeablePaymentMethod)
-        get_mandate_id_from_chargeable(chargeable, merchant_account)
+        resolved_mandate = get_mandate_id_from_chargeable(chargeable, merchant_account)
+        # Rebills (mandate_expected) keep Stripe's rejection: their failure handling retries it.
+        reject_pending_checkout_mandate!(resolved_mandate, merchant_account, reference) if resolved_mandate.present? && !mandate_expected
+        resolved_mandate
       end
     end
 
     # Stripe does not update a mandate. Use the mandate from a completed SetupIntent instead
     # of asking the PaymentIntent to create different terms.
-    params.merge!(mandate_options) if mandate_options.present? && !upi_autopay && mandate.blank?
+    # Nested `currency` is valid on SetupIntent mandate_options only. PaymentIntent
+    # inherits currency from the intent; Stripe 400s the extra field.
+    if mandate_options.present? && !upi_autopay && mandate.blank?
+      params.merge!(mandate_options_without_nested_currency(mandate_options))
+    end
     params.merge!(chargeable.stripe_charge_params)
 
     if off_session && chargeable.requires_mandate? && !upi_autopay
@@ -408,6 +493,11 @@ class StripeChargeProcessor
 
     # Request 3DS manually when preparing future charges for all Indian cards. Ref: https://github.com/gumroad/web/issues/20783
     params.deep_merge!(REQUEST_MANUAL_3DS_PARAMS) if should_setup_future_usage && !upi_autopay && chargeable.country == Compliance::Countries::IND.alpha2
+
+    # An off-session charge has no buyer to challenge, so the flag only applies to
+    # customer-present intents; Stripe is left to decide on the rest. Card options are
+    # legal only on an intent that offers card, which is what card_scoped? checks.
+    params.deep_merge!(Checkout::ThreeDSecure::REQUEST_PARAMS) if !off_session && !upi_autopay && Checkout::ThreeDSecure.request?(three_d_secure_seller(merchant_account, seller)) && Checkout::ThreeDSecure.card_scoped?(params)
 
     if statement_description
       statement_description = statement_description.gsub(%r{[^A-Z0-9./\s]}i, "").to_s.strip[0...22]
@@ -509,7 +599,34 @@ class StripeChargeProcessor
     end
   end
 
-  def get_refund(refund_id, merchant_account: nil)
+  # The 3DS flag is scoped per seller. `merchant_account.user` is that seller only when the seller
+  # has their own Stripe account: the shared Gumroad merchant account has no user, so reading the
+  # flag off the account alone silently skips the request on these paths. Callers pass the seller
+  # the charge belongs to; the account user stays the fallback for callers that do not.
+  private def three_d_secure_seller(merchant_account, seller)
+    seller || merchant_account.user
+  end
+
+  # The newest destination refund on the seller's charge belongs to this refund only when no other
+  # refund landed after it, so a refund that reversed the transfer is paired through its reversal.
+  private def destination_payment_refund_for(refund, destination_transfer, stripe_destination_payment, destination_payment_refund_id = nil)
+    if destination_payment_refund_id.nil?
+      return stripe_destination_payment.refunds.first if refund[:transfer_reversal].blank?
+
+      reversal_id = self.class.transfer_reversal_id(refund)
+      reversal = destination_transfer[:reversals]&.find { _1.id == reversal_id } ||
+        Stripe::Transfer.retrieve_reversal(destination_transfer.id, reversal_id)
+      destination_payment_refund_id = reversal[:destination_payment_refund]
+    end
+    destination_payment_refund_id = destination_payment_refund_id.id if destination_payment_refund_id.respond_to?(:id)
+    return stripe_destination_payment.refunds.first if destination_payment_refund_id.blank?
+
+    stripe_destination_payment.refunds.find { _1.id == destination_payment_refund_id } ||
+      Stripe::Refund.retrieve({ id: destination_payment_refund_id, expand: %w[balance_transaction] },
+                              { stripe_account: destination_transfer.destination })
+  end
+
+  def get_refund(refund_id, merchant_account: nil, destination_payment_refund_id: nil, for_external_refund: false)
     with_stripe_error_handler do
       if merchant_migrated? merchant_account
         begin
@@ -528,12 +645,21 @@ class StripeChargeProcessor
 
       destination = charge.destination
       if destination
+        check_external_refund_fee!(charge) if for_external_refund
         application_fee_refund = charge.application_fee.refunds.first if charge.application_fee
         destination_transfer = Stripe::Transfer.retrieve(id: charge.transfer)
         stripe_destination_payment = Stripe::Charge.retrieve({ id: destination_transfer.destination_payment,
                                                                expand: %w[refunds.data.balance_transaction application_fee.refunds] },
                                                              { stripe_account: destination_transfer.destination })
-        destination_payment_refund = stripe_destination_payment.refunds.first
+        check_external_refund_fee!(stripe_destination_payment) if for_external_refund
+        destination_payment_application_fee_refund = stripe_destination_payment.application_fee.refunds.first if stripe_destination_payment.application_fee
+        # Stripe does not link a fee refund to its refund. Pairing the destination refund while both
+        # fee legs are used mixes the older seller amount with the newer fee credit.
+        destination_payment_refund = if application_fee_refund.try(:balance_transaction) && destination_payment_application_fee_refund
+          stripe_destination_payment.refunds.first
+        else
+          destination_payment_refund_for(refund, destination_transfer, stripe_destination_payment, destination_payment_refund_id)
+        end
         if destination_payment_refund
           balance_transaction_id = destination_payment_refund.balance_transaction
           if balance_transaction_id.is_a?(String)
@@ -542,7 +668,6 @@ class StripeChargeProcessor
             destination_payment_refund_balance_transaction = balance_transaction_id
           end
         end
-        destination_payment_application_fee_refund = stripe_destination_payment.application_fee.refunds.first if stripe_destination_payment.application_fee
 
         # Reverse the same way the charge was recorded. The account's currency is only needed for
         # that case, so pay for the lookup exactly then.
@@ -563,7 +688,7 @@ class StripeChargeProcessor
     end
   end
 
-  def refund!(charge_id, amount_cents: nil, merchant_account: nil, reverse_transfer: true, is_for_fraud: nil, **_args)
+  def refund!(charge_id, amount_cents: nil, merchant_account: nil, reverse_transfer: true, is_for_fraud: nil, cap_to_unrefunded_amount: false, **_args)
     if merchant_migrated? merchant_account
       begin
         stripe_charge = Stripe::Charge.retrieve({ id: charge_id }, { stripe_account: merchant_account.charge_processor_merchant_id })
@@ -578,8 +703,21 @@ class StripeChargeProcessor
     params = {
       charge: charge_id
     }
+    # amount_cents is canonical USD, so only a USD charge's remaining amount is comparable.
+    if amount_cents.present? && cap_to_unrefunded_amount && stripe_charge.currency.to_s.casecmp?(Currency::USD)
+      # A sibling on the same combined charge may already have taken more than its local share
+      # (split rounding, or a refund booked elsewhere); refund what is left rather than fail.
+      unrefunded_cents = stripe_charge.amount.to_i - stripe_charge.amount_refunded.to_i
+      raise ChargeProcessorAlreadyRefundedError.new("Stripe charge #{charge_id} has nothing left to refund") if unrefunded_cents <= 0
+      if amount_cents > unrefunded_cents
+        ErrorNotifier.notify("Combined-charge refund capped to the charge's unrefunded amount",
+                             context: { charge_id:, requested_cents: amount_cents, unrefunded_cents: })
+        amount_cents = unrefunded_cents
+      end
+    end
     params[:amount] = amount_cents if amount_cents.present?
-    params[:reason] = REFUND_REASON_FRAUDULENT if is_for_fraud.present?
+    # Stripe adds fraudulent refunds to Radar's blocklists, including shared test cards.
+    params[:reason] = REFUND_REASON_FRAUDULENT if is_for_fraud.present? && stripe_charge.livemode
 
     # For Stripe-Connect:
     # Charges (which have a destination):
@@ -619,13 +757,110 @@ class StripeChargeProcessor
     raise ChargeProcessorUnavailableError.new("Stripe error while refunding a charge: #{e.message}", original_error: e)
   end
 
-  def self.debit_stripe_account_for_refund_fee(credit:)
+  # A refund made outside the app may not have passed reverse_transfer. The returned charge_refund is
+  # paired with the reversal's destination refund, so the seller debit equals the reversal.
+  def reverse_transfer_for_external_refund(charge_refund, merchant_account:)
+    charge_refund, outcome = find_or_create_external_refund_reversal(charge_refund, merchant_account:)
+    # get_refund pairs the destination refund by id but reads the newest application-fee refund,
+    # so with more than one the seller debit could come from an unrelated fee refund.
+    if %i[reversed_by_stripe reversed_by_gumroad].include?(outcome) && self.class.application_fee_refund_count(charge_refund.charge) > 1
+      outcome = :reversal_unpaired
+    end
+    [charge_refund, outcome]
+  end
+
+  def self.application_fee_refund_count(charge)
+    fee = charge[:application_fee]
+    fee.is_a?(Stripe::StripeObject) ? Array(fee[:refunds]&.data).size : 0
+  end
+
+  def find_or_create_external_refund_reversal(charge_refund, merchant_account:)
+    charge = charge_refund.charge
+    return [charge_refund, :no_transfer] if charge[:destination].blank? || charge[:transfer].blank?
+
+    # Stripe reversed the transfer with this refund. Re-read its destination refund: the newest refund on
+    # the seller's charge may belong to a different refund.
+    if charge_refund.refund[:transfer_reversal].present?
+      reversal = Stripe::Transfer.retrieve_reversal(charge[:transfer], self.class.transfer_reversal_id(charge_refund.refund))
+      return [charge_refund, :reversal_unpaired] if reversal[:destination_payment_refund].blank?
+
+      return [get_refund(charge_refund.id, merchant_account:, destination_payment_refund_id: reversal[:destination_payment_refund], for_external_refund: true), :reversed_by_stripe]
+    end
+
+    refund_id = charge_refund.id
+    transfer = Stripe::Transfer.retrieve(charge[:transfer])
+    reversal = nil
+    outcome = :reversed_by_gumroad
+    self.class.each_refund_fee_reversal(Stripe::Transfer.list_reversals(transfer.id, { limit: 100 })) do |existing|
+      if existing[:source_refund] == refund_id
+        reversal = existing
+        outcome = :reversed_by_stripe
+        break
+      end
+      reversal ||= existing if self.class.external_refund_reversal_for?(existing, refund_id)
+    end
+
+    unless reversal
+      remaining = transfer.amount - transfer.amount_reversed
+      # Stripe's own reverse_transfer is proportional to the refunded share of the charge.
+      amount = (charge_refund.refund[:amount] * transfer.amount / charge.amount.to_r).round
+      amount = remaining if amount - remaining == 1
+      return [charge_refund, :not_reversible] unless amount.positive? && amount <= remaining
+      # get_refund(for_external_refund: true) already refuses a charge with an application fee; this
+      # guard only keeps money from moving if that check changes.
+      return [charge_refund, :fee_refund_unpaired] if self.class.application_fee_refund_count(charge) > 0
+
+      begin
+        reversal = Stripe::Transfer.create_reversal(
+          transfer.id,
+          { amount:, refund_application_fee: true, metadata: { EXTERNAL_REFUND_REVERSAL_METADATA_KEY => refund_id } },
+          { idempotency_key: "external_refund_reversal_#{refund_id}" }
+        )
+      rescue Stripe::InvalidRequestError => e
+        Rails.logger.error("External refund #{refund_id}: reversal of transfer #{transfer.id} refused: #{e.message}")
+        return [charge_refund, :not_reversible]
+      end
+    end
+
+    # The seller debit has to come from this refund's own reversal; a reversal that does not name its
+    # destination refund would resolve to the newest one on the charge, so book nothing and alert.
+    return [charge_refund, :reversal_unpaired] if reversal[:destination_payment_refund].blank?
+
+    [get_refund(refund_id, merchant_account:, destination_payment_refund_id: reversal[:destination_payment_refund], for_external_refund: true), outcome]
+  end
+
+  private def check_external_refund_fee!(charge)
+    # Stripe exposes no refund-to-fee-refund identity, even for a singleton fee-refund list.
+    return if charge[:application_fee].blank? && charge[:application_fee_amount].to_i.zero?
+
+    raise UnmatchedApplicationFeeRefundError, "Application fee refund requires manual reconciliation"
+  end
+
+  def self.external_refund_reversal_for?(reversal, refund_id)
+    metadata = reversal[:metadata]
+    return false if metadata.blank?
+
+    (metadata[EXTERNAL_REFUND_REVERSAL_METADATA_KEY.to_sym] || metadata[EXTERNAL_REFUND_REVERSAL_METADATA_KEY]).to_s == refund_id
+  end
+
+  def self.transfer_reversal_id(refund)
+    transfer_reversal = refund[:transfer_reversal]
+    transfer_reversal.respond_to?(:id) ? transfer_reversal.id : transfer_reversal.to_s
+  end
+
+  def self.debit_stripe_account_for_refund_fee(credit:, collect: true)
     return unless credit.present?
     return if credit.amount_cents == 0
     return unless credit.merchant_account&.charge_processor_merchant_id.present?
     return unless credit.merchant_account.holder_of_funds == HolderOfFunds::STRIPE
-    return if credit.merchant_account.country == Compliance::Countries::USA.alpha2
-    return if credit.fee_retention_refund&.debited_stripe_transfer.present?
+    refund = credit.fee_retention_refund
+    return if refund.blank?
+    return if refund.fee_retention_written_off_at.present?
+    return recorded_refund_fee_collection(credit:) if refund.debited_stripe_transfer.present?
+    return adopt_existing_refund_fee_collection(credit:) unless collect
+    # US Gumroad-managed accounts cannot reverse payout transfers; collect with the same
+    # grouped account debit used when a non-US reversal is no longer supported.
+    return debit_refund_fee_from_account(credit:) if credit.merchant_account.country == Compliance::Countries::USA.alpha2
 
     stripe_account_id = credit.merchant_account.charge_processor_merchant_id
     usd_amount_cents = credit.amount_cents.abs
@@ -640,45 +875,225 @@ class StripeChargeProcessor
     # raw USD figure in a foreign currency, debiting the creator the wrong amount.
     amount_to_reverse_for = ->(transfer) { usd_cents_to_currency(transfer.currency, usd_amount_cents) }
 
+    already_pinned_id = refund.fee_retention_source_transfer
+    observed_pin = already_pinned_id
+    transfer_reversal = nil
+    transfer = nil
+    if already_pinned_id.present?
+      # Fail closed on retrieve errors: a lost successful reversal must be looked
+      # up on this pin, not skipped for a second collection on another transfer.
+      transfer = Stripe::Transfer.retrieve(already_pinned_id)
+      transfer_reversal = existing_refund_fee_reversal(transfer.id, refund.id)
+      unless transfer_reversal || transfer.amount - transfer.amount_reversed > amount_to_reverse_for.call(transfer)
+        grouped_debit = existing_refund_fee_grouped_debit(refund, stripe_account_id)
+        return adopt_refund_fee_grouped_debit!(refund, grouped_debit) if grouped_debit
+
+        transfer = nil
+      end
+    end
+    lookup_error = nil
+    unless transfer
+      transfer, lookup_error = find_refund_fee_transfer(credit:, amount_to_reverse_for:)
+    end
+    unless transfer
+      collected = adopt_existing_refund_fee_collection(credit:)
+      return collected if collected
+      raise lookup_error if lookup_error
+      # A pin can belong to an in-flight collection. Leave it for reconciliation.
+      return if already_pinned_id.present?
+
+      raise NoRefundFeeTransferError, "No reversible transfer for refund fee retention"
+    end
+
+    refused_reversals = 0
+    begin
+      refund.with_lock do
+        refund.reload
+        return if refund.fee_retention_written_off_at.present?
+        return recorded_refund_fee_collection(credit:) if refund.debited_stripe_transfer.present?
+        current_pin = refund.fee_retention_source_transfer
+        if current_pin.present? && current_pin != observed_pin
+          return
+        end
+        if current_pin != transfer.id
+          refund.fee_retention_source_transfer = transfer.id
+          refund.save!
+        end
+      end
+
+      transfer_reversal ||= Stripe::Transfer.create_reversal(
+        transfer.id,
+        { amount: amount_to_reverse_for.call(transfer), metadata: { refund_id: refund.id.to_s } },
+        { idempotency_key: refund_fee_retention_reversal_key(refund, transfer.id) }
+      )
+    rescue Stripe::InvalidRequestError => error
+      return debit_refund_fee_from_account(credit:) if error.message.match?(/no longer supported/i)
+      raise unless error.message.match?(REFUND_FEE_REVERSAL_CAPACITY_ERROR)
+
+      refused_reversals += 1
+      raise error if refused_reversals >= MAX_REFUND_FEE_REVERSAL_TRANSFERS
+
+      # The pin only moves once Stripe shows no reversal of this refund on it; a failed lookup raises.
+      observed_pin = transfer.id
+      transfer_reversal = existing_refund_fee_reversal(transfer.id, refund.id)
+      unless transfer_reversal
+        # A refused transfer stays out: its refreshed remaining capacity no longer fits the fee.
+        transfer, = find_refund_fee_transfer(credit:, amount_to_reverse_for:)
+        raise error unless transfer
+
+        retry
+      end
+    end
+    refund.debited_stripe_transfer = transfer_reversal.id
+    refund.save!
+    record_reversal_collected_cents!(refund, transfer_reversal, stripe_account_id)
+  end
+
+  # Returns [transfer, lookup_error]; lookup_error is the last failed internal-transfer retrieve.
+  def self.find_refund_fee_transfer(credit:, amount_to_reverse_for:)
+    stripe_account_id = credit.merchant_account.charge_processor_merchant_id
+    reversible = ->(tr) { tr.amount - tr.amount_reversed > amount_to_reverse_for.call(tr) }
+
     # First, try and reverse an internal transfer made from gumroad platform account
     # to the connect account, if possible.
     transfer_ids = credit.user.payments.completed
                          .where(stripe_connect_account_id: stripe_account_id)
                          .order(:created_at)
                          .pluck(:stripe_internal_transfer_id)
-    transfer = transfer_ids.compact_blank.lazy
-                           .filter_map { |tr_id| Stripe::Transfer.retrieve(tr_id) rescue nil }
-                           .find { |tr| tr.amount - tr.amount_reversed > amount_to_reverse_for.call(tr) }
-    if transfer.present?
-      transfer_reversal = Stripe::Transfer.create_reversal(transfer.id, { amount: amount_to_reverse_for.call(transfer) })
-      refund = credit.fee_retention_refund
-      refund.update!(debited_stripe_transfer: transfer_reversal.id) if refund.present?
-      destination_refund = Stripe::Refund.retrieve(transfer_reversal.destination_payment_refund,
-                                                   stripe_account: stripe_account_id)
-
-      destination_balance_transaction = Stripe::BalanceTransaction.retrieve(destination_refund.balance_transaction,
-                                                                            stripe_account: stripe_account_id)
-      return destination_balance_transaction.net.abs
+    lookup_error = nil
+    transfers = transfer_ids.compact_blank.lazy.filter_map do |tr_id|
+      Stripe::Transfer.retrieve(tr_id)
+    rescue StandardError => error
+      lookup_error = error
+      nil
     end
+    transfer = transfers.find(&reversible)
+    unless transfer
+      # Recent sale transfers must remain available for buyer refunds.
+      params = { destination: stripe_account_id, created: { lt: 120.days.ago.to_i }, limit: 100 }
+      loop do
+        # Stripe list pages are ListObjects: the rows are on #data, and Enumerable has no #last.
+        page = Stripe::Transfer.list(**params)
+        transfer = page.find(&reversible)
+        break if transfer || page.count < params[:limit]
 
-    # If no eligible internal transfer was available, reverse a transfer associated with an old purchase.
-    # Try and find a transfer older than 120 days. As disputes and refunds are not allowed after 120 days, it's safe to
-    # reverse these transfers.
-    transfers = Stripe::Transfer.list(destination: stripe_account_id, created: { 'lt': 120.days.ago.to_i }, limit: 100)
-    transfer = transfers.find do |tr|
-      tr.present? && (tr.amount - tr.amount_reversed > amount_to_reverse_for.call(tr))
+        params[:starting_after] = page.data.last.id
+      end
     end
-    if transfer.present?
-      transfer_reversal = Stripe::Transfer.create_reversal(transfer.id, { amount: amount_to_reverse_for.call(transfer) })
-      refund = credit.fee_retention_refund
-      refund.update!(debited_stripe_transfer: transfer_reversal.id) if refund.present?
-      destination_refund = Stripe::Refund.retrieve(transfer_reversal.destination_payment_refund,
-                                                   stripe_account: stripe_account_id)
+    [transfer, lookup_error]
+  end
 
-      destination_balance_transaction = Stripe::BalanceTransaction.retrieve(destination_refund.balance_transaction,
-                                                                            stripe_account: stripe_account_id)
-      destination_balance_transaction.net.abs
+  def self.debit_refund_fee_from_account(credit:)
+    refund = credit.fee_retention_refund
+    return recorded_refund_fee_collection(credit:) if refund.debited_stripe_transfer.present?
+
+    merchant_account = credit.merchant_account
+    stripe_account_id = merchant_account.charge_processor_merchant_id
+    transfer_group = refund_fee_retention_transfer_group(refund)
+    # The lookup survives Stripe's idempotency-key expiry if the debit was never recorded locally.
+    transfer = Stripe::Transfer.list({ transfer_group:, limit: 1 }, { stripe_account: stripe_account_id }).first
+    transfer ||= Stripe::Transfer.create({ amount: usd_cents_to_currency(merchant_account.currency, credit.amount_cents.abs),
+                                           currency: merchant_account.currency,
+                                           destination: STRIPE_PLATFORM_ACCOUNT_ID,
+                                           transfer_group:, metadata: { refund_id: refund.id } },
+                                         { stripe_account: stripe_account_id, idempotency_key: transfer_group })
+    refund.debited_stripe_transfer = transfer.id
+    refund.fee_retention_collected_cents = transfer.amount
+    refund.save!
+    transfer.amount
+  end
+
+  def self.refund_fee_retention_transfer_group(refund)
+    "refund_fee_retention_#{refund.id}"
+  end
+
+  def self.refund_fee_retention_reversal_key(refund, transfer_id)
+    "refund_fee_retention_reversal_#{refund.id}_#{transfer_id}"
+  end
+
+  def self.adopt_existing_refund_fee_collection(credit:)
+    refund = credit.fee_retention_refund
+    return recorded_refund_fee_collection(credit:) if refund.debited_stripe_transfer.present?
+
+    stripe_account_id = credit.merchant_account.charge_processor_merchant_id
+    grouped_debit = existing_refund_fee_grouped_debit(refund, stripe_account_id)
+    return adopt_refund_fee_grouped_debit!(refund, grouped_debit) if grouped_debit
+
+    pin = refund.fee_retention_source_transfer
+    return if pin.blank?
+
+    # Fail closed on retrieve errors: a lost successful reversal on this pin
+    # must be looked up, not treated as "no collection".
+    transfer = Stripe::Transfer.retrieve(pin)
+    transfer_reversal = existing_refund_fee_reversal(transfer.id, refund.id)
+    return if transfer_reversal.blank?
+
+    refund.debited_stripe_transfer = transfer_reversal.id
+    refund.save!
+    record_reversal_collected_cents!(refund, transfer_reversal, stripe_account_id)
+  end
+
+  def self.existing_refund_fee_grouped_debit(refund, stripe_account_id)
+    Stripe::Transfer.list(
+      { transfer_group: refund_fee_retention_transfer_group(refund), limit: 1 },
+      { stripe_account: stripe_account_id }
+    ).first
+  end
+
+  def self.adopt_refund_fee_grouped_debit!(refund, transfer)
+    refund.debited_stripe_transfer = transfer.id
+    refund.fee_retention_collected_cents = transfer.amount
+    refund.save!
+    transfer.amount
+  end
+
+  def self.existing_refund_fee_reversal(transfer_id, refund_id)
+    return unless transfer_id.present? && refund_id.present?
+
+    expected = refund_id.to_s
+    reversals = Stripe::Transfer.list_reversals(transfer_id, { limit: 100 })
+    each_refund_fee_reversal(reversals) do |reversal|
+      metadata = reversal.try(:metadata)
+      next if metadata.blank?
+      next unless metadata[:refund_id].to_s == expected || metadata["refund_id"].to_s == expected
+
+      return reversal
     end
+    nil
+  end
+
+  def self.each_refund_fee_reversal(reversals, &block)
+    if reversals.respond_to?(:auto_paging_each)
+      reversals.auto_paging_each(&block)
+    else
+      Array(reversals).each(&block)
+    end
+  end
+
+  def self.recorded_refund_fee_collection(credit:)
+    refund = credit.fee_retention_refund
+    return refund.fee_retention_collected_cents if refund.fee_retention_collected_cents.present?
+
+    stripe_account_id = credit.merchant_account.charge_processor_merchant_id
+    if refund.fee_retention_source_transfer.present?
+      transfer_reversal = Stripe::Transfer.retrieve_reversal(refund.fee_retention_source_transfer, refund.debited_stripe_transfer)
+      record_reversal_collected_cents!(refund, transfer_reversal, stripe_account_id)
+    else
+      transfer = Stripe::Transfer.retrieve(refund.debited_stripe_transfer, { stripe_account: stripe_account_id })
+      refund.fee_retention_collected_cents = transfer.amount
+      refund.save!
+      transfer.amount
+    end
+  end
+
+  def self.record_reversal_collected_cents!(refund, transfer_reversal, stripe_account_id)
+    destination_refund = Stripe::Refund.retrieve(transfer_reversal.destination_payment_refund,
+                                                 stripe_account: stripe_account_id)
+    destination_balance_transaction = Stripe::BalanceTransaction.retrieve(destination_refund.balance_transaction,
+                                                                          stripe_account: stripe_account_id)
+    refund.fee_retention_collected_cents = destination_balance_transaction.net.abs
+    refund.save!
+    refund.fee_retention_collected_cents
   end
 
   def self.debit_stripe_account_for_australia_backtaxes(credit:)
@@ -855,11 +1270,17 @@ class StripeChargeProcessor
     end
   end
 
+  # Returns the evidence fields left out of the submission (see customer_communication_stripe_file).
   def fight_chargeback(stripe_charge_id, dispute_evidence, merchant_account: nil)
-    return if merchant_migrated? merchant_account
+    # Connect charges are direct charges on the seller's account: the dispute, its evidence and
+    # every evidence file live there, so each call has to carry that account's context or Stripe
+    # answers "no such charge".
+    request_options = merchant_migrated?(merchant_account) ? { stripe_account: merchant_account.charge_processor_merchant_id } : {}
 
+    omitted_fields = []
     with_stripe_error_handler do
-      charge = Stripe::Charge.retrieve(stripe_charge_id)
+      charge = request_options.empty? ? Stripe::Charge.retrieve(stripe_charge_id) : Stripe::Charge.retrieve(stripe_charge_id, request_options)
+      customer_communication = customer_communication_stripe_file(dispute_evidence, omitted_fields, request_options:)
 
       evidence = {
         billing_address: dispute_evidence.billing_address,
@@ -867,38 +1288,45 @@ class StripeChargeProcessor
         customer_name: dispute_evidence.customer_name,
         customer_purchase_ip: dispute_evidence.customer_purchase_ip,
         product_description: dispute_evidence.product_description,
-        receipt: create_dispute_evidence_stripe_file(dispute_evidence.receipt_image),
+        receipt: create_dispute_evidence_stripe_file(dispute_evidence.receipt_image, request_options:),
         service_date: dispute_evidence.purchased_at.to_fs(:formatted_date_full_month),
         shipping_address: dispute_evidence.shipping_address,
         shipping_carrier: dispute_evidence.shipping_carrier,
         shipping_date: dispute_evidence.shipped_at&.to_fs(:formatted_date_full_month),
         shipping_tracking_number: dispute_evidence.shipping_tracking_number,
         uncategorized_text: [
-          "The merchant should win the dispute because:\n#{dispute_evidence.reason_for_winning}",
-          dispute_evidence.uncategorized_text
+          ("The merchant should win the dispute because:\n#{dispute_evidence.reason_for_winning}" if dispute_evidence.reason_for_winning.present?),
+          dispute_evidence.uncategorized_text.presence
         ].compact.join("\n\n"),
         access_activity_log: dispute_evidence.access_activity_log,
-        cancellation_policy: create_dispute_evidence_stripe_file(dispute_evidence.cancellation_policy_image),
+        cancellation_policy: create_dispute_evidence_stripe_file(dispute_evidence.cancellation_policy_image, request_options:),
         cancellation_policy_disclosure: dispute_evidence.cancellation_policy_disclosure,
-        refund_policy: create_dispute_evidence_stripe_file(dispute_evidence.refund_policy_image),
+        refund_policy: create_dispute_evidence_stripe_file(dispute_evidence.refund_policy_image, request_options:),
         refund_policy_disclosure: dispute_evidence.refund_policy_disclosure,
         cancellation_rebuttal: dispute_evidence.cancellation_rebuttal,
         refund_refusal_explanation: dispute_evidence.refund_refusal_explanation,
-        customer_communication: create_dispute_evidence_stripe_file(dispute_evidence.customer_communication_file),
-      }
+        customer_communication:,
+      }.compact_blank
+      # An empty string CLEARS a field on Stripe (it does not leave it alone), so a seller field left
+      # blank would wipe what Stripe drafted, e.g. the refund line on a dispute filed after a refund.
 
-      # A dispute accepts evidence once (gumroad-private#1612) and FightDisputeJob has five Sidekiq
-      # retries, so a network failure on a call that actually landed would otherwise spend the
-      # submission a second time. The key must be IMMUTABLE for that to work: anything derived from
-      # the payload or from `updated_at` changes between attempts — the payload because
-      # create_dispute_evidence_stripe_file re-uploads and returns a fresh Stripe file id on every
-      # call, `updated_at` because the seller writes their statement into the same row. One evidence
-      # row is one permitted submission (the job returns early once the row is resolved), so the
-      # row's own identity is the whole key.
+      # Every attempt re-uploads the files and gets fresh Stripe file ids (Stripe does not dedupe
+      # file uploads by idempotency key), so the key must cover them: a fixed key with new ids is
+      # rejected as reused with different parameters. Stripe itself refuses a second submission,
+      # which FightDisputeJob treats as already submitted.
+      file_ids = evidence.values_at(:receipt, :cancellation_policy, :refund_policy, :customer_communication).compact
       idempotency_key = "dispute_evidence_#{dispute_evidence.external_id}"
+      idempotency_key += "_#{Digest::SHA256.hexdigest(file_ids.join(","))[0, 32]}" if file_ids.any?
 
-      Stripe::Dispute.update(charge.dispute, { evidence: }, { idempotency_key: })
+      Stripe::Dispute.update(charge.dispute, { evidence: }, request_options.merge(idempotency_key:))
+      omitted_fields
     end
+  rescue ChargeProcessorInvalidRequestError => e
+    # A retry whose earlier submission landed gets "maximum number of evidence submissions";
+    # the oversized file fails the same way on every attempt, so this attempt's omissions are
+    # what was sent, and FightDisputeJob still has to tell the seller.
+    e.omitted_evidence_fields = omitted_fields
+    raise
   end
 
   def holder_of_funds(merchant_account)
@@ -936,20 +1364,104 @@ class StripeChargeProcessor
 
     stripe_loan_paydown_id = data["id"]
     amount_cents = -data["details"]["total_amount"].to_i
-    return if merchant_account.user.credits.where("json_data->'$.stripe_loan_paydown_id' = ?", stripe_loan_paydown_id).exists?
+    existing_credit = ApplicationRecord.connected_to(role: :writing) do
+      merchant_account.user.credits.find_by("json_data->'$.stripe_loan_paydown_id' = ?", stripe_loan_paydown_id)
+    end
+    if existing_credit
+      # Manual repayments are recorded once; a redelivery only finishes one that never reached the balance.
+      return existing_credit.finish_manual_capital_paydown! unless existing_credit.automatic_capital_deduction?
+
+      return existing_credit.apply_financing_paydown!(merchant_account:, amount_cents: capital_withholding_amount_cents(data), currency:,
+                                                      reason: data["details"]["reason"])
+    end
 
     if data["details"]["reason"] == "collection" && data["user_facing_description"] == "Forced debit from Stripe Payments"
       Credit.create_for_manual_paydown_on_stripe_loan!(amount_cents:, merchant_account:, stripe_loan_paydown_id:)
-    elsif data["details"]["reason"] == "automatic_withholding"
-      linked_payment_id = data["details"]["transaction"]["charge"].presence || data["details"]["linked_payment"]
-      if linked_payment_id.present?
+    elsif data["details"]["reason"] == Credit::AUTOMATIC_CAPITAL_WITHHOLDING
+      deduction = { amount_cents: capital_withholding_amount_cents(data), merchant_account:, stripe_loan_paydown_id:,
+                    deducted_at: capital_deduction_time(stripe_event, data) }
+      linked_payment_id = (data["details"]["transaction"] || {})["charge"].presence || data["details"]["linked_payment"].presence
+      if linked_payment_id
         linked_payment = Stripe::Charge.retrieve(linked_payment_id, { stripe_account: merchant_account.charge_processor_merchant_id })
-        linked_transfer = Stripe::Transfer.retrieve(linked_payment.source_transfer)
-        purchase = merchant_account.user.sales.find_by(stripe_transaction_id: linked_transfer.source_transaction)
+        linked_transfer_id = linked_payment.source_transfer.presence
+        # A blank source must never reach the lookup: it matches unrelated sales with no charge id.
+        source_transaction = Stripe::Transfer.retrieve(linked_transfer_id).source_transaction.presence if linked_transfer_id
       end
-      Credit.create_for_financing_paydown!(purchase:, amount_cents:, merchant_account:, stripe_loan_paydown_id:)
+
+      if source_transaction
+        purchase = capital_withholding_sale(merchant_account.user, source_transaction)
+        Credit.create_for_financing_paydown!(purchase:, **deduction, linked_payment_id:, linked_transfer_id:)
+      else
+        Credit.create_for_account_capital_withholding!(**deduction, linked_payment_id:, linked_transfer_id:)
+      end
+    elsif data["details"]["reason"].in?(MANUAL_CAPITAL_REPAYMENT_REASONS)
+      amount_cents = capital_withholding_amount_cents(data)
+      deducted_at = capital_deduction_time(stripe_event, data)
+      return unless capital_repayment_paid_from_stripe_balance?(data, amount_cents:, paid_at: deducted_at)
+
+      Credit.create_for_manual_paydown_on_stripe_loan!(amount_cents:, merchant_account:, stripe_loan_paydown_id:, deducted_at:)
     end
   end
+
+  # A seller can repay from her bank or from her Stripe balance, and the event does not say which.
+  # Only the balance transaction does. Anything unrecognised raises, so the event retries and is seen.
+  def self.capital_repayment_paid_from_stripe_balance?(data, amount_cents:, paid_at:)
+    source = data["legacy_balance_transaction_source"].presence
+
+    # Stripe returns nothing when this source is used as a list filter, so search around the repayment time.
+    created = { gte: paid_at - CAPITAL_REPAYMENT_SEARCH_WINDOW.to_i, lte: paid_at + CAPITAL_REPAYMENT_SEARCH_WINDOW.to_i }
+    balance_transactions = Stripe::BalanceTransaction.list({ type: "financing_paydown", created:, limit: 100 }, { stripe_account: data["account"] })
+                                                     .auto_paging_each.select { _1.source.presence == source }
+    # Newer loans name no source on either record. The amount identifies the repayment, once withholdings from sales are left out.
+    balance_transactions.select! { _1.net == amount_cents && !_1.description.to_s.start_with?("Withheld funds from py_") } unless source
+    raise "Capital repayment #{data["id"]} has no balance transaction yet" if balance_transactions.empty?
+    raise "Capital repayment #{data["id"]} does not match its balance transaction amount" if balance_transactions.any? { _1.net != amount_cents }
+
+    paid_from_stripe_balance = balance_transactions.map do |balance_transaction|
+      case balance_transaction.description
+      when /\AWithheld funds from pndngpd_/ then false # an external transfer brought this money in
+      when /\AFund withheld to pay down / then true
+      else raise "Capital repayment #{data["id"]} has an unknown funding source"
+      end
+    end.uniq
+    raise "Capital repayment #{data["id"]} matches balance transactions with different funding" if paid_from_stripe_balance.many?
+
+    paid_from_stripe_balance.first
+  end
+  private_class_method :capital_repayment_paid_from_stripe_balance?
+
+  # Only a positive integer total is a withholding; anything else would book no debit or add funds.
+  def self.capital_withholding_amount_cents(data)
+    total_amount = data["details"]["total_amount"]
+    raise ArgumentError, "Capital withholding total_amount must be a positive integer" unless total_amount.is_a?(Integer) && total_amount.positive?
+
+    -total_amount
+  end
+  private_class_method :capital_withholding_amount_cents
+
+  # The financing transaction's own timestamp, else the event's; never when this delivery is processed.
+  def self.capital_deduction_time(stripe_event, data)
+    timestamp = data["created_at"].nil? ? stripe_event["created"] : data["created_at"]
+    timestamp = Integer(timestamp, 10) if timestamp.is_a?(String) && timestamp.match?(/\A\d+\z/)
+    raise ArgumentError, "Capital withholding has no valid deduction time" unless timestamp.is_a?(Integer) && timestamp.positive?
+
+    timestamp
+  end
+  private_class_method :capital_deduction_time
+
+  # The sale link only chooses the balance date, so siblings of one charge are interchangeable
+  # when they all succeeded that day. Anything else is left for review rather than guessed.
+  def self.capital_withholding_sale(seller, source_transaction)
+    sales = seller.sales.where(stripe_transaction_id: source_transaction).order(:id).to_a
+    raise "Capital withholding names charge #{source_transaction}, which has no sale for seller #{seller.id}" if sales.empty?
+    return sales.first if sales.one?
+
+    succeeded_on = sales.map { _1.succeeded_at&.to_date }
+    return sales.first if succeeded_on.all? && succeeded_on.uniq.one?
+
+    raise "Capital withholding charge #{source_transaction} has sales that did not all succeed on one date"
+  end
+  private_class_method :capital_withholding_sale
 
   def self.handle_stripe_charge_event(stripe_event)
     event = nil
@@ -1249,6 +1761,22 @@ class StripeChargeProcessor
   end
 
   def self.handle_stripe_event_charge_dispute_for_charge_with_destination_funds_reinstated(stripe_dispute, stripe_charge, event)
+    # A fee refund can emit funds_reinstated without returning the disputed principal.
+    chargeback_reversal_balance_transaction = Array(stripe_dispute.balance_transactions).find do |balance_transaction|
+      balance_transaction.description.to_s[/^Chargeback reversal/].present?
+    end
+    if chargeback_reversal_balance_transaction.nil?
+      fee_refund = dispute_reinstatement_fee_refund(stripe_dispute)
+      if fee_refund
+        # A refunded fee doesn't explain a nonzero gross credit; surface it for reconciliation.
+        notify_unrecognized_dispute_reinstatement(stripe_dispute, stripe_charge, event) unless fee_refund.amount.zero?
+        event.type = ChargeEvent::TYPE_INFORMATIONAL
+        return
+      end
+
+      raise notify_unrecognized_dispute_reinstatement(stripe_dispute, stripe_charge, event)
+    end
+
     event.type = ChargeEvent::TYPE_DISPUTE_WON
     # NOTE: The application fee billed is the same application fee that was refunded to us when the chargeback occurred.
     # If for some reason the chargeback reversal returned to us a different amount than was originally chargedback (e.g. due to currency changes)
@@ -1262,11 +1790,9 @@ class StripeChargeProcessor
     chargeable = Charge::Chargeable.find_by_processor_transaction_id!(stripe_charge.id)
     amount_cents = chargeable.charged_amount_cents - chargeable.charged_gumroad_amount_cents
 
-    # Resolve Gumroad's share BEFORE moving any money. `presentment_gumroad_amount_for`
-    # deliberately raises rather than book a mixed-currency figure, and the transfer below
-    # has no idempotency key while this runs in HandleStripeEventWorker (`retry: 10`). If
-    # the raise came after the transfer, every retry would re-send the creator the full
-    # seller share — up to 11 duplicate transfers before the job reached the dead set.
+    # Resolve Gumroad's share BEFORE moving any money: `presentment_gumroad_amount_for`
+    # deliberately raises rather than book a mixed-currency figure, and a raise after the
+    # transfer left the creator paid with no disbursement recorded against the dispute.
     gumroad_amount = if stripe_charge.application_fee.present?
       FlowOfFunds::Amount.new(
         currency: stripe_charge.application_fee.currency,
@@ -1282,15 +1808,15 @@ class StripeChargeProcessor
       currency: Currency::USD,
       # Transfer Amount- Fees to Creator account. In future, we won't need to do this as we would have not sent fees at all before
       amount_cents:,
-      related_charge_id: stripe_charge.id
+      related_charge_id: stripe_charge.id,
+      # HandleStripeEventWorker retries (`retry: 10`); without a key a retry after a lost response
+      # re-sends the whole creator share.
+      idempotency_key: "dispute_funds_reinstated_transfer_#{stripe_dispute.id}"
     )
     issued_amount = FlowOfFunds::Amount.new(
       currency: stripe_dispute.currency,
       cents: stripe_dispute.amount
     )
-    chargeback_reversal_balance_transaction = stripe_dispute.balance_transactions.find do |balance_transaction|
-      balance_transaction.description[/^Chargeback reversal/].present?
-    end
     settled_amount = FlowOfFunds::Amount.new(
       currency: chargeback_reversal_balance_transaction.currency,
       cents: chargeback_reversal_balance_transaction.amount
@@ -1319,6 +1845,43 @@ class StripeChargeProcessor
       merchant_account_gross_amount:,
       merchant_account_net_amount:
     )
+  end
+
+  def self.dispute_reinstatement_fee_refund(stripe_dispute)
+    return unless stripe_dispute.status == "lost"
+
+    balance_transactions = Array(stripe_dispute.balance_transactions)
+    return unless balance_transactions.size == 2
+
+    withdrawal = balance_transactions.find do |transaction|
+      transaction.amount.is_a?(Integer) && transaction.amount.negative? &&
+        transaction.description.to_s.match?(/\AChargeback(?: withdrawal.*)?\z/)
+    end
+    return unless withdrawal && withdrawal.currency.present?
+
+    # Compare settlement amounts: Dispute#amount can be in a different currency.
+    balance_transactions.find do |transaction|
+      transaction.description.blank? && transaction.currency == withdrawal.currency &&
+        transaction[:fee].is_a?(Integer) && transaction[:fee].negative? &&
+        transaction.amount.is_a?(Integer) && transaction.amount >= 0 && transaction.amount < -withdrawal.amount
+    end
+  end
+
+  # Sidekiq failures aren't reported to Sentry here; notify explicitly before propagating the error.
+  def self.notify_unrecognized_dispute_reinstatement(stripe_dispute, stripe_charge, event)
+    balance_transactions = Array(stripe_dispute.balance_transactions).map do |balance_transaction|
+      {
+        id: balance_transaction.id,
+        amount: balance_transaction.amount,
+        currency: balance_transaction.currency,
+        description: balance_transaction.description,
+        fee: balance_transaction[:fee]
+      }
+    end
+    message = "Dispute #{stripe_dispute.id} (#{stripe_dispute.status}) on charge #{stripe_charge.id} fired funds_reinstated " \
+              "without a recognized Chargeback reversal balance transaction; the creator's share was not transferred."
+    ErrorNotifier.notify(message, stripe_event_id: event.charge_event_id, dispute_status: stripe_dispute.status, balance_transactions:)
+    message
   end
 
   # Gumroad's share of a disputed charge, expressed in the charge's own currency.
@@ -1390,23 +1953,60 @@ class StripeChargeProcessor
   end
 
   private
+    # Request params are user-controlled: a nested or repeated param (`stripe_token[]=x`,
+    # `product_permalink[a]=b`) arrives as an Array or Parameters, where Stripe's client and
+    # `Link.find_by` raise TypeError. Only a String carries a token, id or permalink, so
+    # anything else is treated as absent.
+    def string_param(params, key)
+      value = params[key]
+      value if value.is_a?(String)
+    end
+
+    def mandate_options_without_nested_currency(mandate_options)
+      inner = mandate_options.dig(:payment_method_options, :card, :mandate_options) ||
+        mandate_options.dig("payment_method_options", "card", "mandate_options")
+      return mandate_options if inner.blank?
+      return mandate_options unless inner.key?(:currency) || inner.key?("currency")
+
+      cleaned = mandate_options.deep_dup
+      target = cleaned.dig(:payment_method_options, :card, :mandate_options) ||
+        cleaned.dig("payment_method_options", "card", "mandate_options")
+      target.delete(:currency)
+      target.delete("currency")
+      cleaned
+    end
+
     # https://stripe.com/docs/api/files/object#file_object-purpose
     STRIPE_FILE_PURPOSE_DISPUTE_EVIDENCE = "dispute_evidence"
 
-    def create_dispute_evidence_stripe_file(blob)
+    def create_dispute_evidence_stripe_file(blob, request_options: {})
       return unless blob.attached?
 
       file = Tempfile.new(["#file", File.extname(blob.filename.to_s)], binmode: true)
       begin
         file.write(blob.download)
         file.rewind
-        Stripe::File.create(file:, purpose: STRIPE_FILE_PURPOSE_DISPUTE_EVIDENCE).id
+        Stripe::File.create({ file:, purpose: STRIPE_FILE_PURPOSE_DISPUTE_EVIDENCE }, request_options).id
       rescue ActiveStorage::FileNotFoundError => e
         ErrorNotifier.notify("Dispute evidence file missing from storage (blob_id=#{blob.id}): #{e.message}")
         nil
       ensure
         file.close!
       end
+    end
+
+    STRIPE_FILE_PAGE_LIMIT_ERROR = /fewer than \d+ pages/
+
+    # A seller file over Stripe's page limit fails its upload with a 400 that no retry can fix, and
+    # one failed field must not throw away the receipt and access log we generated ourselves.
+    def customer_communication_stripe_file(dispute_evidence, omitted_fields, request_options: {})
+      create_dispute_evidence_stripe_file(dispute_evidence.customer_communication_file, request_options:)
+    rescue Stripe::InvalidRequestError => e
+      raise unless e.param == "file" && e.message.match?(STRIPE_FILE_PAGE_LIMIT_ERROR)
+
+      ErrorNotifier.notify("Dispute evidence submitted without customer_communication (dispute_evidence_id=#{dispute_evidence.id}): #{e.message}")
+      omitted_fields << :customer_communication
+      nil
     end
 
     # UPI exposes no reusable Mandate id; Stripe selects it from the Customer + PaymentMethod.
@@ -1432,6 +2032,24 @@ class StripeChargeProcessor
 
       ErrorNotifier.notify("UPI Autopay renewal rejected before Stripe submit", reason:)
       raise ChargeProcessorCardError.new(PurchaseErrorCode::UPI_RECURRING_AUTHORIZATION_REQUIRED, UPI_PAYMENT_METHOD_UPDATE_MESSAGE)
+    end
+
+    # Stripe rejects a PaymentIntent that references a mandate that is not active yet
+    # (`payment_intent_mandate_invalid`), and a new India mandate stays pending for minutes.
+    def reject_pending_checkout_mandate!(mandate_id, merchant_account, reference)
+      status = begin
+        get_mandate(mandate_id, merchant_account:).status
+      rescue ChargeProcessorError => e
+        ErrorNotifier.notify(e, reference:, mandate_id:)
+        return
+      end
+      return unless status == "pending"
+
+      ErrorNotifier.notify("Off-session checkout charge on an Indian card references a pending mandate", reference:, mandate_id:)
+      raise ChargeProcessorCardError.new(
+        PurchaseErrorCode::INDIA_CARD_MANDATE_PENDING,
+        "Your bank is still confirming your card for recurring payments. Please try again in a few minutes, or buy from one creator at a time."
+      )
     end
 
     def get_mandate_id_from_chargeable(chargeable, merchant_account)

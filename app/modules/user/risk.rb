@@ -55,6 +55,19 @@ module User::Risk
 
   REFUND_POLICY_ENFORCEMENT_COMMENT_AUTHOR = "enforce_refund_policy_for_seller_based_on_dispute_rate"
 
+  # Excludes seller-liability transactions from risk signals. Purchase.excluding_paypal_processor
+  # and Dispute.excluding_paypal_processor wrap this shared SQL predicate.
+  PAYPAL_CHARGE_PROCESSOR_ID = PaypalChargeProcessor.charge_processor_id
+
+  def self.not_paypal_processor_sql(purchase_table: "purchases", charge_table: nil)
+    column = if charge_table
+      "COALESCE(#{purchase_table}.charge_processor_id, #{charge_table}.processor, '')"
+    else
+      "COALESCE(#{purchase_table}.charge_processor_id, '')"
+    end
+    ["#{column} != ?", PAYPAL_CHARGE_PROCESSOR_ID]
+  end
+
   # Lifetime dispute stats by UNIQUE BUYER (not raw purchases, not dollar volume). Used to
   # decide whether to auto-enforce a buyer-friendly refund policy on the seller — see
   # Purchase::Blockable#enforce_refund_policy_for_seller_based_on_dispute_rate!.
@@ -75,9 +88,10 @@ module User::Risk
     # as its own buyer (keyed by the purchase id).
     buyer_key = Arel.sql("COALESCE(purchases.email, CONCAT('missing-email-', purchases.id))")
 
-    settled_count = sales.successful.count
-    settled_buyers_count = sales.successful.distinct.count(buyer_key)
-    disputing_buyers_count = sales.successful
+    settled = sales.successful.excluding_paypal_processor
+    settled_count = settled.count
+    settled_buyers_count = settled.distinct.count(buyer_key)
+    disputing_buyers_count = settled
                                   .where.not(chargeback_date: nil)
                                   .where("purchases.flags & ? = 0", Purchase.flag_mapping["flags"][:chargeback_reversed])
                                   .distinct
@@ -89,6 +103,16 @@ module User::Risk
   def enable_refunds!
     self.refunds_disabled = false
     save!
+  end
+
+  def record_social_connect_hold_released
+    SocialConnectFunnel.record_hold_released!(self, surface: "mark_compliant")
+  end
+
+  # The job calls Stripe, so it waits for the outermost commit: this runs inside the transition's
+  # transaction, and a caller such as LowBalanceFraudCheck can hold a wider one around it.
+  def enqueue_platform_stripe_pause_lift
+    AfterCommitEverywhere.after_commit { LiftPlatformStripePauseJob.perform_async(id) }
   end
 
   def disable_refunds!
@@ -196,14 +220,10 @@ module User::Risk
   end
 
   def enable_accounts_with_same_stripe_fingerprint
-    fingerprints = bank_accounts.where.not(stripe_fingerprint: [nil, ""]).distinct.pluck(:stripe_fingerprint)
+    fingerprints = bank_accounts.identifying_stripe_fingerprints
     return if fingerprints.empty?
 
-    user_ids_with_same_fingerprint = BankAccount.alive
-      .where(stripe_fingerprint: fingerprints)
-      .where.not(user_id: id)
-      .distinct
-      .pluck(:user_id)
+    user_ids_with_same_fingerprint = BankAccount.alive.where.not(user_id: id).user_ids_identified_by(fingerprints)
 
     User.where(id: user_ids_with_same_fingerprint).each do |user|
       matching_fingerprint = (fingerprints & user.alive_bank_accounts.pluck(:stripe_fingerprint)).first
@@ -257,6 +277,36 @@ module User::Risk
 
   def flagged?
     flagged_for_tos_violation? || flagged_for_fraud?
+  end
+
+  # Why this account is in a risk review, in words a seller may read. Category only: never the
+  # rule, threshold, detector or comment text that fired, so the copy cannot teach a seller (or a
+  # ring reading over their shoulder) how to sit under a check. The seller is told why in plain
+  # product terms and the caller pairs it with a next step — an account review that says only
+  # "under review, nothing to do" is the complaint in gumroad-private#5640.
+  def risk_review_reason
+    return nil unless on_probation? || flagged?
+
+    if flagged_for_tos_violation?
+      "a listing or activity on your account may break Gumroad's terms or our payment partners' rules"
+    elsif flagged_for_fraud?
+      "activity on your account matched a pattern we check before releasing payouts"
+    elsif payouts_paused_for_chargeback_rate?
+      "your chargeback rate is higher than we can accept"
+    elsif last_probation_comment_author == LowBalanceProbationRecovery::PROBATION_AUTHOR_NAME
+      "refunds and chargebacks on your account took your balance below zero"
+    elsif last_probation_comment_author.in?(SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS.values)
+      "activity on your account matched a pattern we check before releasing payouts"
+    else
+      "our team is looking at activity on your account before releasing your payouts"
+    end
+  end
+
+  # The author of the most recent risk comment, which is what identifies the check behind the
+  # current review. Soft-deleted comments count, for the same reason the payout-hold readers
+  # count them: a deleted comment must not turn an older check into the apparent current one.
+  def last_probation_comment_author
+    comments.with_type_on_probation.order(:created_at, :id).last&.author_name
   end
 
   def suspended_by_admin?
@@ -313,6 +363,22 @@ module User::Risk
     !!clear_suspension
   end
 
+  # `enable_refunds!` runs after the move to compliant and saves the whole `flags` integer from
+  # this copy, so a bit committed since it was loaded (an admin payout pause) would be written
+  # back to its old value. Rebase onto the locked row, keeping only the bits this copy changed.
+  def rebase_flags_onto_locked_row(_transition)
+    return true if new_record?
+
+    persisted_flags = self.class.where(id:).lock.pick(:flags).to_i
+    caller_flags = self[:flags].to_i
+    caller_changed_bits = caller_flags ^ attribute_in_database(:flags).to_i
+
+    self[:flags] = persisted_flags
+    clear_attribute_changes([:flags])
+    self[:flags] = (persisted_flags & ~caller_changed_bits) | (caller_flags & caller_changed_bits)
+    true
+  end
+
   def add_user_comment(transition)
     params = transition.args.first
     raise ArgumentError, "first transition argument must include an author_id or author_name" if !params || (!params[:author_id] && !params[:author_name])
@@ -357,7 +423,8 @@ module User::Risk
       content: params[:content] || content,
       author_id: params[:author_id],
       author_name: params[:author_name],
-      comment_type:
+      comment_type:,
+      idempotency_key: params[:idempotency_key]
     )
   end
 
@@ -400,14 +467,21 @@ module User::Risk
     repeated_failed_payouts: "pause_payouts_after_repeated_failures",
     high_chargeback_rate: "pause_payouts_for_seller_based_on_chargeback_rate",
     recent_failed_purchases: "pause_payouts_for_seller_based_on_recent_failures",
+    chargeback_ring_signal: "pause_payouts_for_chargeback_ring_signal",
   }.freeze
 
-  # Of the three system comment authors above, only these two actually pause payouts.
+  # Of the comment authors above, only these actually pause payouts.
   # `recent_failed_purchases` writes the same kind of comment but deliberately leaves payouts
   # alone (see Purchase::Blockable — it only flags the account for review), so it must never be
   # read as "this is why payouts are paused".
+  #
+  # `chargeback_ring_signal` (Purchase::ChargebackRingSignal) is here so its hold is attributed
+  # correctly, and deliberately NOT treated as a chargeback-rate hold by
+  # payouts_paused_for_chargeback_rate? below: the ring seller's measured chargeback rate is
+  # still low when the signal fires (the disputes haven't landed yet), so the automatic
+  # rate-recovery release must never lift it. Only an admin does.
   SYSTEM_PAYOUT_PAUSING_COMMENT_AUTHORS = SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS
-    .values_at(:repeated_failed_payouts, :high_chargeback_rate).freeze
+    .values_at(:repeated_failed_payouts, :high_chargeback_rate, :chargeback_ring_signal).freeze
 
   # Comment left when the automatic re-check (ReleaseChargebackRatePayoutPausesJob) lifts a hold.
   CHARGEBACK_RATE_PAYOUT_RESUME_COMMENT_AUTHOR = "release_payouts_for_seller_based_on_chargeback_rate"
@@ -434,10 +508,47 @@ module User::Risk
     last_system_payout_pause_comment&.author_name == SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate]
   end
 
+  # True when the current automatic hold is the checkout chargeback-ring signal's. Read the same
+  # way as above (newest pausing comment, soft-deleted ones included) because the two questions
+  # must never disagree: whichever author is newest is the hold, and
+  # Purchase::ChargebackRingSignal relies on that to know whether its comment still has to land.
+  def payouts_paused_for_chargeback_ring_signal?
+    return false unless payouts_paused_internally?
+    return false unless payouts_paused_by_source == PAYOUT_PAUSE_SOURCE_SYSTEM
+
+    last_system_payout_pause_comment&.author_name == SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:chargeback_ring_signal]
+  end
+
   # When the current chargeback-volume hold began. The reserve calculation anchors on this so
   # payouts made under the hold keep counting toward the 25% base instead of shrinking it.
   def chargeback_rate_payout_hold_started_at
     last_system_payout_pause_comment&.created_at
+  end
+
+  # When the current repeated-failed-payouts hold began, or nil when payouts are not held by that
+  # check. Same identification rule as above, for the other pausing author.
+  def repeated_failed_payouts_hold_started_at
+    repeated_failed_payouts_hold&.created_at
+  end
+
+  def repeated_failed_payouts_hold
+    return nil unless payouts_paused_internally?
+    return nil unless payouts_paused_by_source == PAYOUT_PAUSE_SOURCE_SYSTEM
+
+    comment = last_system_payout_pause_comment
+    comment if comment&.author_name == SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:repeated_failed_payouts]
+  end
+
+  BANK_UPDATE_REVIEW_AUTHOR = "failed_payout_bank_update"
+
+  def bank_update_review_for(hold)
+    return if hold.deleted? || deleted?
+
+    receipt = comments.with_type_note.alive.where(author_name: BANK_UPDATE_REVIEW_AUTHOR).order(:created_at, :id).last
+    return unless receipt&.json_data&.fetch("hold_id", nil) == hold.id
+
+    bank = active_bank_account
+    receipt if bank && !bank.is_a?(CardBankAccount)
   end
 
   def last_system_payout_pause_comment
@@ -453,8 +564,15 @@ module User::Risk
   # on top of the hold also stays a full skip — payouts_paused_by_source still reports
   # "system" when both are set, so this flag is what the UI and the payment path share.
   def chargeback_rate_payout_reserve_active?
-    return false if Feature.active?(:disable_chargeback_rate_payout_reserve)
     return false if payouts_paused_by_user?
+
+    chargeback_rate_payout_reserve_available?
+  end
+
+  # Same as above but ignoring the seller's own pause: whether turning that pause off would
+  # bring the reserve back.
+  def chargeback_rate_payout_reserve_available?
+    return false if Feature.active?(:disable_chargeback_rate_payout_reserve)
     # Deletion/GDPR set the pause flag without touching payouts_paused_by, so an account
     # deleted mid-hold still matches the predicate below. Deleted accounts get no carve-out.
     return false if deleted?

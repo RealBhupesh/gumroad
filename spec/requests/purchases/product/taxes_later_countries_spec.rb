@@ -1148,7 +1148,7 @@ describe("Product Page - Later country tax scenarios", type: :system, js: true) 
       expect(page).to have_select("Country", selected: "Austria")
 
       check_out(@product, country: "Mexico", zip_code: nil, credit_card: { number: "4000000400000008" },
-                          error: "We could not validate the location you selected. Please review.")
+                          error: "We couldn't confirm the country you selected. It needs to match where you're connecting from or where your card was issued. If you're using a VPN, turn it off and try again.")
     end
 
     it "allows the purchase when non-EU elected country matches the non-EU card country, but not the EU detected country" do
@@ -1176,7 +1176,7 @@ describe("Product Page - Later country tax scenarios", type: :system, js: true) 
       expect(purchase.was_purchase_taxable).to be(false)
     end
 
-    it "clears the VAT and allows the purchase when non-EU elected country matches the non-EU card country, but not the EU detected country" do
+    it "clears the VAT and allows the purchase when non-EU elected country matches the non-EU card country, but not the EU detected country", :stub_tax_id_validation do
       create(:zip_tax_rate, country: "AT", zip_code: nil, state: nil, combined_rate: 0.20, is_seller_responsible: false)
       allow_any_instance_of(ActionDispatch::Request).to receive(:remote_ip).and_return("85.127.28.23") # Austria
 

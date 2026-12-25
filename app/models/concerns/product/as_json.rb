@@ -8,6 +8,9 @@ module Product::AsJson
   end
 
   def as_json(options = {})
+    # Rails 8 hands every element of a collection the same frozen options hash, so the
+    # deletes below need a mutable copy.
+    options = (options || {}).dup
     return super(options) if options.delete(:original)
     return as_json_for_admin_info if options.delete(:admin_info)
     return as_json_for_api(options) if options[:api_scopes].present?
@@ -101,6 +104,13 @@ module Product::AsJson
         "deleted" => deleted_at.present?,
         "custom_fields" => custom_field_descriptors.as_json,
         "custom_summary" => custom_summary,
+        # The editor's Additional details rows, which the MCP connector already reads and writes
+        # (Mcp::Server#additional_details_payload). The seller API has to report them too.
+        "additional_details" => additional_details_for_api,
+        # `custom_receipt` above is the legacy column; the product editor and the receipt render
+        # these two json_data attributes, so the API has to report them as well.
+        "custom_receipt_text" => custom_receipt_text,
+        "custom_view_content_button_text" => custom_view_content_button_text,
         "is_tiered_membership" => is_tiered_membership?,
         "recurrences" => is_tiered_membership? ? membership_buy_recurrences : nil,
         "covers" => display_asset_previews.as_json,
@@ -155,6 +165,9 @@ module Product::AsJson
               url: f.signed_url,
               filetype: f.filetype,
               filegroup: f.filegroup,
+              # Effective value (the raw flag AND a file type that can still be opened without
+              # downloading), matching delivery and the editor. Write-only before this.
+              stream_only: f.stream_only?,
             }
           rescue Aws::S3::Errors::NotFound => e
             Rails.logger.warn("Skipping product file #{f.id} with missing S3 object: #{e.message}")
@@ -182,6 +195,14 @@ module Product::AsJson
       end
 
       json
+    end
+
+    # The rows the product page shows under Additional details, in the shape the MCP connector and
+    # the editor use: a name and a value, with the rows carrying neither left out.
+    def additional_details_for_api
+      custom_attributes.filter_map do |row|
+        { "name" => row["name"], "value" => row["value"] } if row["name"].present? || row["value"].present?
+      end
     end
 
     # Product-level refund policy override state, exposed on show/create/update

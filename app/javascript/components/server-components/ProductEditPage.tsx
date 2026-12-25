@@ -1,31 +1,43 @@
 import { DirectUpload } from "@rails/activestorage";
 import { isEqual } from "lodash-es";
 import * as React from "react";
-import { createBrowserRouter, RouteObject, RouterProvider } from "react-router-dom";
-import typia from "typia";
+import { RouteObject, RouterProvider } from "react-router-dom";
 
 import {
   applyRichContentPageSaveResponse,
   canonicalRichContentScope,
+  clearSkippedFileRemovals,
+  embeddedFailedUploadIds,
+  failedUploadFileIds,
+  filesSentBySave,
   hasMoveSourceScope,
   HiddenVariantContentConflictError,
+  readSkippedFileRemovals,
   reconcileConfirmedRemovalIds,
   richContentMoveSourceIds,
   SaveProductResponse,
   StaleContentConflictError,
+  UnconfirmedSaveError,
   StaleDeletionConflictError,
+  UnmarkedInstallmentPlanClearConflictError,
   saveProduct,
   scopedRichContentPageKey,
+  storeSkippedFileRemovals,
+  unsentUploadFileIds,
+  withoutFailedFileEmbeds,
+  withSkippedFileRemovals,
 } from "$app/data/product_edit";
 import { OtherRefundPolicy } from "$app/data/products/other_refund_policies";
 import { Thumbnail } from "$app/data/thumbnails";
 import { RatingsWithPercentages } from "$app/parsers/product";
+import { cast } from "$app/utils/cast";
 import { CurrencyCode } from "$app/utils/currency";
 import { useDedupeInFlight } from "$app/utils/dedupeInFlight";
 import { Taxonomy } from "$app/utils/discover";
 import { ALLOWED_EXTENSIONS } from "$app/utils/file";
 import GuidGenerator from "$app/utils/guid_generator";
-import { assertResponseError, request } from "$app/utils/request";
+import { claimPopstate } from "$app/utils/popstateClaims";
+import { request, ResponseError } from "$app/utils/request";
 
 import { Button } from "$app/components/Button";
 import { Modal } from "$app/components/Modal";
@@ -36,6 +48,7 @@ import { Page, titleWithFallback } from "$app/components/ProductEdit/ContentTab/
 import { ProductTab } from "$app/components/ProductEdit/ProductTab";
 import { ReceiptTab } from "$app/components/ProductEdit/ReceiptTab";
 import { RefundPolicy } from "$app/components/ProductEdit/RefundPolicy";
+import { createProductEditRouter } from "$app/components/ProductEdit/router";
 import { ShareTab } from "$app/components/ProductEdit/ShareTab";
 import {
   ContentUpdates,
@@ -47,9 +60,12 @@ import {
   reconcileCustomizablePrice,
   ShippingCountry,
   TaxonomyAttribute,
+  Waitlist,
 } from "$app/components/ProductEdit/state";
 import { ImageUploadSettingsContext } from "$app/components/RichTextEditor";
 import { showAlert } from "$app/components/server-components/Alert";
+import { Alert } from "$app/components/ui/Alert";
+import { useRefToLatest } from "$app/components/useRefToLatest";
 
 const routes: RouteObject[] = [
   {
@@ -82,7 +98,14 @@ type Props = {
   refund_policies: OtherRefundPolicy[];
   currency_type: CurrencyCode;
   is_tiered_membership: boolean;
+  can_close_membership_tiers: boolean;
   is_listed_on_discover: boolean;
+  discover_reasons: Record<string, boolean>;
+  // Whether a risk review is open on the seller's account, and its category if so. The Discover
+  // checklist's `user_compliant` line branches on these to tell "review is open" from "never
+  // reviewed", which `discover_reasons[:user_compliant]` alone cannot (gumroad-private#5705).
+  user_under_review: boolean;
+  risk_review_reason: string | null;
   is_physical: boolean;
   profile_sections: ProfileSection[];
   taxonomies: Taxonomy[];
@@ -93,6 +116,7 @@ type Props = {
   successful_sales_count: number;
   ratings: RatingsWithPercentages;
   seller: Seller;
+  current_seller_external_id: string;
   existing_files: ExistingFileEntry[];
   aws_key: string;
   s3_url: string;
@@ -103,11 +127,16 @@ type Props = {
   cancellation_discounts_enabled: boolean;
   receipt_email_from: string;
   price_checker_enabled: boolean;
+  web_build_player_enabled: boolean;
+  has_web_builds: boolean;
   custom_html_pages_enabled: boolean;
+  auto_marketing_enabled: boolean;
+  waitlist: Waitlist | null;
   custom_html_store_hostnames: string[];
   custom_html_global_nav_hosts: string[];
   custom_html_global_nav_paths: string[];
   ai_generated: boolean;
+  custom_attribute_name_suggestions: string[];
 };
 
 const buildFilesById = (productId: string, files: Props["product"]["files"]) =>
@@ -120,9 +149,15 @@ const createContextValue = (props: Props) => ({
   uniquePermalink: props.unique_permalink,
   refundPolicies: props.refund_policies,
   thumbnail: props.thumbnail,
+  setThumbnail: () => {},
   currencyType: props.currency_type,
   isTieredMembership: props.is_tiered_membership,
+  canCloseMembershipTiers: props.can_close_membership_tiers,
   isListedOnDiscover: props.is_listed_on_discover,
+  discoverReasons: props.discover_reasons,
+  accountUnderReview: props.user_under_review,
+  riskReviewReason: props.risk_review_reason,
+  setDiscoverEligibility: () => {},
   isPhysical: props.is_physical,
   profileSections: props.profile_sections,
   taxonomies: props.taxonomies,
@@ -133,30 +168,41 @@ const createContextValue = (props: Props) => ({
   successfulSalesCount: props.successful_sales_count,
   ratings: props.ratings,
   seller: props.seller,
+  savedWaitlistEnabled: props.product.waitlist_enabled,
+  currentSellerExternalId: props.current_seller_external_id,
   existingFiles: props.existing_files,
   setExistingFiles: () => {},
   awsKey: props.aws_key,
   s3Url: props.s3_url,
   availableCountries: props.available_countries,
   saving: false,
+  saveBlocked: false,
   save: () => Promise.resolve(false),
   variantIdMappings: {},
   richContentIdMappings: {},
   fileIdMappings: {},
   richContentRemovedFileEmbedIds: {},
+  deletedFileIds: new Set(),
   googleClientId: props.google_client_id,
   seller_refund_policy_enabled: props.seller_refund_policy_enabled,
   seller_refund_policy: props.seller_refund_policy,
   cancellationDiscountsEnabled: props.cancellation_discounts_enabled,
   receiptEmailFrom: props.receipt_email_from,
   priceCheckerEnabled: props.price_checker_enabled,
+  webBuildPlayerEnabled: props.web_build_player_enabled,
+  hasWebBuilds: props.has_web_builds,
   customHtmlPagesEnabled: props.custom_html_pages_enabled,
+  autoMarketingEnabled: props.auto_marketing_enabled,
+  waitlist: props.waitlist,
   customHtmlStoreHostnames: props.custom_html_store_hostnames,
   customHtmlGlobalNavHosts: props.custom_html_global_nav_hosts,
   customHtmlGlobalNavPaths: props.custom_html_global_nav_paths,
   contentUpdates: null,
   setContentUpdates: () => {},
+  webAppUploading: false,
+  setWebAppUploading: () => {},
   aiGenerated: props.ai_generated,
+  customAttributeNameSuggestions: props.custom_attribute_name_suggestions,
 });
 
 // reconciliation_id is save plumbing, not content: the first save stamps
@@ -481,14 +527,25 @@ const scopedConfirmedPageIdMappings = (
 };
 
 const findUpdatedContent = (product: Product, lastSavedProduct: Product) => {
+  // Same pruning the save applies to the request: an embed the save strips was
+  // never published, so it cannot count as changed content. Each snapshot uses
+  // its own failed files, because "Upload again" reuses the file id.
+  const failedFileIds = failedUploadFileIds(product.files);
+  const lastSavedFailedFileIds = failedUploadFileIds(lastSavedProduct.files);
+  const sameContent = (pages: Page[], lastSavedPages: Page[]) =>
+    pagesHaveSameContent(
+      withoutFailedFileEmbeds(pages, failedFileIds),
+      withoutFailedFileEmbeds(lastSavedPages, lastSavedFailedFileIds),
+    );
+
   const contentUpdatedVariantIds = product.variants
     .filter((variant) => {
       const lastSavedVariant = lastSavedProduct.variants.find((v) => v.id === variant.id);
-      return !pagesHaveSameContent(variant.rich_content, lastSavedVariant?.rich_content ?? []);
+      return !sameContent(variant.rich_content, lastSavedVariant?.rich_content ?? []);
     })
     .map((variant) => variant.id);
 
-  const sharedContentUpdated = !pagesHaveSameContent(product.rich_content, lastSavedProduct.rich_content);
+  const sharedContentUpdated = !sameContent(product.rich_content, lastSavedProduct.rich_content);
 
   return {
     sharedContentUpdated,
@@ -498,24 +555,43 @@ const findUpdatedContent = (product: Product, lastSavedProduct: Product) => {
 
 const ProductEditPage = (props: Props) => {
   // Products predating the backend guard can load with a PWYW flag the guard
-  // would clear on the next save; reconcile up front so the editor and preview
+  // would move on the next save; reconcile up front so the editor and preview
   // never show a state that can't survive a save.
-  const [product, setProduct] = React.useState<Product>(() => ({
-    ...props.product,
-    customizable_price: reconcileCustomizablePrice(
-      props.product,
-      props.product.price_cents,
-      props.product.customizable_price,
-    ),
-  }));
+  const [skippedFileRemovals] = React.useState(() => readSkippedFileRemovals(props.id));
+  const [product, setProduct] = React.useState<Product>(() => {
+    const loaded = withSkippedFileRemovals(props.product, skippedFileRemovals);
+    return { ...loaded, customizable_price: reconcileCustomizablePrice(loaded) };
+  });
+  React.useEffect(() => {
+    if (!skippedFileRemovals) return;
+    clearSkippedFileRemovals(props.id);
+    if (!props.product.files.some((file) => skippedFileRemovals.fileIds.includes(file.id))) return;
+    if (withSkippedFileRemovals(props.product, skippedFileRemovals) !== props.product)
+      showAlert("A file you removed is still attached. Save changes to remove it.", "warning");
+    else
+      showAlert(
+        "A file you removed is still attached because the product changed since. Remove it again to detach it.",
+        "warning",
+      );
+  }, [skippedFileRemovals]);
   const [contentUpdates, setContentUpdates] = React.useState<ContentUpdates>(null);
+  const [webAppUploading, setWebAppUploading] = React.useState(false);
   const [currencyType, setCurrencyType] = React.useState<CurrencyCode>(props.currency_type);
   const lastSavedProductRef = React.useRef<Product>(structuredClone(props.product));
-  // The seller's PWYW choice as of the last nonzero base price — what a dip to
-  // $0 (which forces the flag either way) restores when the price comes back.
-  const priorCustomizablePriceRef = React.useRef(
-    props.product.price_cents === 0 ? false : props.product.customizable_price,
-  );
+  const lastSavedCurrencyRef = React.useRef<CurrencyCode>(props.currency_type);
+  // What the seller has by the time a save's response lands, which the closure's `product` predates.
+  const productRef = useRefToLatest(product);
+  const [savedWaitlistEnabled, setSavedWaitlistEnabled] = React.useState(props.product.waitlist_enabled);
+  // The Discover gates as the page last heard them. A publish flips `Link#alive?`, so the snapshot
+  // in the page-load props is wrong the moment the publish lands, and the response carries the new
+  // one — see setDiscoverEligibility below.
+  const [discoverEligibility, setDiscoverEligibility] = React.useState<{
+    isListedOnDiscover: boolean;
+    discoverReasons: Record<string, boolean> | undefined;
+  }>({
+    isListedOnDiscover: props.is_listed_on_discover,
+    discoverReasons: props.discover_reasons,
+  });
 
   const updateProduct = (update: Partial<Product> | ((product: Product) => void)) =>
     setProduct((prevProduct) => {
@@ -523,18 +599,16 @@ const ProductEditPage = (props: Props) => {
       if (typeof update === "function") update(updated);
       else Object.assign(updated, update);
       // Every state write passes through here, so price and variant edits from
-      // any tab keep the PWYW flag consistent with the backend guard. The ref
-      // write is idempotent — replays of this updater converge on the same value.
-      updated.customizable_price = reconcileCustomizablePrice(
-        updated,
-        prevProduct.price_cents,
-        priorCustomizablePriceRef.current,
-      );
-      if (updated.price_cents !== 0) priorCustomizablePriceRef.current = updated.customizable_price;
+      // any tab keep the PWYW flag consistent with the backend guard.
+      updated.customizable_price = reconcileCustomizablePrice(updated);
       return updated;
     });
   const [existingFiles, setExistingFiles] = React.useState(props.existing_files);
-  const [router] = React.useState(() => createBrowserRouter(routes));
+  // Page-owned so a tab that unmounts and mounts again (the editor's tabs are sibling routes)
+  // reads the thumbnail uploaded in this session instead of the page-load payload.
+  const [thumbnail, setThumbnail] = React.useState<Thumbnail | null>(props.thumbnail);
+  const [{ router, claimTabMove }] = React.useState(() => createProductEditRouter(routes));
+  React.useEffect(() => claimPopstate(claimTabMove), [claimTabMove]);
 
   const [saving, setSaving] = React.useState(false);
   const [imagesUploading, setImagesUploading] = React.useState<Set<File>>(new Set());
@@ -568,14 +642,33 @@ const ProductEditPage = (props: Props) => {
   // because this session cannot tell which of its own field values are also
   // stale.
   const [staleDeletionConflict, setStaleDeletionConflict] = React.useState<string | null>(null);
+  // Set when a save may have reached the server but this editor cannot save again safely (it holds
+  // stale ids). Save stays disabled, so the reason has to stay on screen until the seller reloads.
+  const [reloadRequired, setReloadRequired] = React.useState<string | null>(null);
+  const [reloadModalOpen, setReloadModalOpen] = React.useState(false);
+  // Shown inline rather than as a toast so it cannot cover the header or tabs
+  // while the seller copies their unsaved edits. An object so a repeated
+  // refusal re-focuses it.
+  const [installmentPlanClearConflict, setInstallmentPlanClearConflict] = React.useState<{ message: string } | null>(
+    null,
+  );
+  const installmentPlanClearConflictRef = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (installmentPlanClearConflict) installmentPlanClearConflictRef.current?.focus();
+  }, [installmentPlanClearConflict]);
   // Client-generated id → canonical server id, accumulated separately because
   // variant and page external ids are not distinct namespaces.
   const [variantIdMappings, setVariantIdMappings] = React.useState<Record<string, string>>({});
   const [richContentIdMappings, setRichContentIdMappings] = React.useState<Record<string, string>>({});
   const [fileIdMappings, setFileIdMappings] = React.useState<Record<string, string>>({});
+  // Every file the server has stored for this product: the loaded ones and each file a save sent,
+  // under the id the save mapped it to, less the ones a save deleted. A second copy of a library file
+  // maps the same id.
+  const storedFileIdsRef = React.useRef(new Set(props.product.files.map((file) => file.id)));
   const [richContentRemovedFileEmbedIds, setRichContentRemovedFileEmbedIds] = React.useState<Record<string, string[]>>(
     {},
   );
+  const [deletedFileIds, setDeletedFileIds] = React.useState<ReadonlySet<string>>(new Set());
   // Resolves true only when the save request actually succeeded — callers that
   // chain follow-up actions on save() (navigating to the next tab, opening the
   // preview) use this to stay put when the save failed or the seller cancelled
@@ -615,6 +708,15 @@ const ProductEditPage = (props: Props) => {
         preserved_rich_content_ids: conflictResolution.hiddenPageIds,
       };
     }
+    // A removed file this product never saved (picked from the library, then its block deleted) has
+    // no row here, so it leaves the save rather than naming one in deleted_ids. Not read from the
+    // saved baseline: that also lists files a save left out because no page embedded them.
+    productToSave = {
+      ...productToSave,
+      files: productToSave.files.filter(
+        (file) => file.status.type !== "removed" || storedFileIdsRef.current.has(file.id),
+      ),
+    };
     // Stamp every page with its client-only identity before freezing the
     // snapshot: reconciliation matches each page back to its sent snapshot by
     // this stamp, because scope, id, and move marker together cannot always
@@ -643,20 +745,44 @@ const ProductEditPage = (props: Props) => {
       ]),
     );
     const sentConfirmedVariantIds = new Set(productSent.confirmed_removed_variant_ids ?? []);
+    const sentRemovedFileIds = new Set(
+      productSent.files.filter((file) => file.status.type === "removed").map((file) => file.id),
+    );
     try {
       setSaving(true);
       const response = await saveProduct(props.unique_permalink, props.id, productSent, currencyType, {
         keepAllFiles: conflictResolution?.choice === "keep_version",
+        storedFileIds: storedFileIdsRef.current,
         lastSavedCustomPermalink: lastSavedProductRef.current.custom_permalink,
         lastSavedCustomizablePrice: lastSavedProductRef.current.customizable_price,
         lastSavedPriceCents: lastSavedProductRef.current.price_cents,
+        lastSavedCurrencyType: lastSavedCurrencyRef.current,
         lastSavedHasPaidVariantPricing: hasPaidVariantPricing(lastSavedProductRef.current),
+        lastSavedInstallmentPlan: lastSavedProductRef.current.installment_plan,
+        lastSavedAllowInstallmentPlan: lastSavedProductRef.current.allow_installment_plan,
+        lastSavedDescription: lastSavedProductRef.current.description,
+        lastSavedFreeTrialEnabled: lastSavedProductRef.current.free_trial_enabled,
+        lastSavedFreeTrialDurationAmount: lastSavedProductRef.current.free_trial_duration_amount,
+        lastSavedFreeTrialDurationUnit: lastSavedProductRef.current.free_trial_duration_unit,
+        lastSavedProductRefundPolicyEnabled: lastSavedProductRef.current.product_refund_policy_enabled,
+        lastSavedRefundPolicy: lastSavedProductRef.current.refund_policy,
       });
       saved = true;
-      // The version pages the seller chose to keep were never loaded into this
-      // editor session (the shared-content flag hid them), so the in-memory
-      // state can't render the outcome. Reload to pick up the kept content.
-      if (conflictResolution?.choice === "keep_version") {
+      setInstallmentPlanClearConflict(null);
+      const keepVersion = conflictResolution?.choice === "keep_version";
+      if (
+        (keepVersion || response.kept_newer_content) &&
+        response.file_deletions_skipped &&
+        sentRemovedFileIds.size > 0
+      )
+        storeSkippedFileRemovals(props.id, {
+          fileIds: [...sentRemovedFileIds],
+          editorRevision: response.editor_revision ?? null,
+        });
+      if (keepVersion) {
+        // Leave Save disabled until the page is gone, so a second click cannot save again.
+        setReloadRequired("Your changes were saved. Reloading the page to show them.");
+        setReloadModalOpen(true);
         window.location.reload();
         return true;
       }
@@ -677,7 +803,30 @@ const ProductEditPage = (props: Props) => {
       applyCanonicalIds(reconciled, response, sentPagesById);
       reconciled.confirmed_removed_variant_ids = [];
       reconciled.confirmed_removed_rich_content_ids = [];
+      // A removed file restated by a later save would count as a deletion and be refused once the
+      // editor revision moves, so the removals this save carried are spent like the ids above —
+      // unless the server skipped them, in which case they stay pending for the next save.
+      const spentFileIds = response.file_deletions_skipped ? new Set<string>() : sentRemovedFileIds;
+      reconciled.files = reconciled.files.filter((file) => !spentFileIds.has(file.id));
+      // A file the seller restored (undo) while this save ran stays attached: the next save sends it
+      // with its url again and the server stores it anew.
+      const deletedIds = new Set(
+        productRef.current.files
+          .filter((file) => file.status.type === "removed" && spentFileIds.has(file.id))
+          .map((file) => file.id),
+      );
+      if (deletedIds.size > 0) {
+        setDeletedFileIds((previous) => new Set([...previous, ...deletedIds]));
+        // The library list keeps this product's own files until the picker refreshes it, and a pasted
+        // block resolves by url there, so a deleted file listed first would come back instead.
+        setExistingFiles((files) => files.filter((file) => !deletedIds.has(file.id)));
+      }
+      // The marker is per-save. Keeping it would let a later content-tab
+      // snapshot still claim a description clear.
+      reconciled.description_changed = false;
       lastSavedProductRef.current = reconciled;
+      lastSavedCurrencyRef.current = currencyType;
+      setSavedWaitlistEnabled(reconciled.waitlist_enabled);
       setVariantIdMappings((previous) => ({ ...previous, ...response.variant_id_mappings }));
       setRichContentIdMappings((previous) => {
         const scopedMappings = Object.entries(response.rich_content_id_mappings_by_scope ?? {}).flatMap(
@@ -691,6 +840,19 @@ const ProductEditPage = (props: Props) => {
         return { ...previous, ...response.rich_content_id_mappings, ...Object.fromEntries(scopedMappings) };
       });
       setFileIdMappings((previous) => ({ ...previous, ...response.file_id_mappings }));
+      // A file the save named by an id this product already has is kept without a mapping.
+      const sentStampSettings = new Map<string, boolean>();
+      for (const file of filesSentBySave(productSent)) {
+        const id = response.file_id_mappings?.[file.id] ?? file.id;
+        storedFileIdsRef.current.add(id);
+        if (file.pdf_stamp_changed) sentStampSettings.set(id, file.pdf_stamp_enabled);
+      }
+      // The rows this save deleted are gone. A file restored (undo) while it ran is stored anew by the
+      // next save, so that save must send its stamp setting like a new upload's.
+      const keptFileIds = new Set(
+        productSent.files.filter((file) => file.status.type !== "removed").map((file) => file.id),
+      );
+      for (const id of spentFileIds) if (!keptFileIds.has(id)) storedFileIdsRef.current.delete(id);
       setRichContentRemovedFileEmbedIds(response.rich_content_removed_file_embed_ids ?? {});
       updateProduct((current) => {
         applyCanonicalIds(current, response, sentPagesById);
@@ -712,25 +874,57 @@ const ProductEditPage = (props: Props) => {
           sentConfirmedPageIds,
           confirmedPageIdMappings,
         );
+        current.files = current.files.filter((file) => !(file.status.type === "removed" && spentFileIds.has(file.id)));
+        // The marker this request carried is spent. A description edited while
+        // the save was in flight was not part of it, so its marker stays.
+        if (current.description === productSent.description) current.description_changed = false;
+        if (sentStampSettings.size > 0) {
+          current.files = current.files.map((file) =>
+            sentStampSettings.get(file.id) === file.pdf_stamp_enabled ? { ...file, pdf_stamp_changed: false } : file,
+          );
+        }
       });
 
-      if (response.warning_message) showAlert(response.warning_message, "warning");
-      else {
-        const contentUpdated = sharedContentUpdated || contentUpdatedVariantIds.length > 0;
-
-        if (props.successful_sales_count > 0 && contentUpdated) {
-          const uniquePermalinkOrVariantIds = productSent.has_same_rich_content_for_all_variants
-            ? [props.unique_permalink]
-            : // Report canonical ids for variants created by this very save.
-              contentUpdatedVariantIds.map((id) => response.variant_id_mappings?.[id] ?? id);
-
-          setContentUpdates({
-            uniquePermalinkOrVariantIds,
-          });
-        } else {
-          showAlert("Changes saved!", "success");
-        }
+      const sentPages = allScopedRichContentPages(productSent).map(({ page }) => page);
+      const fileCount = (count: number) => (count === 1 ? "1 file" : `${count} files`);
+      const failedUploadCount = embeddedFailedUploadIds(productSent.files, sentPages).size;
+      // A finished upload whose block the save did not carry is dropped from the product; the seller
+      // saw a complete file row, so this must never pass as a plain "Changes saved!" (gp#2502).
+      const unsentUploadCount = unsentUploadFileIds(productSent).size;
+      // One sentence for both shortfalls: two "Changes saved" clauses in a row read as two saves.
+      const uploadShortfalls = [
+        ...(failedUploadCount > 0 ? [`${fileCount(failedUploadCount)} that did not upload`] : []),
+        ...(unsentUploadCount > 0
+          ? [`${fileCount(unsentUploadCount)} that ${unsentUploadCount === 1 ? "isn't" : "aren't"} on a page`]
+          : []),
+      ];
+      const uploadNote =
+        uploadShortfalls.length > 0
+          ? `Changes saved, except ${uploadShortfalls.join(" and ")}.${
+              unsentUploadCount > 0 ? ` Add ${unsentUploadCount === 1 ? "it" : "them"} to a page, then save again.` : ""
+            }`
+          : null;
+      const contentUpdated = sharedContentUpdated || contentUpdatedVariantIds.length > 0;
+      const offerContentUpdateEmail = !response.warning_message && props.successful_sales_count > 0 && contentUpdated;
+      if (offerContentUpdateEmail) {
+        const uniquePermalinkOrVariantIds = productSent.has_same_rich_content_for_all_variants
+          ? [props.unique_permalink]
+          : contentUpdatedVariantIds.map((id) => response.variant_id_mappings?.[id] ?? id);
+        setContentUpdates({ uniquePermalinkOrVariantIds });
       }
+      if (response.kept_newer_content) {
+        // The seller may have typed while this request ran. Let them copy those edits before reloading.
+        const notice = uploadNote
+          ? "We kept newer content from another tab."
+          : "We saved your changes and kept newer content from another tab.";
+        setReloadRequired([notice, uploadNote, response.warning_message].filter(Boolean).join(" "));
+        setReloadModalOpen(true);
+        return false;
+      }
+      if (response.warning_message)
+        showAlert(uploadNote ? `${uploadNote} ${response.warning_message}` : response.warning_message, "warning");
+      else if (uploadNote) showAlert(uploadNote, "warning");
+      else if (!offerContentUpdateEmail) showAlert("Changes saved!", "success");
     } catch (e) {
       if (e instanceof HiddenVariantContentConflictError) {
         setHiddenContentConflict(e.hiddenPages);
@@ -744,15 +938,45 @@ const ProductEditPage = (props: Props) => {
         // whole product and the write path is not gated on the token. So say
         // plainly that the deletion did not happen and send them to a reload.
         setStaleDeletionConflict(e.message);
-      } else {
-        assertResponseError(e);
+      } else if (e instanceof UnmarkedInstallmentPlanClearConflictError) {
+        setInstallmentPlanClearConflict({ message: e.message });
+      } else if (e instanceof UnconfirmedSaveError) {
+        // Keep Save disabled: a retry could resend stale ids for records the server already kept.
+        if (typeof reportError === "function") reportError(e.originalError);
+        setReloadRequired(e.message);
+        setReloadModalOpen(true);
+      } else if (e instanceof ResponseError) {
         showAlert(e.message, "error");
+      } else {
+        // Release the save for any other error too; reportError raises a window `error` event
+        // for a global handler, and older browsers lack it.
+        if (typeof reportError === "function") reportError(e);
+        if (saved) {
+          // The server kept the save but this editor could not adopt the result (canonical ids,
+          // new baseline). Another save would resend stale ids, so Save stays disabled until reload.
+          saved = false;
+          setReloadRequired("Your changes were saved, but this page could not refresh to match them.");
+          setReloadModalOpen(true);
+        } else showAlert("Something went wrong while saving. Please try again.", "error");
       }
+    } finally {
+      setSaving(false);
     }
-    setSaving(false);
     return saved;
   };
   const runSave = (): Promise<boolean> => {
+    // Callers other than the buttons, such as a file download, also reach this: refuse the same way.
+    if (reloadRequired !== null) return Promise.resolve(false);
+    // The server drops blank exclusions, so an unchosen row would look saved until the next reload.
+    // Only while the row is on screen: the exclusions card hides once the last destination goes.
+    if (
+      props.is_physical &&
+      product.shipping_destinations.length > 0 &&
+      product.shipping_excluded_country_codes?.includes("")
+    ) {
+      showAlert("Choose a country to exclude, or remove the empty row.", "error");
+      return Promise.resolve(false);
+    }
     const { confirmed, unexpected } = findPendingDeletions(product, lastSavedProductRef.current);
     // Content missing without recorded intent means the session lost state:
     // fail closed and ask for a reload instead of offering it as a deletion.
@@ -798,19 +1022,28 @@ const ProductEditPage = (props: Props) => {
   const contextValue = React.useMemo(
     () => ({
       ...createContextValue({ ...props, product }),
+      ...discoverEligibility,
+      setDiscoverEligibility,
       setCurrencyType,
       currencyType,
       existingFiles,
       setExistingFiles,
+      thumbnail,
+      setThumbnail,
       updateProduct,
       save,
       saving,
+      saveBlocked: reloadRequired !== null,
+      savedWaitlistEnabled,
       variantIdMappings,
       richContentIdMappings,
       fileIdMappings,
       richContentRemovedFileEmbedIds,
+      deletedFileIds,
       contentUpdates,
       setContentUpdates,
+      webAppUploading,
+      setWebAppUploading,
       filesById,
     }),
     [
@@ -818,11 +1051,19 @@ const ProductEditPage = (props: Props) => {
       updateProduct,
       existingFiles,
       setExistingFiles,
+      thumbnail,
+      setThumbnail,
       filesById,
       variantIdMappings,
       richContentIdMappings,
       fileIdMappings,
       richContentRemovedFileEmbedIds,
+      deletedFileIds,
+      contentUpdates,
+      reloadRequired,
+      webAppUploading,
+      savedWaitlistEnabled,
+      discoverEligibility,
     ],
   );
 
@@ -831,30 +1072,29 @@ const ProductEditPage = (props: Props) => {
       isUploading: imagesUploading.size > 0,
       onUpload: (file: File) => {
         setImagesUploading((prev) => new Set(prev).add(file));
-        return new Promise<string>((resolve, reject) => {
+        return new Promise<{ key: string }>((resolve, reject) => {
           const upload = new DirectUpload(file, Routes.rails_direct_uploads_path());
           upload.create((error, blob) => {
+            if (error) reject(error);
+            else resolve(blob);
+          });
+        })
+          .then((blob) =>
+            request({
+              method: "GET",
+              accept: "json",
+              url: Routes.s3_utility_cdn_url_for_blob_path({ key: blob.key }),
+            }),
+          )
+          .then((response) => response.json())
+          .then((data) => cast<{ url: string }>(data).url)
+          .finally(() => {
             setImagesUploading((prev) => {
               const updated = new Set(prev);
               updated.delete(file);
               return updated;
             });
-
-            if (error) reject(error);
-            else
-              request({
-                method: "GET",
-                accept: "json",
-                url: Routes.s3_utility_cdn_url_for_blob_path({ key: blob.key }),
-              })
-                .then((response) => response.json())
-                .then((data) => resolve(typia.assert<{ url: string }>(data).url))
-                .catch((e: unknown) => {
-                  assertResponseError(e);
-                  reject(e);
-                });
           });
-        });
       },
       allowedExtensions: ALLOWED_EXTENSIONS,
     }),
@@ -1029,6 +1269,34 @@ const ProductEditPage = (props: Props) => {
             </div>
           </Modal>
         ) : null}
+        {reloadRequired ? (
+          <>
+            <Modal
+              open={contentUpdates ? false : reloadModalOpen}
+              onClose={() => setReloadModalOpen(false)}
+              title="Reload the page to keep editing"
+              footer={
+                <>
+                  <Button onClick={() => setReloadModalOpen(false)}>Keep this page open</Button>
+                  <Button color="accent" onClick={() => window.location.reload()}>
+                    Reload page
+                  </Button>
+                </>
+              }
+            >
+              <div className="flex flex-col gap-4">
+                <p>{reloadRequired}</p>
+                <p>Copy any unsaved edits you want to keep. You’ll lose them when you reload.</p>
+              </div>
+            </Modal>
+            <Alert variant="danger" className="mx-4 mt-4 md:mx-8 md:mt-8">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>{reloadRequired} Save is turned off until you reload.</span>
+                <Button onClick={() => window.location.reload()}>Reload page</Button>
+              </div>
+            </Alert>
+          </>
+        ) : null}
         {staleDeletionConflict ? (
           <Modal
             open
@@ -1054,6 +1322,16 @@ const ProductEditPage = (props: Props) => {
               </p>
             </div>
           </Modal>
+        ) : null}
+        {installmentPlanClearConflict ? (
+          <Alert
+            ref={installmentPlanClearConflictRef}
+            tabIndex={-1}
+            variant="danger"
+            className="mx-4 mt-4 md:mx-8 md:mt-8"
+          >
+            {installmentPlanClearConflict.message}
+          </Alert>
         ) : null}
         <RouterProvider router={router} />
       </ImageUploadSettingsContext.Provider>

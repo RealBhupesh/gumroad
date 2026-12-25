@@ -216,6 +216,27 @@ describe("Checkout form page", type: :system, js: true) do
     end
   end
 
+  describe "payment method visibility" do
+    it "allows switching Link and PayPal's card funding button off and back on" do
+      visit checkout_form_path
+
+      find_field("Offer Stripe Link at checkout", checked: true).uncheck
+      find_field("Show PayPal's debit or credit card button", checked: true).uncheck
+      click_on "Save changes"
+      expect(page).to have_alert(text: "Changes saved!")
+      expect(seller.reload.link_disabled).to eq(true)
+      expect(seller.reload.paypal_card_funding_disabled).to eq(true)
+
+      refresh
+      find_field("Offer Stripe Link at checkout", checked: false).check
+      find_field("Show PayPal's debit or credit card button", checked: false).check
+      click_on "Save changes"
+      expect(page).to have_alert(text: "Changes saved!")
+      expect(seller.reload.link_disabled).to eq(false)
+      expect(seller.reload.paypal_card_funding_disabled).to eq(false)
+    end
+  end
+
   describe "PayPal Connect" do
     context "when signed in as the seller (owner)" do
       before do
@@ -242,6 +263,11 @@ describe("Checkout form page", type: :system, js: true) do
 
         expect(page).to have_link("Connect with PayPal", inert: false)
         expect(page).not_to have_text("You must set up how you receive payouts")
+        expect(page).to have_text("Your fees depend on how buyers find your product:")
+        expect(page).to have_selector("dt", text: "Direct sales")
+        expect(page).to have_selector("dd", text: "10% + 50¢ Gumroad fee")
+        expect(page).to have_selector("dt", text: "Discover sales")
+        expect(page).to have_selector("dd", text: "30% Gumroad fee")
       end
 
       context "when the seller is in an unsupported country" do

@@ -1,6 +1,7 @@
 import { usePage } from "@inertiajs/react";
 import React from "react";
-import typia from "typia";
+
+import { cast } from "$app/utils/cast";
 
 import { default as DiscountsPage, DiscountsPageProps } from "$app/components/CheckoutDashboard/DiscountsPage";
 
@@ -13,7 +14,8 @@ function Discounts() {
     show_black_friday_banner,
     black_friday_code,
     black_friday_code_name,
-  } = typia.assert<DiscountsPageProps>(usePage().props);
+    flash_sale_enabled,
+  } = cast<DiscountsPageProps>(usePage().props);
 
   return (
     <DiscountsPage
@@ -24,6 +26,7 @@ function Discounts() {
       show_black_friday_banner={show_black_friday_banner}
       black_friday_code={black_friday_code}
       black_friday_code_name={black_friday_code_name}
+      flash_sale_enabled={flash_sale_enabled}
     />
   );
 }

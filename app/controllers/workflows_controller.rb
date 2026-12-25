@@ -37,7 +37,7 @@ class WorkflowsController < Sellers::BaseController
     if success
       redirect_to workflow_emails_path(service.workflow.external_id), notice: FLASH_CHANGES_SAVED, status: :see_other
     else
-      redirect_to new_workflow_path, inertia: { errors: errors }
+      redirect_to new_workflow_path, inertia: { errors: { base: [errors] } }, alert: errors
     end
   end
 
@@ -103,7 +103,7 @@ class WorkflowsController < Sellers::BaseController
 
     def workflow_params
       params.require(:workflow).permit(
-        :name, :workflow_type, :variant_external_id, :workflow_trigger,
+        :name, :workflow_type, :variant_external_id, :workflow_trigger, :workflow_trigger_post_id,
         :paid_more_than, :paid_less_than, :bought_from,
         :created_after, :created_before, :permalink,
         :send_to_past_customers, :save_action_name,

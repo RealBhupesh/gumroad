@@ -3,10 +3,19 @@
 class ReceiptPresenter
   include BuyerPresentmentDisplay
 
+  # $color-surface in the email stylesheet.
+  EMAIL_CARD_COLOR = "#ffffff"
+  # $color-subtle: the panel a receipt's item, and so its download button, sits on.
+  EMAIL_PANEL_COLOR = "#f8f8f5"
+  # A value longer than this (a gift message) reads as a sentence, so it goes under its label,
+  # left-aligned.
+  LONG_ATTRIBUTE_VALUE_LENGTH = 40
+
   attr_reader :for_email
 
   # chargeable is either a Purchase or a Charge
-  def initialize(chargeable, for_email:, recommendations: true)
+  def initialize(chargeable, for_email:, recommendations: true, screen_seller_text: true)
+    @screen_seller_text = screen_seller_text
     @for_email = for_email
     @chargeable = chargeable
     @recommendations = recommendations
@@ -16,7 +25,6 @@ class ReceiptPresenter
     @_charge_info ||= ReceiptPresenter::ChargeInfo.new(
       chargeable,
       for_email:,
-      order_items_count: chargeable.unbundled_purchases.count,
       presentment_currency:
     )
   end
@@ -31,12 +39,20 @@ class ReceiptPresenter
 
   def items_infos
     chargeable.unbundled_purchases.map do |purchase_item|
-      ReceiptPresenter::ItemInfo.new(purchase_item, presentment_currency:)
+      ReceiptPresenter::ItemInfo.new(purchase_item, presentment_currency:, screen_seller_text: @screen_seller_text)
     end
   end
 
+  def receipt_upsell_info
+    @_receipt_upsell_info ||= ReceiptPresenter::ReceiptUpsellInfo.new(chargeable)
+  end
+
   def recommended_products_info
-    @_recommended_products_info ||= ReceiptPresenter::RecommendedProductsInfo.new(chargeable, recommendations: @recommendations)
+    @_recommended_products_info ||= ReceiptPresenter::RecommendedProductsInfo.new(
+      chargeable,
+      recommendations: @recommendations,
+      exclude_product_ids: [receipt_upsell_info.product_id].compact,
+    )
   end
 
   def mail_subject
@@ -45,6 +61,18 @@ class ReceiptPresenter
 
   def footer_info
     @_footer_info ||= ReceiptPresenter::FooterInfo.new(chargeable)
+  end
+
+  # The seller's accent for the receipt's button and, when they have an avatar, their avatar and
+  # name for the email header; nil for a receipt that stays Gumroad's. Without an avatar the
+  # header would show the default one, so it keeps Gumroad's wordmark.
+  def seller_branding
+    seller = chargeable.seller
+    return unless Feature.active?(:seller_branded_receipt, seller)
+
+    branding = { button_style: seller.seller_profile.email_primary_button_style(surface: EMAIL_PANEL_COLOR) }
+    branding[:email_brand] = { name: seller.name_or_username, url: seller.profile_url, logo_url: seller.avatar_url } if seller.avatar.attached?
+    branding
   end
 
   def giftee_manage_subscription

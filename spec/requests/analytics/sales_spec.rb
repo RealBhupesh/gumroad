@@ -27,18 +27,27 @@ describe "Sales analytics", :js, :sidekiq_inline, :elasticsearch_wait_for_refres
     end
 
     # The stubbed 500s below are the scenario under test, not incidental breakage. Capybara stores
-    # the raised error and re-raises it at teardown, so each example clears it before restoring the
-    # setting.
+    # the raised error and re-raises it at teardown, so each example turns that off and clears the
+    # error before turning it back on.
+    #
+    # Capybara.threadsafe is on, so a session copies its options when it is made: the switch has to
+    # be set on the session, since Capybara.raise_server_errors only reaches later sessions.
+    #
+    # The page loads several endpoints at once and the example ends as soon as one outcome shows, so
+    # a request can still be in flight then. Resetting the session leaves the page, waits for those
+    # requests and clears their error while raising is still off. A failing example keeps its page
+    # so the failure screenshot shows it.
     def failing_analytics_loads(succeeds_within_days: nil)
-      Capybara.raise_server_errors = false
+      session = Capybara.current_session
+      session.config.raise_server_errors = false
       allow_any_instance_of(CreatorAnalytics::CachingProxy).to receive(:data_for_dates).and_wrap_original do |original, start_date, end_date, **kwargs|
         raise "boom" if succeeds_within_days.nil? || (end_date - start_date).to_i > succeeds_within_days
         original.call(start_date, end_date, **kwargs)
       end
       yield
     ensure
-      Capybara.current_session.server&.reset_error!
-      Capybara.raise_server_errors = true
+      $! ? session.server&.reset_error! : session.reset!
+      session.config.raise_server_errors = true
     end
 
     it "halves the range until a load succeeds and emails the full range as a CSV" do
@@ -83,9 +92,9 @@ describe "Sales analytics", :js, :sidekiq_inline, :elasticsearch_wait_for_refres
           expect(page).to have_text("This range couldn't load, so we're retrying with the most recent half.", wait: 20)
           expect(page).to have_current_path(/from=2023-01-01.*to=2024-01-01/, wait: 20)
         end.not_to change { ActionMailer::Base.deliveries.size }
+        # Checked in here: the helper leaves the page once the block ends.
+        expect(page).to have_no_text("on its way to your email")
       end
-
-      expect(page).to have_no_text("on its way to your email")
     end
 
     it "defaults to monthly aggregation for ranges wider than 366 days" do
@@ -182,10 +191,28 @@ describe "Sales analytics", :js, :sidekiq_inline, :elasticsearch_wait_for_refres
       end
       find("body").click # Blur the date field to trigger the update
 
-      expect(page).to have_current_path(sales_dashboard_path(from: "2023-12-16", to: "2023-12-17"))
+      expect(page).to have_current_path("#{sales_dashboard_path(from: "2023-12-16", to: "2023-12-17")}&products=#{product2.unique_permalink}")
       within_section("Sales") { expect(page).to have_text("1") }
       within_section("Views") { expect(page).to have_text("3") }
       within_section("Total") { expect(page).to have_text("$5") }
+    end
+
+    it "keeps the product selection in the URL so a reload or a bookmark restores it" do
+      visit sales_dashboard_path(from: "2023-12-01", to: "2023-12-31")
+      select_disclosure "Select products..." do
+        uncheck "Product 1"
+      end
+      expect(page).to have_current_path("#{sales_dashboard_path(from: "2023-12-01", to: "2023-12-31")}&products=#{product2.unique_permalink}")
+
+      visit current_url
+      within_section("Sales") { expect(page).to have_text("2") }
+      within_section("Total") { expect(page).to have_text("$10") }
+
+      select_disclosure "Select products..." do
+        expect(page).to have_unchecked_field("Product 1")
+        check "Product 1"
+      end
+      expect(page).to have_current_path(sales_dashboard_path(from: "2023-12-01", to: "2023-12-31"))
     end
 
     it "shows the sales chart" do
@@ -374,6 +401,28 @@ describe "Sales analytics", :js, :sidekiq_inline, :elasticsearch_wait_for_refres
       last_quarter_text = find('[aria-label="Date range selector"]').text
       expect(last_quarter_text).not_to eq(initial_date_picker_text)
       expect(last_quarter_text).not_to eq(this_quarter_text)
+    end
+
+    it "enables the analytics CSVs when the date range has views and sales" do
+      visit sales_dashboard_path(from: "2023-12-01", to: "2023-12-31")
+
+      select_disclosure "Export analytics" do
+        expect(page).to have_text("Views, sales and revenue for the products and dates you've selected.")
+        expect(page).to have_button("Products by day", disabled: false)
+        expect(page).to have_button("Referrers by day", disabled: false)
+        expect(page).to have_button("Locations", disabled: false)
+      end
+    end
+
+    it "disables the analytics CSVs when the date range has no views or sales" do
+      visit sales_dashboard_path(from: "2023-11-01", to: "2023-11-30")
+
+      select_disclosure "Export analytics" do
+        expect(page).to have_text("No analytics for these products in this date range.")
+        expect(page).to have_button("Products by day", disabled: true)
+        expect(page).to have_button("Referrers by day", disabled: true)
+        expect(page).to have_button("Locations", disabled: true)
+      end
     end
   end
 

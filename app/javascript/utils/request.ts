@@ -1,8 +1,11 @@
+import { cast } from "$app/utils/cast";
+
 type RequestSettingsBase = {
   accept: "json" | "html" | "csv";
   url: string;
   abortSignal?: AbortSignal | undefined;
   headers?: Record<string, string> | undefined;
+  keepalive?: boolean | undefined;
 };
 
 // `data?: never` on the bodyless member keeps `settings.data` readable without narrowing (TypeScript
@@ -117,11 +120,11 @@ export const request = async (settings: RequestSettings): Promise<Response> => {
       body: data,
       headers,
       signal: settings.abortSignal ?? null,
+      keepalive: settings.keepalive ?? defaults.keepalive ?? false,
     });
     if (response.status >= 500) throw new ResponseError();
     // We rate limit some endpoints — to prevent brute force attacks (see
-    // config/initializers/rack_attack.rb) and to cap expensive per-user work like the store agent's
-    // LLM calls. Surface the server's own explanation and its Retry-After when it sent them: the
+    // config/initializers/rack_attack.rb) and to cap expensive per-user work. Surface the server's own explanation and its Retry-After when it sent them: the
     // server is the only side that knows which limit was hit, what counts towards it, and how long
     // is left, and replacing that with a fixed generic string is what made a "wait an hour" into an
     // apparent malfunction for sellers.
@@ -136,4 +139,11 @@ export const request = async (settings: RequestSettings): Promise<Response> => {
   } finally {
     --globalThis.__activeRequests;
   }
+};
+
+// Reads the JSON body of a successful response. request() returns 4xx responses, and their error
+// bodies must not be used as data, so an error status throws here.
+export const readJson = async <T>(response: Response): Promise<T> => {
+  if (!response.ok) throw new ResponseError();
+  return cast<T>(await response.json());
 };

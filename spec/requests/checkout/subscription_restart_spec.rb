@@ -29,6 +29,10 @@ describe "Subscription restart at checkout", :js, type: :system do
 
   context "with existing card" do
     before do
+      # A restart with paid time left is reviewed in Manage; these examples exercise an overdue restart.
+      @subscription.original_purchase.update!(succeeded_at: 2.months.ago)
+      expect(@subscription.overdue_for_charge?).to be(true)
+
       # Stub UpdaterService to avoid real Stripe charges while keeping RestartAtCheckoutService integration
       updater_double = instance_double(Subscription::UpdaterService)
       allow(Subscription::UpdaterService).to receive(:new).and_return(updater_double)
@@ -45,11 +49,32 @@ describe "Subscription restart at checkout", :js, type: :system do
       expect(page).to have_cart_item(@product.name)
       fill_checkout_form(@product, logged_in_user: @buyer, email: @buyer.email)
 
-      click_on "Pay", exact: true
+      click_on "Pay", text: CheckoutHelpers::PAY_BUTTON_TEXT
       expect(page).to have_text("Your purchase was successful!")
 
       expect(@subscription.reload).to be_alive
       expect(@subscription.cancelled_at).to be_nil
+      expect(@product.subscriptions.count).to eq(1)
+    end
+
+    it "still restarts after the buyer reloads the checkout page they arrived on" do
+      login_as @buyer
+      visit "/checkout?product=#{@product.unique_permalink}&option=#{@tier.external_id}&quantity=1"
+
+      expect(page).to have_cart_item(@product.name)
+      Timeout.timeout(30) { sleep 0.1 until @buyer.reload.alive_cart&.alive_cart_products&.map(&:product) == [@product] }
+
+      # The reload is a bare /checkout: the page is rebuilt from the saved cart, which never
+      # holds the restart intent, so only this tab's copy of it can let the payment through.
+      refresh
+      expect(page).to have_current_path("/checkout")
+      expect(page).to have_cart_item(@product.name)
+      fill_checkout_form(@product, logged_in_user: @buyer, email: @buyer.email)
+
+      click_on "Pay", text: CheckoutHelpers::PAY_BUTTON_TEXT
+      expect(page).to have_text("Your purchase was successful!")
+
+      expect(@subscription.reload).to be_alive
       expect(@product.subscriptions.count).to eq(1)
     end
   end
@@ -73,7 +98,7 @@ describe "Subscription restart at checkout", :js, type: :system do
         email: @buyer.email,
         credit_card: { number: "4000003560000123" }
       )
-      click_on "Pay", exact: true
+      click_on "Pay", text: CheckoutHelpers::PAY_BUTTON_TEXT
 
       failure_message = "We could not verify this card for recurring payments."
       challenge_or_failure = <<~XPATH.squish
@@ -148,13 +173,122 @@ describe "Subscription restart at checkout", :js, type: :system do
       fill_checkout_form(@product, logged_in_user: @buyer, email: @buyer.email,
                                    credit_card: { number: "4000002500003155" })
 
-      click_on "Pay", exact: true
+      click_on "Pay", text: CheckoutHelpers::PAY_BUTTON_TEXT
       within_sca_frame { click_on "Complete" }
 
       expect(page).to have_text("Your purchase was successful!")
 
       expect(@subscription.reload).to be_alive
       expect(@subscription.cancelled_at).to be_nil
+      expect(@product.subscriptions.count).to eq(1)
+    end
+  end
+
+  context "when the cancelled membership is offered as a cross-sell on another product" do
+    let(:other_product) { create(:product, user: @seller, name: "Sketching bundle", price_cents: 300) }
+    let(:updater_double) { instance_double(Subscription::UpdaterService) }
+
+    before do
+      create(:upsell, text: "Rejoin the membership", seller: @seller, product: @product, selected_products: [other_product], cross_sell: true)
+      allow(Subscription::UpdaterService).to receive(:new).and_return(updater_double)
+      allow(updater_double).to receive(:perform) do
+        Subscription.find(@subscription.id).resubscribe!
+        { success: true, success_message: "Your membership has been restarted!" }
+      end
+    end
+
+    it "restarts the membership once when the buyer accepts the cross-sell, and charges the unrelated product once" do
+      login_as @buyer
+      visit "/checkout?product=#{other_product.unique_permalink}&quantity=1"
+      expect(page).to have_cart_item(other_product.name)
+      fill_checkout_form(other_product, logged_in_user: @buyer, email: @buyer.email)
+
+      expect do
+        click_on "Pay", text: CheckoutHelpers::PAY_BUTTON_TEXT
+        within_modal "Rejoin the membership" do
+          click_on "Add to cart"
+        end
+        expect(page).to have_text("Your purchase was successful!")
+      end.to change { other_product.sales.successful.count }.by(1)
+
+      expect(page).not_to have_selector("[role=alert]", text: "You weren't charged for this membership")
+      expect(Subscription::UpdaterService).to have_received(:new).once
+      expect(@subscription.reload).to be_alive
+      expect(@product.subscriptions.count).to eq(1)
+      expect(Charge.count).to eq(1)
+    end
+
+    it "leaves the cancelled membership alone when the buyer declines the cross-sell" do
+      login_as @buyer
+      visit "/checkout?product=#{other_product.unique_permalink}&quantity=1"
+      expect(page).to have_cart_item(other_product.name)
+      fill_checkout_form(other_product, logged_in_user: @buyer, email: @buyer.email)
+
+      expect do
+        click_on "Pay", text: CheckoutHelpers::PAY_BUTTON_TEXT
+        within_modal "Rejoin the membership" do
+          click_on "Continue without adding"
+        end
+        expect(page).to have_text("Your purchase was successful!")
+      end.to change { other_product.sales.successful.count }.by(1)
+
+      expect(Subscription::UpdaterService).not_to have_received(:new)
+      expect(@subscription.reload).not_to be_alive
+      expect(@product.subscriptions.count).to eq(1)
+      expect(@product.sales.successful.count).to eq(1)
+    end
+  end
+
+  context "when the cancelled membership is only a stale line in the saved cart" do
+    let(:other_product) { create(:product, user: @seller, name: "Sketching bundle", price_cents: 300) }
+
+    before do
+      cart = create(:cart, user: @buyer)
+      create(:cart_product, cart:, product: @product, option: @tier, created_at: 1.year.ago)
+    end
+
+    it "asks the buyer to review the membership and buys only the other product after removal" do
+      expect(Subscription::UpdaterService).not_to receive(:new)
+
+      login_as @buyer
+      visit "/checkout?product=#{other_product.unique_permalink}&quantity=1"
+
+      expect(page).to have_text("Restart your membership?")
+      expect(page).to have_link("Review membership", href: manage_subscription_path(@subscription.external_id))
+      click_on "Remove from cart"
+      expect(page).to have_cart_item(other_product.name)
+      fill_checkout_form(other_product, logged_in_user: @buyer, email: @buyer.email)
+
+      expect do
+        click_on "Pay", text: CheckoutHelpers::PAY_BUTTON_TEXT
+        expect(page).to have_text("Your purchase was successful!")
+      end.to change { other_product.sales.successful.count }.by(1)
+
+      # The unrelated purchase is the only charge and the membership is still inactive.
+      expect(@product.subscriptions.count).to eq(1)
+      expect(@subscription.reload).not_to be_alive
+      expect(@subscription.deactivated_at).to be_present
+      expect(@product.sales.successful.count).to eq(1)
+      expect(Charge.count).to eq(1)
+    end
+
+    it "restarts the membership when the buyer arrives at checkout asking for it" do
+      updater_double = instance_double(Subscription::UpdaterService)
+      allow(Subscription::UpdaterService).to receive(:new).and_return(updater_double)
+      allow(updater_double).to receive(:perform) do
+        Subscription.find(@subscription.id).resubscribe!
+        { success: true, success_message: "Your membership has been restarted!" }
+      end
+
+      login_as @buyer
+      visit "/checkout?product=#{@product.unique_permalink}&option=#{@tier.external_id}&quantity=1"
+
+      expect(page).to have_cart_item(@product.name)
+      fill_checkout_form(@product, logged_in_user: @buyer, email: @buyer.email)
+      click_on "Pay", text: CheckoutHelpers::PAY_BUTTON_TEXT
+
+      expect(page).to have_text("Your purchase was successful!")
+      expect(@subscription.reload).to be_alive
       expect(@product.subscriptions.count).to eq(1)
     end
   end

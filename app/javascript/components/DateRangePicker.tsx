@@ -3,8 +3,6 @@ import {
   endOfMonth,
   endOfQuarter,
   endOfYear,
-  parseISO,
-  startOfDay,
   startOfMonth,
   startOfQuarter,
   startOfYear,
@@ -15,17 +13,24 @@ import {
 } from "date-fns";
 import * as React from "react";
 
+import { calendarDateInTimeZone } from "$app/utils/date";
+
 import { DateInput } from "$app/components/DateInput";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { Fieldset, FieldsetDescription, FieldsetTitle } from "$app/components/ui/Fieldset";
 import { InputGroup } from "$app/components/ui/InputGroup";
 import { Label } from "$app/components/ui/Label";
+import { LinkButton } from "$app/components/ui/LinkButton";
 import { Menu, MenuItem } from "$app/components/ui/Menu";
 import { useUserAgentInfo } from "$app/components/UserAgent";
 
 // Product event tracking started here, so nothing before this date has analytics anywhere.
 // Must match PRODUCT_EVENT_TRACKING_STARTED_DATE on the backend.
 const PRODUCT_EVENT_TRACKING_STARTED_DATE = new Date("2012-10-13");
+
+// Presets are inclusive of today, so N days back is N - 1.
+const LAST_7_DAYS_START_OFFSET = 6;
+const LAST_30_DAYS_START_OFFSET = 29;
 
 export const DateRangePicker = ({
   from,
@@ -42,32 +47,27 @@ export const DateRangePicker = ({
   // Earliest date the caller's backend holds data for — where "All time" starts. Callers that
   // leave it out fall back to the date tracking itself began.
   minDate?: Date;
-  // The backend's own time zone, as an IANA identifier. "All time" ends on today there, since the
+  // The backend's own time zone, as an IANA identifier. Presets use today's date there, since the
   // browser's date can be a day off when the two zones disagree.
   timeZone?: string;
 }) => {
-  const today = new Date();
+  const now = new Date();
+  const today = timeZone ? calendarDateInTimeZone(now, timeZone) : now;
   const uid = React.useId();
   const [isCustom, setIsCustom] = React.useState(false);
   const [open, setOpen] = React.useState(false);
+  const [activeItem, setActiveItem] = React.useState(0);
   const { locale } = useUserAgentInfo();
   const quickSet = (from: Date, to: Date) => {
     setFrom(from);
     setTo(to);
     setOpen(false);
   };
-  // Both ends follow the backend when the caller supplies them, so "All time" spans exactly what
-  // it will return. Derived here next to `today` rather than passed in, so it stays right on a
-  // dashboard left open past midnight. en-CA formats as YYYY-MM-DD. An account cannot be created
-  // after its own today, so this cannot invert.
   const allTimeStart = minDate ?? PRODUCT_EVENT_TRACKING_STARTED_DATE;
-  const allTimeEnd = timeZone
-    ? startOfDay(parseISO(new Intl.DateTimeFormat("en-CA", { timeZone }).format(today)))
-    : today;
   const presets = [
     { label: "Today", from: today, to: today },
-    { label: "Last 7 days", from: subDays(today, 7), to: today },
-    { label: "Last 30 days", from: subDays(today, 30), to: today },
+    { label: "Last 7 days", from: subDays(today, LAST_7_DAYS_START_OFFSET), to: today },
+    { label: "Last 30 days", from: subDays(today, LAST_30_DAYS_START_OFFSET), to: today },
     { label: "This month", from: startOfMonth(today), to: today },
     {
       label: "Last month",
@@ -91,7 +91,7 @@ export const DateRangePicker = ({
       from: startOfYear(subYears(today, 1)),
       to: endOfYear(subYears(today, 1)),
     },
-    { label: "All time", from: allTimeStart, to: allTimeEnd },
+    { label: "All time", from: allTimeStart, to: today },
   ];
   return (
     <Popover
@@ -101,6 +101,7 @@ export const DateRangePicker = ({
           document.activeElement.blur();
         }
         setIsCustom(false);
+        setActiveItem(0);
         setOpen(open);
       }}
     >
@@ -120,6 +121,7 @@ export const DateRangePicker = ({
                 <Label htmlFor={`${uid}-from`}>From (including)</Label>
               </FieldsetTitle>
               <DateInput
+                autoFocus
                 id={`${uid}-from`}
                 value={from}
                 onChange={(date) => {
@@ -143,13 +145,56 @@ export const DateRangePicker = ({
             </Fieldset>
           </div>
         ) : (
-          <Menu>
-            {presets.map((preset) => (
-              <MenuItem key={preset.label} onClick={() => quickSet(preset.from, preset.to)}>
-                {preset.label}
+          <Menu
+            onKeyDown={(event) => {
+              const items = Array.from(
+                event.currentTarget.querySelectorAll<HTMLButtonElement>("button[role=menuitem]"),
+              );
+              const index = items.findIndex((item) => item === document.activeElement);
+              let next: number;
+              switch (event.key) {
+                case "ArrowDown":
+                  next = (index + 1) % items.length;
+                  break;
+                case "ArrowUp":
+                  next = index <= 0 ? items.length - 1 : index - 1;
+                  break;
+                case "Home":
+                  next = 0;
+                  break;
+                case "End":
+                  next = items.length - 1;
+                  break;
+                default:
+                  return;
+              }
+              event.preventDefault();
+              items[next]?.focus();
+            }}
+          >
+            {/* all-unset resets box-sizing to content-box, so w-full + MenuItem's px-4 would overflow. */}
+            {presets.map((preset, index) => (
+              <MenuItem key={preset.label} asChild>
+                <LinkButton
+                  className="box-border w-full text-left no-underline focus:bg-active-bg focus-visible:outline-2 focus-visible:-outline-offset-2"
+                  tabIndex={activeItem === index ? 0 : -1}
+                  onFocus={() => setActiveItem(index)}
+                  onClick={() => quickSet(preset.from, preset.to)}
+                >
+                  {preset.label}
+                </LinkButton>
               </MenuItem>
             ))}
-            <MenuItem onClick={() => setIsCustom(true)}>Custom range...</MenuItem>
+            <MenuItem asChild>
+              <LinkButton
+                className="box-border w-full text-left no-underline focus:bg-active-bg focus-visible:outline-2 focus-visible:-outline-offset-2"
+                tabIndex={activeItem === presets.length ? 0 : -1}
+                onFocus={() => setActiveItem(presets.length)}
+                onClick={() => setIsCustom(true)}
+              >
+                Custom range...
+              </LinkButton>
+            </MenuItem>
           </Menu>
         )}
       </PopoverContent>

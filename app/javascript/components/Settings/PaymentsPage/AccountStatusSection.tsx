@@ -1,6 +1,10 @@
 import * as React from "react";
 
+import type { AutomaticPayoutHold } from "$app/components/Payouts";
+import { AutomaticPayoutHoldNotice } from "$app/components/Payouts/AutomaticPayoutHoldNotice";
 import { Alert } from "$app/components/ui/Alert";
+
+const SOCIAL_PROVIDER_NAMES = { twitter: "X", youtube: "YouTube", tiktok: "TikTok" };
 
 const SupportLink = () => (
   <>
@@ -31,6 +35,7 @@ export type AccountStatus = {
   compliance_actions: ComplianceAction[];
   needs_id_upload: boolean;
   gumroad_status: string | null;
+  social_connections_for_review: { provider: "twitter" | "youtube" | "tiktok"; connected: boolean }[] | null;
   stripe_rejected: boolean;
   stripe_rejected_balance_status: "stripe_hold" | "auto_payout" | "too_small" | "held" | null;
   stripe_rejected_formatted_balance: string | null;
@@ -40,11 +45,15 @@ export type AccountStatus = {
 export default function AccountStatusSection({
   accountStatus,
   payoutsPausedBy,
-  payoutReservePercent,
+  hold = null,
+  pausedByUser = false,
+  canEditSettings = true,
 }: {
   accountStatus: AccountStatus;
   payoutsPausedBy: "stripe" | "admin" | "system" | "user" | null;
-  payoutReservePercent?: number | null;
+  hold?: AutomaticPayoutHold | null;
+  pausedByUser?: boolean;
+  canEditSettings?: boolean;
 }) {
   if (!accountStatus.show_section) return null;
 
@@ -59,12 +68,12 @@ export default function AccountStatusSection({
         Your payouts have been paused by Gumroad.
         <SupportLink />
       </>
-    ) : payoutsPausedBy === "system" && payoutReservePercent ? (
-      <>
-        We're holding {payoutReservePercent}% of your balance in reserve while your chargeback rate is above 1.5%. The
-        rest pays out on the normal weekly schedule.
-        <SupportLink />
-      </>
+    ) : payoutsPausedBy === "system" && hold ? (
+      <AutomaticPayoutHoldNotice
+        hold={hold}
+        pausedByUser={pausedByUser}
+        settings={canEditSettings ? "here" : "read_only"}
+      />
     ) : payoutsPausedBy === "system" ? (
       <>
         Your payouts have been paused for a security review.
@@ -79,6 +88,12 @@ export default function AccountStatusSection({
     ) : null;
 
   const showPayoutPausedAlert = !accountStatus.is_suspended && payoutPausedReason;
+
+  const showReviewNotice =
+    Boolean(accountStatus.gumroad_status) && (!showPayoutPausedAlert || payoutsPausedBy !== "system");
+  const connectedProviderNames = (accountStatus.social_connections_for_review ?? [])
+    .filter((c) => c.connected)
+    .map((c) => SOCIAL_PROVIDER_NAMES[c.provider]);
 
   return (
     <section aria-labelledby="account-status-heading" className="flex flex-col gap-4 p-4 md:p-8">
@@ -164,10 +179,28 @@ export default function AccountStatusSection({
         </Alert>
       ) : null}
 
-      {accountStatus.gumroad_status && (!showPayoutPausedAlert || payoutsPausedBy !== "system") ? (
+      {showReviewNotice ? (
         <Alert role="status" variant="warning">
           {accountStatus.gumroad_status}
           <SupportLink />
+        </Alert>
+      ) : null}
+      {showReviewNotice && accountStatus.social_connections_for_review ? (
+        <Alert role="status" variant="info">
+          <div className="flex flex-col gap-3">
+            <h3 className="font-bold">While you wait: connect your largest social account other than Instagram</h3>
+            <p>
+              This is optional, but it gives the review more to go on. It is not identity verification, and it does not
+              guarantee approval or a payout date. We read only your public profile and never post without your
+              approval.
+            </p>
+            {connectedProviderNames.length ? <p>Connected: {connectedProviderNames.join(", ")}</p> : null}
+            <p>
+              <a href={Routes.settings_social_connections_path()} className="underline">
+                {connectedProviderNames.length ? "Manage connections" : "Connect an account"}
+              </a>
+            </p>
+          </div>
         </Alert>
       ) : null}
     </section>

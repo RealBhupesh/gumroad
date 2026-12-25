@@ -30,13 +30,49 @@ class PaypalController < ApplicationController
     render json: response
   end
 
+  # Creates the PayPal order a one-time checkout approves, so a buyer paying from their PayPal
+  # balance is not asked to add a card first (see Checkout::PaypalOneTimeOrder). Returns the
+  # order id plus the total it will charge; checkout compares that total with the one on screen
+  # before the buyer approves anything and keeps the billing-agreement flow when it cannot.
+  def one_time_order
+    product = Link.alive.find_by(unique_permalink: params[:permalink])
+    return head :not_found if product.blank?
+
+    result = Checkout::PaypalOneTimeOrder.new(
+      product:,
+      price_cents: params[:price_cents],
+      quantity: params[:quantity].presence || 1,
+      buyer_location: {
+        country: params[:country],
+        state: params[:state],
+        postal_code: params[:postal_code],
+        ip_address: request.remote_ip,
+      },
+      has_vat_id: params[:vat_id].present?,
+      has_affiliate: params[:affiliate_id].present?,
+      was_recommended: params[:recommended_by].present?,
+    ).create!
+
+    render json: { id: result.order_id, total_cents: result.total_cents }
+  rescue Checkout::PaypalOneTimeOrder::NotEligible, SalesTaxCalculatorValidationError => e
+    render json: { error: e.message }, status: :unprocessable_entity
+  rescue ChargeProcessorError, CurrencyHelper::RateUnavailable => e
+    Rails.logger.error("PAYPAL BUYER UX AFFECTING ERROR-in #{__method__}-#{e.message}")
+    render json: { error: "PayPal could not start this payment." }, status: :unprocessable_entity
+  end
+
   def connect
     authorize [:settings, :payments, current_seller], :paypal_connect?
 
     paypal_merchant_account_manager = PaypalMerchantAccountManager.new
-    response = paypal_merchant_account_manager.create_partner_referral(current_seller, paypal_connect_settings_payments_url)
+    # The return URL is a GET that PayPal sends the seller's browser back to, so it cannot carry a CSRF
+    # token. We mint the tracking id here, keep it in this browser's session, and the return only counts
+    # when it brings the same id back (Settings::PaymentsController#paypal_connect). gumroad-private#5412.
+    tracking_id = "#{current_seller.external_id}-#{SecureRandom.hex(16)}"
+    response = paypal_merchant_account_manager.create_partner_referral(current_seller, paypal_connect_settings_payments_url, tracking_id:)
 
     if response[:success]
+      session[:paypal_connect_tracking_id] = tracking_id
       redirect_to response[:redirect_url], allow_other_host: true
     else
       redirect_to checkout_form_path, notice: response[:error_message]

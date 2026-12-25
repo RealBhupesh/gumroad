@@ -14,11 +14,11 @@ describe "Product::Searchable - Indexing scenarios" do
       @product.update!(name: "Searching for Robby Fischer", description: "Search search search", taxonomy:, is_adult: true)
       @product.save_taxonomy_attribute_values("format" => "OTF")
       @product.tag!("tag")
-      @product.save_files!([{ external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/some-url.txt" }])
+      @product.save_files!([{ external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@product.user.external_id}/some-url.txt" }])
       @product.save_files!([
-                             { external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pencil.png" },
-                             { external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pic.jpg" },
-                             { external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/other.jpg" },
+                             { external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@product.user.external_id}/pencil.png" },
+                             { external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@product.user.external_id}/pic.jpg" },
+                             { external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@product.user.external_id}/other.jpg" },
                            ])
       @product.user.update!(name: "creator name", user_risk_state: "compliant")
       purchase = create(:purchase_with_balance, link: @product, seller: @product.user, price_cents: @product.price_cents)
@@ -125,6 +125,15 @@ describe "Product::Searchable - Indexing scenarios" do
       expect(document["_source"]["price_cents"]).to eq(100)
     end
 
+    it "flips is_bundle in the document when a bundle is converted to a digital product", :elasticsearch_wait_for_refresh do
+      bundle = create(:product, is_bundle: true, native_type: Link::NATIVE_TYPE_BUNDLE)
+      expect(EsClient.get(index: Link.index_name, id: bundle.id)["_source"]["is_bundle"]).to eq(true)
+
+      bundle.update!(is_bundle: false, native_type: Link::NATIVE_TYPE_DIGITAL)
+
+      expect(EsClient.get(index: Link.index_name, id: bundle.id)["_source"]["is_bundle"]).to eq(false)
+    end
+
     describe "on product update" do
       it "requests update of the name & rated_as_adult fields on name change" do
         expect_product_update %w[name rated_as_adult]
@@ -218,6 +227,18 @@ describe "Product::Searchable - Indexing scenarios" do
         @product.save(validate: false)
       end
 
+      it "sends updated is_bundle field when a bundle is converted to a digital product" do
+        bundle = create(:product, is_bundle: true, native_type: Link::NATIVE_TYPE_BUNDLE)
+        expect(ProductIndexingService).to receive(:perform).with(
+          product: bundle,
+          action: "update",
+          attributes_to_update: %w[is_call native_type is_bundle],
+          on_failure: :async
+        ).and_call_original
+
+        bundle.update!(is_bundle: false, native_type: Link::NATIVE_TYPE_DIGITAL)
+      end
+
       it "does not index changes when transaction is rolled back" do
         expect(ProductIndexingService).not_to receive(:perform)
 
@@ -242,8 +263,8 @@ describe "Product::Searchable - Indexing scenarios" do
     it "updates the index for the associated product on product file save" do
       expect_product_update %w[filetypes]
 
-      file_params = [{ external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pencil.png" },
-                     { external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/manual.pdf" }]
+      file_params = [{ external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@product.user.external_id}/pencil.png" },
+                     { external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@product.user.external_id}/manual.pdf" }]
       @product.save_files!(file_params)
     end
 
@@ -415,20 +436,20 @@ describe "Product::Searchable - Indexing scenarios" do
 
     it "sends updated filetypes when a file is added" do
       expect_product_update %w[filetypes]
-      @product.save_files!([{ external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pic.jpg" }])
+      @product.save_files!([{ external_id: SecureRandom.uuid, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@product.user.external_id}/pic.jpg" }])
     end
 
-    it "enqueues the job when a purchase transitions to the successful state" do
-      expect_product_update %w[is_recommendable]
+    it "enqueues one delayed job, and nothing synchronous, when a purchase transitions to the successful state", :freeze_time do
+      expect(ProductIndexingService).not_to receive(:perform)
       create(:purchase_with_balance, link: @product, seller: @product.user, price_cents: @product.price_cents)
-      expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(@product.id, "update", ["sales_volume", "total_fee_cents", "past_year_fee_cents"])
+      expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(@product.id, "update", %w[is_recommendable sales_volume total_fee_cents past_year_fee_cents]).in(5.seconds)
     end
 
-    it "enqueues the job when a purchase transitions to the preorder_authorization_successful state" do
-      expect_product_update %w[is_recommendable]
+    it "enqueues one delayed job, and nothing synchronous, when a purchase transitions to the preorder_authorization_successful state", :freeze_time do
+      expect(ProductIndexingService).not_to receive(:perform)
       purchase = create(:purchase_in_progress, link: @product, seller: @product.user, is_preorder_authorization: true)
       purchase.mark_preorder_authorization_successful
-      expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(@product.id, "update", ["sales_volume", "total_fee_cents", "past_year_fee_cents"])
+      expect(SendToElasticsearchWorker).to have_enqueued_sidekiq_job(@product.id, "update", %w[is_recommendable sales_volume total_fee_cents past_year_fee_cents]).in(5.seconds)
     end
   end
 

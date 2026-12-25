@@ -22,18 +22,16 @@ class RedisKey
     def force_product_id_timestamp = "force_product_id_timestamp"
     def api_v2_sales_deprecated_pagination_query_timeout = "api_v2_sales_deprecated_pagination_query_timeout"
     def api_v2_sales_page_key_query_timeout = "api_v2_sales_page_key_query_timeout"
+    def mcp_protocol_requests(date) = "mcp:protocol_requests:#{date.to_date.iso8601}"
+    def mcp_tool_calls(date) = "mcp:tool_calls:#{date.to_date.iso8601}"
     def free_purchases_watch_hours = "free_purchases_watch_hours"
     def max_allowed_free_purchases_of_same_product = "max_allowed_free_purchases_of_same_product"
     def auto_topup_negative_destination_balance_last_amount(merchant_account_id) = "auto_topup_negative_destination_balance:#{merchant_account_id}:last_amount_cents"
+    def pdf_stamping_summary(seller_id, run_id) = "pdf_stamping_summary:#{seller_id}:#{run_id}"
     def ai_request_throttle(user_id) = "ai_request_throttle:#{user_id}"
-    def agent_request_throttle(user_id) = "agent_request_throttle:#{user_id}"
-    def gumhead_gateway_throttle(user_id) = "gumhead_gateway_throttle:#{user_id}"
-    def gumhead_gateway_in_flight(user_id) = "gumhead_gateway_in_flight:#{user_id}"
-    def gumhead_model_map = "gumhead_model_map"
-    def gumhead_client_versions = "gumhead_client_versions"
-    def agent_turn_status(user_id, client_turn_id) = "agent_turn_status:#{user_id}:#{client_turn_id}"
-    def agent_custom_html_preview(user_id, token) = "agent_custom_html_preview:#{user_id}:#{token}"
-    def agent_custom_html_preview_index(user_id) = "agent_custom_html_preview_index:#{user_id}"
+    def team_invitation_send_throttle(seller_id) = "team_invitation_send_throttle:#{seller_id}"
+    def team_invitation_burst_reported(seller_id) = "team_invitation_burst_reported:#{seller_id}"
+    def stripe_live_business_type_reconcile_throttle(user_id) = "stripe_live_business_type_reconcile_throttle:#{user_id}"
     def fraudulent_free_purchases_block_hours = "fraudulent_free_purchases_block_hours"
     def recaptcha_score_threshold(surface) = "recaptcha_score_threshold:#{surface}"
     def recaptcha_challenge_offer(browser_guid) = "recaptcha_challenge_offer:#{browser_guid}"
@@ -41,10 +39,19 @@ class RedisKey
     def recommended_products_associated_product_ids_limit = "recommended_products_associated_product_ids_limit"
     def blast_recipients_slice_size = "blast:recipients_slice_size"
     def grouped_receipt_send_claim(email, digest) = "grouped_receipt_send_claim:#{Digest::SHA256.hexdigest(email.to_s.downcase)}:#{digest}"
+    def receipt_resend_seller_window(seller_id) = "receipt_resend:seller:#{seller_id}"
+    def abandoned_cart_reminder_claim(installment_id, email) = "abandoned_cart_reminder_claim:#{installment_id}:#{Digest::SHA256.hexdigest(email.to_s.downcase)}"
     def blast_sent_emails(blast_id) = "blast:#{blast_id}:sent_emails"
+    def blast_skipped_emails(blast_id) = "blast:#{blast_id}:skipped_emails"
     def blast_audience_snapshot(blast_id) = "blast:#{blast_id}:audience_snapshot"
     def blast_non_opener_emails(blast_id) = "blast:#{blast_id}:non_opener_emails"
+    def blast_resend_emails(blast_id) = "blast:#{blast_id}:resend_emails"
+    def relaunch_followup_fired(installment_id, kind) = "relaunch_followup:#{kind}:#{installment_id}"
     def blast_pending_recipients(blast_id) = "blast:#{blast_id}:pending_recipients"
+    def blast_quota_deferred_until(blast_id) = "blast:#{blast_id}:quota_deferred_until"
+    def blast_quota_admitted(blast_id) = "blast:#{blast_id}:quota_admitted"
+    def queued_blast_slices = "blast:queued_slices"
+    def finished_blast_slices = "blast:finished_slices"
     def blast_active_slice_partition(blast_id) = "blast:#{blast_id}:active_slice_partition"
     def blast_slice_partition_chunks(blast_id, partition_key) = "blast:#{blast_id}:slice_partition:#{partition_key}:chunks"
     def blast_slice_claim(blast_id, partition_key, chunk_index) = "blast:#{blast_id}:slice_claim:#{partition_key}:#{chunk_index}"
@@ -62,9 +69,12 @@ class RedisKey
     def workflow_installment_rule_version(installment_id) = "workflow_installment_rule:#{installment_id}:version"
     def workflow_installment_rule_pending_token(installment_id) = "workflow_installment_rule:#{installment_id}:pending_token"
     def audience_member_load_max_execution_time_seconds = "audience_member_load:max_execution_time_seconds"
+    def behavior_decision_max_execution_time_seconds = "behavior_decision:max_execution_time_seconds"
     def impersonated_user(admin_user_id) = "impersonated_user_by_admin_#{admin_user_id}"
     def undeliverable_ping_subscription_notified(resource_subscription_id, reason) = "undeliverable_ping_subscription:#{resource_subscription_id}:#{reason}"
     def undeliverable_ping_subscription_enqueued(resource_subscription_id, reason) = "undeliverable_ping_subscription_enqueued:#{resource_subscription_id}:#{reason}"
+    def failed_ping_delivery_notified(user_id, post_url) = "failed_ping_delivery:#{user_id}:#{Digest::SHA256.hexdigest(post_url)}"
+    def failed_ping_delivery_enqueued(user_id, post_url) = "failed_ping_delivery_enqueued:#{user_id}:#{Digest::SHA256.hexdigest(post_url)}"
     def gumroad_day_date = "gumroad_day_date"
     def update_cached_srpis_job_delay_hours = "update_cached_srpis_job_delay_hours"
     def tip_options = "tip_options"
@@ -80,9 +90,12 @@ class RedisKey
     def failed_seller_purchases_watch_minutes = "failed_seller_purchases_watch_minutes"
     def max_seller_failed_purchases_price_cents = "max_seller_failed_purchases_price_cents"
     def seller_age_threshold_days = "seller_age_threshold_days"
+    def watched_price_point_sets = "risk:watched_price_point_sets"
+    def watched_price_point_check(seller_id) = "risk:watched_price_point_check:#{seller_id}"
     def sales_report_jobs = "sales_report_jobs"
     def acme_challenge(token) = "acme_challenge:#{token}"
-    def walks_app_attest_challenge(challenge) = "walks_app_attest_challenge:#{challenge}"
+    # Not Rails.cache: its namespace changes on every deploy, which reset this back-off.
+    def ssl_certificate_order_backoff(domain) = "ssl_certificate_order_backoff:#{domain}"
     def paypal_topup_needed = "paypal:topup_needed"
     # Set (with a TTL) by each weekly payout batch job while it runs, so the
     # deploy pipeline can ask "is a payout batch in flight right now?" instead
@@ -107,6 +120,8 @@ class RedisKey
     # Marks that the seller was told this purchase's receipt has no evidence of reaching the buyer.
     # Permanent, so the nightly sweep reports each buyer once. See UndeliveredReceiptNotifier.
     def undelivered_receipt_notified(purchase_id) = "undelivered_receipt_notified:#{purchase_id}"
+    # The buyer's user agent and the checkout host, held for the Meta conversion sender.
+    def meta_conversions_purchase_context(purchase_id) = "meta_conversions:purchase_context:#{purchase_id}"
     # High-water mark for AlertSellersOfUndeliveredReceiptsJob: the last email_infos id it judged.
     def undelivered_receipt_sweep_cursor = "undelivered_receipt_sweep:cursor"
     def stale_block_sweep_cursor = "stale_block_sweep:cursor"
@@ -121,8 +136,11 @@ class RedisKey
     # Fixed at lap start so the walk keeps making forward progress even while new failing orders
     # keep arriving above it. See RepairOrderChargeOutcomesJob.
     def order_charge_outcome_repair_lap_ceiling = "order_charge_outcome_repair:lap_ceiling"
+    # High-water mark for RepairOrderChargeOutcomesJob's recent pass: the last purchases id it walked.
+    def order_charge_outcome_repair_recent_mark = "order_charge_outcome_repair:recent_mark"
     # High-water mark for AlertOnStripeDobDriftJob: the last merchant_accounts id it compared.
     def stripe_dob_drift_sweep_cursor = "stripe_dob_drift_sweep:cursor"
+    def closed_seller_connect_sweep_cursor = "closed_seller_connect_sweep:cursor"
     # Purchases whose notice was claimed but never transmitted. The cursor is already past their
     # email_infos rows, so this set is the only thing that brings them back.
     def undelivered_receipt_pending_retry = "undelivered_receipt_sweep:pending_retry"
@@ -132,13 +150,25 @@ class RedisKey
     # the seller was told. See ContactingCreatorMailer#review_submitted.
     def product_review_seller_notified(review_id) = "product_review_seller_notified:#{review_id}"
     def workflow_seller_fanout_lock(seller_id) = "workflow_seller_fanout_lock:#{seller_id}"
+    # One sitemap generation at a time: SitemapGenerator::Sitemap keeps its output path on
+    # the class, so two runs in one process write into each other's path. See SitemapService.
+    def sitemap_generation_lock = "sitemap_generation_lock"
+    # One Merchant Center feed run at a time; see MerchantCenterFeedRun.
+    def merchant_center_feed_lock = "merchant_center_feed_lock"
+    # Units the current feed run has finished, so a retry resumes after them.
+    def merchant_center_feed_progress = "merchant_center_feed_progress"
+    # Highest id-range shard to publish. Unset means the legacy file only.
+    def merchant_center_feed_max_shard = "merchant_center_feed_max_shard"
     def workflow_seller_fanout_lock_ttl_seconds = "workflow_seller_fanout_lock_ttl_seconds"
     def workflow_seller_fanout_retry_seconds = "workflow_seller_fanout_retry_seconds"
     def workflow_immediate_fanout_threshold = "workflow_immediate_fanout_threshold"
     def workflow_immediate_enqueue_per_second = "workflow_immediate_enqueue_per_second"
     def workflow_immediate_fanout_max_spread_seconds = "workflow_immediate_fanout_max_spread_seconds"
     def seller_large_blast_threshold = "seller_large_blast_threshold"
+    def seller_large_blast_deferral_window_start_seconds = "seller_large_blast_deferral_window_start_seconds"
+    def seller_large_blast_deferral_window_length_seconds = "seller_large_blast_deferral_window_length_seconds"
     def seller_large_blast_quota(seller_id, day) = "seller_large_blast_quota:#{seller_id}:#{day}"
+    def seller_large_workflow_quota(seller_id, day) = "seller_large_workflow_quota:#{seller_id}:#{day}"
     # LIST of JSON {i: installment_id, p: purchase_id, t: epoch} pending an email_infos delivered UPDATE.
     def email_info_delivered_buffer = "email_info:delivered_buffer"
     def email_info_delivered_inflight = "email_info:delivered_inflight"
@@ -147,5 +177,17 @@ class RedisKey
     # waves (and blast sends) used to UPDATE the same row per event/batch.
     def installment_delivered_delta(installment_id) = "installment:#{installment_id}:delivered_delta"
     def installment_delivered_delta_ids = "installment:delivered_delta_ids"
+    # Buffered post_email_blasts delivery counters, a HASH per blast:
+    # {c: count, f: earliest delivery, l: latest delivery}, stamps in microseconds.
+    # One provider batch used to be one UPDATE of the same row; a 488k-recipient blast wrote it
+    # ~4,900 times and held the primary at its IOPS ceiling (gumroad-private#5607).
+    def blast_delivery_delta(blast_id) = "blast:#{blast_id}:delivery_delta"
+    def blast_delivery_delta_ids = "blast:delivery_delta_ids"
+    # Set by a blast's first delivery, so later ones buffer instead of updating the row.
+    def blast_delivery_started(blast_id) = "blast:#{blast_id}:delivery_started"
+    def bundle_skipped_purchases(bundle_id) = "bundle:#{bundle_id}:skipped_purchases"
+    def api_change_alert_events(user_id) = "api_change_alert:#{user_id}:events"
+    def api_change_alert_scheduled(user_id) = "api_change_alert:#{user_id}:scheduled"
+    def api_change_alert_last_sent(user_id) = "api_change_alert:#{user_id}:last_sent"
   end
 end

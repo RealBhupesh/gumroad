@@ -6,6 +6,10 @@ module User::Validations
   MAXIMUM_AVATAR_FILE_SIZE = 10.megabytes
   GA_REGEX = %r{G-[a-zA-Z0-9]+} # Regex for Google Analytics 4 Measurement ID.
   TIKTOK_PIXEL_REGEX = /\A[A-Z0-9]+\z/ # TikTok Pixel IDs are alphanumeric uppercase strings.
+  FACEBOOK_PIXEL_REGEX = /\A[1-9][0-9]{0,25}\z/ # Matches the ID check in Meta's fbevents.js.
+  # The tag Google Search Console hands out. Google's token is 43 base64url characters, so \w
+  # (which has no - or _) would reject real tokens; the whole 94-character tag fits in 100.
+  GOOGLE_META_TAG_REGEX = %r{\A<meta\s+name=(["'])google-site-verification(?:\1)\s+content=(["'])[A-Za-z0-9_-]+(?:\2)\s*/>\z}
 
   private
     def google_analytics_id_valid
@@ -18,6 +22,12 @@ module User::Validations
       return if tiktok_pixel_id.blank? || tiktok_pixel_id.match(TIKTOK_PIXEL_REGEX)
 
       errors.add(:base, "Please enter a valid TikTok Pixel ID")
+    end
+
+    def facebook_pixel_id_valid
+      return if facebook_pixel_id.blank? || facebook_pixel_id.match(FACEBOOK_PIXEL_REGEX)
+
+      errors.add(:base, "Please enter a valid Facebook Pixel ID")
     end
 
     def email_almost_unique
@@ -64,6 +74,12 @@ module User::Validations
 
     def facebook_meta_tag_is_valid
       return if facebook_meta_tag.blank? || facebook_meta_tag.match?(/\A<meta\s+name=(["'])facebook-domain-verification(?:\1)\s+content=(["'])\w+(?:\2)\s*\/>\z/)
+
+      errors.add(:base, "Please enter a valid meta tag")
+    end
+
+    def google_meta_tag_is_valid
+      return if google_meta_tag.blank? || google_meta_tag.match?(GOOGLE_META_TAG_REGEX)
 
       errors.add(:base, "Please enter a valid meta tag")
     end

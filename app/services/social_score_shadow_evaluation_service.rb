@@ -5,8 +5,6 @@
 class SocialScoreShadowEvaluationService
   # The default requires account age, audience, and recent posting history.
   RELEASE_THRESHOLD = 70
-  # Instagram exposes no creation date, so require every available signal.
-  RELEASE_THRESHOLDS = { "instagram" => 55 }.freeze
 
   MAX_VERIFICATION_AGE = 180.days
 
@@ -25,19 +23,18 @@ class SocialScoreShadowEvaluationService
   def evaluate
     return nil unless held?
 
-    best = scored_verifications.max_by do |scored|
-      [scored[:meets_threshold] ? 1 : 0, scored[:score].fdiv(scored[:release_threshold])]
-    end
+    shared_identity_counts = review_verifications.to_h { |verification| [verification.id, verification.shared_identity_user_ids.size] }
+    scored = scored_verifications(shared_identity_counts)
+    best = scored.max_by { _1[:score] }
     score = best&.dig(:score) || 0
-    # ANY shared identity vetoes, not just the best-scoring verification's —
-    # a fraudster's weakest linked account is still a link.
-    shared_identity = scored_verifications.any? { |scored| scored[:shared_identity_user_count].positive? }
+    # Historical identities remain abuse evidence even when disconnected or stale.
+    shared_identity = shared_identity_counts.values.any?(&:positive?)
 
     {
       hold_source:,
       unpaid_balance_cents:,
       score:,
-      would_have_released: scored_verifications.any? { _1[:meets_threshold] } && !shared_identity,
+      would_have_released: scored.any? { _1[:meets_threshold] } && !shared_identity,
       signals: best,
     }
   end
@@ -73,22 +70,28 @@ class SocialScoreShadowEvaluationService
       @_unpaid_balance_cents ||= user.unpaid_balance_cents
     end
 
-    def scored_verifications
-      user.social_connect_verifications.filter_map do |verification|
+    def review_verifications
+      @_review_verifications ||= user.social_connect_verifications.select { SocialConnectVerification::REVIEW_PLATFORMS.include?(_1.platform) }
+    end
+
+    def scored_verifications(shared_identity_counts)
+      review_verifications.filter_map do |verification|
+        next unless verification.currently_linked?
+        # Linking TikTok must not start scoring it. Any TikTok threshold is a separate reviewed decision.
+        next if verification.platform == "tiktok"
         next if verification.last_verified_at.nil? || verification.last_verified_at < MAX_VERIFICATION_AGE.ago
 
-        shared_identity_user_count = verification.shared_identity_user_ids.size
+        shared_identity_user_count = shared_identity_counts.fetch(verification.id)
         components = score_components(verification)
 
         score = components.values.sum
-        release_threshold = RELEASE_THRESHOLDS.fetch(verification.platform, RELEASE_THRESHOLD)
 
         {
           platform: verification.platform,
           handle: verification.handle,
           score:,
-          release_threshold:,
-          meets_threshold: score >= release_threshold,
+          release_threshold: RELEASE_THRESHOLD,
+          meets_threshold: score >= RELEASE_THRESHOLD,
           components:,
           shared_identity_user_count:,
         }

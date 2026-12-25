@@ -68,20 +68,21 @@ class PaypalChargeProcessor
   # in the method below) hence, we don't do anything on these events.
   def self.handle_order_events(event_info)
     # Use the master DB to ensure we're looking at the latest version and have the latest state.
-    ActiveRecord::Base.connection.stick_to_primary!
-    case event_info["event_type"]
-    when PaypalEventType::CUSTOMER_DISPUTE_CREATED
-      handle_dispute_created_event(event_info)
-    when PaypalEventType::CUSTOMER_DISPUTE_RESOLVED
-      handle_dispute_resolved_event(event_info)
-    when PaypalEventType::PAYMENT_CAPTURE_COMPLETED
-      handle_payment_capture_completed_event(event_info)
-    when PaypalEventType::PAYMENT_CAPTURE_DENIED
-      handle_payment_capture_denied_event(event_info)
-    when PaypalEventType::PAYMENT_CAPTURE_REVERSED
-      handle_payment_capture_reversed_event(event_info)
-    when PaypalEventType::PAYMENT_CAPTURE_REFUNDED
-      handle_payment_capture_refunded_event(event_info)
+    ApplicationRecord.connected_to(role: :writing) do
+      case event_info["event_type"]
+      when PaypalEventType::CUSTOMER_DISPUTE_CREATED
+        handle_dispute_created_event(event_info)
+      when PaypalEventType::CUSTOMER_DISPUTE_RESOLVED
+        handle_dispute_resolved_event(event_info)
+      when PaypalEventType::PAYMENT_CAPTURE_COMPLETED
+        handle_payment_capture_completed_event(event_info)
+      when PaypalEventType::PAYMENT_CAPTURE_DENIED
+        handle_payment_capture_denied_event(event_info)
+      when PaypalEventType::PAYMENT_CAPTURE_REVERSED
+        handle_payment_capture_reversed_event(event_info)
+      when PaypalEventType::PAYMENT_CAPTURE_REFUNDED
+        handle_payment_capture_refunded_event(event_info)
+      end
     end
   end
 
@@ -133,10 +134,14 @@ class PaypalChargeProcessor
   private_class_method :handle_dispute_resolved_event
 
   def self.handle_payment_capture_completed_event(event_info)
-    paypal_fee = event_info.dig("resource", "seller_receivable_breakdown", "paypal_fee")
+    resource = event_info.fetch("resource")
+    capture_id = resource.fetch("id")
+    sync_pending_order_capture(resource)
+
+    paypal_fee = resource.dig("seller_receivable_breakdown", "paypal_fee")
     return if paypal_fee.blank?
 
-    purchase = Purchase.successful.find_by(stripe_transaction_id: event_info["resource"]["id"])
+    purchase = Purchase.successful.find_by(stripe_transaction_id: capture_id)
     return unless purchase
 
     fee_cents = paypal_fee_cents(paypal_fee["value"], paypal_fee["currency_code"])
@@ -166,9 +171,29 @@ class PaypalChargeProcessor
   private_class_method :paypal_fee_cents
 
   def self.handle_payment_capture_denied_event(event_info)
-    refund_purchase(capture_id: event_info["resource"]["id"])
+    resource = event_info.fetch("resource")
+    return if sync_pending_order_capture(resource)
+    refund_purchase(capture_id: resource["id"])
   end
   private_class_method :handle_payment_capture_denied_event
+
+  def self.sync_pending_order_capture(resource)
+    capture_id = resource["id"]
+    return false if capture_id.blank?
+    order_id = resource.dig("supplementary_data", "related_ids", "order_id")
+    purchases = order_id.present? ? Purchase.where(paypal_order_id: order_id) : Purchase.where(stripe_transaction_id: capture_id)
+    pending = purchases.in_progress.select { |purchase| purchase.charge&.buyer_approved_paypal_order? }
+    pending.each do |purchase|
+      if purchase.stripe_status == PaypalApiPaymentStatus::PENDING
+        purchase.sync_status_with_charge_processor
+        next unless purchase.reload.in_progress?
+      end
+      # The webhook can arrive before the checkout or PayPal has saved the final status.
+      raise ChargeProcessorUnavailableError, "PayPal order #{purchase.paypal_order_id} is awaiting capture reconciliation"
+    end
+    pending.any?
+  end
+  private_class_method :sync_pending_order_capture
 
   def self.handle_payment_capture_refunded_event(event_info)
     resource = event_info.fetch("resource")
@@ -383,7 +408,7 @@ class PaypalChargeProcessor
     if paypal_rest_api.successful_response?(api_response) && api_response.result.token_id.present?
       api_response.result.token_id
     else
-      raise ChargeProcessorError, build_error_message(api_response.code, api_response.response)
+      raise ChargeProcessorError, build_error_message(api_response.status_code, api_response.result)
     end
 
   rescue => e
@@ -398,7 +423,7 @@ class PaypalChargeProcessor
     if paypal_rest_api.successful_response?(api_response) && api_response.result.id.present?
       open_struct_to_hash(api_response.result).as_json
     else
-      raise ChargeProcessorError, build_error_message(api_response.code, api_response.response)
+      raise ChargeProcessorError, build_error_message(api_response.status_code, api_response.result)
     end
 
   rescue => e
@@ -413,7 +438,29 @@ class PaypalChargeProcessor
     if paypal_rest_api.successful_response?(api_response)
       open_struct_to_hash(api_response.result).as_json
     else
-      raise ChargeProcessorError, build_error_message(api_response.code, api_response.response)
+      message = build_error_message(api_response.status_code, api_response.result)
+      raise ChargeProcessorOrderNotFoundError, message if order_not_found_response?(api_response)
+
+      raise ChargeProcessorError, message
+    end
+  end
+
+  # PayPal's refund status is the only place a refund we accepted can turn out to have
+  # failed after the fact. Non-2xx raises, so callers must treat a raise as "unknown" —
+  # never as a failure — and leave the refund alone.
+  def self.fetch_refund_status(processor_refund_id:, merchant_account:)
+    paypal_rest_api = PaypalRestApi.new
+    api_response = paypal_rest_api.fetch_refund(refund_id: processor_refund_id, merchant_account:)
+
+    log_paypal_api_response("Fetch Refund", processor_refund_id, api_response)
+    if paypal_rest_api.successful_response?(api_response)
+      api_response.result.status
+    else
+      issue = paypal_rejection_issue(api_response)
+      issue ||= api_response.result.error if api_response.result.respond_to?(:error)
+      raise ChargeProcessorInvalidRequestError.new(
+        build_error_message(api_response.status_code, api_response.result), processor_error_code: issue
+      )
     end
   end
 
@@ -445,6 +492,28 @@ class PaypalChargeProcessor
   def self.create_order_from_charge(charge)
     purchase_unit_info = paypal_order_info_from_charge(charge)
     create_order(purchase_unit_info)
+  end
+
+  # One-time checkout order for a single-line, single-unit purchase. Unlike
+  # create_order_from_purchase this runs before any purchase row exists, so the amounts arrive
+  # already derived by Checkout::PaypalOneTimeOrder — but the payee, the descriptor and Gumroad's
+  # platform fee are still built here from server data, never from the request.
+  def self.create_one_time_order(product:, price_cents_usd:, tax_cents_usd:, fee_cents_usd:, quantity:)
+    merchant_account = product.user.merchant_account(charge_processor_id)
+    item_name = sanitize_for_paypal(product.name, MAXIMUM_ITEM_NAME_LENGTH).presence ||
+      sanitize_for_paypal(product.general_permalink, MAXIMUM_ITEM_NAME_LENGTH)
+
+    create_order(create_purchase_unit_info(permalink: product.unique_permalink,
+                                           item_name:,
+                                           currency: merchant_account.currency,
+                                           merchant_id: merchant_account.charge_processor_merchant_id,
+                                           descriptor: sanitize_for_paypal(product.statement_description, MAXIMUM_DESCRIPTOR_LENGTH),
+                                           price_cents_usd:,
+                                           shipping_cents_usd: 0,
+                                           tax_cents_usd:,
+                                           fee_cents_usd:,
+                                           total_cents_usd: price_cents_usd + tax_cents_usd,
+                                           quantity:))
   end
 
   def self.paypal_order_info_from_charge(charge)
@@ -576,6 +645,11 @@ class PaypalChargeProcessor
     end
   end
 
+  # A 404 alone is not enough: only PayPal's own RESOURCE_NOT_FOUND says the order is gone.
+  def self.order_not_found_response?(api_response)
+    api_response.status_code == 404 && api_response.result.try(:name) == "RESOURCE_NOT_FOUND"
+  end
+
   def self.capture(order_id:, billing_agreement_id: nil)
     paypal_rest_api = PaypalRestApi.new
     api_response = paypal_rest_api.capture(order_id:, billing_agreement_id:)
@@ -606,7 +680,8 @@ class PaypalChargeProcessor
 
   def search_charge(purchase:)
     if purchase.paypal_order_id.present?
-      get_charge_for_order_api(nil, purchase.paypal_order_id)
+      expected = self.class.paypal_order_info_from_charge(purchase.charge) if purchase.charge&.buyer_approved_paypal_order?
+      get_charge_for_order_api(nil, purchase.paypal_order_id, expected:)
     end
   end
 
@@ -633,20 +708,53 @@ class PaypalChargeProcessor
                                     self.class.paypal_order_info_from_charge(charge_or_purchase) :
                                     self.class.paypal_order_info(charge_or_purchase)
 
-    if chargeable.instance_of?(PaypalApprovedOrderChargeable)
-      update_invoice_id(order_id: charge_or_purchase.paypal_order_id, invoice_id: reference)
-      capture_order(order_id: charge_or_purchase.paypal_order_id, expected_purchase_unit_info:)
+    approved = chargeable.is_a?(PaypalApprovedOrderChargeable)
+    order_id = approved ? chargeable.fingerprint : self.class.create_order(expected_purchase_unit_info)
+
+    if approved && charge_or_purchase.is_a?(Purchase) && charge_or_purchase.paypal_order_id != order_id
+      raise ChargeProcessorInvalidRequestError, "PayPal order does not belong to this purchase"
+    end
+    if approved && charge_or_purchase.is_a?(Charge)
+      order = self.class.fetch_order(order_id:)
+      units = Array(order["purchase_units"])
+      unit = units.first
+      unless units.one? && order["status"] == "APPROVED" && unit["invoice_id"].blank?
+        raise ChargeProcessorInvalidRequestError, "PayPal order is not available for this checkout"
+      end
+      verify_order_unit!(unit, expected_purchase_unit_info)
+      unless platform_fee_matches?(unit.dig("payment_instruction", "platform_fees"), expected_purchase_unit_info)
+        platform_fee = expected_purchase_unit_info.slice(:currency, :fee)
+      end
+      unless money_matches?(unit["amount"], expected_purchase_unit_info[:total], expected_purchase_unit_info[:currency])
+        raise ChargeProcessorInvalidRequestError, "PayPal order total does not match checkout"
+      end
+    end
+
+    charge_or_purchase.transaction do
+      charge_or_purchase.buyer_approved_paypal_order = true if approved && charge_or_purchase.is_a?(Charge)
+      charge_or_purchase.update!(paypal_order_id: order_id)
+      if charge_or_purchase.is_a?(Charge)
+        charge_or_purchase.purchases.each { |purchase| purchase.update!(paypal_order_id: order_id) }
+      end
+    end
+
+    if approved
+      update_invoice_id(order_id:, invoice_id: reference, platform_fee:)
+      begin
+        capture_order(order_id:, expected_purchase_unit_info:)
+      rescue ChargeProcessorUnavailableError, *INTERNET_EXCEPTIONS
+        raise unless charge_or_purchase.is_a?(Charge)
+        # PayPal can complete capture after the request times out. Recovery reads the saved order.
+        PaypalChargeIntent.new(pending_review: true)
+      end
     else
-      paypal_order_id = self.class.create_order(expected_purchase_unit_info)
-      charge_or_purchase.update!(paypal_order_id:)
-      charge_or_purchase.purchases.each { |purchase| purchase.update!(paypal_order_id:) } if charge_or_purchase.is_a?(Charge)
-      capture_order(order_id: paypal_order_id, billing_agreement_id: chargeable.fingerprint)
+      capture_order(order_id:, billing_agreement_id: chargeable.fingerprint)
     end
   end
 
-  def update_invoice_id(order_id:, invoice_id:)
+  def update_invoice_id(order_id:, invoice_id:, platform_fee: nil)
     paypal_rest_api = PaypalRestApi.new
-    api_response = paypal_rest_api.update_invoice_id(order_id:, invoice_id:)
+    api_response = paypal_rest_api.update_invoice_id(order_id:, invoice_id:, platform_fee:)
 
     unless paypal_rest_api.successful_response?(api_response)
       error_message = PaypalChargeProcessor.build_error_message("Failed PayPal update order: ",
@@ -662,18 +770,15 @@ class PaypalChargeProcessor
     if capture.status.downcase == PaypalApiPaymentStatus::COMPLETED.downcase ||
         (capture.status.downcase == PaypalApiPaymentStatus::PENDING.downcase &&
             capture.status_details.reason.upcase == "PENDING_REVIEW")
-      if expected_purchase_unit_info.present?
-        begin
-          ensure_captured_amount_matches!(capture, expected_purchase_unit_info)
-        rescue ChargeProcessorError => e
-          refund_mismatched_capture!(paypal_transaction, capture)
-          raise e
-        end
+      if expected_purchase_unit_info
+        order = self.class.open_struct_to_hash(paypal_transaction).deep_stringify_keys
+        verify_approved_capture!(order, expected_purchase_unit_info)
       end
       charge = PaypalCharge.new(paypal_transaction_id: capture.id,
                                 order_api_used: true,
                                 payment_details: paypal_transaction)
-      PaypalChargeIntent.new(charge:)
+      pending_review = expected_purchase_unit_info.present? && capture.status.downcase == PaypalApiPaymentStatus::PENDING.downcase
+      PaypalChargeIntent.new(charge:, pending_review:)
     else
       if capture.status.downcase == PaypalApiPaymentStatus::PENDING.downcase &&
           capture.status_details.reason.upcase == "ECHECK"
@@ -688,44 +793,74 @@ class PaypalChargeProcessor
     end
   end
 
-  def ensure_captured_amount_matches!(capture, expected_purchase_unit_info)
-    captured_amount = capture.amount
-    captured_currency = captured_amount&.currency_code
-    captured_value = captured_amount&.value
-    expected_currency = expected_purchase_unit_info[:currency].to_s.upcase
+  def verify_approved_capture!(order, expected)
+    unit = order.fetch("purchase_units").sole
+    capture = unit.fetch("payments").fetch("captures").sole
+    unless money_matches?(capture["amount"], expected[:total], expected[:currency])
+      raise ChargeProcessorInvalidRequestError, "PayPal captured amount does not match Gumroad order amount"
+    end
+    if expected[:invoice_id].present? && unit["invoice_id"] != expected[:invoice_id]
+      raise ChargeProcessorInvalidRequestError, "PayPal capture belongs to another invoice"
+    end
+    verify_order_unit!(unit, expected)
+    if capture["status"].casecmp?("COMPLETED") && !platform_fee_matches?(capture.dig("seller_receivable_breakdown", "platform_fees"), expected)
+      raise ChargeProcessorInvalidRequestError, "PayPal order platform fee does not match the purchase being charged"
+    end
+  rescue ChargeProcessorError
+    if expected[:invoice_id].blank? || unit["invoice_id"] == expected[:invoice_id]
+      refund_mismatched_capture!(unit, capture)
+    end
+    raise
+  end
 
-    if captured_currency.blank? || captured_value.blank? || !captured_currency.casecmp?(expected_currency)
-      raise ChargeProcessorError, "PayPal captured amount does not match Gumroad order amount"
+  def verify_order_unit!(unit, expected)
+    if expected[:merchant_id].present? && unit.dig("payee", "merchant_id") != expected[:merchant_id]
+      raise ChargeProcessorInvalidRequestError, "PayPal order payee does not match the seller being charged"
     end
 
-    begin
-      captured_total = BigDecimal(captured_value.to_s)
-      expected_total = BigDecimal(expected_purchase_unit_info[:total].to_s)
-    rescue ArgumentError, TypeError
-      raise ChargeProcessorError, "PayPal captured amount does not match Gumroad order amount"
-    end
-
-    if captured_total != expected_total
-      raise ChargeProcessorError, "PayPal captured amount does not match Gumroad order amount"
+    items = expected[:items] || [{ sku: expected[:product_permalink], quantity: expected[:quantity] }]
+    if items.any? { |item| item[:sku].present? }
+      expected_items = items.map { |item| [item[:sku], item[:quantity].to_s] }
+      actual_items = Array(unit["items"]).map { |item| [item["sku"], item["quantity"]] }
+      unless actual_items.tally == expected_items.tally
+        raise ChargeProcessorInvalidRequestError, "PayPal order items do not match the product being purchased"
+      end
     end
   end
 
-  # Reverses a capture that already settled with the wrong amount so the underpayment
-  # doesn't sit unreconciled — a mismatch here means real money moved before the check
-  # in ensure_captured_amount_matches! ran. Swallows refund failures so the original
-  # amount-mismatch error still surfaces to the caller; Sentry has the refund failure for follow-up.
-  def refund_mismatched_capture!(paypal_transaction, capture)
-    merchant_id = paypal_transaction.purchase_units[0].payee.merchant_id
-    refund!(capture.id,
-            merchant_account: MerchantAccount.find_by(charge_processor_merchant_id: merchant_id),
-            paypal_order_purchase_unit_refund: true)
+  def platform_fee_matches?(fees, expected)
+    return true if expected[:fee].nil?
+    return true if fees.blank? && BigDecimal(expected[:fee].to_s).zero?
+
+    fee = Array(fees).first
+    payee = fee&.fetch("payee", nil)
+    partner = payee.present? && ((PAYPAL_PARTNER_ID.present? && payee["merchant_id"] == PAYPAL_PARTNER_ID) ||
+      (PAYPAL_PARTNER_EMAIL.present? && PAYPAL_PARTNER_EMAIL.casecmp?(payee["email_address"].to_s)))
+    Array(fees).one? && partner && money_matches?(fee["amount"], expected[:fee], expected[:currency])
+  end
+
+  def money_matches?(amount, expected_value, currency)
+    amount.present? && amount["currency_code"].to_s.casecmp?(currency.to_s) &&
+      BigDecimal(amount["value"].to_s, exception: false) == BigDecimal(expected_value.to_s, exception: false)
+  end
+
+  def refund_mismatched_capture!(unit, capture)
+    merchant_account = MerchantAccount.find_by(charge_processor_merchant_id: unit.dig("payee", "merchant_id"))
+    refund!(capture.fetch("id"), merchant_account:, paypal_order_purchase_unit_refund: true)
   rescue StandardError => e
-    ErrorNotifier.notify(e, capture_id: capture.id, reason: "mismatched_capture_refund_failed")
+    ErrorNotifier.notify(e, capture_id: capture["id"], reason: "mismatched_capture_refund_failed")
   end
 
-  def refund!(charge_id, amount_cents: nil, merchant_account: nil, paypal_order_purchase_unit_refund: nil, purchase: nil, **_args)
+  class RefundOrderMismatch < ChargeProcessorInvalidRequestError; end
+
+  # Only confirmed refusals can skip the retry and alert. Express Checkout also
+  # reports internal errors in the same range as 10009 and 10011.
+  REFUND_REFUSALS = %w[10009 10011 REFUND_NOT_ALLOWED PAYEE_ACCOUNT_RESTRICTED PAYEE_ACCOUNT_CLOSED
+                       PAYEE_ACCOUNT_LOCKED_OR_CLOSED TRANSACTION_DISPUTED REFUND_TIME_LIMIT_EXCEEDED].freeze
+
+  def refund!(charge_id, amount_cents: nil, merchant_account: nil, paypal_order_purchase_unit_refund: nil, purchase: nil, paypal_request_id: nil, **_args)
     if paypal_order_purchase_unit_refund
-      refund_response = refund_order_purchase_unit!(charge_id, merchant_account, amount_cents, purchase:)
+      refund_response = refund_order_purchase_unit!(charge_id, merchant_account, amount_cents, purchase:, paypal_request_id:)
       PaypalOrderRefund.new(refund_response, charge_id)
     else
       if amount_cents.nil?
@@ -744,7 +879,8 @@ class PaypalChargeProcessor
         when PaypalApiErrorCodeRange::REFUND_VALIDATION
           raise ChargeProcessorAlreadyRefundedError, error.LongMessage if error.LongMessage[/been fully refunded/].present?
 
-          raise ChargeProcessorInvalidRequestError, PaypalChargeProcessor.build_error_message(error_code, error.LongMessage)
+          raise ChargeProcessorInvalidRequestError.new(PaypalChargeProcessor.build_error_message(error_code, error.LongMessage),
+                                                       processor_error_code: error_code.to_s)
         when PaypalApiErrorCodeRange::REFUND_FAILURE
           raise ChargeProcessorCardError.new(error_code, error.LongMessage, charge_id:)
         else
@@ -849,25 +985,48 @@ class PaypalChargeProcessor
       raise ChargeProcessorUnavailableError, e
     end
 
-    def get_charge_for_order_api(capture_id, order_id)
+    def get_charge_for_order_api(capture_id, order_id, expected: nil)
       order_details = PaypalChargeProcessor.fetch_order(order_id:)
-      capture_id ||= order_details["purchase_units"][0]["payments"]["captures"][0]["id"]
+      capture = order_details.dig("purchase_units", 0, "payments", "captures", 0)
+      return unless capture || expected
+      if expected && capture && capture["status"].casecmp?("COMPLETED")
+        verify_approved_capture!(order_details, expected)
+      end
+      capture_id ||= capture&.fetch("id")
       PaypalCharge.new(paypal_transaction_id: capture_id,
                        order_api_used: true,
                        payment_details: order_details)
     end
 
-    def refund_order_purchase_unit!(capture_id, merchant_account, amount_cents, purchase: nil)
+    def refund_order_purchase_unit!(capture_id, merchant_account, amount_cents, purchase:, paypal_request_id:)
       paypal_rest_api = PaypalRestApi.new
-      refund_amount_cents = refund_amount_in_merchant_currency_cents(paypal_rest_api, capture_id, amount_cents, merchant_account, purchase)
+      options = {}
+      if paypal_request_id
+        options[:request_id] = paypal_request_id
+        amount_key = "paypal:refund:#{capture_id}:#{paypal_request_id}" if purchase&.is_part_of_combined_charge?
+      end
+
+      # A timeout can empty a shared capture. Replay the original amount for the
+      # same job and keep it through PayPal's 45-day window from the last request.
+      saved_amount = $redis.get(amount_key) if amount_key
+      refund_amount_cents = saved_amount&.to_i || refund_amount_in_merchant_currency_cents(paypal_rest_api, capture_id, amount_cents, merchant_account, purchase, require_order: amount_key.present?)
       if amount_cents.present? && refund_amount_cents <= 0
         raise ChargeProcessorAlreadyRefundedError, "Capture #{capture_id} has no remaining balance to refund"
+      end
+      if amount_key
+        $redis.set(amount_key, refund_amount_cents, nx: true, ex: 46.days.to_i)
+        saved_amount = $redis.get(amount_key)
+        raise ChargeProcessorUnavailableError, "PayPal refund amount expired before the request." unless saved_amount
+
+        refund_amount_cents = Integer(saved_amount)
+        $redis.expire(amount_key, 46.days.to_i)
       end
 
       api_response = paypal_rest_api.refund(
         capture_id:,
         merchant_account:,
-        amount: self.class.formatted_amount_for_paypal(refund_amount_cents, merchant_account.currency)
+        amount: self.class.formatted_amount_for_paypal(refund_amount_cents, merchant_account.currency),
+        **options
       )
 
       self.class.log_paypal_api_response("Refund Order Purchase Unit", capture_id, api_response)
@@ -875,7 +1034,7 @@ class PaypalChargeProcessor
         api_response.result
       else
         error_message = PaypalChargeProcessor.build_error_message("Failed refund capture id - #{capture_id}", PaypalChargeProcessor.paypal_rejection_description(api_response))
-        raise determine_refund_order_error(api_response), error_message
+        raise self.class.build_paypal_rejection(determine_refund_order_error(api_response), error_message, api_response)
       end
     end
 
@@ -884,17 +1043,81 @@ class PaypalChargeProcessor
     # from PayPal's recorded per-item value (avoiding USD→merchant-currency drift) and capped
     # at the capture's remaining balance. Otherwise falls back to converting the USD amount,
     # rounded down to never overshoot the capture.
-    def refund_amount_in_merchant_currency_cents(paypal_rest_api, capture_id, amount_cents, merchant_account, purchase)
-      if purchase&.paypal_order_id.present? && purchase.respond_to?(:is_part_of_combined_charge?) && purchase.is_part_of_combined_charge?
-        paypal_order = paypal_rest_api.fetch_order(order_id: purchase.paypal_order_id)&.result
-        purchase_unit = paypal_order&.purchase_units&.find { |pu| pu.payments&.captures&.any? { |c| c.id == capture_id } }
+    def refund_amount_in_merchant_currency_cents(paypal_rest_api, capture_id, amount_cents, merchant_account, purchase, require_order:)
+      if require_order || (purchase&.paypal_order_id.present? && purchase.respond_to?(:is_part_of_combined_charge?) && purchase.is_part_of_combined_charge?)
+        response = paypal_rest_api.fetch_order(order_id: purchase.paypal_order_id) if purchase.paypal_order_id.present?
+        if require_order && response && self.class.order_not_found_response?(response)
+          raise RefundOrderMismatch, "PayPal could not find the order."
+        end
+        if require_order && !(response && paypal_rest_api.successful_response?(response))
+          raise ChargeProcessorUnavailableError, "PayPal could not load the order for this refund."
+        end
+
+        purchase_unit = response&.result&.purchase_units&.find { |pu| pu.payments&.captures&.any? { |c| c.id == capture_id } }
+        if require_order && !purchase_unit
+          raise RefundOrderMismatch, "The PayPal order does not include this capture." if response.result&.purchase_units.present?
+
+          raise ChargeProcessorUnavailableError, "PayPal did not return the capture for this refund."
+        end
         if purchase_unit
           desired = item_refund_cents_from_paypal(purchase_unit, purchase, amount_cents)
           return [desired, remaining_capture_cents(purchase_unit, capture_id)].min if desired
+          # A one-item cart also sets is_part_of_combined_charge. Zero omits the
+          # amount for a full refund even if the product permalink has changed.
+          if require_order
+            return 0 if amount_cents.nil? && purchase_unit.items&.one? && purchase.charge&.purchases&.one?
+
+            raise RefundOrderMismatch, "The PayPal order does not identify a single item to refund."
+          end
         end
       end
 
       self.class.format_money_floored(amount_cents, merchant_account.currency)
+    rescue RefundOrderMismatch
+      raise unless amount_cents.to_i.positive? && merchant_account.currency.to_s.casecmp?("usd")
+      raise unless capture_id.present? && purchase.charge&.processor_transaction_id == capture_id
+
+      # The order builder divides integer cents by quantity. If it dropped a
+      # remainder, refunding the stored price could take money from another item.
+      quantity = purchase.quantity
+      price = self.class.price_cents(purchase)
+      raise unless quantity.to_i.positive? && (price % quantity).zero?
+
+      if purchase_unit
+        raise unless purchase_unit.amount&.currency_code.to_s.casecmp?("usd")
+        sku = purchase.link&.unique_permalink
+        raise if sku.blank?
+        matched = purchase_unit.items&.one? do |item|
+          item.sku == sku && item.quantity.to_i == quantity && item.unit_amount.currency_code.to_s.casecmp?("usd") &&
+            BigDecimal(item.unit_amount.value) * 100 * quantity == price
+        end
+        raise unless matched
+        raise if purchase_unit.payments.refunds&.any? { |refund| refund_counts_against_capture?(refund, capture_id) }
+
+        capture = purchase_unit.payments.captures.find { |c| c.id == capture_id }
+      else
+        raise unless self.class.order_not_found_response?(response)
+
+        capture = fetch_refund_capture!(paypal_rest_api, capture_id, merchant_account)
+        raise unless capture.supplementary_data&.related_ids&.order_id == purchase.paypal_order_id
+      end
+
+      # PayPal cannot tell us which purchase a direct refund covered.
+      raise ChargeProcessorUnavailableError, "PayPal has not confirmed the capture." if capture.status.blank? || capture.status == "PENDING"
+      raise unless capture.status == "COMPLETED" && capture.amount&.currency_code.to_s.casecmp?("usd")
+      raise unless BigDecimal(capture.amount.value) * 100 >= amount_cents
+
+      amount_cents
+    end
+
+    def fetch_refund_capture!(paypal_rest_api, capture_id, merchant_account)
+      response = paypal_rest_api.fetch_capture(capture_id:, merchant_account:)
+      raise RefundOrderMismatch, "PayPal could not find the capture." if response && self.class.order_not_found_response?(response)
+      unless response && paypal_rest_api.successful_response?(response) && response.result&.id == capture_id
+        raise ChargeProcessorUnavailableError, "PayPal could not load the capture for this refund."
+      end
+
+      response.result
     end
 
     def item_refund_cents_from_paypal(purchase_unit, purchase, amount_cents)
@@ -956,15 +1179,16 @@ class PaypalChargeProcessor
       scale = paypal_cents_scale(capture.amount&.currency_code)
       captured = (BigDecimal(capture.amount.value) * scale).to_i
       refunded = (purchase_unit.payments.refunds || []).sum do |r|
-        next 0 unless refund_belongs_to_capture?(r, capture_id)
-        # A FAILED or CANCELLED refund never moved money, so it must not consume the
-        # capture's refundable balance — counting it would block a legitimate retry of
-        # that refund forever. Refunds without a status (older payloads) stay counted.
-        status = r.respond_to?(:status) ? r.status.to_s.upcase : ""
-        next 0 if %w[FAILED CANCELLED].include?(status)
+        next 0 unless refund_counts_against_capture?(r, capture_id)
         (BigDecimal(r.amount.value) * scale).to_i
       end
       captured - refunded
+    end
+
+    def refund_counts_against_capture?(refund, capture_id)
+      # Older payloads omit the status. Only ignore refunds that never moved money.
+      status = refund.respond_to?(:status) ? refund.status.to_s.upcase : ""
+      !%w[FAILED CANCELLED].include?(status) && refund_belongs_to_capture?(refund, capture_id)
     end
 
     # PayPal Orders v2 lists refunds at the purchase-unit level rather than nested under
@@ -1012,6 +1236,8 @@ class PaypalChargeProcessor
         ChargeProcessorUnavailableError
       elsif api_response.result.name == "UNPROCESSABLE_ENTITY" && issue == "AGREEMENT_ALREADY_CANCELLED"
         ChargeProcessorPayerCancelledBillingAgreementError
+      elsif api_response.result.name == "UNPROCESSABLE_ENTITY" && issue == "ORDER_ALREADY_CAPTURED"
+        ChargeProcessorOrderAlreadyCapturedError
       elsif api_response.result.name == "UNPROCESSABLE_ENTITY" && issue == "TRANSACTION_REFUSED"
         ChargeProcessorPaymentDeclinedByPayerAccountError
       elsif api_response.result.name == "UNPROCESSABLE_ENTITY" && issue == "PAYEE_ACCOUNT_RESTRICTED"
@@ -1024,6 +1250,10 @@ class PaypalChargeProcessor
     end
 
     def determine_refund_order_error(api_response)
+      status = api_response.status_code
+      # A token error or a refund still in progress says nothing about the seller's ability to refund.
+      return ChargeProcessorUnavailableError if [401, 408, 409, 429].include?(status) || (500..599).cover?(status)
+
       issue = api_response.result.details&.first&.issue
       if api_response.result.name == "INTERNAL_ERROR"
         ChargeProcessorUnavailableError

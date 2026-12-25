@@ -1,0 +1,444 @@
+// The shared vocabulary. docs/emails.md shows the markup for each of these.
+
+.email {
+  // Buttons are inline-block links: padding on a display:block <a> paints but is not tappable in
+  // Gmail on iOS.
+  .button {
+    display: inline-block;
+    box-sizing: border-box;
+    padding: 11px 20px;
+    background-color: $color-surface;
+    border: 1px solid $color-control-border;
+    border-radius: $radius-control;
+    color: $color-heading;
+    // No font-family, for the reason given on the headings in _base.scss.
+    font-size: 16px;
+    font-weight: 500;
+    line-height: 24px;
+    text-align: center;
+    text-decoration: none;
+  }
+
+  // Outlook on Windows paints a link's fill behind its text only, and leaves the padding empty.
+  // For Outlook alone, the padding becomes a border in the fill's colour. An outline button needs
+  // nothing: its border already sits around the padding there.
+  .button.primary {
+    background-color: $color-heading;
+    border-color: $color-heading;
+    color: $color-surface;
+    mso-padding-alt: 0;
+    mso-border-alt: solid $color-heading 8pt;
+  }
+
+  .button.accent {
+    background-color: $color-accent;
+    border-color: $color-accent;
+    color: $color-heading;
+    mso-padding-alt: 0;
+    mso-border-alt: solid $color-accent 8pt;
+  }
+
+  .button.full {
+    width: 100%;
+  }
+
+  .actions .button {
+    margin: 0 8px 8px 0;
+  }
+
+  table.details {
+    // The gap around the table comes from its container, not from its outer rows.
+    tr:first-child > th,
+    tr:first-child > td {
+      padding-top: 0;
+    }
+
+    tr:last-child > th,
+    tr:last-child > td {
+      padding-bottom: 0;
+    }
+
+    // Either column may hold seller text of any length (a product name as the label), so each
+    // may break a long word and neither may be squeezed below a short label or a price.
+    th {
+      min-width: 96px;
+      word-break: break-word;
+    }
+
+    // A label held on one line is fixed text, already as narrow as it can go.
+    th.nowrap {
+      min-width: 0;
+    }
+
+    td {
+      min-width: 88px;
+      text-align: right;
+      word-break: break-word;
+    }
+
+    // Rows that are not a label/value pair: a group heading or an unlabelled value, colspan 2.
+    th.wide {
+      color: $color-heading;
+      font-weight: 600;
+    }
+
+    td.wide {
+      text-align: left;
+    }
+
+    // A label over a value that is a sentence (a gift message): right-aligned prose is hard to read.
+    th.above {
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+
+    tr.below > td {
+      padding-top: 4px;
+    }
+
+    // The closing row of a price breakdown.
+    tr.total th,
+    tr.total td {
+      color: $color-heading;
+      font-weight: 600;
+    }
+  }
+
+  table.list {
+    th,
+    td {
+      padding-right: 12px;
+    }
+
+    // Restated: a thead's only row is also a last row, which the base rule strips of its divider.
+    thead th {
+      padding-bottom: 8px;
+      border-bottom: 1px solid $color-border;
+      font-size: 13px;
+      line-height: 20px;
+    }
+
+    td {
+      word-break: break-word;
+    }
+
+    tr:last-child > td {
+      padding-bottom: 0;
+    }
+
+    th:last-child,
+    td:last-child {
+      padding-right: 0;
+      text-align: right;
+    }
+
+    // Numeric columns before the last one.
+    .number {
+      text-align: right;
+      white-space: nowrap;
+    }
+  }
+
+  .stat {
+    padding: 16px;
+    background-color: $color-subtle;
+    border-radius: $radius-box;
+    text-align: center;
+  }
+
+  .stat-value {
+    color: $color-heading;
+    font-size: 24px;
+    font-weight: 600;
+    line-height: 32px;
+  }
+
+  .stat-label {
+    color: $color-muted;
+    font-size: 13px;
+    line-height: 20px;
+  }
+
+  table.stats {
+    margin: 0 0 $gap-block;
+
+    > tbody > tr > td,
+    > tr > td {
+      width: 50%;
+      padding: 4px;
+      border: none;
+    }
+
+    // An 8px gutter between tiles, none outside them.
+    > tbody > tr > td:first-child,
+    > tr > td:first-child {
+      padding-left: 0;
+    }
+
+    > tbody > tr > td:last-child,
+    > tr > td:last-child {
+      padding-right: 0;
+    }
+  }
+
+  // A tinted panel for a quote, a review, a product, a code. It always sits inside the bordered
+  // main card, so it takes a fill and no visible border of its own.
+  // Outlook on Windows paints a div's fill behind its paragraphs only, so the fill is dropped
+  // there (mso-shading). It also draws a div's right border past the card's edge, so the panel
+  // has no visible border there either: its border is the fill's colour, which cannot be seen on
+  // the white card. In Outlook a panel is its inset alone.
+  .card {
+    padding: 15px;
+    background-color: $color-subtle;
+    border: 1px solid $color-subtle;
+    border-radius: $radius-box;
+    mso-shading: $color-surface;
+  }
+
+  // Stacked cards, and the line that follows one.
+  .card + .card,
+  .card + p {
+    margin-top: 16px;
+  }
+
+  // A tinted notice. Variant: warning.
+  .callout {
+    padding: 14px 16px;
+    background-color: $color-info-bg;
+    border-radius: $radius-box;
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .callout.warning {
+    background-color: $color-warning-bg;
+  }
+
+  // Centred opener: image or avatar, a title, a big figure, one line of context.
+  .hero {
+    text-align: center;
+
+    img {
+      display: inline-block;
+      margin: 0 0 12px;
+    }
+
+    h1,
+    h2 {
+      margin-bottom: 4px;
+    }
+
+    p {
+      color: $color-muted;
+    }
+
+    // The line above the figure. In an opening hero it is the email's title, an <h1>, so the
+    // text styles are restated for it.
+    .eyebrow {
+      margin-bottom: 4px;
+      color: $color-muted;
+      font-size: 16px;
+      font-weight: 400;
+      line-height: 24px;
+      letter-spacing: 0;
+    }
+
+    // The big number: a <p> that looks like an <h1>, because an amount is not a heading.
+    .figure {
+      margin-bottom: 4px;
+      color: $color-heading;
+      font-size: 36px;
+      font-weight: 600;
+      line-height: 44px;
+      letter-spacing: -0.02em;
+    }
+
+    > *:last-child {
+      margin-bottom: 0;
+    }
+  }
+
+  .avatar {
+    display: inline-block;
+    width: 24px;
+    height: 24px;
+    border-radius: $radius-pill;
+    vertical-align: middle;
+    // An upload that is not square is cropped to the circle, not squeezed into it.
+    object-fit: cover;
+  }
+
+  .avatar.large {
+    width: 56px;
+    height: 56px;
+  }
+
+  // Who wrote a review or a reply: avatar, name, optional pill.
+  .byline {
+    font-size: 14px;
+    line-height: 24px;
+
+    .avatar {
+      margin-right: 6px;
+    }
+
+    .pill {
+      margin-left: 4px;
+    }
+  }
+
+  // <div class="stars"> holding five 20px star images.
+  .stars {
+    margin: 0 0 8px;
+    line-height: 20px;
+
+    img {
+      display: inline-block;
+      width: 20px;
+      height: 20px;
+      vertical-align: top;
+    }
+  }
+
+  .video-thumbnail img {
+    display: block;
+    width: 100%;
+    border-radius: $radius-box;
+  }
+
+  // 16:9 without an image to give it height.
+  .video-placeholder {
+    height: 0;
+    padding-top: 56.25%;
+    background-color: $color-heading;
+    border-radius: $radius-box;
+  }
+
+  // A one-time code or licence key, large and easy to select.
+  .code {
+    padding: 16px;
+    background-color: $color-subtle;
+    border: 1px solid $color-border;
+    border-radius: $radius-box;
+    color: $color-heading;
+    font-family: $font-family-mono;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    line-height: 28px;
+    text-align: center;
+    word-break: break-word;
+  }
+
+  .pill {
+    display: inline-block;
+    padding: 2px 10px;
+    background-color: $color-page;
+    border-radius: $radius-pill;
+    color: $color-text;
+    font-size: 13px;
+    line-height: 20px;
+  }
+
+  // A product row: thumbnail, name and byline, price.
+  table.product {
+    > tbody > tr > td,
+    > tr > td {
+      vertical-align: middle;
+    }
+  }
+
+  // Several product rows in one card or under one heading.
+  table.product + table.product {
+    margin-top: 12px;
+  }
+
+  .product-thumbnail {
+    width: 64px;
+
+    a {
+      text-decoration: none;
+    }
+
+    img {
+      display: block;
+      width: 64px;
+      height: 64px;
+      border-radius: $radius-thumbnail;
+      object-fit: cover;
+    }
+  }
+
+  table.product .product-info {
+    padding: 0 12px;
+    // A seller's product name can be one long word, which would otherwise set the row's width.
+    word-break: break-word;
+  }
+
+  // No thumbnail cell before it.
+  table.product .product-info:first-child {
+    padding-left: 0;
+  }
+
+  .product-name {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 22px;
+
+    a {
+      text-decoration: none;
+    }
+  }
+
+  .product-byline {
+    margin: 2px 0 0;
+    color: $color-muted;
+    font-size: 14px;
+    line-height: 20px;
+
+    a {
+      text-decoration: none;
+    }
+
+    .avatar {
+      margin-right: 6px;
+    }
+  }
+
+  table.product .product-price {
+    color: $color-heading;
+    font-weight: 600;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  // A struck list price beside the discounted one.
+  .product-price s {
+    margin-right: 4px;
+    color: $color-muted;
+    font-weight: 400;
+  }
+
+  .muted {
+    color: $color-muted;
+  }
+
+  .small {
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .nowrap {
+    white-space: nowrap;
+  }
+
+  .preserve-lines {
+    white-space: pre-wrap;
+  }
+
+  // For a raw URL or key printed as text, inside a table cell or wherever it must break anywhere.
+  .break-word {
+    word-break: break-word;
+  }
+}

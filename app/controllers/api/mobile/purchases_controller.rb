@@ -2,13 +2,15 @@
 
 class Api::Mobile::PurchasesController < Api::Mobile::BaseController
   before_action { doorkeeper_authorize! :mobile_api }
+  before_action :require_confirmed_user
   before_action :fetch_purchase, only: [:purchase_attributes, :archive, :unarchive, :destroy]
   DEFAULT_SEARCH_RESULTS_SIZE = 10
   DEFAULT_PER_PAGE = 100
   MAX_PER_PAGE = 100
+  MAX_SEARCH_RESULTS_SIZE = 100
 
   def index
-    purchases = current_resource_owner.purchases.for_mobile_listing
+    purchases = library_owner.purchases.for_mobile_listing
     page = (params[:page] || 1).to_i
     per_page = [[(params[:per_page] || DEFAULT_PER_PAGE).to_i, 1].max, MAX_PER_PAGE].min
     pagination = Pagy.new(count: purchases.count, page: page, limit: per_page)
@@ -17,7 +19,7 @@ class Api::Mobile::PurchasesController < Api::Mobile::BaseController
     render json: {
       success: true,
       products: purchases_json,
-      user_id: current_resource_owner.external_id,
+      user_id: library_owner.external_id,
       meta: { pagination: PagyPresenter.new(pagination).metadata }
     }
   end
@@ -25,14 +27,14 @@ class Api::Mobile::PurchasesController < Api::Mobile::BaseController
   def search
     purchases = search_purchases
     page = (params[:page] || 1).to_i
-    items = (params[:items] || DEFAULT_SEARCH_RESULTS_SIZE).to_i
+    items = [[(params[:items] || DEFAULT_SEARCH_RESULTS_SIZE).to_i, 1].max, MAX_SEARCH_RESULTS_SIZE].min
 
     pagination = Pagy.new(count: purchases.count(:all), page: page, limit: items)
     paginated_purchases = purchases.offset((page - 1) * items).limit(items)
 
     render json: {
       success: true,
-      user_id: current_resource_owner.external_id,
+      user_id: library_owner.external_id,
       # `product_updates_data` (the creator posts this buyer is entitled to see for each
       # product) is deliberately left out of this response. Deciding that entitlement
       # means, for every product on the page, reading the seller's whole published-post
@@ -46,7 +48,7 @@ class Api::Mobile::PurchasesController < Api::Mobile::BaseController
       # apps did cache the field for offline use, but they read it from #index and from
       # UrlRedirectsController#url_redirect_attributes, which both still return it.
       purchases: purchases_to_json(paginated_purchases, include_product_updates: false),
-      sellers: sellers_from_purchases(purchases),
+      sellers: sellers_from_purchases(purchases, paginated_purchases),
       meta: { pagination: PagyPresenter.new(pagination).metadata }
     }
   end
@@ -85,13 +87,29 @@ class Api::Mobile::PurchasesController < Api::Mobile::BaseController
   end
 
   private
+    def library_owner
+      impersonated_user || account_holder
+    end
+
+    # Same rule as the web library: an unconfirmed account may not see purchases made with its address.
+    def require_confirmed_user
+      return if library_owner.confirmed?
+
+      render json: { success: false, message: "Please confirm your email address before you can see your purchases." }, status: :forbidden
+    end
+
     def fetch_purchase
-      @purchase = current_resource_owner.purchases.find_by_external_id(params[:id])
+      @purchase = library_owner.purchases.find_by_external_id(params[:id])
       render json: { success: false, message: "Could not find purchase" }, status: :not_found if @purchase.nil? || (!@purchase.successful_and_not_reversed? && !@purchase.subscription)
     end
 
     def purchases_to_json(purchases, include_product_updates: true)
       purchases_array = purchases.to_a
+      # Each row serializes `link.as_json(mobile: true)`, which reads
+      # `thumbnail_or_cover_url` -> `thumbnail_alive.url`. `for_mobile_listing` loads the
+      # Thumbnail row, but not its Active Storage chain: without the one below, the
+      # attachment, blob, variant record and variant image were one SELECT per row
+      # (GUMROAD-2GQ). Same chain as `DashboardProductsPagePresenter::THUMBNAIL_INCLUDES`.
       ActiveRecord::Associations::Preloader.new(
         records: purchases_array,
         associations: [
@@ -101,17 +119,22 @@ class Api::Mobile::PurchasesController < Api::Mobile::BaseController
           :url_redirect,
           :product_review,
           :refunds,
-          { link: { user: { avatar_attachment: :blob } } },
+          { link: {
+            user: { avatar_attachment: :blob },
+            thumbnail_alive: { file_attachment: { blob: { variant_records: { image_attachment: :blob } } } },
+          } },
           { subscription: { true_original_purchase: :product_review } }
         ]
       ).call
       Purchase.preload_product_updates_data!(purchases_array) if include_product_updates
-      UrlRedirect.preload_latest_media_locations!(purchases_array.filter_map(&:url_redirect))
+      url_redirects = purchases_array.filter_map(&:url_redirect)
+      UrlRedirect.preload_latest_media_locations!(url_redirects)
+      UrlRedirect.preload_alive_product_files!(url_redirects)
       purchases_array.map { |purchase| purchase.json_data_for_mobile(include_product_updates:) }
     end
 
     def search_purchases
-      purchases = current_resource_owner.purchases.for_mobile_listing
+      purchases = library_owner.purchases.for_mobile_listing
 
       if params[:q].present?
         query = "%#{ActiveRecord::Base.sanitize_sql_like(params[:q])}%"
@@ -152,8 +175,11 @@ class Api::Mobile::PurchasesController < Api::Mobile::BaseController
       purchases
     end
 
-    def sellers_from_purchases(purchases)
-      seller_counts = purchases.group(:seller_id).count
+    # Only the sellers on the returned page are built; each keeps its count across the
+    # whole result set. The page is already loaded by purchases_to_json when this runs.
+    def sellers_from_purchases(purchases, paginated_purchases)
+      page_seller_ids = paginated_purchases.map(&:seller_id).uniq
+      seller_counts = purchases.where(seller_id: page_seller_ids).group(:seller_id).count
       sellers = User.where(id: seller_counts.keys).index_by(&:id)
       seller_counts.map do |seller_id, count|
         seller = sellers[seller_id]

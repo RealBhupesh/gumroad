@@ -36,6 +36,19 @@ describe LibraryController, :vcr, type: :controller, inertia: true do
       end
 
       it "passes the filter params through to the presenter and echoes them back" do
+        get :index, params: { sort: "purchase_date", query: "Visible", creators: "abc,def", bundles: "ghi", show_archived_only: "true", subscriptions_only: "true", page: "1" }
+
+        expect(inertia.props[:search]).to eq(
+          sort: "purchase_date",
+          query: "Visible",
+          creators: ["abc", "def"],
+          bundles: [],
+          show_archived_only: false,
+          subscriptions_only: true
+        )
+      end
+
+      it "forwards the bundles param on the Purchases tab" do
         get :index, params: { sort: "purchase_date", query: "Visible", creators: "abc,def", bundles: "ghi", show_archived_only: "true", page: "1" }
 
         expect(inertia.props[:search]).to eq(
@@ -43,7 +56,8 @@ describe LibraryController, :vcr, type: :controller, inertia: true do
           query: "Visible",
           creators: ["abc", "def"],
           bundles: ["ghi"],
-          show_archived_only: true
+          show_archived_only: true,
+          subscriptions_only: false
         )
       end
 
@@ -136,6 +150,16 @@ describe LibraryController, :vcr, type: :controller, inertia: true do
         expect(analytics.values.first[:analytics][:facebook_pixel_id]).to eq("1234567890")
       end
 
+      it "shows the receipt without seller analytics when the product has no creator" do
+        purchase = create(:free_purchase, purchaser: user)
+        purchase.link.update_column(:user_id, nil)
+
+        get :index, params: { purchase_id: purchase.external_id }
+
+        expect(inertia.props[:receipt_purchases]).to contain_exactly(include(id: purchase.external_id))
+        expect(inertia.props[:purchase_analytics]).to eq({})
+      end
+
       it "excludes purchases whose seller has no third-party analytics configured" do
         purchase = create(:free_purchase, purchaser: user, link: create(:product))
 
@@ -164,6 +188,9 @@ describe LibraryController, :vcr, type: :controller, inertia: true do
                                                           {
                                                             id: purchase.external_id,
                                                             email: purchase.email,
+                                                            free: true,
+                                                            seller_id: purchase.seller.external_id,
+                                                            seller_name: purchase.seller.name_or_username,
                                                             permalink: purchase.link.unique_permalink,
                                                             has_third_party_analytics: false,
                                                           }

@@ -111,7 +111,7 @@ describe "Product creation", type: :system, js: true do
     end
 
     context "physical products are enabled" do
-      before { seller.update!(can_create_physical_products: true) }
+      before { allow_any_instance_of(User).to receive(:can_create_physical_products?).and_return(true) }
 
       it "creates an physical product" do
         visit new_product_path
@@ -291,6 +291,51 @@ describe "Product creation", type: :system, js: true do
     end
   end
 
+  describe "price commas" do
+    it "explains how a typed comma is read" do
+      visit new_product_path
+
+      expect(page).to have_text("Use a comma for thousands (7,900) or for cents (7,90).")
+    end
+
+    { "1,500" => 1500_00, "7,9" => 7_90 }.each do |typed, cents|
+      it "creates a product priced #{typed} as #{cents} cents" do
+        visit new_product_path
+        fill_in("Name", with: "Comma product")
+        choose("Digital product")
+        fill_in("Price", with: typed)
+        click_on("Next: Customize")
+
+        expect(page).to have_title("Comma product")
+        expect(seller.links.last.price_cents).to eq(cents)
+      end
+    end
+
+    it "keeps every digit of a grouped price longer than ten characters" do
+      visit new_product_path
+      fill_in("Name", with: "Comma product")
+      choose("Digital product")
+      select("COL$ (Colombian Peso)", from: "Currency", visible: false)
+      fill_in("Price", with: "1,000,000.50")
+      click_on("Next: Customize")
+
+      expect(page).to have_title("Comma product")
+      expect(seller.links.last.price_cents).to eq(1_000_000_50)
+    end
+
+    it "rounds a decimal comma in yen instead of reading it as thousands" do
+      visit new_product_path
+      fill_in("Name", with: "Comma product")
+      choose("Digital product")
+      select("¥ (Yen)", from: "Currency", visible: false)
+      fill_in("Price", with: "150,50")
+      click_on("Next: Customize")
+
+      expect(page).to have_title("Comma product")
+      expect(seller.links.last.price_cents).to eq(151)
+    end
+  end
+
   describe "form validations" do
     it "shows error state when name is not filled" do
       visit new_product_path
@@ -341,9 +386,7 @@ describe "Product creation", type: :system, js: true do
       expect(seller.links.count).to eq(0)
     end
 
-    it "prevents creating physical products when feature is disabled" do
-      seller.update!(can_create_physical_products: false)
-
+    it "prevents creating physical products when the seller does not meet the bar" do
       visit new_product_path
       expect(page).not_to have_radio_button("Physical good")
     end
@@ -380,6 +423,82 @@ describe "Product creation", type: :system, js: true do
   describe "AI Product Generation" do
     before do
       allow_any_instance_of(User).to receive(:eligible_for_ai_product_generation?).and_return(true)
+    end
+
+    describe "promo dismissal" do
+      %w[light dark].each do |color_scheme|
+        it "renders the close action without a background in #{color_scheme} mode" do
+          page.driver.browser.execute_cdp("Emulation.setEmulatedMedia", features: [{ name: "prefers-color-scheme", value: color_scheme }])
+          visit new_product_path
+
+          close_button = find_button("close", exact: true)
+          expect(close_button.evaluate_script("getComputedStyle(this).backgroundColor")).to eq("rgba(0, 0, 0, 0)")
+          expect(close_button[:type]).to eq("button")
+        ensure
+          page.driver.browser.execute_cdp("Emulation.setEmulatedMedia", features: [])
+        end
+      end
+
+      %w[light dark].each do |color_scheme|
+        it "shows a keyboard focus ring on the close action with at least 3:1 contrast in #{color_scheme} mode" do
+          page.driver.browser.execute_cdp("Emulation.setEmulatedMedia", features: [{ name: "prefers-color-scheme", value: color_scheme }])
+          visit new_product_path
+
+          within(:status, text: "New. You can create your product using AI now") { find_link("Learn more").execute_script("this.focus()") }
+          page.driver.browser.action.send_keys(:tab).perform
+          close_button = find_button("close", exact: true)
+          expect(close_button.evaluate_script("this === document.activeElement && this.matches(':focus-visible')")).to be(true)
+          expect(close_button.evaluate_script("getComputedStyle(this).outlineStyle")).to eq("solid")
+          expect(close_button.evaluate_script(<<~JS)).to be >= 3
+            (() => {
+              const canvas = Object.assign(document.createElement("canvas"), { width: 1, height: 1 });
+              const context = canvas.getContext("2d", { willReadFrequently: true });
+              const paint = (color) => { context.fillStyle = color; context.fillRect(0, 0, 1, 1); };
+              const read = () => [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);
+              const backgrounds = [];
+              for (let node = this.parentElement; node; node = node.parentElement) backgrounds.unshift(getComputedStyle(node).backgroundColor);
+              paint("white");
+              backgrounds.forEach(paint);
+              const backdrop = read();
+              paint(getComputedStyle(this).outlineColor);
+              const ring = read();
+              const luminance = (rgb) => rgb.map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+                .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+              const [lighter, darker] = [luminance(ring), luminance(backdrop)].sort((a, b) => b - a);
+              return (lighter + 0.05) / (darker + 0.05);
+            })()
+          JS
+        ensure
+          page.driver.browser.execute_cdp("Emulation.setEmulatedMedia", features: [])
+        end
+      end
+
+      %w[click keyboard].each do |activation|
+        it "dismisses the promo by #{activation} without creating a product or losing entered values" do
+          visit new_product_path
+          fill_in "Name", with: "Draft product"
+          fill_in "Price", with: "12"
+          original_product_count = seller.products.count
+
+          close_button = find_button("close", exact: true)
+          activation == "click" ? close_button.click : close_button.send_keys(:enter)
+
+          expect(page).not_to have_status(text: "New. You can create your product using AI now")
+          expect(page).to have_button("Next: Customize", disabled: false)
+          expect(page).to have_current_path(new_product_path)
+          expect(page).to have_field("Name", with: "Draft product")
+          expect(page).to have_field("Price", with: "12")
+          expect(seller.reload.dismissed_create_products_with_ai_promo_alert?).to be(true)
+          expect(seller.products.count).to eq(original_product_count)
+
+          click_on "Next: Customize"
+          expect(page).to have_title("Draft product")
+          expect(seller.products.count).to eq(original_product_count + 1)
+
+          visit new_product_path
+          expect(page).not_to have_status(text: "New. You can create your product using AI now")
+        end
+      end
     end
 
     it "explains when the hourly generation limit clears" do

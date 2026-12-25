@@ -48,9 +48,26 @@ describe CustomerSurchargeController, :vcr do
     expect(response).to have_http_status(:bad_request)
   end
 
+  it "does not quote a deleted product" do
+    @product.update!(deleted_at: Time.current)
+
+    post "calculate_all", params: { products: [{ permalink: @product.unique_permalink, price: 100, quantity: 1 }] }, as: :json
+
+    expect(response).to have_http_status(:ok)
+    expect(response.parsed_body).to include("subtotal" => 0, "buyer_currency_quote" => nil)
+  end
+
   it "returns 0 if price input is invalid" do
     post "calculate_all", params: { products: [{ permalink: @physical_product.unique_permalink, price: "invalid", quantity: 1 }] }, as: :json
     expect(response.parsed_body).to include(expected_surcharge_response)
+  end
+
+  it "responds with 503 rather than quoting a surcharge priced off a substituted rate" do
+    allow(controller).to receive(:get_rate).and_raise(CurrencyHelper::RateUnavailable.new("EUR"))
+
+    post "calculate_all", params: { products: [{ permalink: @product.unique_permalink, price: 100, quantity: 1 }] }, as: :json
+
+    expect(response).to have_http_status(:service_unavailable)
   end
 
   it "returns the correct non-zero tax value when buyer location is EU and no VAT ID is provided" do
@@ -107,6 +124,146 @@ describe CustomerSurchargeController, :vcr do
     )
   end
 
+  it "returns the commission balance with the tax its own charge collects" do
+    @user.update!(created_at: User::MIN_AGE_FOR_SERVICE_PRODUCTS.ago - 1.day)
+    commission = create(:commission_product, user: @user, price_cents: 16_00)
+    create(:zip_tax_rate, combined_rate: 0.2, country: "DE", state: nil, zip_code: nil, is_seller_responsible: false)
+
+    post "calculate_all", params: {
+      products: [{ permalink: commission.unique_permalink, price: 16_00, quantity: 1 }],
+      postal_code: 10115,
+      country: "DE",
+    }, as: :json
+
+    expect(response.parsed_body).to include(
+      "subtotal" => 16_00,
+      "tax_cents" => 3_20,
+      "charge_canonical_total_cents" => 9_60,
+      "commission_completion_canonical_total_cents" => 9_60
+    )
+  end
+
+  context "when the deposit rounds" do
+    before do
+      @user.update!(created_at: User::MIN_AGE_FOR_SERVICE_PRODUCTS.ago - 1.day)
+      create(:zip_tax_rate, combined_rate: 0.2, country: "DE", state: nil, zip_code: nil, is_seller_responsible: false)
+    end
+
+    it "returns the balance the completion charge bills, which repeats the rounded deposit" do
+      commission = create(:commission_product, user: @user, price_cents: 16_01)
+
+      post "calculate_all", params: {
+        products: [{ permalink: commission.unique_permalink, price: 16_01, quantity: 1 }],
+        postal_code: 10115,
+        country: "DE",
+      }, as: :json
+
+      expect(response.parsed_body).to include(
+        "charge_canonical_total_cents" => 9_61,
+        "commission_completion_canonical_total_cents" => 9_61
+      )
+    end
+
+    it "repeats the rounded deposit tip and its tax in the balance" do
+      commission = create(:commission_product, user: @user, price_cents: 16_00)
+
+      post "calculate_all", params: {
+        products: [{ permalink: commission.unique_permalink, price: 17_01, tip_cents: 1_01, quantity: 1 }],
+        postal_code: 10115,
+        country: "DE",
+      }, as: :json
+
+      expect(response.parsed_body).to include(
+        "charge_canonical_total_cents" => 10_21,
+        "commission_completion_canonical_total_cents" => 10_21
+      )
+    end
+
+    it "bills the rest of a once-per-cart fixed discount's total at completion" do
+      commission = create(:commission_product, user: @user, price_cents: 20_01)
+      create(:offer_code, user: @user, products: [commission], code: "oncepercart", amount_cents: 5_00, once_per_cart: true)
+
+      post "calculate_all", params: {
+        products: [{ permalink: commission.unique_permalink, price: 15_01, quantity: 1, discount_code: "oncepercart" }],
+        postal_code: 10115,
+        country: "DE",
+      }, as: :json
+
+      expect(response.parsed_body).to include(
+        "charge_canonical_total_cents" => 7_51 + 1_50,
+        "commission_completion_canonical_total_cents" => 7_50 + 1_50
+      )
+    end
+
+    it "charges the tip the order puts on the deposit line" do
+      @user.update!(tipping_enabled: true)
+      commission = create(:commission_product, user: @user, price_cents: 16_04)
+
+      # A 15% tip is $2.41 on the full price, but the order tips the $8.02 deposit: $1.20.
+      post "calculate_all", params: {
+        products: [{ permalink: commission.unique_permalink, price: 18_45, tip_cents: 2_41, deposit_tip_cents: 1_20, quantity: 1 }],
+        postal_code: 10115,
+        country: "DE",
+      }, as: :json
+
+      expect(response.parsed_body).to include(
+        "charge_canonical_total_cents" => 9_22 + 1_84,
+        "commission_completion_canonical_total_cents" => 9_22 + 1_84
+      )
+    end
+
+    it "keeps the deposit a pay-what-you-want order stores, which drops the half cent" do
+      commission = create(:commission_product, user: @user, price_cents: 10_00, customizable_price: true)
+
+      post "calculate_all", params: {
+        products: [{ permalink: commission.unique_permalink, price: 16_01, quantity: 1 }],
+        postal_code: 10115,
+        country: "DE",
+      }, as: :json
+
+      expect(response.parsed_body).to include(
+        "charge_canonical_total_cents" => 8_00 + 1_60,
+        "commission_completion_canonical_total_cents" => 8_00 + 1_60
+      )
+    end
+
+    it "converts the deposit from the listed currency the way the order does" do
+      commission = create(:commission_product, user: @user, price_cents: 16_01, price_currency_type: Currency::EUR)
+      allow_any_instance_of(CurrencyHelper).to receive(:get_rate).with(Currency::EUR).and_return("0.87")
+
+      post "calculate_all", params: {
+        products: [{ permalink: commission.unique_permalink, price: 18_40, listed_price_cents: 16_01, quantity: 1 }],
+        postal_code: 10115,
+        country: "DE",
+      }, as: :json
+
+      # The order charges the rounded €8.01 deposit, $9.21 at 0.87, and the completion repeats it.
+      expect(response.parsed_body).to include(
+        "charge_canonical_total_cents" => 9_21 + 1_84,
+        "commission_completion_canonical_total_cents" => 9_21 + 1_84
+      )
+    end
+  end
+
+  it "leaves a preorder balance out of the commission completion total" do
+    @user.update!(created_at: User::MIN_AGE_FOR_SERVICE_PRODUCTS.ago - 1.day)
+    commission = create(:commission_product, user: @user, price_cents: 16_00)
+    @product.update!(is_in_preorder_state: true)
+
+    post "calculate_all", params: {
+      products: [
+        { permalink: commission.unique_permalink, price: 16_00, quantity: 1 },
+        { permalink: @product.unique_permalink, price: 10_00, quantity: 1 },
+      ],
+    }, as: :json
+
+    expect(response.parsed_body).to include(
+      "subtotal" => 26_00,
+      "charge_canonical_total_cents" => 8_00,
+      "commission_completion_canonical_total_cents" => 8_00
+    )
+  end
+
   context "when the checkout is eligible for a buyer-currency quote" do
     before do
       Feature.activate_user(:buyer_local_currency, @user)
@@ -135,6 +292,7 @@ describe CustomerSurchargeController, :vcr do
       Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, @user)
       Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::SUBSCRIPTION_FEATURE_NAME, @user)
       Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, @user)
+      Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::EUR_NATIVE_CHARGING_FEATURE_NAME, @user)
     end
 
 
@@ -158,6 +316,30 @@ describe CustomerSurchargeController, :vcr do
       expect(gbp).to include("label" => "£ (British Pounds)")
     end
 
+    it "offers SEK, NOK, DKK, MXN and the eight new buyer currencies in the checkout currency picker" do
+      post "calculate_all", params: {
+        products: [{ permalink: @product.unique_permalink, price: 100, quantity: 1 }],
+      }, as: :json
+
+      expect(response.parsed_body.fetch("available_buyer_currencies")).to include(
+        include("code" => Currency::SEK, "label" => "kr (Swedish Krona)"),
+        include("code" => Currency::NOK, "label" => "kr (Norwegian Krone)"),
+        include("code" => Currency::DKK, "label" => "kr (Danish Krone)"),
+        include("code" => Currency::MXN, "label" => "MX$ (Mexican Peso)"),
+        include("code" => Currency::SAR, "label" => "SAR (Saudi Riyal)"),
+        include("code" => Currency::AED, "label" => "AED (UAE Dirham)"),
+        include("code" => Currency::TRY, "label" => "₺ (Turkish Lira)"),
+        include("code" => Currency::COP, "label" => "COL$ (Colombian Peso)"),
+        include("code" => Currency::RON, "label" => "lei (Romanian Leu)"),
+        include("code" => Currency::THB, "label" => "฿ (Thai Baht)"),
+        include("code" => Currency::MYR, "label" => "RM (Malaysian Ringgit)"),
+        include("code" => Currency::IDR, "label" => "Rp (Indonesian Rupiah)"),
+        include("code" => Currency::VND, "label" => "₫ (Vietnamese Dong)"),
+        include("code" => Currency::KRW, "label" => "₩ (Korean Won)"),
+        include("code" => Currency::TWD, "label" => "NT$ (Taiwanese Dollars)")
+      )
+    end
+
     it "does not quote when the buyer asks for US dollars" do
       post "calculate_all", params: {
         products: [{ permalink: @product.unique_permalink, price: 100, quantity: 1 }],
@@ -165,6 +347,26 @@ describe CustomerSurchargeController, :vcr do
       }, as: :json
 
       expect(response.parsed_body.fetch("buyer_currency_quote")).to be_nil
+    end
+
+    it "offers EUR and quotes it without Stripe when native EUR charging is on" do
+      Feature.activate_user(Checkout::BuyerCurrencyEligibility::EUR_NATIVE_CHARGING_FEATURE_NAME, @user)
+      MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id).record_settlement_currency_mismatch!(Currency::EUR)
+      allow_any_instance_of(Checkout::BuyerCurrencyQuote).to receive(:buyer_local_currency_rate).and_return(BigDecimal("1.1"))
+      allow_any_instance_of(CustomerSurchargeController).to receive(:buyer_local_currency_rate).and_return(BigDecimal("1.1"))
+      expect(StripeFxQuote).not_to receive(:create)
+
+      post "calculate_all", params: {
+        products: [{ permalink: @product.unique_permalink, price: 100, quantity: 1 }],
+        buyer_currency: Currency::EUR,
+      }, as: :json
+
+      codes = response.parsed_body.fetch("available_buyer_currencies").map { |currency| currency["code"] }
+      expect(codes).to include(Currency::EUR)
+      quote = response.parsed_body.fetch("buyer_currency_quote")
+      expect(quote).to include("currency" => Currency::EUR)
+      payload = Rails.application.message_verifier(:buyer_currency_quote).verify(quote.fetch("token"))
+      expect(payload["stripe_fx_quote_id"]).to be_nil
     end
 
     it "keeps the quoted buyer currency available for a mixed listed-currency cart" do
@@ -322,6 +524,7 @@ describe CustomerSurchargeController, :vcr do
           currency: Currency::CAD
         )
       ).to eq(allocations)
+      expect(Time.iso8601(response.parsed_body.fetch("direct_listed_amount_token_expires_at"))).to be_within(2.seconds).of(Checkout::DirectListedAmountToken::TTL.from_now)
     end
 
     it "returns method-forced allocations without the listed-card ramp" do
@@ -511,6 +714,7 @@ describe CustomerSurchargeController, :vcr do
 
       expect(response.parsed_body.fetch("direct_listed_line_allocations")).to be_nil
       expect(response.parsed_body.fetch("direct_listed_amount_token")).to be_nil
+      expect(response.parsed_body.fetch("direct_listed_amount_token_expires_at")).to be_nil
     end
 
     it "does not advertise the listed currency for a saved-card checkout" do
@@ -919,13 +1123,19 @@ describe CustomerSurchargeController, :vcr do
       end
     end
 
-    it "returns no quote props for buyer currencies Gumroad stores in different minor units than Stripe charges" do
+    it "quotes KRW in whole won for a Korean IP" do
+      allow(StripeFxQuote).to receive(:create).and_return(
+        StripeFxQuote::Quote.new(id: "fxq_krw", expires_at: 30.minutes.from_now, fx_rate: BigDecimal("0.00072"))
+      )
       allow_any_instance_of(CustomerSurchargeController).to receive(:buyer_currency_for_ip).and_return(Currency::KRW)
 
       post "calculate_all", params: { products: [{ permalink: @product.unique_permalink, price: 100, quantity: 1 }] }, as: :json
 
       expect(response.parsed_body.fetch("detected_buyer_currency")).to eq(Currency::KRW)
-      expect(response.parsed_body["buyer_currency_quote"]).to be_nil
+      expect(response.parsed_body.fetch("buyer_currency_quote")).to include(
+        "currency" => Currency::KRW,
+        "subunit_to_unit" => 1
+      )
     end
 
     it "responds without a quote instead of erroring when a crafted request submits a negative price" do
@@ -950,6 +1160,13 @@ describe CustomerSurchargeController, :vcr do
 
   it "allows querying multiple products at once" do
     post "calculate_all", params: { products: [{ permalink: @product.unique_permalink, price: 100, quantity: 1 }, { permalink: @physical_product.unique_permalink, price: 200, quantity: 3 }], postal_code: 98039, country: "US" }, as: :json
+    expect(response.parsed_body).to include(expected_surcharge_response(shipping_rate_cents: 20, tax_cents: 32, subtotal: 300))
+  end
+
+  it "quotes a string quantity the same as the numeric form" do
+    post "calculate_all", params: { products: [{ permalink: @product.unique_permalink, price: 100, quantity: 1 }, { permalink: @physical_product.unique_permalink, price: 200, quantity: "3" }], postal_code: 98039, country: "US" }, as: :json
+
+    expect(response).to have_http_status(:ok)
     expect(response.parsed_body).to include(expected_surcharge_response(shipping_rate_cents: 20, tax_cents: 32, subtotal: 300))
   end
 

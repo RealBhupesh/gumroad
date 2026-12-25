@@ -1,5 +1,5 @@
-import typia from "typia";
-
+import { cast } from "$app/utils/cast";
+import { isOneOf } from "$app/utils/guards";
 import { request } from "$app/utils/request";
 
 export type SortKey = "name" | "successful_sales_count" | "revenue" | "display_price_cents" | "status" | "cut";
@@ -27,6 +27,7 @@ export type Membership = {
   can_destroy: boolean;
   can_archive: boolean;
   can_unarchive: boolean;
+  can_report_piracy: boolean;
 };
 
 export type Product = {
@@ -40,6 +41,10 @@ export type Product = {
   display_price_cents: number;
   successful_sales_count: number;
   remaining_for_sale_count: number | null;
+  // Present only for a product with a build: how many times its player was opened, and the average
+  // length of those plays in seconds.
+  play_sessions_count?: number;
+  average_play_session_seconds?: number | null;
   status: "preorder" | "published" | "unpublished";
   thumbnail: { url: string } | null;
   url: string;
@@ -49,18 +54,53 @@ export type Product = {
   can_destroy: boolean;
   can_archive: boolean;
   can_unarchive: boolean;
+  can_report_piracy: boolean;
 };
 
-export type RecurringProductType = "membership" | "newsletter" | "podcast";
+const recurringProductTypes = ["membership", "newsletter", "podcast"] as const;
+export type RecurringProductType = (typeof recurringProductTypes)[number];
+export const isRecurringProductType = (type: unknown): type is RecurringProductType =>
+  isOneOf(type, recurringProductTypes);
 
-export async function getFolderArchiveDownloadUrl(request_url: string) {
+// `url` is set once the ZIP is ready; until then `status` says whether a build is still worth waiting for.
+export type FolderArchiveStatus = {
+  url: string | null;
+  filename?: string | null;
+  status?: "ready" | "preparing" | "failed";
+  reason?: "too_large";
+  progress?: number | null;
+  // The build is large enough that the buyer will also get the link by email.
+  email?: boolean;
+};
+
+export const folderArchiveFailedMessage = (archive: FolderArchiveStatus) =>
+  archive.reason === "too_large"
+    ? "This folder is too large to download as a ZIP. Please download the files one by one instead."
+    : "We couldn't prepare this ZIP. Please download the files one by one instead.";
+
+export const postArchiveFailedMessage = (archive: FolderArchiveStatus) =>
+  archive.reason === "too_large"
+    ? "These files are too large to download as a ZIP. Please download them one by one instead."
+    : folderArchiveFailedMessage(archive);
+
+export const bundleArchiveFailedMessage = (archive: FolderArchiveStatus) =>
+  archive.reason === "too_large"
+    ? "This bundle is too large to download as one ZIP. Please download its products one by one instead."
+    : "We couldn't prepare this ZIP. Please download the bundle's products one by one instead.";
+
+export async function getFolderArchiveDownloadUrl(
+  request_url: string,
+  abortSignal?: AbortSignal,
+): Promise<FolderArchiveStatus> {
   const res = await request({
     method: "GET",
     accept: "json",
     url: request_url,
+    abortSignal,
   });
-  if (!res.ok) return { url: null };
-  return typia.assert<{ url: string | null }>(await res.json());
+  // A 4xx, which asking again cannot fix. request() throws for a dropped request or a 5xx, which it can.
+  if (!res.ok) return { url: null, status: "failed" };
+  return cast<FolderArchiveStatus>(await res.json());
 }
 
 export async function getProductFileDownloadInfos(request_url: string) {
@@ -70,7 +110,7 @@ export async function getProductFileDownloadInfos(request_url: string) {
     url: request_url,
   });
   if (!res.ok) return [];
-  return typia.assert<{ files: { url: string; filename: string | null }[] }>(await res.json()).files;
+  return cast<{ files: { url: string; filename: string | null }[] }>(await res.json()).files;
 }
 
 export async function saveLastContentPage(token: string, pageId: string) {
@@ -82,7 +122,7 @@ export async function saveLastContentPage(token: string, pageId: string) {
       data: { page_id: pageId },
     });
     if (!res.ok) return { success: false };
-    return typia.assert<{ success: boolean }>(await res.json());
+    return cast<{ success: boolean }>(await res.json());
   } catch {
     return { success: false };
   }

@@ -95,5 +95,91 @@ describe ConsumptionAnalyticsController do
 
       expect(response.parsed_body["success"]).to be(false)
     end
+
+    it "rejects the event types the server records itself" do
+      %w[download download_all folder_download view].each do |event_type|
+        params = {
+          event_type:,
+          product_file_id: @product_file.external_id,
+          url_redirect_id: @url_redirect.external_id,
+          purchase_id: @purchase.external_id,
+          platform: "web"
+        }
+
+        post(:create, params:)
+
+        expect(response.parsed_body["success"]).to be(false), "expected #{event_type} to be rejected"
+      end
+      expect(ConsumptionEvent.count).to eq(0)
+    end
+
+    it "rejects a purchase_id that does not belong to the url_redirect" do
+      other_purchase = create(:purchase, link: @purchased_link, purchase_state: :successful)
+
+      post(:create, params: {
+             event_type: "watch",
+             url_redirect_id: @url_redirect.external_id,
+             purchase_id: other_purchase.external_id,
+             platform: "web"
+           })
+
+      expect(response.parsed_body["success"]).to be(false)
+      expect(ConsumptionEvent.count).to eq(0)
+    end
+
+    it "rejects a purchase_id posted with a url_redirect that has no purchase" do
+      post(:create, params: {
+             event_type: "watch",
+             url_redirect_id: @purchaseless_url_redirect.external_id,
+             purchase_id: @purchase.external_id,
+             platform: "web"
+           })
+
+      expect(response.parsed_body["success"]).to be(false)
+      expect(ConsumptionEvent.count).to eq(0)
+    end
+
+    it "rejects a url_redirect_id that does not exist" do
+      post(:create, params: {
+             event_type: "watch",
+             url_redirect_id: ObfuscateIds.encrypt(UrlRedirect.maximum(:id) + 1000),
+             purchase_id: @purchase.external_id,
+             platform: "web"
+           })
+
+      expect(response.parsed_body["success"]).to be(false)
+      expect(ConsumptionEvent.count).to eq(0)
+    end
+
+    it "rejects an undecryptable url_redirect_id without raising" do
+      params = {
+        event_type: "read",
+        url_redirect_id: "AAAA-not-a-valid-ciphertext",
+        purchase_id: @purchase.external_id,
+        platform: "web"
+      }
+
+      post(:create, params:)
+
+      expect(response).to be_successful
+      expect(response.parsed_body["success"]).to be(false)
+      expect(ConsumptionEvent.count).to eq(0)
+    end
+
+    it "rejects a platform outside the known list without raising" do
+      params = {
+        event_type: "read",
+        product_file_id: @product_file.external_id,
+        url_redirect_id: @url_redirect.external_id,
+        purchase_id: @purchase.external_id,
+        platform: "i22989_regress"
+      }
+
+      post(:create, params:)
+
+      expect(response).to be_successful
+      expect(response.parsed_body["success"]).to be(false)
+      expect(ConsumptionEvent.count).to eq(0)
+    end
   end
 end

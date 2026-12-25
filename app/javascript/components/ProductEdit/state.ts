@@ -1,5 +1,6 @@
 import * as React from "react";
 
+import { type MarketingChannel } from "$app/data/marketing_actions";
 import { OtherRefundPolicy } from "$app/data/products/other_refund_policies";
 import { Thumbnail } from "$app/data/thumbnails";
 import { Discount } from "$app/parsers/checkout";
@@ -16,6 +17,7 @@ import { Taxonomy } from "$app/utils/discover";
 import { RecurrenceId } from "$app/utils/recurringPricing";
 
 import { PublicFile, Seller } from "$app/components/Product";
+import { PublishSchedule } from "$app/components/PublishScheduleCard";
 import { SubtitleFile } from "$app/components/SubtitleList/Row";
 
 import { Page } from "./ContentTab/PageTab";
@@ -71,12 +73,21 @@ export type Availability = {
   newlyAdded?: boolean;
 };
 
+export type WeeklyAvailabilityRule = {
+  day_of_week: number;
+  start_time: string;
+  end_time: string;
+};
+
 export type RecurrencePriceValue =
   | { enabled: false; price_cents?: number | null }
   | { enabled: true; price_cents: number | null; suggested_price_cents: number | null };
 export type Tier = Variant & {
   customizable_price: boolean;
   apply_price_changes_to_existing_memberships: boolean;
+  // Served only when the seller may close tiers. Leave it unset otherwise: the
+  // server reads an omitted value as "unchanged", never as "reopen".
+  closed_to_new_purchases?: boolean;
   subscription_price_change_effective_date: string | null;
   subscription_price_change_message: string | null;
   recurrence_price_values: {
@@ -121,9 +132,19 @@ export type TaxonomyAttribute = {
 
 export type TaxonomyAttributeValue = string | boolean | number | null;
 
+export type EmailDeliveryState = NonNullable<MarketingChannel["draft"]>["state"];
+
+export type Waitlist = {
+  count: number;
+  // Set when the seller cannot send emails yet.
+  blocked_reason: string | null;
+  email: { state: EmailDeliveryState; edit_url: string } | null;
+};
+
 export type Product = {
   name: string;
   description: string;
+  description_changed?: boolean;
   custom_permalink: string | null;
   price_cents: number;
   suggested_price_cents: number | null;
@@ -138,6 +159,17 @@ export type Product = {
   custom_view_content_button_text_max_length: number;
   custom_receipt_text: string | null;
   custom_receipt_text_max_length: number;
+  receipt_upsell_product_id?: string | null;
+  receipt_upsell_text?: string | null;
+  receipt_upsell: {
+    enabled: boolean;
+    product_id: string | null;
+    text: string | null;
+    text_max_length: number;
+    options: { id: string; name: string }[];
+  };
+  custom_failed_payment_text: string | null;
+  custom_failed_payment_text_max_length: number;
   custom_attributes: Attribute[];
   taxonomy_attribute_values: Record<string, TaxonomyAttributeValue>;
   inferred_taxonomy_attribute_values: Record<string, TaxonomyAttributeValue>;
@@ -147,10 +179,15 @@ export type Product = {
   can_enable_quantity: boolean;
   should_show_sales_count: boolean;
   hide_sold_out_variants: boolean;
+  waitlist_enabled: boolean;
+  exclude_from_search: boolean;
   is_epublication: boolean;
   product_refund_policy_enabled: boolean;
   refund_policy: RefundPolicy;
   is_published: boolean;
+  first_published_at: string | null;
+  publish_schedule?: PublishSchedule | null;
+  can_create_publish_schedule?: boolean;
   free_trial_enabled: boolean;
   free_trial_duration_amount: 1 | null;
   free_trial_duration_unit: FreeTrialDurationUnit | null;
@@ -166,6 +203,8 @@ export type Product = {
   };
   covers: AssetPreview[];
   availabilities: Availability[];
+  weekly_availability_rules?: WeeklyAvailabilityRule[];
+  closed_weekly_dates?: string[];
   section_ids: string[];
   taxonomy_id: string | null;
   tags: string[];
@@ -173,6 +212,9 @@ export type Product = {
   is_adult: boolean;
   discover_fee_per_thousand: number;
   shipping_destinations: ShippingDestination[];
+  // Countries this product must not ship to even though a destination covers them. Absent in
+  // editor props rendered before exclusions existed; an untouched save keeps it absent.
+  shipping_excluded_country_codes?: string[];
   custom_domain: string;
   collaborating_user: Seller | null;
   rich_content: Page[];
@@ -230,26 +272,17 @@ type PricedVariant = { price_difference_cents?: number | null } | Tier;
 export const hasPaidVariantPricing = (product: { variants: PricedVariant[] }) =>
   product.variants.some((variant) => "price_difference_cents" in variant && (variant.price_difference_cents ?? 0) > 0);
 
-// Mirror of the backend guard Product::Prices#set_customizable_price: a $0 base
-// price forces PWYW — off when paid variant pricing exists (a free-entry amount
-// box next to a paid option is the gumroad-private#1660 checkout hole), on
-// otherwise. Leaving $0 keeps a forced-on flag (it's visible and editable, the
-// long-standing behavior) but restores the seller's last nonzero-price choice
-// over a forced-off one, so a dip to $0 while retyping the amount doesn't
-// silently erase it. Coffee and tiered memberships are exempt on the backend.
-export const reconcileCustomizablePrice = (
-  product: {
-    native_type: ProductNativeType;
-    price_cents: number;
-    customizable_price: boolean;
-    variants: PricedVariant[];
-  },
-  previousPriceCents: number,
-  priorCustomizablePrice: boolean,
-): boolean => {
+// Mirror of Product::Prices#set_customizable_price: a $0 base with no paid variant pricing
+// forces PWYW on (a free product needs an amount box); beside a paid version the flag is the
+// seller's, the amount box floor being the selected version's total. Coffee/memberships exempt.
+export const reconcileCustomizablePrice = (product: {
+  native_type: ProductNativeType;
+  price_cents: number;
+  customizable_price: boolean;
+  variants: PricedVariant[];
+}): boolean => {
   if (product.native_type === "coffee" || product.native_type === "membership") return product.customizable_price;
-  if (product.price_cents === 0) return !hasPaidVariantPricing(product);
-  if (previousPriceCents === 0 && hasPaidVariantPricing(product)) return priorCustomizablePrice;
+  if (product.price_cents === 0 && !hasPaidVariantPricing(product)) return true;
   return product.customizable_price;
 };
 
@@ -290,10 +323,30 @@ export const ProductEditContext = React.createContext<{
   uniquePermalink: string;
   updateProduct: (update: Partial<Product> | ((product: Product) => void)) => void;
   thumbnail: Thumbnail | null;
+  setThumbnail: (thumbnail: Thumbnail | null) => void;
   refundPolicies: OtherRefundPolicy[];
   currencyType: CurrencyCode;
   setCurrencyType: (newCurrencyCode: CurrencyCode) => void;
   isListedOnDiscover: boolean;
+  // Explicit `| undefined` so a page that took a publish response's gates can spread them even
+  // when that response named none (a server older than the fields).
+  discoverReasons?: Record<string, boolean> | undefined;
+  // The `user_compliant` checklist line needs what the boolean gate cannot say: a review that is
+  // open (and why) versus one that has not started, which is the $100 balance bar instead
+  // (gumroad-private#5705). Optional so a page loaded from a server that predates them keeps the
+  // old copy rather than claiming the review has not begun.
+  accountUnderReview?: boolean | undefined;
+  riskReviewReason?: string | null | undefined;
+  // Publishing flips a Discover gate (`Link#alive?`), so the snapshot these two came from in the
+  // page load goes stale on the publish itself. The publish response carries the fresh gates; the
+  // page stores them here so the Share tab stops telling a just-published seller the product they
+  // published is deleted. Optional: an editor without it keeps its page-load snapshot.
+  setDiscoverEligibility?: (eligibility: {
+    isListedOnDiscover: boolean;
+    // Required-but-possibly-undefined: a response from a server that predates this carries no gates.
+    discoverReasons: Record<string, boolean> | undefined;
+  }) => void;
+  canCloseMembershipTiers: boolean;
   isPhysical: boolean;
   profileSections: ProfileSection[];
   taxonomies: Taxonomy[];
@@ -304,12 +357,19 @@ export const ProductEditContext = React.createContext<{
   successfulSalesCount: number;
   ratings: RatingsWithPercentages;
   seller: Seller;
+  // Whether the waitlist is on in the last successful save. The waitlist form only works once it is.
+  savedWaitlistEnabled: boolean;
+  // The external id the S3 signature endpoint authorizes, so uploads are keyed under the
+  // account doing the editing rather than under `seller` (the product owner).
+  currentSellerExternalId: string;
   existingFiles: ExistingFileEntry[];
   setExistingFiles: React.Dispatch<React.SetStateAction<ExistingFileEntry[]>>;
   awsKey: string;
   s3Url: string;
   availableCountries: ShippingCountry[];
   saving: boolean;
+  // A save may have reached the server but this page cannot save again safely until it reloads.
+  saveBlocked: boolean;
   // Resolves true only when the save request actually succeeded (false on
   // request failure or when the seller cancels the deletion confirmation) —
   // callers chaining navigation on save() must check it before proceeding.
@@ -324,6 +384,8 @@ export const ProductEditContext = React.createContext<{
   // content tab uses this one-shot response signal to reconcile its mounted
   // TipTap document; changing product state alone does not update that editor.
   richContentRemovedFileEmbedIds: Record<string, string[]>;
+  // Files a save deleted this session. Undo can bring their blocks back, and nothing would render them.
+  deletedFileIds: ReadonlySet<string>;
   googleClientId: string;
   seller_refund_policy_enabled: boolean;
   seller_refund_policy: Pick<RefundPolicy, "title" | "fine_print">;
@@ -332,7 +394,12 @@ export const ProductEditContext = React.createContext<{
   // shown in the Receipt tab's email-style preview chrome.
   receiptEmailFrom: string;
   priceCheckerEnabled: boolean;
+  webBuildPlayerEnabled: boolean;
+  hasWebBuilds: boolean;
   customHtmlPagesEnabled: boolean;
+  autoMarketingEnabled: boolean;
+  // Null until someone confirms a signup.
+  waitlist: Waitlist | null;
   // Hostnames this seller controls (their subdomain, their live custom domain).
   // The landing-page preview only follows a navigation request from the
   // sandboxed seller HTML when the destination is one of these.
@@ -343,10 +410,40 @@ export const ProductEditContext = React.createContext<{
   customHtmlGlobalNavPaths: string[];
   contentUpdates: ContentUpdates;
   setContentUpdates: React.Dispatch<React.SetStateAction<ContentUpdates>>;
+  // A web app zip uploading from the version history, which the layout guards like the editor's own files.
+  webAppUploading: boolean;
+  setWebAppUploading: React.Dispatch<React.SetStateAction<boolean>>;
   filesById: Map<string, FileEntry>;
   aiGenerated: boolean;
+  // Detail names this seller has used on their other products, offered as suggestions in the
+  // Additional details name field.
+  customAttributeNameSuggestions: string[];
 } | null>(null);
 export const useProductEditContext = () => assertDefined(React.useContext(ProductEditContext));
+
+// The live build's zip is in the content as a file row, which carries the History button. Before the first
+// version is made live, or once the seller removes that row (even before saving), the Content tab offers the
+// history instead. Pages hold the editor's current content, so the row's removal shows here at once.
+export const hasLiveBuildFile = (product: Pick<Product, "files" | "rich_content" | "variants">) => {
+  const live = product.files.find((file) => file.web_build?.status === "live");
+  if (!live) return false;
+  const pages = [...product.rich_content, ...product.variants.flatMap((variant) => variant.rich_content)];
+  return JSON.stringify(pages.map((page) => page.description)).includes(JSON.stringify(live.id));
+};
+
+const isUploadingFile = (file: FileEntry | SubtitleFile) =>
+  file.status.type === "unsaved" && file.status.uploadStatus.type === "uploading";
+// Save sends a file that is still uploading before its object exists, so it waits while this is true.
+export const filesAreUploading = (product: Pick<Product, "files" | "public_files">) =>
+  product.public_files.some((f) => f.status?.type === "unsaved" && f.status.uploadStatus.type === "uploading") ||
+  product.files.some(
+    (file) =>
+      isUploadingFile(file) ||
+      file.subtitle_files.some(isUploadingFile) ||
+      // A failed file is left out of the save, so its thumbnail does not hold Save.
+      (file.thumbnail?.status.type === "uploading" &&
+        !(file.status.type === "unsaved" && file.status.uploadStatus.type === "failed")),
+  );
 
 //TODO: clean up this legacy file state
 type UploadProgress = { percent: number; bitrate: number };
@@ -357,7 +454,12 @@ type FileStatus =
   | { type: "dropbox"; externalId: string; uploadState: string }
   | {
       type: "unsaved";
-      uploadStatus: { type: "uploaded" } | { type: "uploading"; progress: UploadProgress };
+      uploadStatus:
+        | { type: "uploaded" }
+        | { type: "uploading"; progress: UploadProgress }
+        // A terminal uploader error. A failure variant rather than a removal so the
+        // row can say what failed and stay out of the save.
+        | { type: "failed" };
       url: string;
     };
 
@@ -368,8 +470,21 @@ export type FileEntry = {
   file_size: null | number;
   is_pdf: boolean;
   pdf_stamp_enabled: boolean;
+  pdf_stamp_changed?: boolean;
   hide_kindle_and_read_buttons: boolean;
   is_streamable: boolean;
+  // Downloads-off eligibility from the server; absent on a file the editor just built, which judges
+  // itself until it is saved. See ProductFile#can_disable_downloads?.
+  can_disable_downloads?: boolean;
+  // Set on the zip a promoted web build put in the content, so the row can be labelled as a build
+  // rather than looking like a hand-uploaded file. See ProductFile#web_build_summary.
+  web_build?: {
+    number: number;
+    status: string;
+    deployed_at: string;
+    playable: boolean;
+    version_history: boolean;
+  } | null;
   stream_only: boolean;
   is_transcoding_in_progress: boolean;
   // Pixel dimensions of the video, when we know them, so the editor's preview
@@ -392,5 +507,6 @@ export type ExistingFileEntry = FileEntry & { attached_product_name: string | nu
 export type ThumbnailFile = {
   url: string;
   signed_id: string;
-  status: { type: "saved" } | { type: "existing" } | { type: "unsaved" };
+  // "uploading" holds Save until a thumbnail the editor generated has its signed_id.
+  status: { type: "saved" } | { type: "existing" } | { type: "unsaved" } | { type: "uploading" };
 };

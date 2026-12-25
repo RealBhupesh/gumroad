@@ -21,6 +21,24 @@ describe("PurchaseScenario using StripeJs client-confirm", type: :system, js: tr
     Feature.activate_user(Checkout::StripePaymentPresenter::STRIPE_PAYMENT_ELEMENT_CLIENT_CONFIRM_FEATURE_NAME, @seller)
   end
 
+  # The Payment Element needs the quote's amount to mount, so a failed first quote leaves the page without card fields.
+  it "lets the buyer retry with Pay when the first price quote fails, then complete the purchase" do
+    quote_fails = true
+    allow_any_instance_of(CustomerSurchargeController).to receive(:calculate_all).and_wrap_original do |original, *|
+      quote_fails ? original.receiver.head(:internal_server_error) : original.call
+    end
+    visit("/checkout?product=#{@product.unique_permalink}")
+    expect(checkout_payment_props["integration"]).to eq("payment_element_client_confirm")
+    expect(page).to have_alert(text: "Sorry, something went wrong. Please try again.")
+    expect(page).not_to have_selector("iframe[src*='elements-inner-payment']")
+
+    quote_fails = false
+    click_on "Pay"
+    expect(page).to have_text("Total US$10", normalize_ws: true)
+
+    check_out(@product, payment_element: true)
+  end
+
   it "completes a card purchase through the client-confirm handshake, charging exactly once" do
     visit("/checkout?product=#{@product.unique_permalink}")
 
@@ -78,7 +96,7 @@ describe("PurchaseScenario using StripeJs client-confirm", type: :system, js: tr
     # Client-side confirm errors never reach #finalize, so the built purchase remains in_progress.
     fill_checkout_form(@product, credit_card: nil)
     fill_in_payment_element(number: "4000000000000002")
-    click_on "Pay", exact: true
+    click_on "Pay", text: CheckoutHelpers::PAY_BUTTON_TEXT
 
     # Exact Stripe copy is brittle; the stable substring proves the error rendered.
     expect(page).to have_text(/declined/i, wait: 60)
@@ -91,6 +109,10 @@ describe("PurchaseScenario using StripeJs client-confirm", type: :system, js: tr
   end
 
   it "completes an inline 3DS challenge under client-confirm and fulfills" do
+    # Stripe's 3DS test card is issued in France, and Chrome has no GeoIP country at 127.0.0.1, so
+    # the deferred tax-location guard refuses the United States selection before an intent exists
+    # and no challenge renders. Same stub as the server-confirm SCA specs.
+    use_united_states_buyer_ip
     visit("/checkout?product=#{@product.unique_permalink}")
 
     expect(checkout_payment_props["integration"]).to eq("payment_element_client_confirm")
@@ -104,13 +126,14 @@ describe("PurchaseScenario using StripeJs client-confirm", type: :system, js: tr
   end
 
   it "surfaces an authentication failure when the inline 3DS challenge is failed under client-confirm" do
+    use_united_states_buyer_ip
     visit("/checkout?product=#{@product.unique_permalink}")
 
     expect(checkout_payment_props["integration"]).to eq("payment_element_client_confirm")
 
     fill_checkout_form(@product, credit_card: nil)
     fill_in_payment_element(number: "4000002500003155")
-    click_on "Pay", exact: true
+    click_on "Pay", text: CheckoutHelpers::PAY_BUTTON_TEXT
 
     within_sca_frame { click_on "Fail" }
 

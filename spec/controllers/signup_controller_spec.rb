@@ -25,6 +25,7 @@ describe SignupController, type: :controller, inertia: true do
         expect(inertia.component).to eq("Signup/New")
         expect(inertia.props[:email]).to be_nil
         expect(inertia.props[:application_name]).to eq(@oauth_application.name)
+        expect(inertia.props[:application_icon_url]).to eq(ActionController::Base.helpers.image_path("gumroad_app.png"))
         expect(response.headers["X-Robots-Tag"]).to eq "noindex"
       end
 
@@ -330,6 +331,13 @@ describe SignupController, type: :controller, inertia: true do
       expect(response.parsed_body["error_message"]).to eq "Please provide a valid email address."
     end
 
+    it "rejects an empty user param sent as a string" do
+      post "create", params: { user: "" }
+      expect(response).to redirect_to(signup_path)
+      expect(flash[:warning]).to eq "Please provide a valid email address."
+      expect(User.count).to eq 0
+    end
+
     it "turns notifications off the user if the user is from Canada" do
       @request.env["REMOTE_ADDR"] = "76.66.210.142"
       user = build(:user, password: "password")
@@ -416,7 +424,7 @@ describe SignupController, type: :controller, inertia: true do
       card_data = StripePaymentMethodHelper.success.without(:cvc)
       purchase = create(:purchase, stripe_fingerprint: card_data.to_stripejs_fingerprint)
       params = card_data.to_stripejs_params.merge!(purchase_id: ObfuscateIds.encrypt(purchase.id))
-      user = build(:user, password: "password")
+      user = build(:user, password: "password", email: purchase.email)
       # Ensure purchase and card are not linked to it at this point
       expect(user.purchases).to be_empty
       expect(user.credit_card).to be(nil)
@@ -443,7 +451,7 @@ describe SignupController, type: :controller, inertia: true do
       card_data = StripePaymentMethodHelper.success.without(:cvc)
       purchase = create(:purchase, stripe_fingerprint: "some-other-finger-print")
       params = card_data.to_stripejs_params.merge!(purchase_id: ObfuscateIds.encrypt(purchase.id))
-      user = build(:user, password: "password")
+      user = build(:user, password: "password", email: purchase.email)
       # Ensure purchase and card are not linked to it at this point
       expect(user.purchases).to be_empty
       expect(user.credit_card).to be(nil)
@@ -458,19 +466,25 @@ describe SignupController, type: :controller, inertia: true do
       expect(last_user.credit_card).to be(nil)
     end
 
-    it "enqueues a background job to link past purchases by email" do
+    it "links past purchases by email only after the new user confirms the email" do
       user = build(:user, password: "password")
       purchase = create(:purchase, email: user.email)
       create(:purchase, email: user.email, purchaser: create(:user))
 
       post "create", params: { user: { email: user.email, password: "password" } }
 
+      last_user = User.last
+      expect(last_user.email).to eq user.email
+      expect(last_user).not_to be_confirmed
+      expect(AttachPastPurchasesToUserWorker.jobs.size).to eq 0
+      expect(purchase.reload.purchaser_id).to be_nil
+
+      last_user.confirm
+
       expect(AttachPastPurchasesToUserWorker.jobs.size).to eq 1
 
       AttachPastPurchasesToUserWorker.drain
 
-      last_user = User.last
-      expect(last_user.email).to eq user.email
       expect(last_user.purchases.count).to eq 1
       expect(last_user.purchases.first.id).to eq purchase.id
     end
@@ -499,7 +513,7 @@ describe SignupController, type: :controller, inertia: true do
       purchase.preorder = preorder
       purchase.save
       params = StripePaymentMethodHelper.success.to_stripejs_params.merge!(purchase_id: ObfuscateIds.encrypt(purchase.id))
-      user = build(:user, password: "password")
+      user = build(:user, password: "password", email: purchase.email)
       user_params = { email: user.email, password: "password" }
       user_params.update(params)
 
@@ -511,6 +525,14 @@ describe SignupController, type: :controller, inertia: true do
   end
 
   describe "POST 'save_to_library'" do
+    it "returns an error instead of raising when the user param is a string" do
+      post :save_to_library, params: { user: "purchase_id" }
+
+      expect(response).to be_successful
+      expect(response.parsed_body["success"]).to be(false)
+      expect(response.parsed_body["error_message"]).to eq "Please provide a valid email address."
+    end
+
     describe "email already taken" do
       before do
         @user = create(:user)
@@ -539,6 +561,32 @@ describe SignupController, type: :controller, inertia: true do
         expect(user.email).to eq @purchase.email
       end
 
+      it "does not move a seller's own test purchase onto the new account" do
+        seller = @purchase.link.user
+        @purchase.update!(purchaser: seller, email: seller.email, purchase_state: "test_successful")
+
+        post :save_to_library, params: { user: { email: "new-buyer@example.com", password: "blah123", purchase_id: @purchase.external_id } }
+
+        expect(response.parsed_body["success"]).to be(true)
+        expect(@purchase.reload.purchaser).to eq(seller)
+      end
+
+      it "does not take a purchase that already belongs to another account" do
+        owner = create(:user)
+        @purchase.update!(purchaser: owner)
+
+        post :save_to_library, params: { user: { email: @purchase.email, password: "blah123", purchase_id: @purchase.external_id } }
+
+        expect(@purchase.reload.purchaser_id).to eq(owner.id)
+      end
+
+      it "does not take a purchase made with a different email" do
+        post :save_to_library, params: { user: { email: "someone-else@example.com", password: "blah123", purchase_id: @purchase.external_id } }
+
+        expect(response.parsed_body["success"]).to be(true)
+        expect(@purchase.reload.purchaser_id).to be_nil
+      end
+
       it "assigns them the correct purchase" do
         expect { post :save_to_library, params: { user: { email: @purchase.email, password: "blah123", purchase_id: @purchase.external_id } } }
           .to change { @purchase.reload.purchaser.nil? }.from(true).to(false)
@@ -556,7 +604,7 @@ describe SignupController, type: :controller, inertia: true do
         expect(response.parsed_body["error_message"]).to be(nil)
       end
 
-      it "associates past purchases with the same email to the new user" do
+      it "associates past purchases with the same email to the new user once the email is confirmed" do
         purchase1 = create(:purchase, email: @purchase.email)
         purchase2 = create(:purchase, email: @purchase.email)
         expect(purchase1.purchaser_id).to be_nil
@@ -565,9 +613,16 @@ describe SignupController, type: :controller, inertia: true do
         post :save_to_library, params: { user: { email: @purchase.email, password: "blah123", purchase_id: @purchase.external_id } }
         expect(response).to be_successful
 
+        user = User.last
+        expect(@purchase.reload.purchaser_id).to eq(user.id)
+        expect(AttachPastPurchasesToUserWorker.jobs.size).to eq 0
+        [purchase1, purchase2].each do |purchase|
+          expect(purchase.reload.purchaser_id).to be_nil
+        end
+
+        user.confirm
         AttachPastPurchasesToUserWorker.drain
 
-        user = User.last
         [@purchase, purchase1, purchase2].each do |purchase|
           expect(purchase.reload.purchaser_id).to eq(user.id)
         end

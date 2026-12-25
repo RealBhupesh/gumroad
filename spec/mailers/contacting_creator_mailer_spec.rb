@@ -3,10 +3,30 @@
 require "spec_helper"
 
 describe ContactingCreatorMailer do
+  include_context "without the weekend window extension"
+
   let(:custom_mailer_route_helper) do
     Class.new(ActionMailer::Base) do
       include CustomMailerRouteBuilder
     end.new
+  end
+
+  def writing_role_pinned?
+    ApplicationRecord.connected_to_stack.any? { |entry| entry[:role] == :writing && entry[:klasses].include?(ApplicationRecord) }
+  end
+
+  # No replica role is configured in the test environment, so a pinned read and an unpinned one look
+  # the same at the connection level. Record placement instead: every Purchase/Refund read inside the
+  # block has to run while the writing role is on the stack.
+  def reads_with_pin_state
+    reads = []
+    subscriber = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+      reads << [payload[:name], writing_role_pinned?] if ["Purchase Load", "Refund Load"].include?(payload[:name])
+    end
+    yield
+    reads
+  ensure
+    ActiveSupport::Notifications.unsubscribe(subscriber)
   end
 
   it "uses SUPPORT_EMAIL_WITH_NAME as default from address" do
@@ -312,6 +332,21 @@ describe ContactingCreatorMailer do
       mail = ContactingCreatorMailer.purchase_refunded(purchase.id, refund.id)
       expect(mail.body.encoded).not_to include "Reason:"
     end
+
+    it "reads the purchase, its seller and the refund note inside one primary block, so worker replica lag cannot blank the render" do
+      purchase = create(:purchase, link: create(:product, name: "Digital Membership"), email: "test@example.com", price_cents: 10_00)
+      refund = create(:refund, purchase:, note: "Buyer reported being charged twice")
+      expect(ApplicationRecord).to receive(:connected_to).with(role: :writing).and_call_original
+
+      reads = reads_with_pin_state do
+        @mail = ContactingCreatorMailer.purchase_refunded(purchase.id, refund.id).message
+      end
+
+      expect(@mail.to).to eq([purchase.seller.email])
+      expect(@mail.body.encoded).to include "Reason: Buyer reported being charged twice"
+      expect(reads.map(&:first)).to include("Purchase Load", "Refund Load")
+      expect(reads.map(&:last).uniq).to eq([true])
+    end
   end
 
   describe "purchase refunded for fraud" do
@@ -326,24 +361,179 @@ describe ContactingCreatorMailer do
       expect(mail.body.encoded).to include "We're doing our best to protect you, and no further action needs to be taken on your part."
       expect(mail.from).to eq([ApplicationMailer::SUPPORT_EMAIL])
     end
+
+    it "reads the purchase and its seller inside the primary block, so worker replica lag cannot blank the render" do
+      purchase = create(:purchase, link: create(:product, name: "Digital Membership"), email: "test@example.com", price_cents: 10_00)
+
+      reads = reads_with_pin_state do
+        @mail = ContactingCreatorMailer.purchase_refunded_for_fraud(purchase.id).message
+      end
+
+      expect(@mail.to).to eq([purchase.seller.email])
+      expect(reads.map(&:first)).to include("Purchase Load")
+      expect(reads.map(&:last).uniq).to eq([true])
+    end
   end
 
   describe "chargeback notice" do
     let(:seller) { create(:named_seller) }
 
+    # Books the seller debit through the formalization path, so a sale it skips stays undebited.
+    def book_chargeback_debits(dispute)
+      disputable = Dispute.find(dispute.id).disputable
+      event_flow_of_funds = FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -disputable.disputed_amount_cents)
+      disputable.disputed_purchases.each do |disputed_purchase|
+        disputed_purchase.decrement_balance_for_refund_or_chargeback!(disputable.build_flow_of_funds(event_flow_of_funds, disputed_purchase), dispute:)
+      end
+    end
+
+    def refund_before_dispute(refunded_purchase, amount_cents)
+      refunded_purchase.refund_purchase!(FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -amount_cents), seller.id)
+    end
+
     context "for a dispute on Purchase" do
       let(:purchase) { create(:purchase, link: create(:product, user: seller)) }
       let(:dispute) { create(:dispute_formalized, purchase:) }
 
+      it "states each dispute reason in plain language, and nothing for a generic, missing or unknown one" do
+        reason_lines = {
+          Dispute::REASON_FRAUDULENT => "the cardholder says they did not authorize this charge",
+          Dispute::REASON_UNRECOGNIZED => "the cardholder says they do not recognize this charge",
+          Dispute::REASON_PRODUCT_NOT_RECEIVED => "the cardholder says they did not receive the product",
+          Dispute::REASON_PRODUCT_UNACCEPTABLE => "the cardholder says the product was defective or not as described",
+          Dispute::REASON_DUPLICATE => "the cardholder says they were charged more than once for the same purchase",
+          Dispute::REASON_SUBSCRIPTION_CANCELED => "the cardholder says they were charged after canceling their subscription",
+          Dispute::REASON_CREDIT_NOT_PROCESSED => "the cardholder says they are owed a refund or credit they have not received",
+          Dispute::REASON_DEBIT_NOT_AUTHORIZED => "the account holder says they did not authorize this bank debit",
+        }
+        expect(reason_lines.keys + [Dispute::REASON_GENERAL]).to match_array(Dispute::STRIPE_REASONS)
+
+        reason_lines.each do |reason, line|
+          dispute.update!(reason:)
+          body = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+          expect(body).to include "Reason given for the dispute: #{line}."
+          if reason.in?([Dispute::REASON_FRAUDULENT, Dispute::REASON_UNRECOGNIZED])
+            expect(body).to include "Sometimes, a customer will dispute a charge"
+          else
+            expect(body).not_to include "Sometimes, a customer will dispute a charge"
+          end
+        end
+
+        [Dispute::REASON_GENERAL, nil, "", "noncompliant"].each do |reason|
+          dispute.update!(reason:)
+          body = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+          expect(body).not_to include "Reason given for the dispute"
+          expect(body).to include "Sometimes, a customer will dispute a charge"
+        end
+      end
+
       it "sends chargeback notice correctly" do
+        book_chargeback_debits(dispute)
+        expect(purchase.reload.purchase_chargeback_balance).to be_present
+
         mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
         expect(mail.to).to eq [seller.email]
         expect(mail.subject).to eq "A sale has been disputed"
 
         expect(mail.body.encoded).to include "A customer of yours (#{purchase.email}) has disputed their purchase of #{purchase.link.name} for #{purchase.formatted_disputed_amount}."
-        expect(mail.body.encoded).to include "We have deducted the amount from your balance, and are looking into it for you."
-        expect(mail.body.encoded).to include "We fight every dispute. If we succeed, you will automatically be re-credited the full amount. This process takes up to 75 days."
+        expect(mail.body.encoded).to include "We have taken what you earned from this sale back out of your balance, and are looking into it for you."
+        expect(mail.body.encoded).to include "We fight every dispute. If we succeed, we will automatically add what we deducted back to your balance. This process takes up to 75 days."
+        expect(mail.body.encoded).to include "another notification once we have won the dispute."
         expect(mail.body.encoded).not_to include "Any additional information you can provide"
+      end
+
+      context "when the sale was refunded in full before the dispute" do
+        before do
+          refund_before_dispute(purchase, purchase.total_transaction_cents)
+          book_chargeback_debits(dispute)
+        end
+
+        it "claims no deduction, no re-credit, and no won notification" do
+          expect(purchase.reload.purchase_chargeback_balance).to be_nil
+
+          mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
+
+          expect(mail.body.encoded).to include "This sale was already refunded in full, so nothing has been deducted from your balance."
+          expect(mail.body.encoded).to include "We fight every dispute. Because the money already went back to your customer, winning the dispute will not change your balance."
+          expect(mail.body.encoded).not_to include "We have taken"
+          expect(mail.body.encoded).not_to include "add what we deducted back"
+          expect(mail.body.encoded).not_to include "another notification once we have won"
+        end
+      end
+
+      context "when the sale was partially refunded before the dispute" do
+        before do
+          refund_before_dispute(purchase, purchase.price_cents / 2)
+          book_chargeback_debits(dispute)
+        end
+
+        it "claims only the unrefunded part as deducted and re-credited" do
+          expect(purchase.reload.purchase_chargeback_balance).to be_present
+
+          mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
+
+          expect(mail.body.encoded).to include "We have taken what you earned from the unrefunded part of this sale back out of your balance, and are looking into it for you."
+          expect(mail.body.encoded).to include "We fight every dispute. If we succeed, we will automatically add what we deducted back to your balance. This process takes up to 75 days."
+          expect(mail.body.encoded).not_to include "We have taken what you earned from this sale"
+        end
+      end
+
+      context "when the sale was paid into a Stripe Connect account" do
+        let(:purchase) do
+          create(:purchase, link: create(:product, user: seller), email: "buyer@example.com",
+                            merchant_account: create(:merchant_account_stripe_connect, user: seller))
+        end
+
+        it "says nothing left the Gumroad balance and that we fight it on the connected account" do
+          book_chargeback_debits(dispute)
+          expect(purchase.reload.purchase_chargeback_balance).to be_nil
+
+          mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
+
+          expect(mail.body.encoded).to include "This sale was paid into your connected Stripe account, so nothing has been deducted from your Gumroad balance."
+          expect(mail.body.encoded).to include "We fight every dispute and submit the evidence through your connected Stripe account. If we win, the disputed amount is released back to that account."
+          expect(mail.body.encoded).not_to include "already refunded"
+          expect(mail.body.encoded).not_to include "We have taken"
+          expect(mail.body.encoded).not_to include "add what we deducted back"
+          expect(mail.body.encoded).not_to include "Stripe dashboard"
+        end
+
+        it "steers the seller to the form rather than their Stripe dashboard when it asks for information" do
+          create(:dispute_evidence, dispute:)
+
+          body = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+
+          expect(body).to include "Use the button above to send us your information rather than responding in your Stripe dashboard: our payment processor accepts only one response per dispute."
+        end
+
+        it "still says nothing was deducted from the Gumroad balance when the sale was also refunded in full" do
+          refund_before_dispute(purchase, purchase.total_transaction_cents)
+          book_chargeback_debits(dispute)
+          expect(purchase.reload.purchase_chargeback_balance).to be_nil
+
+          body = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+
+          expect(body).to include "This sale was paid into your connected Stripe account"
+          expect(body).not_to include "already refunded"
+        end
+      end
+
+      context "when a refund that skipped the seller balance left the sale refunded in full" do
+        before do
+          purchase.refund_purchase!(FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -purchase.total_transaction_cents), seller.id, gumroad_funded: true)
+          book_chargeback_debits(dispute)
+        end
+
+        it "claims the deduction it booked but no re-credit, since a win skips refunded sales" do
+          expect(purchase.reload).to be_refunded
+          expect(purchase.purchase_chargeback_balance).to be_present
+
+          mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
+
+          expect(mail.body.encoded).to include "We have taken what you earned from this sale back out of your balance, and are looking into it for you."
+          expect(mail.body.encoded).not_to include "add what we deducted back"
+          expect(mail.body.encoded).not_to include "another notification once we have won"
+        end
       end
 
       context "when the seller is contacted to submit evidence" do
@@ -359,6 +549,33 @@ describe ContactingCreatorMailer do
           expect(mail.body.encoded).to include "Any additional information you can provide by"
           expect(mail.body.encoded).to include "(in the next 72 hours) will help us win on your behalf."
           expect(mail.body.encoded).to include "Submit additional information"
+        end
+
+        context "when the window was extended over a weekend" do
+          let(:stamp) { Time.utc(2026, 10, 10, 16, 18) } # a Saturday
+
+          before do
+            stub_const("DisputeEvidence::WEEKEND_EXTENSION_STARTS_AT", Time.utc(2026, 10, 5))
+            dispute_evidence.update!(seller_contacted_at: stamp)
+          end
+
+          it "quotes the extended hours and deadline in the notice" do
+            travel_to(stamp) do
+              mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
+
+              expect(mail.body.encoded).to include "(in the next 120 hours) will help us win on your behalf."
+              expect(mail.body.encoded).to include "October 15, 2026"
+            end
+          end
+
+          it "sends the reminder with the hours left against the extended deadline" do
+            travel_to(stamp + 96.hours) do
+              mail = ContactingCreatorMailer.chargeback_evidence_due_soon(dispute.id)
+
+              expect(mail.body.encoded).to include "You have 24 hours left."
+              expect(mail.body.encoded).to include "October 15, 2026"
+            end
+          end
         end
 
         # The link outlives the deadline on purpose — check_if_needs_redirect refuses the late save,
@@ -425,6 +642,19 @@ describe ContactingCreatorMailer do
             expect(mail.body.encoded).to include "Submit additional information"
           end
 
+          it "states the dispute reason, and nothing when the processor gave none" do
+            dispute.update!(reason: Dispute::REASON_UNRECOGNIZED)
+            dispute_evidence.update!(seller_contacted_at: 49.hours.ago)
+
+            body = ContactingCreatorMailer.chargeback_evidence_due_soon(dispute.id).body.encoded
+            expect(body).to include "Reason given for the dispute: the cardholder says they do not recognize this charge."
+
+            dispute.update!(reason: nil)
+            body = ContactingCreatorMailer.chargeback_evidence_due_soon(dispute.id).body.encoded
+            expect(body).not_to include "Reason given for the dispute"
+            expect(body).to include "You have 23 hours left."
+          end
+
           it "still reminds a seller who saved early, since they may keep revising" do
             dispute_evidence.update!(seller_contacted_at: 49.hours.ago, seller_submitted_at: Time.current)
 
@@ -480,11 +710,169 @@ describe ContactingCreatorMailer do
           purchase.update!(charge_processor_id: PaypalChargeProcessor.charge_processor_id)
         end
 
+        it "leaves the dispute reason to PayPal's own case" do
+          dispute.update!(reason: Dispute::REASON_FRAUDULENT)
+
+          expect(ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded).not_to include "Reason given for the dispute"
+        end
+
         it "includes copy about PayPal's dispute process" do
           mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
 
           expect(mail.body.encoded).to include "A customer of yours (#{purchase.email}) has disputed their purchase of #{purchase.link.name} for #{purchase.formatted_disputed_amount}."
-          expect(mail.body.encoded).to include "Unfortunately, we’re unable to fight disputes on purchases via PayPal Connect since we don’t have access to your PayPal account."
+          expect(mail.body.encoded).not_to include "deducted"
+          expect(mail.body.encoded).not_to include "add what we deducted back"
+          expect(mail.body.encoded).to_not include "send PayPal our delivery record for this order"
+          Feature.activate(:submit_paypal_dispute_evidence)
+          expect(ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded).to include "send PayPal our delivery record for this order"
+          expect(mail.body.encoded).not_to include "we don’t have access to your PayPal account"
+        end
+      end
+
+      context "when the disputed amount is below the contest minimum" do
+        before { dispute.update!(processor_amount_cents: 1_00, processor_currency: Currency::USD) }
+
+        let!(:dispute_evidence) { create(:dispute_evidence, dispute:) }
+
+        def paragraph(text)
+          %r{<p[^>]*>\s*#{Regexp.escape(ERB::Util.html_escape(text))}\s*</p>}
+        end
+
+        reason = "For a dispute this small, our payment processor's fee to respond is more than we would usually recover"
+        canceled = "If your customer tells you they canceled the dispute, upload their message with your response: a canceled dispute is still lost unless we respond."
+
+        it "makes the seller's information the condition for a response, one point per paragraph" do
+          book_chargeback_debits(dispute)
+
+          body = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+
+          expect(body).to include "(in the next 72 hours) if you want us to respond to this dispute."
+          # The bold ask already states the condition, so the reason does not repeat it.
+          expect(body).to match paragraph("#{reason}.")
+          expect(body).to match paragraph(canceled)
+          expect(body).to match paragraph("If we succeed, we will automatically add what we deducted back to your balance. This process takes up to 75 days.")
+          expect(body).to include "Submit additional information"
+          expect(body).not_to include "We fight every dispute"
+          expect(body).not_to include "win on your behalf"
+        end
+
+        it "keeps the condition when the notice cannot ask for information" do
+          dispute_evidence.update!(seller_contacted_at: nil)
+
+          body = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+
+          expect(body).not_to include "if you want us to respond"
+          expect(body).to match paragraph("#{reason}, so we respond only if you send us information about the sale.")
+          expect(body).not_to include "upload their message"
+        end
+
+        it "tells a seller who already sent information that we will respond" do
+          dispute_evidence.update!(seller_submitted_at: Time.current)
+
+          body = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+
+          expect(body).to include "will help us win on your behalf."
+          expect(body).not_to include "if you want us to respond"
+          expect(body).to match paragraph("#{reason}, so we respond only if you send us information about the sale. You have sent us information, so we will respond.")
+        end
+
+        it "says the same in the reminder" do
+          dispute_evidence.update!(seller_contacted_at: 49.hours.ago)
+
+          body = ContactingCreatorMailer.chargeback_evidence_due_soon(dispute.id).body.encoded
+
+          expect(body).to include "Send us information about the sale by"
+          expect(body).to include "if you want us to respond to this dispute."
+          expect(body).not_to include "Please submit any additional information"
+          expect(body).to include "You have 23 hours left."
+          expect(body).to match paragraph("#{reason}.")
+          expect(body).to match paragraph(canceled)
+        end
+
+        it "does not ask a seller who already saved a response to send one" do
+          dispute_evidence.update!(seller_contacted_at: 49.hours.ago, seller_submitted_at: Time.current)
+
+          body = ContactingCreatorMailer.chargeback_evidence_due_soon(dispute.id).body.encoded
+
+          expect(body).to include "Please submit any additional information by"
+          expect(body).not_to include "if you want us to respond to this dispute."
+          expect(body).to include "You have 23 hours left."
+          expect(body).to match paragraph("#{reason}, so we respond only if you send us information about the sale. You have sent us information, so we will respond.")
+        end
+
+        context "when the sale was paid into a Stripe Connect account" do
+          let(:purchase) do
+            create(:purchase, link: create(:product, user: seller), email: "buyer@example.com",
+                              merchant_account: create(:merchant_account_stripe_connect, user: seller))
+          end
+
+          it "submits only the seller's information through the connected account" do
+            body = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+
+            expect(body).to match paragraph(canceled)
+            expect(body).to match paragraph("We submit your information through your connected Stripe account, and if we win, the disputed amount is released back to that account.")
+            expect(body).to include "Use the button above to send us your information rather than responding in your Stripe dashboard: our payment processor accepts only one response per dispute."
+            expect(body).not_to include "We fight every dispute"
+          end
+        end
+
+        context "when the sale was paid with PayPal through Braintree" do
+          let(:purchase) do
+            create(:purchase, link: create(:product, user: seller), charge_processor_id: BraintreeChargeProcessor.charge_processor_id)
+          end
+          let!(:dispute_evidence) { nil }
+
+          it "does not ask for information the seller has no way to send" do
+            body = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+
+            expect(body).not_to include "we respond only if you send us information"
+            expect(body).not_to include "Submit additional information"
+            expect(body).to include "We fight every dispute."
+          end
+        end
+
+        context "when only part of a larger sale is disputed" do
+          let(:purchase) { create(:purchase, link: create(:product, user: seller, price_cents: 40_00), email: "buyer@example.com") }
+
+          it "names the sale and the disputed amount apart in the notice and the reminder" do
+            notice = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+            expect(notice).to include "has disputed their purchase of #{purchase.link.name}. The sale was $40, and the amount in dispute is $1."
+            expect(notice).not_to include "The dispute is for"
+
+            dispute_evidence.update!(seller_contacted_at: 49.hours.ago)
+            reminder = ContactingCreatorMailer.chargeback_evidence_due_soon(dispute.id).body.encoded
+            expect(reminder).to include "has disputed their purchase of #{purchase.link.name}. The sale was $40, and the amount in dispute is $1."
+          end
+        end
+
+        context "when the disputed amount is exactly the minimum" do
+          let(:purchase) { create(:purchase, link: create(:product, user: seller, price_cents: FightDisputeJob::MINIMUM_CONTESTED_AMOUNT_CENTS)) }
+
+          before { dispute.update!(processor_amount_cents: FightDisputeJob::MINIMUM_CONTESTED_AMOUNT_CENTS) }
+
+          it "keeps promising to fight it in the notice and the reminder" do
+            notice = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+            expect(notice).to include "(in the next 72 hours) will help us win on your behalf."
+            expect(notice).to include "We fight every dispute."
+            expect(notice).not_to include "if you want us to respond"
+
+            dispute_evidence.update!(seller_contacted_at: 49.hours.ago)
+            reminder = ContactingCreatorMailer.chargeback_evidence_due_soon(dispute.id).body.encoded
+            expect(reminder).not_to include "we respond only if you send us information"
+          end
+        end
+      end
+
+      # A dispute above the minimum can still be partial.
+      context "when part of a sale above the minimum is disputed" do
+        let(:purchase) { create(:purchase, link: create(:product, user: seller, price_cents: 40_00), email: "buyer@example.com") }
+
+        before { dispute.update!(processor_amount_cents: 20_00, processor_currency: Currency::USD) }
+
+        it "names the sale and the disputed amount apart" do
+          body = ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded
+
+          expect(body).to include "has disputed their purchase of #{purchase.link.name}. The sale was $40, and the amount in dispute is $20."
         end
       end
     end
@@ -500,7 +888,16 @@ describe ContactingCreatorMailer do
 
       let(:dispute) { create(:dispute_formalized_on_charge, purchase: nil, charge:) }
 
+      it "states the reason recorded on the charge's dispute" do
+        dispute.update!(reason: Dispute::REASON_DUPLICATE)
+
+        expect(ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded).to include "Reason given for the dispute: the cardholder says they were charged more than once for the same purchase."
+      end
+
       it "sends chargeback notice correctly" do
+        book_chargeback_debits(dispute)
+        expect(charge.purchases.reload.map(&:purchase_chargeback_balance)).to all(be_present)
+
         mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
         expect(mail.to).to eq [seller.email]
         expect(mail.subject).to eq "A sale has been disputed"
@@ -509,9 +906,65 @@ describe ContactingCreatorMailer do
         charge.disputed_purchases.each do |purchase|
           expect(mail.body.encoded).to include purchase.link.name
         end
-        expect(mail.body.encoded).to include "We have deducted the amount from your balance, and are looking into it for you."
-        expect(mail.body.encoded).to include "We fight every dispute. If we succeed, you will automatically be re-credited the full amount. This process takes up to 75 days."
+        expect(mail.body.encoded).to include "We have taken what you earned from this sale back out of your balance, and are looking into it for you."
+        expect(mail.body.encoded).to include "We fight every dispute. If we succeed, we will automatically add what we deducted back to your balance. This process takes up to 75 days."
         expect(mail.body.encoded).not_to include "Any additional information you can provide"
+      end
+
+      context "when the charge mixes unrefunded, partially refunded, and fully refunded sales" do
+        before do
+          fully_refunded, partially_refunded, _unrefunded = charge.purchases.sort_by(&:id)
+          refund_before_dispute(fully_refunded, fully_refunded.total_transaction_cents)
+          refund_before_dispute(partially_refunded, partially_refunded.price_cents / 2)
+          book_chargeback_debits(dispute)
+        end
+
+        it "claims only the unrefunded part as deducted and re-credited" do
+          expect(charge.purchases.reload.sort_by(&:id).map { _1.purchase_chargeback_balance.present? }).to eq [false, true, true]
+
+          mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
+
+          expect(mail.body.encoded).to include "We have taken what you earned from the unrefunded part of this sale back out of your balance, and are looking into it for you."
+          expect(mail.body.encoded).to include "We fight every dispute. If we succeed, we will automatically add what we deducted back to your balance. This process takes up to 75 days."
+          expect(mail.body.encoded).not_to include "already refunded in full"
+          expect(mail.body.encoded).not_to include "We have taken what you earned from this sale"
+        end
+      end
+
+      context "when the charge also carries a free item from the same cart" do
+        before do
+          charge.purchases << create(:free_purchase, link: create(:product, user: seller, price_cents: 0), email: "buyer@example.com")
+          book_chargeback_debits(dispute)
+        end
+
+        it "claims the full deduction and re-credit, since nothing was refunded" do
+          free_purchase, paid_purchases = charge.purchases.reload.partition(&:free_purchase?)
+          expect(free_purchase.sole.purchase_chargeback_balance).to be_nil
+          expect(paid_purchases.map(&:purchase_chargeback_balance)).to all(be_present)
+
+          mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
+
+          expect(mail.body.encoded).to include "We have taken what you earned from this sale back out of your balance, and are looking into it for you."
+          expect(mail.body.encoded).to include "We fight every dispute. If we succeed, we will automatically add what we deducted back to your balance. This process takes up to 75 days."
+          expect(mail.body.encoded).not_to include "unrefunded part"
+        end
+      end
+
+      context "when every sale on the charge was refunded in full before the dispute" do
+        before do
+          charge.purchases.each { refund_before_dispute(_1, _1.total_transaction_cents) }
+          book_chargeback_debits(dispute)
+        end
+
+        it "claims no deduction or re-credit" do
+          expect(charge.purchases.reload.map(&:purchase_chargeback_balance)).to all(be_nil)
+
+          mail = ContactingCreatorMailer.chargeback_notice(dispute.id)
+
+          expect(mail.body.encoded).to include "This sale was already refunded in full, so nothing has been deducted from your balance."
+          expect(mail.body.encoded).not_to include "We have taken"
+          expect(mail.body.encoded).not_to include "add what we deducted back"
+        end
       end
 
       context "when the seller is contacted to submit evidence" do
@@ -545,7 +998,10 @@ describe ContactingCreatorMailer do
           charge.disputed_purchases.each do |purchase|
             expect(mail.body.encoded).to include purchase.link.name
           end
-          expect(mail.body.encoded).to include "Unfortunately, we’re unable to fight disputes on purchases via PayPal Connect since we don’t have access to your PayPal account."
+          expect(mail.body.encoded).to_not include "send PayPal our delivery record for this order"
+          Feature.activate(:submit_paypal_dispute_evidence)
+          expect(ContactingCreatorMailer.chargeback_notice(dispute.id).body.encoded).to include "send PayPal our delivery record for this order"
+          expect(mail.body.encoded).not_to include "we don’t have access to your PayPal account"
         end
       end
     end
@@ -713,6 +1169,45 @@ describe ContactingCreatorMailer do
     end
   end
 
+  describe "relaunch_dormant_update" do
+    let(:now) { Time.utc(2027, 1, 4, 17) }
+    let(:seller) { create(:user) }
+
+    before do
+      allow_any_instance_of(User).to receive(:secure_external_id).and_return("sample-secure-id")
+      SellerLifecycleDaily.create!(
+        user_id: seller.id, state: "dormant", send_eligible: true,
+        reachable_audience_count: 1_840, last_sale_at: now - 400.days, computed_at: now
+      )
+    end
+
+    it "reports the audience the seller still has and links into the composer" do
+      mail = ContactingCreatorMailer.relaunch_dormant_update(seller.id, now:)
+
+      expect(mail.subject).to eq "Your audience is still here."
+      expect(mail.to).to eq [seller.email]
+      expect(mail.body.encoded).to include "1,840"
+      expect(mail.body.encoded).to include "since your last sale"
+      expect(mail.body.encoded).to include new_email_url
+    end
+
+    it "unsubscribes from the same list as the weekly update it replaces" do
+      mail = ContactingCreatorMailer.relaunch_dormant_update(seller.id, now:)
+
+      expect(mail.body.encoded).to include user_unsubscribe_url(id: "sample-secure-id", email_type: :seller_update)
+    end
+
+    it "renders without a lifecycle row" do
+      SellerLifecycleDaily.where(user_id: seller.id).delete_all
+
+      mail = ContactingCreatorMailer.relaunch_dormant_update(seller.id, now:)
+
+      expect(mail.to).to eq [seller.email]
+      expect(mail.body.encoded).to include "Your customers and followers are on your list."
+      expect(mail.body.encoded).not_to include "since your last sale"
+    end
+  end
+
   describe "credit_notification" do
     before do
       @user = create(:user)
@@ -734,6 +1229,65 @@ describe ContactingCreatorMailer do
       mail = ContactingCreatorMailer.credit_notification(@user.id, 200, "Refunded the duplicate charge.\nAdded a little extra for the trouble.")
       body = (mail.html_part || mail).body.decoded
       expect(body).to match(%r{Refunded the duplicate charge\.\s*<br\s*/?>\s*Added a little extra for the trouble})
+    end
+  end
+
+  describe "high_volume_fee_enabled" do
+    let(:seller) { create(:user) }
+
+    it "tells the seller the lower rate is on and how it resets" do
+      mail = ContactingCreatorMailer.high_volume_fee_enabled(seller.id)
+
+      expect(mail.to).to eq [seller.email]
+      expect(mail.subject).to eq "Your Gumroad fee is now 5% + $0.50"
+      body = (mail.html_part || mail).body.decoded
+      expect(body).to include "5% + $0.50, down from 10% + $0.50"
+      expect(body).to include "On the 1st of each month, your fee goes back to 10% + $0.50"
+      expect(body).to include "https://gumroad.com/help/article/66-gumroads-fees"
+    end
+
+    it "does not send when the seller's account is not active" do
+      seller.update!(user_risk_state: "suspended_for_fraud")
+
+      expect(ContactingCreatorMailer.high_volume_fee_enabled(seller.id).to).to be_nil
+    end
+  end
+
+  describe "high_volume_fee_enabled with an unusable address" do
+    it "does not send" do
+      seller = create(:user)
+      allow_any_instance_of(User).to receive(:form_email).and_return("not-an-email")
+
+      expect(ContactingCreatorMailer.high_volume_fee_enabled(seller.id).to).to be_nil
+    end
+  end
+
+  describe "high_volume_fee_reactivation" do
+    let(:seller) { create(:user) }
+
+    it "tells a past seller the lower rate is automatic and copies the given addresses" do
+      mail = ContactingCreatorMailer.high_volume_fee_reactivation(seller.id, ["founder@example.com", "not-an-email"])
+
+      expect(mail.to).to eq [seller.email]
+      expect(mail.cc).to eq ["founder@example.com"]
+      expect(mail.subject).to eq "Gumroad is now 5% + $0.50 once you pass $20,000 in a month"
+      body = (mail.html_part || mail).body.decoded
+      expect(ActionController::Base.helpers.strip_tags(body)).to include "5% + $0.50 instead of 10% + $0.50"
+      expect(body).to include "It is automatic"
+      expect(body).to include "https://gumroad.com/help/article/66-gumroads-fees"
+    end
+
+    it "sends without a cc when none is given" do
+      mail = ContactingCreatorMailer.high_volume_fee_reactivation(seller.id)
+
+      expect(mail.to).to eq [seller.email]
+      expect(mail.cc).to be_nil
+    end
+
+    it "does not send when the seller's account is not active" do
+      seller.update!(user_risk_state: "suspended_for_fraud")
+
+      expect(ContactingCreatorMailer.high_volume_fee_reactivation(seller.id).to).to be_nil
     end
   end
 
@@ -763,7 +1317,76 @@ describe ContactingCreatorMailer do
     def expect_push_alert(seller_id, text)
       expect(PushNotificationWorker).to have_enqueued_sidekiq_job(seller_id,
                                                                   Device::APP_TYPES[:creator],
-                                                                  text, nil, {}, "chaching.wav")
+                                                                  text, nil, {}, "chaching.wav", true)
+    end
+
+    describe "buyer receipt link" do
+      let(:product) { create(:product, user: seller) }
+      let(:purchase) { create(:purchase, link: product, seller:, email: buyer.email) }
+
+      before { purchase.create_url_redirect! }
+
+      def receipt_location(purchase) = "/purchases/#{purchase.external_id}/receipt"
+
+      it "links this purchase's receipt, without the buyer's email or the download token" do
+        body = ContactingCreatorMailer.notify(purchase.id).body.decoded
+        link = Nokogiri::HTML(body).at_xpath("//th[starts-with(normalize-space(), \"Buyer's\")]/ancestor::tr[1]//a")
+
+        expect(link).to be_present
+        expect(link.text).to eq("View receipt")
+        expect(URI(link["href"]).path).to eq(receipt_location(purchase))
+        expect(URI(link["href"]).query).to be_nil
+        expect(body).not_to include(purchase.url_redirect.token)
+      end
+
+      def notify_body = ContactingCreatorMailer.notify(purchase.reload.id).body.decoded
+
+      {
+        "has no url redirect" => -> { purchase.url_redirect.destroy! },
+        "is refunded" => -> { purchase.update!(stripe_refunded: true) },
+        "is charged back" => -> { purchase.update!(chargeback_date: Time.current) },
+        "is the sender leg of a gift" => -> { purchase.update!(is_gift_sender_purchase: true) },
+        "is the receiver leg of a gift" => -> { purchase.update!(is_gift_receiver_purchase: true) },
+        "is a preorder authorization" => -> { purchase.update!(is_preorder_authorization: true) },
+        "is the seller's own test purchase" => -> { purchase.update!(purchaser: seller) },
+        "is a rental" => -> { purchase.url_redirect.update!(is_rental: true) },
+        "is still waiting for its PDFs to be stamped" => -> { create(:readable_document, link: product, pdf_stamp_enabled: true) },
+        "is for a coffee product" => -> { product.update!(native_type: Link::NATIVE_TYPE_COFFEE) },
+      }.each do |condition, change|
+        it "omits the link when the purchase #{condition}" do
+          expect(notify_body).to include(receipt_location(purchase))
+
+          instance_exec(&change)
+
+          expect(notify_body).not_to include(receipt_location(purchase))
+        end
+      end
+
+      context "when the purchase is for a bundle" do
+        let(:product) { create(:product, :bundle, user: seller) }
+        let(:purchase) { create(:purchase, link: product, seller:, email: buyer.email, is_bundle_purchase: true) }
+
+        it "keeps the link once the buyer has member purchases, even if the members are later removed" do
+          product.bundle_products.each { Purchase::CreateBundleProductPurchaseService.new(purchase, _1).perform }
+          expect(notify_body).to include(receipt_location(purchase))
+
+          product.bundle_products.each(&:mark_deleted!)
+
+          expect(purchase.product_purchases).to be_present
+          expect(notify_body).to include(receipt_location(purchase))
+        end
+
+        it "omits the link for a memberless bundle only once it has no files of its own" do
+          product.bundle_products.each(&:mark_deleted!)
+          own_file = create(:product_file, link: product)
+          expect(purchase.product_purchases).to be_empty
+          expect(notify_body).to include(receipt_location(purchase))
+
+          own_file.mark_deleted!
+
+          expect(notify_body).not_to include(receipt_location(purchase))
+        end
+      end
     end
 
     it "uses SUPPORT_EMAIL as from address" do
@@ -777,6 +1400,14 @@ describe ContactingCreatorMailer do
       expect(mail.to).to eq([seller.email])
 
       expect_push_alert(seller.id, mail.subject)
+    end
+
+    # Someone moving through the email by heading should hear what it is, not a bare amount.
+    it "makes the title the email's heading, with the amount as text under it" do
+      mail = ContactingCreatorMailer.notify(purchase.id)
+
+      expect(Nokogiri::HTML(mail.body.encoded).css("h1, h2, h3, h4").map { _1.text.squish }).to eq(["You made a sale!"])
+      expect(mail.body.sanitized).to include("You made a sale! #{purchase.formatted_display_price} #{product.name}")
     end
 
     it "displays the resolved tiered offer code discount" do
@@ -803,8 +1434,14 @@ describe ContactingCreatorMailer do
       purchase = create(:purchase, link: product, seller: product.user, stripe_transaction_id: nil, stripe_fingerprint: nil)
       mail = ContactingCreatorMailer.notify(purchase.id)
       expect(mail.subject).to eq "New download of #{product.name}"
+      expect(mail.body.encoded).to include("email_type=free_downloads")
 
       expect_push_alert(seller.id, mail.subject)
+    end
+
+    it "links the footer unsubscribe to purchase notifications for paid sales" do
+      mail = ContactingCreatorMailer.notify(purchase.id)
+      expect(mail.body.encoded).to include("email_type=notify")
     end
 
     it "works without a purchaser" do
@@ -1107,7 +1744,7 @@ describe ContactingCreatorMailer do
       expect(mail.body.encoded).to include "Affiliate email"
       expect(mail.body.encoded).to include affiliate_user.form_email
       expect(mail.body.encoded).to include "Affiliate commission"
-      expect(mail.body.encoded).to include "$0.50 (5%)"
+      expect(mail.body.sanitized).to include "$0.50 (5%)"
 
       expect_push_alert(seller.id, mail.subject)
     end
@@ -1125,7 +1762,7 @@ describe ContactingCreatorMailer do
       expect(mail.body.encoded).to include "Affiliate email"
       expect(mail.body.encoded).to include affiliate_user.form_email
       expect(mail.body.encoded).to include "Affiliate commission"
-      expect(mail.body.encoded).to include "$1 (10%)"
+      expect(mail.body.sanitized).to include "$1 (10%)"
 
       expect_push_alert(seller.id, mail.subject)
     end
@@ -1162,7 +1799,14 @@ describe ContactingCreatorMailer do
         expect(mail.body.encoded).to include "Collaborator email"
         expect(mail.body.encoded).to include collaborator.affiliate_user.form_email
         expect(mail.body.encoded).to include "Collaborator commission"
-        expect(mail.body.encoded).to include "$10 (50%)"
+        expect(mail.body.sanitized).to include "$10 (50%)"
+      end
+
+      # A commission held whole on one line is wider than a 320px phone leaves beside its label.
+      it "keeps only the commission's amount on one line, so the percentage can wrap" do
+        mail = ContactingCreatorMailer.notify(purchase.id)
+        expect(mail.body.encoded).to have_css(".nowrap", text: "$10", exact_text: true)
+        expect(mail.body.encoded).not_to have_css(".nowrap", text: "(50%)")
       end
     end
 
@@ -1177,7 +1821,7 @@ describe ContactingCreatorMailer do
         expect_push_alert(seller.id, mail.subject)
         expect(PushNotificationWorker).to have_enqueued_sidekiq_job(seller.id,
                                                                     Device::APP_TYPES[:consumer],
-                                                                    mail.subject, nil, {}, "chaching.wav")
+                                                                    mail.subject, nil, {}, "chaching.wav", true)
       end
     end
 
@@ -1384,12 +2028,20 @@ describe ContactingCreatorMailer do
           mail = ContactingCreatorMailer.notify(call.purchase.id)
 
           expect(mail.body.encoded).to include("Call schedule")
-          expect(mail.body.encoded).to include("07:30 AM - 08:30 AM PDT")
+          expect(mail.body.sanitized).to include("07:30 AM - 08:30 AM PDT")
           expect(mail.body.encoded).to include("Monday, May 15th, 2023")
           expect(mail.body.encoded).to include("Duration")
           expect(mail.body.encoded).to include("60 minutes")
           expect(mail.body.encoded).not_to include("Quantity")
           expect(mail.body.encoded).not_to include("Variant")
+        end
+
+        # The whole range on one line is wider than a 320px phone leaves beside its label.
+        it "lets the time range wrap between its two times" do
+          mail = ContactingCreatorMailer.notify(call.purchase.id)
+
+          expect(mail.body.encoded).to have_css(".nowrap", text: "07:30 AM", exact_text: true)
+          expect(mail.body.encoded).to have_css(".nowrap", text: "08:30 AM PDT", exact_text: true)
         end
       end
 
@@ -1404,7 +2056,7 @@ describe ContactingCreatorMailer do
           mail = ContactingCreatorMailer.notify(call.purchase.id)
 
           expect(mail.body.encoded).to include("Call schedule")
-          expect(mail.body.encoded).to include("10:30 PM - 01:30 AM PDT")
+          expect(mail.body.sanitized).to include("10:30 PM - 01:30 AM PDT")
           expect(mail.body.sanitized).to include("Monday, May 15th, 2023 - Tuesday, May 16th, 2023")
           expect(mail.body.encoded).to include("Duration")
           expect(mail.body.encoded).to include("3 hours")
@@ -1657,6 +2309,49 @@ describe ContactingCreatorMailer do
     end
   end
 
+  describe "account_pdf_stamping_failures" do
+    it "skips the email after a successful retry" do
+      product = create(:product_with_pdf_file)
+      product.product_files.alive.pdf.each { _1.update!(pdf_stamp_enabled: true, stampable_pdf: true) }
+
+      Product::PdfStampingRun.new(product.user_id, "retry").record_failure(skipped: product.product_files.ids)
+      mail = ContactingCreatorMailer.account_pdf_stamping_failures(product.user_id, "retry")
+
+      expect(mail.to).to be_blank
+    end
+
+    it "skips a failed check after the seller turns stamping off, even with other disabled PDFs" do
+      product = create(:product_with_pdf_file)
+      file = product.product_files.alive.pdf.first
+      file.update!(pdf_stamp_enabled: true, stampable_pdf: false)
+      Product::PdfStampingRun.new(product.user_id, "resolved").record_failure(checked: [file.id])
+      file.update!(pdf_stamp_enabled: false)
+      create(:readable_document, link: product, pdf_stamp_enabled: false, stampable_pdf: false)
+
+      mail = ContactingCreatorMailer.account_pdf_stamping_failures(product.user_id, "resolved")
+
+      expect(mail.to).to be_blank
+    end
+
+    it "links only to this seller's products that still need attention" do
+      product = create(:product_with_pdf_file, name: "Color guide")
+      archived = create(:product_with_pdf_file, user: product.user, archived: true)
+      separate = create(:product_with_pdf_file)
+      [product, archived, separate].each do |item|
+        item.product_files.alive.pdf.each { _1.update!(pdf_stamp_enabled: true, stampable_pdf: false) }
+      end
+
+      ids = [product, archived, separate].flat_map { _1.product_files.ids }
+      Product::PdfStampingRun.new(product.user_id, "checked").record_failure(checked: ids)
+      mail = ContactingCreatorMailer.account_pdf_stamping_failures(product.user_id, "checked")
+
+      expect(mail.to).to eq([product.user.form_email])
+      expect(mail.body.encoded).to include(product.name, edit_link_url(product))
+      expect(mail.body.encoded).not_to include(edit_link_url(archived))
+      expect(mail.body.encoded).not_to include(edit_link_url(separate))
+    end
+  end
+
   describe "unstampable_pdf_notification" do
     let(:product) { create(:product) }
 
@@ -1667,6 +2362,53 @@ describe ContactingCreatorMailer do
       expect(mail.body.encoded).to include "We were unable to stamp your PDF"
       expect(mail.body.encoded).to include product.name
       expect(mail.body.encoded).to include edit_link_url(product)
+    end
+  end
+
+  describe "api_changes" do
+    let(:seller) { create(:user) }
+
+    def change(app: "Sales Sync", kind: "page_changed", subject: "About") = { app:, kind:, subject: }.to_json
+
+    it "lists each change with its application and how to revoke access" do
+      mail = ContactingCreatorMailer.api_changes(seller.id, [
+                                                   change(kind: "webhook", subject: "hooks.example.com (sale)"),
+                                                   change(app: nil, kind: "receipt", subject: "Terraforming Guide"),
+                                                 ])
+
+      expect(mail.to).to eq [seller.email]
+      expect(mail.subject).to eq "An application changed your Gumroad account"
+      body = mail.body.encoded
+      expect(body).to include("Sales Sync", "Data now sent to another site", "hooks.example.com (sale)")
+      expect(body).to include("An application", "Receipt text changed", "Terraforming Guide")
+      expect(body).to include("Here is what changed:", "If you expected this, you can ignore this email.")
+      expect(body).not_to include("API token")
+      expect(body).to include(settings_authorized_applications_url)
+    end
+
+    it "says whether a page was added, changed or deleted" do
+      mail = ContactingCreatorMailer.api_changes(seller.id, %w[page_added page_changed page_deleted].map { change(kind: _1) })
+
+      expect(mail.body.encoded).to include("Page added", "Page changed", "Page deleted")
+    end
+
+    it "escapes names that come from the application" do
+      mail = ContactingCreatorMailer.api_changes(seller.id, [change(app: "<b>App</b>", subject: "<script>x</script>")])
+
+      expect(mail.body.encoded).not_to include("<script>x", "<b>App</b>")
+    end
+
+    it "lists 20 changes and counts the rest" do
+      mail = ContactingCreatorMailer.api_changes(seller.id, (1..23).map { change(subject: "Page #{_1}.") })
+
+      expect(mail.body.encoded).to include("Page 20.", "3 more")
+      expect(mail.body.encoded).not_to include("Page 21.")
+    end
+
+    it "does not email a deleted account" do
+      seller.update!(deleted_at: Time.current)
+
+      expect(ContactingCreatorMailer.api_changes(seller.id, [change]).message).to be_a(ActionMailer::Base::NullMail)
     end
   end
 
@@ -1850,6 +2592,57 @@ describe ContactingCreatorMailer do
       second = ContactingCreatorMailer.undelivered_receipts(seller.id, [purchase.id])
 
       expect(second.message).to be_a ActionMailer::Base::NullMail
+    end
+  end
+
+  describe "failed_ping_delivery" do
+    let(:endpoint) { "https://example.com/hook?token=private" }
+    let(:seller) { create(:user, notification_endpoint: endpoint) }
+    let(:purchase) { create(:free_purchase, seller:, link: create(:product, user: seller)) }
+    let(:failure) { create(:ping_delivery, user: seller, purchase:, post_url: endpoint, response_code: 403, succeeded: false) }
+
+    it "tells the seller where to inspect and test their endpoint without exposing its URL" do
+      mail = ContactingCreatorMailer.failed_ping_delivery(failure.id)
+
+      expect(mail.to).to eq([seller.email])
+      expect(mail.subject).to eq("We couldn't send a recent sale to your ping endpoint")
+      expect(mail.body.encoded).to include("Test your endpoint in Advanced settings")
+      expect(mail.body.encoded).not_to include(endpoint, "token=private")
+    end
+
+    it "does not send after the seller changes their endpoint" do
+      seller.update!(notification_endpoint: "https://new.example.com/hook")
+
+      expect(ContactingCreatorMailer.failed_ping_delivery(failure.id).message).to be_a(ActionMailer::Base::NullMail)
+    end
+
+    it "does not send after a successful ping to the same endpoint" do
+      failed_delivery_id = failure.id
+      create(:ping_delivery, user: seller, purchase:, post_url: endpoint)
+
+      expect(ContactingCreatorMailer.failed_ping_delivery(failed_delivery_id).message).to be_a(ActionMailer::Base::NullMail)
+    end
+
+    it "skips a pending warning after a successful test of the same endpoint" do
+      failed_delivery_id = failure.id
+      FailedPingDeliveryNotifier.reset_after_test(seller, endpoint, response_code: 204)
+
+      expect(ContactingCreatorMailer.failed_ping_delivery(failed_delivery_id).message).to be_a(ActionMailer::Base::NullMail)
+      expect(seller.ping_deliveries.last).to have_attributes(resource_name: "test", succeeded: true, response_code: 204)
+    end
+
+    it "sends once until a successful ping resets the incident" do
+      ContactingCreatorMailer.failed_ping_delivery(failure.id).deliver_now
+
+      expect($redis.get(RedisKey.failed_ping_delivery_notified(seller.id, endpoint))).to eq(FailedPingDeliveryNotifier::SENT)
+      expect(ContactingCreatorMailer.failed_ping_delivery(failure.id).message).to be_a(ActionMailer::Base::NullMail)
+    end
+
+    it "releases the claim when delivery fails" do
+      allow_any_instance_of(Mail::Message).to receive(:deliver).and_raise(StandardError, "transport down")
+
+      expect { ContactingCreatorMailer.failed_ping_delivery(failure.id).deliver_now }.to raise_error("transport down")
+      expect($redis.exists?(RedisKey.failed_ping_delivery_notified(seller.id, endpoint))).to be false
     end
   end
 
@@ -2198,13 +2991,38 @@ describe ContactingCreatorMailer do
       let!(:dispute) { create(:dispute, purchase:) }
 
       it "has the correct text" do
+        purchase.update!(purchase_chargeback_balance: create(:balance, user: seller))
         mail = ContactingCreatorMailer.chargeback_won(dispute.id)
 
         expect(mail.subject).to eq "A dispute has been won"
         expect(mail.body.encoded).to include "We have won a dispute against #{purchase.email}'s purchase of " \
-          "#{purchase.link.name} for #{purchase.formatted_disputed_amount} on your behalf. Your account has been credited the full amount."
+          "#{purchase.link.name} for #{purchase.formatted_disputed_amount} on your behalf. We have added what we deducted back to your balance."
+        expect(mail.body.encoded).not_to include "credited the full amount"
         expect(mail.body.encoded).to include purchase.link.name
         expect(mail.body.encoded).to include purchase.formatted_display_price
+      end
+
+      it "promises no credit when nothing was deducted from the balance" do
+        mail = ContactingCreatorMailer.chargeback_won(dispute.id)
+
+        expect(mail.body.encoded).to include "#{purchase.formatted_disputed_amount} on your behalf."
+        expect(mail.body.encoded).not_to include "released back"
+        expect(mail.body.encoded).not_to include "back to your balance"
+        expect(mail.body.encoded).not_to include "credited"
+      end
+
+      context "when the sale was paid into a Stripe Connect account" do
+        let!(:purchase) do
+          create(:purchase, seller:, link: create(:product, user: seller),
+                            merchant_account: create(:merchant_account_stripe_connect, user: seller))
+        end
+
+        it "says the disputed amount went back to the connected account, not the Gumroad balance" do
+          mail = ContactingCreatorMailer.chargeback_won(dispute.id)
+
+          expect(mail.body.encoded).to include "on your behalf. The disputed amount has been released back to your connected Stripe account."
+          expect(mail.body.encoded).not_to include "back to your balance"
+        end
       end
     end
 
@@ -2224,11 +3042,129 @@ describe ContactingCreatorMailer do
 
         expect(mail.subject).to eq "A dispute has been won"
         expect(mail.body.encoded).to include "We have won a dispute against #{charge.customer_email}'s purchase of " \
-          "the following items for #{charge.formatted_disputed_amount} on your behalf. Your account has been credited the full amount."
+          "the following items for #{charge.formatted_disputed_amount} on your behalf."
+        expect(mail.body.encoded).not_to include "credited the full amount"
         charge.disputed_purchases.each do |p|
           expect(mail.body.encoded).to include p.link.name
           expect(mail.body.encoded).to include p.formatted_display_price
         end
+      end
+    end
+  end
+
+  describe "chargeback_evidence_file_omitted" do
+    let!(:seller) { create(:user) }
+    let!(:purchase) { create(:purchase, seller:, link: create(:product, user: seller)) }
+    let!(:dispute) { create(:dispute, purchase:) }
+
+    it "tells the seller what was sent and why their file was left out" do
+      mail = ContactingCreatorMailer.chargeback_evidence_file_omitted(dispute.id)
+
+      expect(mail.to).to eq [seller.form_email]
+      expect(mail.subject).to eq "Your dispute response was sent without your attached file"
+      expect(mail.body.encoded).to include "We have sent our response to the dispute on #{purchase.email}'s purchase of #{purchase.link.name} for #{purchase.formatted_disputed_amount}."
+      expect(mail.body.encoded).to include "only accepts files of up to 50 pages"
+    end
+  end
+
+  describe "chargeback_not_contested" do
+    let!(:seller) { create(:user) }
+    let!(:purchase) { create(:purchase, seller:, link: create(:product, user: seller)) }
+    let!(:dispute) { create(:dispute, purchase:) }
+
+    it "tells the seller we did not respond and why" do
+      mail = ContactingCreatorMailer.chargeback_not_contested(dispute.id)
+
+      expect(mail.to).to eq [seller.form_email]
+      expect(mail.subject).to eq "We did not respond to a small dispute"
+      expect(mail.body.encoded).to include "We did not respond to the dispute on #{purchase.email}'s purchase of #{purchase.link.name} for #{purchase.formatted_disputed_amount}."
+      expect(mail.body.encoded).not_to include "amount in dispute"
+    end
+
+    it "names the sale and the disputed amount apart when only part of the sale is disputed" do
+      dispute.update!(processor_amount_cents: 50, processor_currency: Currency::USD)
+
+      body = ContactingCreatorMailer.chargeback_not_contested(dispute.id).body.encoded
+
+      expect(body).to include "purchase of #{purchase.link.name}. The sale was #{purchase.formatted_disputed_amount}, and the amount in dispute is $0.50."
+    end
+
+    # The backstop job can resolve a dispute whose seller was never sent the evidence link.
+    it "does not imply the seller was asked for evidence" do
+      body = ContactingCreatorMailer.chargeback_not_contested(dispute.id).body.encoded
+
+      expect(body).to include "The dispute will be lost."
+      expect(body).to include "We had no information about the sale from you, and for a dispute this small, our payment processor's fee to respond is more than we would usually recover."
+      expect(body).not_to include "did not send"
+    end
+
+    it "says the sale's deduction stays when the seller balance was debited" do
+      purchase.update!(purchase_chargeback_balance: create(:balance, user: seller))
+
+      body = ContactingCreatorMailer.chargeback_not_contested(dispute.id).body.encoded
+
+      expect(body).to include "What you earned from this sale stays deducted from your balance."
+      expect(body).not_to include "Nothing has been deducted"
+      # What happened and where the money is come before why.
+      expect(body.index("The dispute will be lost.")).to be < body.index("stays deducted")
+      expect(body.index("stays deducted")).to be < body.index("We had no information about the sale")
+    end
+
+    # The debit is the seller's share of the whole sale, not the processor's amount named above it.
+    it "does not tie the deduction to the disputed amount when only part of a debited sale is disputed" do
+      purchase.update!(purchase_chargeback_balance: create(:balance, user: seller))
+      dispute.update!(processor_amount_cents: 50, processor_currency: Currency::USD)
+
+      body = ContactingCreatorMailer.chargeback_not_contested(dispute.id).body.encoded
+
+      expect(body).to include "the amount in dispute is $0.50."
+      expect(body).to include "What you earned from this sale stays deducted from your balance."
+      expect(body).not_to include "disputed amount stays deducted"
+    end
+
+    it "says nothing was deducted when the seller balance was never debited" do
+      body = ContactingCreatorMailer.chargeback_not_contested(dispute.id).body.encoded
+
+      expect(body).to include "Nothing has been deducted from your balance."
+      expect(body).not_to include "stays deducted"
+    end
+
+    context "when the sale was refunded in full before the dispute" do
+      before { purchase.refund_purchase!(FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -purchase.total_transaction_cents), seller.id) }
+
+      it "says nothing was deducted because of the refund" do
+        body = ContactingCreatorMailer.chargeback_not_contested(dispute.id).body.encoded
+
+        expect(body).to include "This sale was already refunded in full, so nothing has been deducted from your balance."
+        expect(body).not_to include "stays deducted"
+      end
+    end
+
+    context "when the sale was partially refunded before the seller balance was debited" do
+      before do
+        purchase.refund_purchase!(FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -purchase.price_cents / 2), seller.id)
+        purchase.update!(purchase_chargeback_balance: create(:balance, user: seller))
+      end
+
+      it "says only the unrefunded part stays deducted" do
+        body = ContactingCreatorMailer.chargeback_not_contested(dispute.id).body.encoded
+
+        expect(body).to include "What you earned from the unrefunded part of this sale stays deducted from your balance."
+        expect(body).not_to include "What you earned from this sale stays deducted"
+      end
+    end
+
+    context "when the sale was paid into a Stripe Connect account" do
+      let!(:purchase) do
+        create(:purchase, seller:, link: create(:product, user: seller),
+                          merchant_account: create(:merchant_account_stripe_connect, user: seller))
+      end
+
+      it "says nothing left the Gumroad balance" do
+        body = ContactingCreatorMailer.chargeback_not_contested(dispute.id).body.encoded
+
+        expect(body).to include "This sale was paid into your connected Stripe account, so nothing has been deducted from your Gumroad balance."
+        expect(body).not_to include "stays deducted"
       end
     end
   end
@@ -2440,6 +3376,34 @@ describe ContactingCreatorMailer do
         expect(mail.body.encoded).to include(download_url)
       end
     end
+
+    it "uploads under a key unique to the recipient rather than the shared attachment name" do
+      expect(MailerAttachmentOrLinkService).to receive(:new).with(
+        file: tempfile,
+        extension:,
+        filename: match(%r{\Apayout-data/Payouts_#{recipient.id}_\d+_\h{32}\.csv\z})
+      ).and_call_original
+
+      ContactingCreatorMailer.payout_data("Payout of 2026-10-24.csv", extension, tempfile, recipient.id).message
+    end
+
+    it "uploads two same-named exports over the size limit under different keys" do
+      large_tempfile = Tempfile.new
+      large_tempfile.write("x" * (MailerAttachmentOrLinkService::MAX_FILE_SIZE + 1))
+      keys = []
+
+      allow_any_instance_of(ExpiringS3FileService).to receive(:perform) do |service|
+        keys << service.instance_variable_get(:@key)
+        "https://example.com/download/payout_data.csv"
+      end
+
+      2.times do
+        ContactingCreatorMailer.payout_data("Payout of 2026-10-24.csv", extension, large_tempfile, recipient.id).message
+      end
+
+      expect(keys.length).to eq(2)
+      expect(keys.uniq.length).to eq(2)
+    end
   end
 
   describe ".affiliates_data" do
@@ -2618,6 +3582,32 @@ describe ContactingCreatorMailer do
     end
   end
 
+  describe "#serr_missing_info" do
+    it "lists the missing fields and links to the payment settings page" do
+      creator = create(:user)
+
+      mail = ContactingCreatorMailer.serr_missing_info(creator.id, ["date of birth", "ABN or TIN"])
+
+      expect(mail.to).to eq [creator.email]
+      expect(mail.subject).to eq "Complete your payment settings for Australian tax reporting"
+      expect(mail.body.encoded).to include "Australian Taxation Office"
+      expect(mail.body.encoded).to include "Sharing Economy Reporting Regime"
+      expect(mail.body.encoded).to include "before our next report"
+      expect(mail.body.encoded).to include "<li>Date of birth</li>"
+      expect(mail.body.encoded).to include "<li>ABN or TIN</li>"
+      expect(mail.body.encoded).to include settings_payments_url
+    end
+
+    it "is not sent to a suspended seller" do
+      creator = create(:user)
+      creator.update!(user_risk_state: "suspended_for_fraud")
+
+      mail = ContactingCreatorMailer.serr_missing_info(creator.id, ["phone"])
+
+      expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+    end
+  end
+
   describe "#singapore_identity_verification_reminder" do
     it "has the correct subject and body with payments settings page url included" do
       creator = create(:user)
@@ -2722,6 +3712,7 @@ describe ContactingCreatorMailer do
       expect(mail.body.encoded).to have_link(review.link.name, href: review.link.long_url)
       expect(mail.body.encoded).to have_text(review.message)
       expect(mail.body.encoded).to have_selector("[aria-label='1 star']")
+      expect(Nokogiri::HTML(mail.body.encoded).css(".stars img").map { _1["alt"] }).to eq(["1 star", "", "", "", ""])
       expect(mail.body.encoded).to have_selector("img[src='#{ActionController::Base.helpers.image_path("email/solid-star.png")}']", count: 1)
       expect(mail.body.encoded).to have_selector("img[src='#{ActionController::Base.helpers.image_path("email/outline-star.png")}']", count: 4)
       expect(mail.body.encoded).to have_link("View all reviews", href: review.link.long_url)
@@ -2798,6 +3789,16 @@ describe ContactingCreatorMailer do
         expect($redis.get(RedisKey.product_review_seller_notified(review.id))).to be_nil
         expect(review.reload.seller_notified_at).to be_nil
       end
+
+      it "reads the review and its associations from the primary, so a worker's replica lag cannot hide the purchase" do
+        # Created first: saving its new seller also enters the writing role, in the newsletter cutover's account fence.
+        review_id = review.id
+        expect(ApplicationRecord).to receive(:connected_to).with(role: :writing).and_call_original
+
+        mail = ContactingCreatorMailer.review_submitted(review_id)
+
+        expect(mail.to).to eq([review.link.user.email])
+      end
     end
 
     it "does not send for a deleted review" do
@@ -2826,6 +3827,22 @@ describe ContactingCreatorMailer do
         mail = ContactingCreatorMailer.review_submitted(review.id)
         expect(mail.body.encoded).to have_selector("img[src='#{pending_video.video_file.thumbnail_url}']")
         expect(mail.body.encoded).to have_link("Review & approve video", href: customers_url(query: review.purchase.email))
+      end
+
+      # A link around the thumbnail has no text and an empty alt, so it would have no name.
+      it "links to the customers page once, from the named button" do
+        mail = ContactingCreatorMailer.review_submitted(review.id)
+        expect(mail.body.encoded).to have_link(href: customers_url(query: review.purchase.email), count: 1)
+      end
+
+      context "when the video has no thumbnail" do
+        let!(:pending_video) { create(:product_review_video, :pending_review, product_review: review, video_file: create(:video_file)) }
+
+        it "links to the customers page once, from the named button" do
+          mail = ContactingCreatorMailer.review_submitted(review.id)
+          expect(mail.body.encoded).to have_link("Review & approve video", href: customers_url(query: review.purchase.email))
+          expect(mail.body.encoded).to have_link(href: customers_url(query: review.purchase.email), count: 1)
+        end
       end
     end
   end
@@ -2914,7 +3931,7 @@ describe ContactingCreatorMailer do
     let!(:user_compliance_info) { create(:user_compliance_info, user: seller) }
     let!(:bank_account) { create(:ach_account_stripe_succeed, user: seller) }
     let!(:tos_agreement) { create(:tos_agreement, user: seller) }
-    let!(:stripe_connect_account_id) { StripeMerchantAccountManager.create_account(seller, passphrase: "1234").charge_processor_merchant_id }
+    let!(:stripe_connect_account_id) { StripeMerchantAccountManager.create_account(seller).charge_processor_merchant_id }
 
     it "has the correct subject and body" do
       travel_to(Date.parse("2024-09-23")) do
@@ -2932,6 +3949,73 @@ describe ContactingCreatorMailer do
     end
   end
 
+  describe "#payouts_may_be_blocked" do
+    let!(:seller) { create(:named_seller) }
+
+    it "names each outstanding field and links to the remediation endpoint" do
+      create(:merchant_account, user: seller)
+      create(:user_compliance_info, user: seller, country: "Pakistan")
+      create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::TAX_ID)
+      create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::STRIPE_IDENTITY_DOCUMENT_ID)
+      create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::FIRST_NAME).mark_provided!
+
+      mail = ContactingCreatorMailer.payouts_may_be_blocked(seller.id)
+
+      expect(mail.body.encoded).to include("National Identity Card Number (SNIC or CNIC)")
+      expect(mail.body.encoded).to include("Government-issued photo ID")
+      expect(mail.body.encoded).not_to include("First name")
+      expect(mail.body.encoded).to have_link("Complete your account", href: remediation_settings_payments_url)
+    end
+
+    it "labels the representative's tax ID by the representative's country" do
+      create(:user_compliance_info_business, user: seller, business_country: "Pakistan", country: "United Kingdom")
+      create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::TAX_ID)
+
+      mail = ContactingCreatorMailer.payouts_may_be_blocked(seller.id)
+
+      expect(mail.body.encoded).to include("Unique Taxpayer Reference (UTR)")
+      expect(mail.body.encoded).not_to include("National Identity Card Number (SNIC or CNIC)")
+    end
+
+    it "lists unmapped Stripe requirements alongside labelled ones" do
+      create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::DATE_OF_BIRTH)
+      create(:user_compliance_info_request, user: seller, field_needed: "company.directors_provided")
+
+      mail = ContactingCreatorMailer.payouts_may_be_blocked(seller.id)
+
+      expect(mail.body.encoded).to include("Date of birth")
+      expect(mail.body.encoded).to include("Directors provided")
+    end
+
+    it "omits Stripe intervention requests and falls back to the generic copy" do
+      create(:user_compliance_info_request, user: seller, field_needed: "interv_123.identity_verification.challenge")
+
+      mail = ContactingCreatorMailer.payouts_may_be_blocked(seller.id)
+
+      expect(mail.body.encoded).not_to include("Challenge")
+      expect(mail.body.encoded).to include("Please complete the necessary fields")
+    end
+
+    it "falls back to the generic copy when no request is outstanding" do
+      create(:merchant_account, user: seller)
+
+      mail = ContactingCreatorMailer.payouts_may_be_blocked(seller.id)
+
+      expect(mail.body.encoded).to include("Please complete the necessary fields")
+      expect(mail.body.encoded).to have_link("Complete your account", href: remediation_settings_payments_url)
+    end
+
+    it "links to the payments page when the seller has no Stripe account" do
+      create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::TAX_ID)
+
+      mail = ContactingCreatorMailer.payouts_may_be_blocked(seller.id)
+
+      expect(mail.body.encoded).to have_link("Complete your account", href: settings_payments_url)
+      expect(mail.body.encoded).to have_link(settings_payments_url, href: settings_payments_url)
+      expect(mail.body.encoded).not_to include(remediation_settings_payments_url)
+    end
+  end
+
   describe "#more_kyc_needed" do
     let!(:seller) { create(:named_seller) }
 
@@ -2941,6 +4025,15 @@ describe ContactingCreatorMailer do
       expect(mail.to).to eq([seller.email])
       expect(mail.body.encoded).to have_link("Provide your information", href: remediation_settings_payments_url)
       expect(mail.body.encoded).not_to have_link("Provide your information", href: settings_payments_url)
+    end
+
+    it "labels the representative's tax ID by the representative's country" do
+      create(:user_compliance_info_business, user: seller, business_country: "Pakistan", country: "United Kingdom")
+
+      mail = ContactingCreatorMailer.more_kyc_needed(seller.id, %w[individual_tax_id])
+
+      expect(mail.body.encoded).to include("Unique Taxpayer Reference (UTR)")
+      expect(mail.body.encoded).not_to include("National Identity Card Number (SNIC or CNIC)")
     end
   end
 
@@ -3034,8 +4127,29 @@ describe ContactingCreatorMailer do
         expect(mail.body.encoded).to include("won't clear on its own")
       end
 
-      it "offers a way out for a seller who has no other account" do
-        expect(mail.body.encoded).to include("reply to this email")
+      it "offers another way to pay a seller who can set up PayPal payouts" do
+        expect(seller.can_setup_paypal_payouts?).to be(true)
+        expect(mail.body.encoded).to include("work out another way to pay you")
+      end
+
+      context "when the seller's country only has bank payouts" do
+        let(:seller) { create(:user, payment_address: nil) }
+
+        before { create(:user_compliance_info, user: seller) }
+
+        it "does not promise a payout rail it cannot offer" do
+          expect(seller.can_setup_paypal_payouts?).to be(false)
+          expect(mail.body.encoded).not_to include("another way to pay you")
+          expect(mail.body.encoded).to include("we can only send payouts to a bank account")
+          expect(mail.body.encoded).to include("reply to this email")
+        end
+
+        it "keeps the offer for a seller with a connected PayPal account" do
+          create(:merchant_account_paypal, user: seller)
+          expect_any_instance_of(MerchantAccount).not_to receive(:paypal_account_details)
+
+          expect(mail.body.encoded).to include("work out another way to pay you")
+        end
       end
     end
 
@@ -3151,6 +4265,48 @@ describe ContactingCreatorMailer do
         expect(mail.body.encoded).not_to include("support.stripe.com")
         expect(mail.body.encoded).not_to include("block list")
       end
+    end
+  end
+
+  describe "#follow_form_paused" do
+    let(:seller) { create(:user) }
+
+    it "tells the seller the form is paused, without the gate's numbers" do
+      mail = ContactingCreatorMailer.follow_form_paused(seller.id)
+
+      expect(mail.to).to eq([seller.email])
+      expect(mail.subject).to eq("New follows on your Gumroad profile are paused")
+      expect(mail.body.encoded).to include("were never confirmed", "reopens on its own", "signed in to Gumroad with a verified email")
+      text = Nokogiri::HTML(mail.body.encoded).at("body").text
+      expect(text).not_to match(/\d+(\.\d+)?%|\d+ of \d+/)
+    end
+
+    it "does not send to a suspended seller" do
+      seller.update!(user_risk_state: "suspended_for_fraud")
+
+      mail = ContactingCreatorMailer.follow_form_paused(seller.id)
+
+      expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+    end
+  end
+
+  describe "#follow_form_pause_warning" do
+    let(:seller) { create(:user) }
+
+    it "tells the seller the form may pause and is still open, without the gate's numbers" do
+      mail = ContactingCreatorMailer.follow_form_pause_warning(seller.id)
+
+      expect(mail.to).to eq([seller.email])
+      expect(mail.subject).to eq("New follows on your Gumroad profile may be paused soon")
+      expect(mail.body.encoded).to include("is still open, but it may be paused soon", "never confirmed their follow", "email you when we do", "spam folder")
+      text = Nokogiri::HTML(mail.body.encoded).at("body").text
+      expect(text).not_to match(/\d+(\.\d+)?%|\d+ of \d+/)
+    end
+
+    it "does not send to a suspended seller" do
+      seller.update!(user_risk_state: "suspended_for_fraud")
+
+      expect(ContactingCreatorMailer.follow_form_pause_warning(seller.id).message).to be_a(ActionMailer::Base::NullMail)
     end
   end
 

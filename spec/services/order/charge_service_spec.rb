@@ -1108,6 +1108,28 @@ describe Order::ChargeService, :vcr do
       expect(FinalizeBuyerPresentmentChargeJob.jobs.first["args"]).to eq([charge.id])
     end
 
+    it "keeps captured purchases linked to the Stripe charge and in progress when the settlement job cannot be enqueued" do
+      create(:merchant_account, user: seller_1, charge_processor_merchant_id: "acct_seller_held_missing_settlement")
+      seller_1.update!(check_merchant_account_is_linked: true)
+      allow(CardParamsHelper).to receive(:build_chargeable).and_return(chargeable_for_buyer_presentment)
+      params = line_items_params.merge!(common_order_params_without_payment)
+      order, = Order::CreateService.new(params:).perform
+
+      allow(ChargeProcessor).to receive(:create_payment_intent_or_charge!) do |merchant_account_arg, *_args|
+        stripe_charge_intent_without_flow_of_funds(merchant_account: merchant_account_arg)
+      end
+      allow(FinalizeBuyerPresentmentChargeJob).to receive(:perform_in).and_raise(RedisClient::CannotConnectError)
+
+      charge_responses = Order::ChargeService.new(order:, params:).perform
+
+      purchases = order.reload.purchases.order(:id).to_a
+      expect(purchases).to all(be_in_progress)
+      expect(purchases.map(&:stripe_transaction_id).uniq).to eq(["ch_missing_settlement"])
+      expect(purchases.map(&:processor_payment_intent_id).uniq).to eq(["pi_missing_settlement"])
+      expect(charge_responses.fetch("unique-id-0")).to include(success: true)
+      expect(charge_responses.fetch("unique-id-1")).to include(success: true)
+    end
+
     it "charges 2.9% + 30c of processor fee when seller has a Stripe merchant account and existing credit card is used for payment" do
       seller_stripe_account = create(:merchant_account, user: seller_1, charge_processor_merchant_id: create_verified_stripe_account(country: "US").id)
 
@@ -1353,6 +1375,48 @@ describe Order::ChargeService, :vcr do
       expect(charge_responses[charge_responses.keys[1]]).to eq(order.purchases.last.purchase_response)
     end
 
+    it "keys a free purchase's response by the submitted uid when its permalink differs in case" do
+      params = {
+        line_items: [
+          {
+            uid: "unique-id-0",
+            permalink: free_product_1.unique_permalink.upcase,
+            perceived_price_cents: 0,
+            quantity: 1
+          }
+        ]
+      }.merge!(common_order_params_without_payment)
+
+      order, _ = Order::CreateService.new(params:).perform
+      expect(order.purchases.in_progress.count).to eq(1)
+
+      charge_responses = Order::ChargeService.new(order:, params:).perform
+
+      expect(order.reload.purchases.successful.count).to eq(1)
+      expect(charge_responses.keys).to contain_exactly("unique-id-0")
+    end
+
+    it "keys each free purchase's response by its own line when two lines share a permalink with different variants" do
+      category = create(:variant_category, title: "Tier", link: free_product_1)
+      variant_a = create(:variant, name: "A", variant_category: category)
+      variant_b = create(:variant, name: "B", variant_category: category)
+      params = {
+        line_items: [variant_a, variant_b].map do |variant|
+          { uid: "uid-#{variant.name}", permalink: free_product_1.unique_permalink, variants: [variant.external_id], perceived_price_cents: 0, quantity: 1 }
+        end
+      }.merge!(common_order_params_without_payment)
+
+      order, _ = Order::CreateService.new(params:).perform
+      expect(order.purchases.in_progress.count).to eq(2)
+
+      charge_responses = Order::ChargeService.new(order:, params:).perform
+
+      purchase_a, purchase_b = order.reload.purchases.successful.partition { _1.variant_attributes.first == variant_a }.map(&:sole)
+      expect(charge_responses.keys).to contain_exactly("uid-A", "uid-B")
+      expect(charge_responses["uid-A"]).to eq(purchase_a.purchase_response)
+      expect(charge_responses["uid-B"]).to eq(purchase_b.purchase_response)
+    end
+
     it "creates a charge with no amount for a free trial membership product" do
       line_items_params = {
         line_items: [
@@ -1422,12 +1486,14 @@ describe Order::ChargeService, :vcr do
         mandate: "mandate_saved_indian_free_trial"
       )
       mandate_amount = nil
-      expect(ChargeProcessor).to receive(:setup_future_charges!) do |account, chargeable, mandate_options:|
+      setup_seller = nil
+      expect(ChargeProcessor).to receive(:setup_future_charges!) do |account, chargeable, mandate_options:, **rest|
         expect(account).to eq(merchant_account)
         expect(chargeable).to be_a(Chargeable)
         mandate = mandate_options.dig(:payment_method_options, :card, :mandate_options)
         expect(mandate[:supported_types]).to eq(["india"])
         mandate_amount = mandate[:amount]
+        setup_seller = rest[:seller]
         setup_intent
       end
       params = {
@@ -1458,8 +1524,248 @@ describe Order::ChargeService, :vcr do
       expect(saved_card.reload.stripe_setup_intent_id).to eq("seti_existing")
       expect(mandate_amount).to eq(purchase.mandate_maximum_amount_cents)
       expect(mandate_amount).to be_positive
+      expect(setup_seller).to eq(seller_2)
     ensure
       Feature.deactivate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, seller_2)
+    end
+
+    describe "free trial setup failures" do
+      let(:buyer) do
+        saved_card = create(
+          :credit_card,
+          card_country: Compliance::Countries::IND.alpha2,
+          json_data: { stripe_setup_intent_id: "seti_existing" }
+        )
+        create(:user, credit_card: saved_card)
+      end
+      let(:params) do
+        {
+          line_items: [
+            {
+              uid: "unique-id-0",
+              permalink: free_trial_membership_product.unique_permalink,
+              perceived_price_cents: 100_00,
+              is_free_trial_purchase: true,
+              perceived_free_trial_duration: {
+                amount: free_trial_membership_product.free_trial_duration_amount,
+                unit: free_trial_membership_product.free_trial_duration_unit
+              },
+              quantity: 1
+            }
+          ]
+        }.merge(common_order_params_without_payment)
+      end
+
+      before do
+        Feature.activate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, seller_2)
+        MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id) ||
+          create(:merchant_account, user: nil, charge_processor_id: StripeChargeProcessor.charge_processor_id, charge_processor_merchant_id: nil)
+      end
+
+      after { Feature.deactivate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, seller_2) }
+
+      def charge_free_trial(order_params = params)
+        order, = Order::CreateService.new(params: order_params, buyer:).perform
+        responses = Order::ChargeService.new(order:, params: order_params).perform
+        [order.reload.purchases.sole, responses]
+      end
+
+      it "records a card error raised while preparing the submitted payment method" do
+        chargeable = instance_double(Chargeable)
+        card_error = ChargeProcessorCardError.new("card_declined", "Your card was declined.", charge_id: "ch_declined")
+        allow(CardParamsHelper).to receive(:build_chargeable).and_return(chargeable)
+        allow(chargeable).to receive(:prepare!).and_raise(card_error)
+
+        purchase, responses = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to be_nil
+        expect(purchase.stripe_error_code).to eq("card_declined")
+        expect(purchase.stripe_transaction_id).to eq("ch_declined")
+        expect(responses.values.sole[:error_message]).to eq(PurchaseErrorCode.customer_error_message(card_error.message))
+      end
+
+      it "keeps the generic failure when a card error is raised while preparing a paid purchase" do
+        paid_product = create(:product, user: seller_2, price_cents: 30_00)
+        params[:line_items] = [
+          { uid: "unique-id-0", permalink: paid_product.unique_permalink, perceived_price_cents: 30_00, quantity: 1 }
+        ]
+        chargeable = instance_double(Chargeable)
+        allow(CardParamsHelper).to receive(:build_chargeable).and_return(chargeable)
+        allow(chargeable).to receive(:prepare!)
+          .and_raise(ChargeProcessorCardError.new("card_declined", "Your card was declined.", charge_id: "ch_declined"))
+
+        purchase, = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to be_blank
+        expect(purchase.stripe_error_code).to be_blank
+        expect(purchase.stripe_transaction_id).to be_nil
+      end
+
+      it "records stripe_unavailable when the setup intent request hits a connection failure" do
+        allow(ChargeProcessor).to receive(:setup_future_charges!).and_raise(ChargeProcessorUnavailableError)
+
+        purchase, responses = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::STRIPE_UNAVAILABLE)
+        expect(responses.values.sole[:success]).to eq(false)
+        expect(responses.values.sole[:error_message]).to eq("There is a temporary problem, please try again (your card was not charged).")
+      end
+
+      it "records processor_invalid_request when Stripe rejects the setup intent request" do
+        allow(ChargeProcessor).to receive(:setup_future_charges!)
+          .and_raise(ChargeProcessorInvalidRequestError.new("bad request", processor_error_code: "payment_intent_invalid_parameter"))
+
+        purchase, responses = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::PROCESSOR_INVALID_REQUEST)
+        expect(purchase.stripe_error_code).to eq("payment_intent_invalid_parameter")
+        expect(responses.values.sole[:error_message]).to eq(PurchaseErrorCode::PLATFORM_REQUEST_FAILURE_MESSAGE)
+      end
+
+      it "records stripe_unavailable when the setup intent request is rate limited" do
+        allow(ChargeProcessor).to receive(:setup_future_charges!).and_raise(ChargeProcessorErrorRateLimit)
+
+        purchase, responses = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::STRIPE_UNAVAILABLE)
+        expect(responses.values.sole[:error_message]).to eq("There is a temporary problem, please try again (your card was not charged).")
+      end
+
+      it "records the processor code when the setup intent request reports a generic error" do
+        allow(ChargeProcessor).to receive(:setup_future_charges!)
+          .and_raise(ChargeProcessorErrorGeneric.new("setup_intent_error", message: "setup failed"))
+
+        purchase, responses = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to be_nil
+        expect(purchase.stripe_error_code).to eq("setup_intent_error")
+        expect(responses.values.sole[:error_message]).to eq("There is a temporary problem, please try again (your card was not charged).")
+      end
+
+      it "records stripe_unavailable when preparing the submitted payment method hits an outage" do
+        chargeable = instance_double(Chargeable)
+        allow(CardParamsHelper).to receive(:build_chargeable).and_return(chargeable)
+        allow(chargeable).to receive(:prepare!).and_raise(ChargeProcessorUnavailableError)
+
+        purchase, responses = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::STRIPE_UNAVAILABLE)
+        expect(responses.values.sole[:error_message]).to eq("There is a temporary problem, please try again (your card was not charged).")
+      end
+
+      it "records processing_error when preorder authorization reports an error" do
+        preorder_product = create(:product, user: seller_2, price_cents: 10_00, is_in_preorder_state: true)
+        create(:preorder_link, link: preorder_product, release_at: 1.month.from_now)
+        params[:line_items] = [
+          { uid: "unique-id-0", permalink: preorder_product.unique_permalink, perceived_price_cents: 10_00, price_cents: 10_00, is_preorder: true, quantity: 1 }
+        ]
+        setup_intent = instance_double(
+          StripeSetupIntent,
+          id: "seti_preorder_failure",
+          succeeded?: true,
+          requires_action?: false,
+          mandate: "mandate_preorder_failure"
+        )
+        allow(ChargeProcessor).to receive(:setup_future_charges!).and_return(setup_intent)
+        allow_any_instance_of(Preorder).to receive(:authorize!) do |preorder|
+          preorder.errors.add(:base, "authorization failed")
+        end
+
+        purchase, = charge_free_trial
+
+        expect(purchase).to be_preorder_authorization_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::PROCESSING_ERROR)
+      end
+
+      it "limits the processing_error fallback to setup-only free trials" do
+        paid_product = create(:product, user: seller_2, price_cents: 30_00)
+        paid_line_item = { uid: "unique-id-1", permalink: paid_product.unique_permalink, perceived_price_cents: 30_00, quantity: 1 }
+        paid_only_params = params.deep_dup
+        paid_only_params[:line_items] = [paid_line_item.merge(uid: "unique-id-0")]
+        mixed_params = params.deep_dup
+        mixed_params[:line_items] << paid_line_item
+        setup_only_params = params.deep_dup
+        allow_any_instance_of(Charge::CreateService).to receive(:perform).and_return(instance_double(Charge, charge_intent: nil))
+
+        purchase, = charge_free_trial(paid_only_params)
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to be_blank
+
+        order, = Order::CreateService.new(params: mixed_params, buyer:).perform
+        Order::ChargeService.new(order:, params: mixed_params).perform
+
+        free_trial_purchase = order.reload.purchases.find_by!(link: free_trial_membership_product)
+        paid_purchase = order.purchases.find_by!(link: paid_product)
+        expect(free_trial_purchase).to be_failed
+        expect(free_trial_purchase.error_code).to be_blank
+        expect(paid_purchase).to be_failed
+        expect(paid_purchase.error_code).to be_blank
+
+        allow(ChargeProcessor).to receive(:setup_future_charges!).and_return(nil)
+
+        purchase, = charge_free_trial(setup_only_params)
+
+        expect(purchase.error_code).to eq(PurchaseErrorCode::PROCESSING_ERROR)
+      end
+
+      it "records processing_error when an unexpected exception is swallowed by the seller rescue" do
+        allow(ChargeProcessor).to receive(:setup_future_charges!).and_raise(NoMethodError, "undefined method for nil")
+
+        purchase, responses = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::PROCESSING_ERROR)
+        expect(responses.values.sole[:success]).to eq(false)
+      end
+
+      it "keeps a setup-only error code that was set before the failure fallback runs" do
+        params[:buyer_currency_quote] = "quote-token"
+        allow(Checkout::BuyerCurrencyQuote).to receive(:verify!)
+          .and_raise(Checkout::BuyerCurrencyQuote::InvalidToken, "total mismatch")
+        allow_any_instance_of(Checkout::BuyerCurrencyEligibility).to receive(:decision)
+          .and_return(Checkout::BuyerCurrencyEligibility::Decision.new(eligible: true, currency: Currency::INR, fallback_reason: nil, direct_listed_amount: nil))
+        expect(ChargeProcessor).not_to receive(:setup_future_charges!)
+
+        purchase, = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID)
+      end
+
+      it "records processing_error when no setup intent is returned" do
+        allow(ChargeProcessor).to receive(:setup_future_charges!).and_return(nil)
+
+        purchase, responses = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::PROCESSING_ERROR)
+        expect(responses.values.sole[:success]).to eq(false)
+      end
+
+      it "records processing_error when the setup intent neither succeeds nor requires action" do
+        setup_intent = instance_double(
+          StripeSetupIntent,
+          id: "seti_setup_failure_canceled",
+          succeeded?: false,
+          requires_action?: false,
+          mandate: nil
+        )
+        allow(ChargeProcessor).to receive(:setup_future_charges!).and_return(setup_intent)
+
+        purchase, responses = charge_free_trial
+
+        expect(purchase).to be_failed
+        expect(purchase.error_code).to eq(PurchaseErrorCode::PROCESSING_ERROR)
+        expect(responses.values.sole[:success]).to eq(false)
+      end
     end
 
     it "keeps scoped mandate enforcement off for a mixed cart" do
@@ -1588,6 +1894,752 @@ describe Order::ChargeService, :vcr do
       Feature.deactivate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, seller_1)
     end
 
+    it "registers an India e-mandate setup intent before an off-session charge with no prior setup intent" do
+      order = create(:order)
+      merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
+      purchase = create(:purchase,
+                        link: product_1,
+                        seller: seller_1,
+                        merchant_account:,
+                        purchase_state: "in_progress",
+                        is_multi_buy: true,
+                        total_transaction_cents: 10_00)
+      chargeable = instance_double(Chargeable, requires_mandate?: true, stripe_setup_intent_id: nil)
+      allow(chargeable).to receive(:stripe_setup_intent_id=)
+      setup_intent = instance_double(
+        StripeSetupIntent,
+        id: "seti_india",
+        payment_method_id: "pm_seti_india",
+        customer_id: nil,
+        mandate: "mandate_seti_india",
+        card_mandate_options: { amount: 10_00, currency: "usd" },
+        succeeded?: true,
+        requires_action?: false
+      )
+      allow(ChargeProcessor).to receive(:setup_future_charges!).and_return(setup_intent)
+      charge = instance_double(Charge, charge_intent: nil, credit_card: nil)
+      create_service = instance_double(Charge::CreateService, perform: charge)
+      captured_kwargs = nil
+      allow(Charge::CreateService).to receive(:new) do |**kwargs|
+        captured_kwargs = kwargs
+        create_service
+      end
+      mandate_options = { payment_method_options: { card: { mandate_options: { amount: 10_00 } } } }
+      service = described_class.new(order:, params: {})
+      allow(service).to receive(:mandate_options_for_stripe).and_return(mandate_options)
+
+      service.send(:create_charge_for_seller_purchases, [purchase], chargeable, true, false)
+
+      expect(ChargeProcessor).to have_received(:setup_future_charges!).with(
+        merchant_account,
+        chargeable,
+        mandate_options:,
+        seller: purchase.seller
+      )
+      expect(captured_kwargs[:off_session]).to eq(true)
+      # No mandate_options on the charge: the processor resolves the mandate from the
+      # freshly-set stripe_setup_intent_id; sending both would skip that lookup for
+      # saved cards and confirm off-session without referencing the mandate.
+      expect(captured_kwargs[:mandate_options]).to be_nil
+      expect(captured_kwargs[:setup_future_charges]).to eq(false)
+      expect(purchase.reload.processor_setup_intent_id).to eq("seti_india")
+      # The SetupIntent is scoped to this seller group's Stripe account; leaking it
+      # into params would make later seller groups inherit and misresolve it.
+      expect(service.params).not_to have_key(:stripe_setup_intent_id)
+    end
+
+    it "registers the India e-mandate in the quoted presentment currency, capped to cover the group's locked total" do
+      order = create(:order)
+      merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
+      purchase = create(:purchase,
+                        link: product_1,
+                        seller: seller_1,
+                        merchant_account:,
+                        purchase_state: "in_progress",
+                        is_multi_buy: true,
+                        total_transaction_cents: 10_00)
+      chargeable = instance_double(Chargeable, requires_mandate?: true, stripe_setup_intent_id: nil)
+      allow(chargeable).to receive(:stripe_setup_intent_id=)
+      setup_intent = instance_double(
+        StripeSetupIntent,
+        id: "seti_india_quote",
+        payment_method_id: "pm_seti_india_quote",
+        customer_id: nil,
+        mandate: "mandate_seti_india_quote",
+        card_mandate_options: { amount: 10_00, currency: "usd" },
+        succeeded?: false,
+        requires_action?: true
+      )
+      captured_mandate_options = nil
+      allow(ChargeProcessor).to receive(:setup_future_charges!) do |_account, _chargeable, mandate_options:, **_rest|
+        captured_mandate_options = mandate_options
+        setup_intent
+      end
+      decision = Checkout::BuyerCurrencyEligibility::Decision.new(eligible: true, currency: Currency::INR, fallback_reason: nil, direct_listed_amount: nil)
+      allow(Checkout::BuyerCurrencyEligibility).to receive(:new)
+        .with(hash_including(setup_future_charges: false, off_session: true))
+        .and_return(instance_double(Checkout::BuyerCurrencyEligibility, decision:))
+      # 10_00 USD cents at this rate converts to 833_34 INR cents (ceil), below the quote's
+      # locked presentment total — the cap must be raised to cover the charge itself.
+      locked_quote = Checkout::BuyerCurrencyQuote::Result.new(
+        currency: Currency::INR,
+        fx_rate: BigDecimal("0.012"),
+        presentment_total_cents: 850_00
+      )
+      captured_verify_kwargs = nil
+      expect(Checkout::BuyerCurrencyQuote).to receive(:verify!) do |**kwargs|
+        captured_verify_kwargs = kwargs
+        locked_quote
+      end
+      service = described_class.new(order:, params: { buyer_currency_quote: "quote-token" })
+      allow(service).to receive(:mandate_options_for_stripe).and_return(
+        { payment_method_options: { card: { mandate_options: { amount: 10_00, currency: Currency::USD } } } }
+      )
+
+      service.send(:create_charge_for_seller_purchases, [purchase], chargeable, true, false)
+
+      # The mandate is held to this group's own totals — the same equality the resume
+      # charge's Charge::CreateService enforces when it locks the quote again.
+      expect(captured_verify_kwargs).to include(
+        token: "quote-token",
+        currency: Currency::INR,
+        canonical_total_cents: 10_00,
+        canonical_line_items: [{ permalink: product_1.unique_permalink, total_cents: 10_00 }]
+      )
+      mandate = captured_mandate_options.dig(:payment_method_options, :card, :mandate_options)
+      expect(mandate[:currency]).to eq(Currency::INR)
+      expect(mandate[:amount]).to eq(850_00)
+      expect(purchase.reload.processor_setup_intent_id).to eq("seti_india_quote")
+    end
+
+    it "fails the group closed without registering a mandate when the buyer currency quote is invalid" do
+      order = create(:order)
+      merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
+      purchase = create(:purchase,
+                        link: product_1,
+                        seller: seller_1,
+                        merchant_account:,
+                        purchase_state: "in_progress",
+                        is_multi_buy: true,
+                        total_transaction_cents: 10_00)
+      chargeable = instance_double(Chargeable, requires_mandate?: true, stripe_setup_intent_id: nil)
+      decision = Checkout::BuyerCurrencyEligibility::Decision.new(eligible: true, currency: Currency::INR, fallback_reason: nil, direct_listed_amount: nil)
+      allow(Checkout::BuyerCurrencyEligibility).to receive(:new)
+        .and_return(instance_double(Checkout::BuyerCurrencyEligibility, decision:))
+      allow(Checkout::BuyerCurrencyQuote).to receive(:verify!)
+        .and_raise(Checkout::BuyerCurrencyQuote::InvalidToken, "total mismatch")
+      service = described_class.new(order:, params: { buyer_currency_quote: "quote-token" })
+      allow(service).to receive(:mandate_options_for_stripe).and_return(
+        { payment_method_options: { card: { mandate_options: { amount: 10_00, currency: Currency::USD } } } }
+      )
+
+      expect(ChargeProcessor).not_to receive(:setup_future_charges!)
+      expect(Charge::CreateService).not_to receive(:new)
+      service.send(:create_charge_for_seller_purchases, [purchase], chargeable, true, false)
+
+      expect(purchase.error_code).to eq(PurchaseErrorCode::BUYER_CURRENCY_QUOTE_INVALID)
+      expect(purchase.errors[:base]).to include(Charge::CreateService::BUYER_CURRENCY_QUOTE_INVALID_MESSAGE)
+    end
+
+    it "fails the purchase with an actionable error when India e-mandate setup neither succeeds nor requires action" do
+      order = create(:order)
+      merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
+      purchase = create(:purchase,
+                        link: product_1,
+                        seller: seller_1,
+                        merchant_account:,
+                        purchase_state: "in_progress",
+                        is_multi_buy: true,
+                        total_transaction_cents: 10_00)
+      chargeable = instance_double(Chargeable, requires_mandate?: true, stripe_setup_intent_id: nil)
+      allow(chargeable).to receive(:stripe_setup_intent_id=)
+      setup_intent = instance_double(
+        StripeSetupIntent,
+        id: "seti_india_failed",
+        payment_method_id: "pm_seti_india_failed",
+        customer_id: nil,
+        mandate: "mandate_seti_india_failed",
+        card_mandate_options: { amount: 10_00, currency: "usd" },
+        succeeded?: false,
+        requires_action?: false
+      )
+      allow(ChargeProcessor).to receive(:setup_future_charges!).and_return(setup_intent)
+      service = described_class.new(order:, params: {})
+      allow(service).to receive(:mandate_options_for_stripe).and_return(
+        { payment_method_options: { card: { mandate_options: { amount: 10_00 } } } }
+      )
+
+      expect(Charge::CreateService).not_to receive(:new)
+      service.send(:create_charge_for_seller_purchases, [purchase], chargeable, true, false)
+
+      expect(purchase.error_code).to eq(PurchaseErrorCode::INDIA_CARD_MANDATE_MISSING)
+      expect(purchase.errors[:base]).to include("We couldn't authorize your card for this payment. Please try again or use a different payment method.")
+    end
+
+    it "does not off-session charge an India card whose mandate setup still requires action" do
+      order = create(:order)
+      merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
+      purchase = create(:purchase,
+                        link: product_1,
+                        seller: seller_1,
+                        merchant_account:,
+                        purchase_state: "in_progress",
+                        is_multi_buy: true,
+                        total_transaction_cents: 10_00)
+      chargeable = instance_double(Chargeable, requires_mandate?: true, stripe_setup_intent_id: nil)
+      allow(chargeable).to receive(:stripe_setup_intent_id=)
+      setup_intent = instance_double(
+        StripeSetupIntent,
+        id: "seti_india_sca",
+        payment_method_id: "pm_seti_india_sca",
+        customer_id: nil,
+        mandate: "mandate_seti_india_sca",
+        card_mandate_options: { amount: 10_00, currency: "usd" },
+        succeeded?: false,
+        requires_action?: true
+      )
+      allow(ChargeProcessor).to receive(:setup_future_charges!).and_return(setup_intent)
+      service = described_class.new(order:, params: {})
+      allow(service).to receive(:mandate_options_for_stripe).and_return(
+        { payment_method_options: { card: { mandate_options: { amount: 10_00 } } } }
+      )
+
+      expect(Charge::CreateService).not_to receive(:new)
+      service.send(:create_charge_for_seller_purchases, [purchase], chargeable, true, false)
+      expect(purchase.reload.purchase_state).to eq("in_progress")
+      expect(purchase.processor_setup_intent_id).to eq("seti_india_sca")
+    end
+
+    it "keeps the group in progress and defers to webhooks when the immediate off-session debit is processing" do
+      order = create(:order)
+      merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
+      purchase = create(:purchase,
+                        link: product_1,
+                        seller: seller_1,
+                        merchant_account:,
+                        purchase_state: "in_progress",
+                        is_multi_buy: true,
+                        total_transaction_cents: 10_00)
+      charge = create(:charge, order:, seller: seller_1, merchant_account:)
+      charge.purchases << purchase
+      # The saved card's e-mandate already exists, so there is no SetupIntent pause and the
+      # group's off-session charge runs synchronously inside ChargeService.
+      chargeable = instance_double(
+        Chargeable,
+        requires_mandate?: true,
+        stripe_setup_intent_id: "seti_existing_india",
+        payment_method_id: "pm_existing_india"
+      )
+      allow(chargeable).to receive(:stripe_setup_intent_id=)
+      allow(chargeable).to receive(:use_connected_account_payment_method!)
+      allow(chargeable).to receive(:respond_to?) do |method_name, *_|
+        %i[use_connected_account_payment_method! stripe_setup_intent_id= payment_method_id].include?(method_name.to_sym)
+      end
+      existing_si = instance_double(
+        StripeSetupIntent,
+        id: "seti_existing_india",
+        succeeded?: true,
+        requires_action?: false,
+        payment_method_id: "pm_existing_india",
+        customer_id: nil,
+        present?: true,
+        mandate: "mandate_existing_india",
+        card_mandate_options: { amount: 10_00, currency: "usd" }
+      )
+      allow(ChargeProcessor).to receive(:get_setup_intent).with(merchant_account, "seti_existing_india").and_return(existing_si)
+      charge_intent = StripeChargeIntent.new(
+        payment_intent: Stripe::PaymentIntent.construct_from(id: "pi_india_processing", status: StripeIntentStatus::PROCESSING)
+      )
+      create_service = instance_double(Charge::CreateService)
+      allow(Charge::CreateService).to receive(:new).and_return(create_service)
+      allow(create_service).to receive(:perform) do
+        charge.charge_intent = charge_intent
+        charge
+      end
+      service = described_class.new(
+        order:,
+        params: { line_items: [{ uid: "india-line-item", permalink: product_1.unique_permalink }] }
+      )
+      allow(service).to receive(:mandate_options_for_stripe).and_return(
+        { payment_method_options: { card: { mandate_options: { amount: 10_00, currency: Currency::USD } } } }
+      )
+
+      service.send(:create_charge_for_seller_purchases, [purchase], chargeable, true, false)
+      service.send(:ensure_all_purchases_processed, [purchase])
+
+      # The debit is scheduled at Stripe (up to 26h for India cards): the purchase must not be
+      # failed or marked successful until the payment_intent webhooks resolve it.
+      expect(purchase.reload.purchase_state).to eq("in_progress")
+      expect(purchase.stripe_status).to eq(StripeIntentStatus::PROCESSING)
+      expect(purchase.processor_payment_intent.intent_id).to eq("pi_india_processing")
+      # The buyer gets no retry prompt here, so client_confirmed is what routes the intent's
+      # payment_intent.succeeded / payment_failed webhooks into the async finalize/fail rails.
+      expect(charge.reload.client_confirmed?).to be(true)
+      expect(service.charge_responses["india-line-item"]).to eq(
+        success: true, processing: true, permalink: product_1.unique_permalink
+      )
+      expect(FailAbandonedPurchaseWorker.jobs.size).to eq(0)
+    end
+
+    it "binds the Connect payment method when reusing a stored setup intent on a Connect merchant" do
+      order = create(:order)
+      merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
+      saved_card = CreditCard.create!(
+        charge_processor_id: StripeChargeProcessor.charge_processor_id,
+        stripe_customer_id: "cus_existing_connect",
+        processor_payment_method_id: "pm_platform_existing",
+        stripe_fingerprint: "existing_connect_fp",
+        visual: "**** **** **** 4242",
+        card_type: CardType::VISA,
+        card_country: Compliance::Countries::IND.alpha2,
+        expiry_month: 12,
+        expiry_year: 2030,
+        json_data: { "stripe_setup_intent_ids" => { merchant_account.charge_processor_merchant_id => "seti_existing_connect" } }
+      )
+      purchase = create(:purchase,
+                        link: product_1,
+                        seller: seller_1,
+                        merchant_account:,
+                        credit_card: saved_card,
+                        purchase_state: "in_progress",
+                        is_multi_buy: true,
+                        total_transaction_cents: 10_00)
+      charge = create(:charge, order:, seller: seller_1, merchant_account:)
+      charge.purchases << purchase
+      purchase.update!(charge:)
+      chargeable = instance_double(
+        Chargeable,
+        requires_mandate?: true,
+        stripe_setup_intent_id: "seti_existing_connect",
+        fingerprint: "existing_connect_fp"
+      )
+      allow(chargeable).to receive(:stripe_setup_intent_id=)
+      allow(chargeable).to receive(:use_connected_account_payment_method!)
+      allow(chargeable).to receive(:respond_to?) do |method_name, *_|
+        %i[use_connected_account_payment_method! stripe_setup_intent_id= payment_method_id].include?(method_name.to_sym)
+      end
+      existing_si = instance_double(StripeSetupIntent,
+                                    id: "seti_existing_connect",
+                                    succeeded?: true,
+                                    requires_action?: false,
+                                    payment_method_id: "pm_on_connect",
+                                    customer_id: nil,
+                                    present?: true,
+                                    mandate: "mandate_existing_connect",
+                                    card_mandate_options: { amount: 10_00, currency: "usd" })
+      allow(ChargeProcessor).to receive(:get_setup_intent).with(merchant_account, "seti_existing_connect").and_return(existing_si)
+      allow(ChargeProcessor).to receive(:setup_future_charges!)
+      processor_charge = BaseProcessorCharge.new
+      processor_charge.charge_processor_id = StripeChargeProcessor.charge_processor_id
+      processor_charge.id = "ch_connect"
+      processor_charge.refunded = false
+      processor_charge.fee = 59
+      processor_charge.fee_currency = Currency::USD
+      processor_charge.card_fingerprint = "existing_connect_fp"
+      processor_charge.card_expiry_month = 12
+      processor_charge.card_expiry_year = 2030
+      processor_charge.zip_check_result = "pass"
+      stripe_charge_processor = instance_double(StripeChargeProcessor)
+      allow(StripeChargeProcessor).to receive(:new).and_return(stripe_charge_processor)
+      allow(stripe_charge_processor).to receive(:get_charge).with(processor_charge.id, merchant_account:).and_return(processor_charge)
+      charge_intent = StripeChargeIntent.new(
+        payment_intent: Stripe::PaymentIntent.construct_from(
+          id: "pi_connect",
+          status: StripeIntentStatus::SUCCESS,
+          latest_charge: processor_charge.id
+        ),
+        merchant_account:
+      )
+      create_service = instance_double(Charge::CreateService)
+      allow(Charge::CreateService).to receive(:new).and_return(create_service)
+      allow(create_service).to receive(:perform) do
+        charge.charge_intent = charge_intent
+        charge
+      end
+      service = described_class.new(
+        order:,
+        params: { line_items: [{ uid: "connect-pm-test", permalink: product_1.unique_permalink }] }
+      )
+      allow(service).to receive(:mandate_options_for_stripe).and_return(
+        { payment_method_options: { card: { mandate_options: { amount: 10_00, currency: Currency::USD } } } }
+      )
+
+      service.send(:create_charge_for_seller_purchases, [purchase], chargeable, true, false)
+
+      expect(chargeable).to have_received(:use_connected_account_payment_method!).with("pm_on_connect")
+      expect(ChargeProcessor).not_to have_received(:setup_future_charges!)
+      expect(purchase.reload.processor_setup_intent_id).to eq("seti_existing_connect")
+      expect(charge.reload.stripe_setup_intent_id).to eq("seti_existing_connect")
+    end
+
+    it "re-registers a fresh setup intent when the stored one is canceled" do
+      order = create(:order)
+      merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
+      purchase = create(:purchase,
+                        link: product_1,
+                        seller: seller_1,
+                        merchant_account:,
+                        purchase_state: "in_progress",
+                        is_multi_buy: true,
+                        total_transaction_cents: 10_00)
+      stored_si_id = "seti_canceled"
+      chargeable = instance_double(Chargeable, requires_mandate?: true)
+      allow(chargeable).to receive(:stripe_setup_intent_id) { stored_si_id }
+      allow(chargeable).to receive(:stripe_setup_intent_id=) { |value| stored_si_id = value }
+      allow(chargeable).to receive(:use_connected_account_payment_method!)
+      allow(chargeable).to receive(:respond_to?) do |method_name, *_|
+        %i[use_connected_account_payment_method! stripe_setup_intent_id= payment_method_id].include?(method_name.to_sym)
+      end
+      canceled_si = instance_double(StripeSetupIntent,
+                                    id: "seti_canceled",
+                                    succeeded?: false,
+                                    requires_action?: false,
+                                    payment_method_id: nil,
+                                    customer_id: nil,
+                                    present?: true,
+                                    mandate: nil,
+                                    card_mandate_options: nil)
+      allow(ChargeProcessor).to receive(:get_setup_intent).with(merchant_account, "seti_canceled").and_return(canceled_si)
+      fresh_si = instance_double(StripeSetupIntent, id: "seti_fresh", payment_method_id: "pm_fresh", customer_id: nil, mandate: "mandate_fresh", card_mandate_options: { amount: 10_00, currency: "usd" }, succeeded?: true, requires_action?: false)
+      allow(fresh_si).to receive_messages(succeeded?: true, requires_action?: false, present?: true, payment_method_id: "pm_fresh_connect")
+      captured_mandate = nil
+      allow(ChargeProcessor).to receive(:setup_future_charges!) do |_account, _chargeable, mandate_options:, **_rest|
+        captured_mandate = mandate_options
+        fresh_si
+      end
+      charge = instance_double(Charge, charge_intent: nil, credit_card: nil)
+      create_service = instance_double(Charge::CreateService, perform: charge)
+      allow(Charge::CreateService).to receive(:new).and_return(create_service)
+      locked_quote = Checkout::BuyerCurrencyQuote::Result.new(
+        currency: Currency::INR,
+        fx_rate: BigDecimal("0.012"),
+        presentment_total_cents: 850_00
+      )
+      service = described_class.new(order:, params: { buyer_currency_quote: "quote-token" })
+      allow(service).to receive(:mandate_options_for_stripe).and_return(
+        { payment_method_options: { card: { mandate_options: { amount: 10_00, currency: Currency::USD } } } }
+      )
+      allow(service).to receive(:locked_off_session_mandate_quote).and_return(locked_quote)
+
+      service.send(:create_charge_for_seller_purchases, [purchase], chargeable, true, false)
+
+      expect(chargeable).to have_received(:stripe_setup_intent_id=).with(nil)
+      expect(ChargeProcessor).to have_received(:setup_future_charges!)
+      expect(purchase.reload.processor_setup_intent_id).to eq("seti_fresh")
+      expect(chargeable).to have_received(:use_connected_account_payment_method!).with("pm_fresh_connect")
+      expect(captured_mandate.dig(:payment_method_options, :card, :mandate_options, :currency)).to eq(Currency::INR)
+    end
+
+    it "re-registers a fresh setup intent when the submitted one is scoped to another Stripe account" do
+      order = create(:order)
+      merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
+      purchase = create(:purchase,
+                        link: product_1,
+                        seller: seller_1,
+                        merchant_account:,
+                        purchase_state: "in_progress",
+                        is_multi_buy: true,
+                        total_transaction_cents: 10_00)
+      submitted_si_id = "seti_platform_checkout"
+      chargeable = instance_double(Chargeable, requires_mandate?: true)
+      allow(chargeable).to receive(:stripe_setup_intent_id) { submitted_si_id }
+      allow(chargeable).to receive(:stripe_setup_intent_id=) { |value| submitted_si_id = value }
+      allow(chargeable).to receive(:use_connected_account_payment_method!)
+      allow(chargeable).to receive(:respond_to?) do |method_name, *_|
+        %i[use_connected_account_payment_method! stripe_setup_intent_id= payment_method_id].include?(method_name.to_sym)
+      end
+      allow(ChargeProcessor).to receive(:get_setup_intent)
+        .with(merchant_account, "seti_platform_checkout")
+        .and_raise(ChargeProcessorInvalidRequestError.new("No such setupintent: 'seti_platform_checkout'"))
+      fresh_si = instance_double(
+        StripeSetupIntent,
+        id: "seti_connect_fresh",
+        payment_method_id: "pm_connect_fresh",
+        customer_id: nil,
+        mandate: "mandate_connect_fresh",
+        card_mandate_options: { amount: 10_00, currency: "usd" },
+        succeeded?: true,
+        requires_action?: false
+      )
+      allow(ChargeProcessor).to receive(:setup_future_charges!).and_return(fresh_si)
+      charge = instance_double(Charge, charge_intent: nil, credit_card: nil)
+      create_service = instance_double(Charge::CreateService, perform: charge)
+      allow(Charge::CreateService).to receive(:new).and_return(create_service)
+      service = described_class.new(order:, params: {})
+      allow(service).to receive(:mandate_options_for_stripe).and_return(
+        { payment_method_options: { card: { mandate_options: { amount: 10_00, currency: Currency::USD } } } }
+      )
+
+      service.send(:create_charge_for_seller_purchases, [purchase], chargeable, true, false)
+
+      expect(chargeable).to have_received(:stripe_setup_intent_id=).with(nil)
+      expect(ChargeProcessor).to have_received(:setup_future_charges!).with(
+        merchant_account,
+        chargeable,
+        mandate_options: { payment_method_options: { card: { mandate_options: { amount: 10_00, currency: Currency::USD } } } },
+        seller: purchase.seller
+      )
+      expect(purchase.reload.processor_setup_intent_id).to eq("seti_connect_fresh")
+    end
+
+    it "binds the Connect payment method when reusing a shared setup intent" do
+      seller_1.update!(check_merchant_account_is_linked: true)
+      seller_2.update!(check_merchant_account_is_linked: true)
+      # Same Stripe Connect account id so account_setup_intents shares one SI across sellers.
+      create(:merchant_account_stripe_connect, user: seller_1, charge_processor_merchant_id: "acct_shared_connect")
+      create(:merchant_account_stripe_connect, user: seller_2, charge_processor_merchant_id: "acct_shared_connect")
+      saved_card = CreditCard.create!(
+        charge_processor_id: StripeChargeProcessor.charge_processor_id,
+        stripe_customer_id: "cus_shared_connect",
+        processor_payment_method_id: "pm_shared_connect",
+        stripe_fingerprint: "shared_connect_fingerprint",
+        visual: "**** **** **** 4242",
+        card_type: CardType::VISA,
+        card_country: Compliance::Countries::IND.alpha2,
+        expiry_month: 12,
+        expiry_year: 2030
+      )
+      buyer = create(:user, credit_card: saved_card)
+      allow_any_instance_of(StripeChargeableCreditCard).to receive(:prepare_for_direct_charge)
+      shared_si = instance_double(
+        StripeSetupIntent,
+        id: "seti_connect_shared",
+        succeeded?: false,
+        requires_action?: true,
+        client_secret: "seti_connect_shared_secret_abc",
+        payment_method_id: "pm_on_connect_shared",
+        customer_id: nil,
+        present?: true,
+        mandate: nil,
+        card_mandate_options: nil
+      )
+      allow(ChargeProcessor).to receive(:setup_future_charges!).and_return(shared_si)
+      expect(Charge::CreateService).not_to receive(:new)
+      connect_chargeables = []
+      allow_any_instance_of(StripeChargeableCreditCard).to receive(:use_connected_account_payment_method!) do |chargeable_instance, pm_id|
+        connect_chargeables << [chargeable_instance, pm_id]
+      end
+      # bind_connect prefers prepare_with_trusted_setup_intent!; route it through the Connect PM stub
+      # so this example does not hit Stripe::SetupIntent.retrieve.
+      allow_any_instance_of(StripeChargeableCreditCard).to receive(:prepare_with_trusted_setup_intent!) do |instance|
+        instance.use_connected_account_payment_method!("pm_on_connect_shared")
+      end
+      params = {
+        line_items: [
+          {
+            uid: "seller1-connect",
+            permalink: product_1.unique_permalink,
+            perceived_price_cents: product_1.price_cents,
+            is_multi_buy: true,
+            quantity: 1
+          },
+          {
+            uid: "seller2-connect",
+            permalink: product_3.unique_permalink,
+            perceived_price_cents: product_3.price_cents,
+            is_multi_buy: true,
+            quantity: 1
+          }
+        ]
+      }.merge(common_order_params_without_payment)
+      # Two purchases from different sellers on the same Connect account
+      order, = Order::CreateService.new(params:, buyer:).perform
+
+      Order::ChargeService.new(order:, params:).perform
+
+      # The second group reuses the shared SI — its chargeable must be bound to the SI's PM.
+      # First call: register_india_mandate binds it. Second call: shared_si path binds it.
+      expect(connect_chargeables.map(&:last)).to all(eq("pm_on_connect_shared"))
+      expect(connect_chargeables.size).to be >= 2
+    end
+
+    it "registers an independent India e-mandate setup intent per seller group in a two-seller cart" do
+      seller_1.update!(check_merchant_account_is_linked: true)
+      connect_account = create(:merchant_account_stripe_connect, user: seller_1)
+      platform_account = MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id) ||
+        create(
+          :merchant_account,
+          user: nil,
+          charge_processor_id: StripeChargeProcessor.charge_processor_id,
+          charge_processor_merchant_id: nil
+        )
+      saved_card = CreditCard.create!(
+        charge_processor_id: StripeChargeProcessor.charge_processor_id,
+        stripe_customer_id: "cus_two_seller_indian_card",
+        processor_payment_method_id: "pm_two_seller_indian_card",
+        stripe_fingerprint: "two_seller_indian_card_fingerprint",
+        visual: "**** **** **** 4242",
+        card_type: CardType::VISA,
+        card_country: Compliance::Countries::IND.alpha2,
+        expiry_month: 12,
+        expiry_year: 2030
+      )
+      buyer = create(:user, credit_card: saved_card)
+      allow_any_instance_of(StripeChargeableCreditCard).to receive(:prepare_for_direct_charge)
+      # Avoid Stripe::SetupIntent.retrieve inside bind_connect's prepare_with_trusted path.
+      allow_any_instance_of(StripeChargeableCreditCard).to receive(:prepare_with_trusted_setup_intent!)
+      chargeables_by_account = {}
+      mandate_caps_by_account = {}
+      allow(ChargeProcessor).to receive(:setup_future_charges!) do |account, group_chargeable, mandate_options:, **_rest|
+        key = account.is_a_stripe_connect_account? ? :connect : :platform
+        chargeables_by_account[key] = group_chargeable
+        mandate_caps_by_account[key] = mandate_options.dig(:payment_method_options, :card, :mandate_options)
+        instance_double(
+          StripeSetupIntent,
+          id: "seti_#{key}",
+          succeeded?: false,
+          requires_action?: true,
+          client_secret: "seti_#{key}_secret_abc",
+          payment_method_id: (key == :connect ? "pm_two_seller_connect" : nil),
+          customer_id: nil,
+          present?: true,
+          mandate: nil,
+          card_mandate_options: nil
+        )
+      end
+      expect(Charge::CreateService).not_to receive(:new)
+      params = {
+        line_items: [
+          {
+            uid: "connect-line-item",
+            permalink: product_1.unique_permalink,
+            perceived_price_cents: product_1.price_cents,
+            is_multi_buy: true,
+            quantity: 1
+          },
+          {
+            uid: "platform-line-item",
+            permalink: product_3.unique_permalink,
+            perceived_price_cents: product_3.price_cents,
+            is_multi_buy: true,
+            quantity: 1
+          }
+        ]
+      }.merge(common_order_params_without_payment)
+      order, = Order::CreateService.new(params:, buyer:).perform
+
+      charge_responses = Order::ChargeService.new(order:, params:).perform
+
+      connect_purchase = order.reload.purchases.find { _1.seller_id == seller_1.id }
+      platform_purchase = order.purchases.find { _1.seller_id == seller_2.id }
+      expect(connect_purchase.merchant_account).to eq(connect_account)
+      expect(platform_purchase.merchant_account).to eq(platform_account)
+      expect(connect_purchase.processor_setup_intent_id).to eq("seti_connect")
+      expect(platform_purchase.processor_setup_intent_id).to eq("seti_platform")
+      expect(connect_purchase.charge.stripe_setup_intent_id).to eq("seti_connect")
+      expect(platform_purchase.charge.stripe_setup_intent_id).to eq("seti_platform")
+
+      # Each group's chargeable carries its own SetupIntent — a real StripeChargeableCreditCard,
+      # so this also proves the writable stripe_setup_intent_id sticks on saved cards.
+      expect(chargeables_by_account[:connect]).not_to equal(chargeables_by_account[:platform])
+      expect(chargeables_by_account[:connect].stripe_setup_intent_id).to eq("seti_connect")
+      expect(chargeables_by_account[:platform].stripe_setup_intent_id).to eq("seti_platform")
+
+      # The intent must stay scoped to its group: not in the shared params, not on the card.
+      expect(order.purchases.map(&:purchase_state)).to all(eq("in_progress"))
+      expect(saved_card.reload.stripe_setup_intent_id).to be_nil
+
+      expect(mandate_caps_by_account[:connect][:currency]).to eq("usd")
+      expect(mandate_caps_by_account[:connect][:amount]).to be >= connect_purchase.total_transaction_cents
+      expect(mandate_caps_by_account[:platform][:amount]).to be >= platform_purchase.total_transaction_cents
+
+      expect(charge_responses["connect-line-item"]).to include(
+        success: true,
+        requires_card_setup: true,
+        client_secret: "seti_connect_secret_abc"
+      )
+      expect(charge_responses["connect-line-item"][:order][:stripe_connect_account_id]).to eq(connect_account.charge_processor_merchant_id)
+      expect(charge_responses["platform-line-item"]).to include(
+        success: true,
+        requires_card_setup: true,
+        client_secret: "seti_platform_secret_abc"
+      )
+      expect(charge_responses["platform-line-item"][:order][:stripe_connect_account_id]).to be_nil
+      expect(FailAbandonedPurchaseWorker.jobs.size).to eq(2)
+    end
+
+    it "shares one setup intent across same-account sellers in a two-seller platform cart" do
+      platform_account = MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id) ||
+        create(
+          :merchant_account,
+          user: nil,
+          charge_processor_id: StripeChargeProcessor.charge_processor_id,
+          charge_processor_merchant_id: nil
+        )
+      saved_card = CreditCard.create!(
+        charge_processor_id: StripeChargeProcessor.charge_processor_id,
+        stripe_customer_id: "cus_shared_si",
+        processor_payment_method_id: "pm_shared_si",
+        stripe_fingerprint: "shared_si_fingerprint",
+        visual: "**** **** **** 4242",
+        card_type: CardType::VISA,
+        card_country: Compliance::Countries::IND.alpha2,
+        expiry_month: 12,
+        expiry_year: 2030
+      )
+      buyer = create(:user, credit_card: saved_card)
+      allow_any_instance_of(StripeChargeableCreditCard).to receive(:prepare_for_direct_charge)
+      setup_calls = []
+      shared_si = instance_double(
+        StripeSetupIntent,
+        id: "seti_platform_shared",
+        succeeded?: false,
+        requires_action?: true,
+        client_secret: "seti_platform_shared_secret_abc",
+        payment_method_id: nil,
+        customer_id: nil,
+        present?: true,
+        mandate: nil,
+        card_mandate_options: nil
+      )
+      allow(ChargeProcessor).to receive(:setup_future_charges!) do |_account, _chargeable, mandate_options:, **_rest|
+        setup_calls << mandate_options
+        shared_si
+      end
+      expect(Charge::CreateService).not_to receive(:new)
+      params = {
+        line_items: [
+          {
+            uid: "seller1-line",
+            permalink: product_1.unique_permalink,
+            perceived_price_cents: product_1.price_cents,
+            is_multi_buy: true,
+            quantity: 1
+          },
+          {
+            uid: "seller2-line",
+            permalink: product_3.unique_permalink,
+            perceived_price_cents: product_3.price_cents,
+            is_multi_buy: true,
+            quantity: 1
+          }
+        ]
+      }.merge(common_order_params_without_payment)
+      order, = Order::CreateService.new(params:, buyer:).perform
+
+      charge_responses = Order::ChargeService.new(order:, params:).perform
+
+      # Only one SetupIntent.create call — the second seller group reuses the first's SI.
+      expect(setup_calls.size).to eq(1)
+      seller1_purchase = order.reload.purchases.find { _1.seller_id == seller_1.id }
+      seller2_purchase = order.purchases.find { _1.seller_id == seller_2.id }
+      expect(seller1_purchase.merchant_account).to eq(platform_account)
+      expect(seller2_purchase.merchant_account).to eq(platform_account)
+      expect(seller1_purchase.processor_setup_intent_id).to eq("seti_platform_shared")
+      expect(seller2_purchase.processor_setup_intent_id).to eq("seti_platform_shared")
+
+      # Both line items share the same client_secret — one browser confirm covers both groups.
+      expect(charge_responses["seller1-line"][:client_secret]).to eq("seti_platform_shared_secret_abc")
+      expect(charge_responses["seller2-line"][:client_secret]).to eq("seti_platform_shared_secret_abc")
+      expect(charge_responses["seller1-line"][:intent_id]).to eq("seti_platform_shared")
+      expect(charge_responses["seller2-line"][:intent_id]).to eq("seti_platform_shared")
+      expect(FailAbandonedPurchaseWorker.jobs.size).to eq(2)
+
+      # Pending SetupIntents stay on the purchases until confirmation succeeds; the saved card
+      # map is only updated after success so renewals keep their prior mandate.
+      expect(saved_card.reload.stripe_setup_intent_id_for(platform_account)).to be_nil
+    end
+
     it "does not read a missing payment intent when a mandate card's processor outcome is already handled" do
       order = create(:order)
       merchant_account = create(:merchant_account_stripe_connect, user: seller_1)
@@ -1646,8 +2698,16 @@ describe Order::ChargeService, :vcr do
         zip_code: "H2X 1Y4"
       )
       allow(CardParamsHelper).to receive(:build_chargeable).and_return(preorder_chargeable)
-      setup_intent = SetupIntent.new
-      setup_intent.id = "seti_presentment"
+      setup_intent = instance_double(
+        StripeSetupIntent,
+        id: "seti_presentment",
+        payment_method_id: "pm_presentment",
+        customer_id: nil,
+        mandate: "mandate_presentment",
+        card_mandate_options: { amount: 10_00, currency: "usd" },
+        succeeded?: true,
+        requires_action?: false
+      )
       allow(ChargeProcessor).to receive(:setup_future_charges!).and_return(setup_intent)
 
       preorder_product = create(:product, user: seller_1, price_cents: 10_00, is_in_preorder_state: true)
@@ -2115,6 +3175,88 @@ describe Order::ChargeService, :vcr do
         merchant_account:
       )
     end
+
+    describe "skipping the platform customer for a one-off card checkout" do
+      let(:chargeable) { instance_double(Chargeable) }
+      let(:params) do
+        {
+          line_items: [{ uid: "unique-id-0", permalink: product_1.unique_permalink, perceived_price_cents: 10_00, quantity: 1 }]
+        }.merge(common_order_params_without_payment)
+      end
+
+      before do
+        Feature.activate_user(described_class::SKIP_PLATFORM_CUSTOMER_FEATURE, seller_1)
+        allow(CardParamsHelper).to receive(:build_chargeable).and_return(chargeable)
+        allow(chargeable).to receive(:skip_platform_customer_on_clone!)
+        # Stops the checkout before any Stripe request.
+        allow(chargeable).to receive(:prepare!).and_raise(ChargeProcessorUnavailableError)
+      end
+
+      def charge(buyer:)
+        order, = Order::CreateService.new(params:, buyer:).perform
+        Order::ChargeService.new(order:, params:).perform
+      end
+
+      it "marks the chargeable before preparing it for a logged-in buyer" do
+        charge(buyer: create(:user))
+
+        expect(chargeable).to have_received(:skip_platform_customer_on_clone!).ordered
+        expect(chargeable).to have_received(:prepare!).ordered
+      end
+
+      it "keeps the platform customer for a logged-out buyer who can sign up from the receipt" do
+        charge(buyer: nil)
+
+        expect(chargeable).to have_received(:prepare!)
+        expect(chargeable).not_to have_received(:skip_platform_customer_on_clone!)
+      end
+
+      it "skips the platform customer for a logged-out buyer whose email already has an account" do
+        create(:user, email: common_order_params_without_payment[:email])
+
+        charge(buyer: nil)
+
+        expect(chargeable).to have_received(:skip_platform_customer_on_clone!)
+      end
+
+      context "when the cart has a second line" do
+        let(:params) do
+          {
+            line_items: [
+              { uid: "unique-id-0", permalink: product_1.unique_permalink, perceived_price_cents: 10_00, quantity: 1 },
+              { uid: "unique-id-1", permalink: second_product.unique_permalink, perceived_price_cents: second_product.price_cents, quantity: 1 }
+            ]
+          }.merge(common_order_params_without_payment)
+        end
+
+        context "that is refused as a duplicate" do
+          let(:second_product) { product_2 }
+
+          before do
+            create(:purchase, link: product_2, email: common_order_params_without_payment[:email], ip_address: common_order_params_without_payment[:ip_address])
+          end
+
+          it "keeps the platform customer so the buy-again retry can reuse the payment method" do
+            order, purchase_responses = Order::CreateService.new(params:, buyer: create(:user)).perform
+            Order::ChargeService.new(order:, params:).perform
+
+            expect(purchase_responses["unique-id-1"][:error_code]).to eq(PurchaseErrorCode::DUPLICATE_PURCHASE_CONFIRMATION_REQUIRED)
+            expect(chargeable).to have_received(:prepare!)
+            expect(chargeable).not_to have_received(:skip_platform_customer_on_clone!)
+          end
+        end
+
+        context "that is free" do
+          let(:second_product) { free_product_1 }
+
+          it "skips the platform customer" do
+            charge(buyer: create(:user))
+
+            expect(chargeable).to have_received(:skip_platform_customer_on_clone!)
+          end
+        end
+      end
+    end
   end
 
   describe "#ensure_all_purchases_processed" do
@@ -2227,7 +3369,7 @@ describe Order::ChargeService, :vcr do
       purchase_b = order.purchases.find_by(link: product_b)
 
       service = Order::ChargeService.new(order:, params:)
-      requires_action_intent = double("charge_intent", requires_action?: true, succeeded?: false, client_secret: "cs_test_xxx", id: "pi_test_xxx")
+      requires_action_intent = double("charge_intent", requires_action?: true, succeeded?: false, processing?: false, client_secret: "cs_test_xxx", id: "pi_test_xxx")
 
       call_count = 0
       allow(service).to receive(:create_charge_for_seller_purchases) do |purchases, *|
@@ -2272,6 +3414,7 @@ describe Order::ChargeService, :vcr do
         "charge_intent",
         succeeded?: true,
         requires_action?: false,
+        processing?: false,
         id: "pi_test_xxx",
         charge: double("charge", id: "ch_test", fee: 30, fee_currency: "usd")
       )
@@ -2348,7 +3491,7 @@ describe Order::ChargeService, :vcr do
         is_mobile: false,
       }
       service = Order::ChargeService.new(order:, params:)
-      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false)
+      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false, processing?: false)
 
       balance_transaction_count = purchase.balance_transactions.count
       expect { service.ensure_all_purchases_processed([purchase]) }.to change { ActivateIntegrationsWorker.jobs.size }.by(1)
@@ -2389,7 +3532,7 @@ describe Order::ChargeService, :vcr do
         is_mobile: false,
       }
       service = Order::ChargeService.new(order:, params:)
-      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false)
+      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false, processing?: false)
 
       expect do
         expect { service.ensure_all_purchases_processed([purchase]) }.to change { ActivateIntegrationsWorker.jobs.size }.by(1)
@@ -2432,7 +3575,7 @@ describe Order::ChargeService, :vcr do
         is_mobile: false,
       }
       service = Order::ChargeService.new(order:, params:)
-      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false)
+      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false, processing?: false)
       allow_any_instance_of(BalanceTransaction).to receive(:update_balance!).and_raise(ActiveRecord::LockWaitTimeout.new("Lock wait timeout exceeded"))
 
       expect { service.ensure_all_purchases_processed([purchase]) }.not_to raise_error
@@ -2473,7 +3616,7 @@ describe Order::ChargeService, :vcr do
         is_mobile: false,
       }
       service = Order::ChargeService.new(order:, params:)
-      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false)
+      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false, processing?: false)
       allow_any_instance_of(BalanceTransaction).to receive(:update_balance!).and_raise(ActiveRecord::RecordInvalid.new(Balance.new))
 
       expect { service.ensure_all_purchases_processed([purchase]) }.not_to raise_error
@@ -2518,7 +3661,7 @@ describe Order::ChargeService, :vcr do
         is_mobile: false,
       }
       service = Order::ChargeService.new(order:, params:)
-      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false)
+      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false, processing?: false)
       allow(purchase).to receive(:handle_recommended_purchase).and_raise(ActiveRecord::StatementInvalid.new("RecommendedPurchaseInfo failed"))
 
       expect { service.ensure_all_purchases_processed([purchase]) }.not_to raise_error
@@ -2563,7 +3706,7 @@ describe Order::ChargeService, :vcr do
         is_mobile: false,
       }
       service = Order::ChargeService.new(order:, params:)
-      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false)
+      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false, processing?: false)
       allow_any_instance_of(User).to receive(:save_gumroad_day_timezone).and_raise(ActiveRecord::RecordInvalid.new(seller))
 
       expect { service.ensure_all_purchases_processed([purchase]) }.not_to raise_error
@@ -2610,7 +3753,7 @@ describe Order::ChargeService, :vcr do
         is_mobile: false,
       }
       service = Order::ChargeService.new(order:, params:)
-      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false)
+      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false, processing?: false)
 
       expect { service.ensure_all_purchases_processed([purchase]) }.not_to change { purchase.balance_transactions.where(user: affiliate_user).count }
 
@@ -2637,7 +3780,7 @@ describe Order::ChargeService, :vcr do
         is_mobile: false,
       }
       service = Order::ChargeService.new(order:, params:)
-      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false)
+      service.charge_intent = double("charge_intent", succeeded?: true, requires_action?: false, processing?: false)
       purchase.errors.add(:base, "The purchase was not charged")
 
       expect(Purchase::MarkSuccessfulService).not_to receive(:new).with(purchase)
@@ -2758,7 +3901,7 @@ describe Order::ChargeService, :vcr do
         }
       }
       locked_quote = Checkout::BuyerCurrencyQuote::Result.new(
-        currency: Currency::AUD,
+        currency: Currency::DKK,
         fx_rate: BigDecimal("0.65")
       )
 
@@ -2959,6 +4102,145 @@ describe Order::ChargeService, :vcr do
 
       expect(chargeable_purchase.reload).to be_successful
       expect(failed_purchase.reload).to be_failed
+    end
+  end
+
+  describe "#perform with a native PayPal cart where one line item fails validation at charge time" do
+    let(:seller) { create(:user) }
+    let(:valid_product) { create(:product, user: seller, price_cents: 10_00) }
+    let(:rejected_product) { create(:product, user: seller, price_cents: 10_00) }
+    let(:ppp_message) { "In order to apply a purchasing power parity discount, you must use a card issued in the country you are in." }
+
+    before do
+      allow_any_instance_of(User).to receive(:native_paypal_payment_enabled?).and_return(true)
+      create(:merchant_account_paypal, user: seller, charge_processor_merchant_id: "B66YJBBNCRW6L")
+      rejected_link_id = rejected_product.id
+      message = ppp_message
+      allow_any_instance_of(Purchase).to receive(:validate_purchasing_power_parity) do |purchase|
+        next unless purchase.link_id == rejected_link_id
+        purchase.errors.add :base, message
+        purchase.error_code = PurchaseErrorCode::PPP_CARD_COUNTRY_NOT_MATCHING
+      end
+    end
+
+    def order_params(payment_params)
+      {
+        email: "buyer@gumroad.com",
+        purchase: { full_name: "Edgar Gumstein", country: "US", zip_code: "94117" },
+        browser_guid: SecureRandom.uuid,
+        ip_address: "0.0.0.0",
+        session_id: "a107d0b7ab5ab3c1eeb7d3aaf9792977",
+        is_mobile: false,
+        line_items: [
+          { uid: "uid-ok", permalink: valid_product.unique_permalink, perceived_price_cents: valid_product.price_cents, quantity: 1 },
+          { uid: "uid-rejected", permalink: rejected_product.unique_permalink, perceived_price_cents: rejected_product.price_cents, quantity: 1 },
+        ]
+      }.merge(payment_params)
+    end
+
+    shared_examples "fails the whole seller group without calling PayPal" do
+      it "does not capture and fails every line with the rejection message" do
+        order, _ = Order::CreateService.new(params:).perform
+        expect(order.purchases.in_progress.count).to eq(2)
+        expect(ChargeProcessor).not_to receive(:create_payment_intent_or_charge!)
+
+        charge_responses = Order::ChargeService.new(order:, params:).perform
+
+        expect(order.purchases.reload.map(&:purchase_state).uniq).to eq(["failed"])
+        expect(order.purchases.find_by(link: valid_product).error_code).to eq(PurchaseErrorCode::PPP_CARD_COUNTRY_NOT_MATCHING)
+        expect(order.charges.pluck(:processor_transaction_id).compact).to be_empty
+        expect(charge_responses.keys).to contain_exactly("uid-ok", "uid-rejected")
+        expect(charge_responses.values.map { _1[:success] }.uniq).to eq([false])
+        expect(charge_responses["uid-ok"][:error_message]).to include(ppp_message)
+      end
+    end
+
+    context "with a buyer-approved PayPal order" do
+      let(:params) { order_params(paypal_order_id: "9XX680320L106570A", visual: "buyer@example.com", card_country: "RS") }
+
+      include_examples "fails the whole seller group without calling PayPal"
+    end
+
+    context "with a PayPal billing agreement" do
+      let(:params) { order_params(billing_agreement_id: "B-12345678910", visual: "buyer@example.com", card_country: "RS") }
+
+      include_examples "fails the whole seller group without calling PayPal"
+    end
+  end
+
+  describe "#one_off_card_checkout?" do
+    let(:seller) { create(:user, :eligible_for_service_products) }
+    let(:order) { create(:order) }
+    let(:service) { described_class.new(order:, params: {}) }
+    let(:product) { create(:product, user: seller) }
+    let(:membership) { create(:membership_product, user: seller) }
+
+    def one_off?(*purchases) = service.send(:one_off_card_checkout?, purchases)
+
+    context "when the flag is on for the seller" do
+      before { Feature.activate_user(described_class::SKIP_PLATFORM_CUSTOMER_FEATURE, seller) }
+
+      it "is true for a plain purchase" do
+        expect(one_off?(build(:purchase, link: product))).to be(true)
+      end
+
+      it "is false when the card is saved" do
+        expect(one_off?(build(:purchase, link: product, save_card: true))).to be(false)
+      end
+
+      it "is false for recurring billing" do
+        expect(one_off?(build(:purchase, link: membership))).to be(false)
+      end
+
+      it "is false for a free trial or a preorder authorization" do
+        expect(one_off?(build(:purchase, link: product, is_preorder_authorization: true))).to be(false)
+        expect(one_off?(build(:free_trial_membership_purchase, link: membership))).to be(false)
+      end
+
+      # Unlike installments, Purchase::CreateService does not force save_card for a commission
+      # deposit, yet its completion charge reuses the card.
+      it "is false for a commission deposit without save_card" do
+        expect(one_off?(build(:purchase, link: create(:commission_product, user: seller), save_card: false))).to be(false)
+      end
+
+      it "is false when any purchase in the group needs the card kept" do
+        expect(one_off?(build(:purchase, link: product), build(:purchase, link: product, save_card: true))).to be(false)
+      end
+
+      context "when the buyer is logged out" do
+        before { order.update!(purchaser: nil) }
+
+        it "is false when the receipt will offer to create an account and save the card" do
+          expect(one_off?(build(:purchase, link: product, email: "new-buyer@example.com"))).to be(false)
+        end
+
+        it "is true when the email already belongs to an account" do
+          create(:user, email: "existing-buyer@example.com")
+
+          expect(one_off?(build(:purchase, link: product, email: "existing-buyer@example.com"))).to be(true)
+        end
+      end
+    end
+
+    it "is false for a cart with more than one seller" do
+      Feature.activate_user(described_class::SKIP_PLATFORM_CUSTOMER_FEATURE, seller)
+      mine = create(:purchase, link: product, seller:)
+      theirs = create(:purchase, link: create(:product))
+      order.purchases << [mine, theirs]
+
+      expect(one_off?(mine)).to be(false)
+    end
+
+    it "is true for a single-seller cart" do
+      Feature.activate_user(described_class::SKIP_PLATFORM_CUSTOMER_FEATURE, seller)
+      mine = create(:purchase, link: product, seller:)
+      order.purchases << mine
+
+      expect(one_off?(mine)).to be(true)
+    end
+
+    it "is false when the flag is off" do
+      expect(one_off?(build(:purchase, link: product))).to be(false)
     end
   end
 end

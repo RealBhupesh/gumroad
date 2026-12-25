@@ -35,14 +35,12 @@ describe "Affiliate Signup Form", type: :system, js: true do
     let!(:archived_product) { create(:product, name: "Archived product", user: seller, archived: true) }
     let!(:not_enabled_archived_product) { create(:product, user: seller, name: "Not selected archived product", archived: true) }
     let!(:collab_product) { create(:product, :is_collab, name: "Collab product", user: seller) }
-    let!(:self_service_collab_product) { create(:product, :is_collab, name: "Self service collab product", user: seller) }
 
     before do
       create(:self_service_affiliate_product, enabled: true, seller:, product: archived_product)
-      create(:self_service_affiliate_product, enabled: false, seller:, product: self_service_collab_product) # enabled prior to conversion to a collab product
     end
 
-    it "shows published, eligible products and allows enabling and disabling them" do
+    it "shows published products and allows enabling and disabling them" do
       visit "/affiliates/onboarding" # react route
 
       table_label = "Enable specific products"
@@ -95,11 +93,11 @@ describe "Affiliate Signup Form", type: :system, js: true do
         end
         expect(page).to have_table_row({ name_label => archived_product.name })
         expect(page).not_to have_table_row({ name_label => not_enabled_archived_product.name })
-      end
 
-      # excludes ineligible products
-      expect(page).not_to have_content collab_product.name
-      expect(page).not_to have_content self_service_collab_product.name
+        within(:table_row, { name_label => collab_product.name }) do
+          expect(page).to have_unchecked_field("Enable product")
+        end
+      end
 
       click_on "Save changes"
       expect(page).to have_alert(text: "There are some errors on the page. Please fix them and try again.")

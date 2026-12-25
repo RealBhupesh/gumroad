@@ -38,6 +38,8 @@ Rails.application.routes.draw do
   # forwards here instead of serving the static file directly.
   get "/favicon.ico" => "favicons#show", as: :favicon
 
+  get "/robots.:format" => "robots#index"
+
   use_doorkeeper do
     controllers applications: "oauth/applications"
     controllers authorized_applications: "oauth/authorized_applications"
@@ -82,14 +84,15 @@ Rails.application.routes.draw do
 
       get "/user", to: "users#show"
       # The seller's store theme (background colour, highlight colour, font). Read-only: these have
-      # no self-serve editor, but a caller — the store agent especially — needs to be able to SEE
+      # no self-serve editor, but a caller — an AI agent especially — needs to be able to SEE
       # the theme that is already rendering on the seller's storefront and product pages.
       get "/user/theme", to: "users#theme"
       # The seller's default (non-custom-HTML) profile layout: their tabs and the sections inside
       # them, with each section's heading. Read-only — the seller edits these in the dashboard, and
-      # the store agent needs to be able to SEE them so it stops telling sellers that headings on
+      # an AI agent needs to be able to SEE them so it stops telling sellers that headings on
       # their own storefront do not exist (gumroad-private#1466).
       get "/user/profile_layout", to: "users#profile_layout"
+      put "/user/profile_sections/:id/product_order", to: "users#update_profile_product_order"
       match "/user", to: "users#update", via: [:put, :patch]
       get "/user/custom_html", to: "users#custom_html"
       match "/user/custom_html", to: "users#update_custom_html", via: [:put, :patch]
@@ -100,14 +103,15 @@ Rails.application.routes.draw do
       resources :pages, only: [:index, :show, :create, :update, :destroy]
       # Creator public media library (images hosted on public storage so they render on
       # custom pages under their CSP). `create` accepts a remote url (downloaded server-side with
-      # SSRF protection) or a signed_blob_id; also the store agent's media ingestion path.
+      # SSRF protection) or a signed_blob_id; also an AI agent's media ingestion path.
       resources :media, only: [:index, :create, :destroy]
       resources :categories, only: [:index]
       # Gumroad's own help center articles, as plain text. Read-only and public (these are the
-      # same pages served at gumroad.com/help), so the store agent can check how a feature really
+      # same pages served at gumroad.com/help), so an AI agent can check how a feature really
       # works instead of guessing. Addressed by the article's slug, same as the web route.
       resources :help_articles, only: [:index, :show], param: :slug, path: "help/articles"
       resource :refund_policy, only: [:show, :update], controller: :refund_policies
+      resources :offer_codes, only: [:index, :show, :update]
       resources :links, path: "products", only: [:index, :show, :update, :create, :destroy] do
         collection do
           get :comps
@@ -119,6 +123,14 @@ Rails.application.routes.draw do
         end
         resources :skus, only: [:index]
         resources :subscribers, only: [:index]
+        resources :product_builds, path: "builds", only: [:index, :show] do
+          collection { post :deploy }
+          member do
+            post :promote
+            post :demo, action: :select_demo
+            delete :demo, action: :unselect_demo
+          end
+        end
         # Documented read access to the reviews shown on the product's public page, including the
         # submission date the public page-data endpoint never returned.
         resources :product_reviews, path: "reviews", only: [:index]
@@ -133,6 +145,19 @@ Rails.application.routes.draw do
           # No :as — api_routes is drawn twice (api subdomain + /api path), and an explicitly
           # named route raises "already in use" on the second draw. Implicit names dedupe silently.
           post "custom_html/edit", action: :edit_custom_html
+        end
+      end
+      # A product's per-product profile sections: which sections render on the product page and in what
+      # order. Unnamed on purpose — api_routes is drawn twice, and an explicitly named route raises
+      # "already in use" on the second draw (see the member block above).
+      put "products/:id/sections", to: "links#update_sections"
+      get "products/:product_id/marketing/recommendations", to: "marketing_actions#recommendations"
+      post "products/:product_id/marketing_actions", to: "marketing_actions#create"
+      resources :marketing_actions, only: [:show] do
+        member do
+          post :approve
+          post :execute
+          post :cancel
         end
       end
       resources :upsells, only: [:index, :show, :create, :update, :destroy]
@@ -178,41 +203,19 @@ Rails.application.routes.draw do
       put "/resource_subscriptions", to: "resource_subscriptions#create"
       delete "/resource_subscriptions/:id", to: "resource_subscriptions#destroy"
       get "/resource_subscriptions", to: "resource_subscriptions#index"
+      post "/resource_subscriptions/:id/test_event", to: "resource_subscriptions#test_event"
 
       get "/tax_forms", to: "tax_forms#index"
       get "/tax_forms/:year/:tax_form_type/download", to: "tax_forms#download"
       get "/earnings", to: "earnings#show"
 
-      # Gumroad Walks iOS app. Two endpoints keep our OpenAI + Anthropic
-      # keys server-side: realtime_tokens issues a short-lived ek_... for
-      # the client to connect to OpenAI's WS directly, and synthesis is a
-      # one-shot proxy to Claude for post-walk product drafting.
-      #
-      # The app_attest sub-namespace is the device-identity bootstrap: the
-      # iOS client hits challenges to get a fresh server nonce, then
-      # attestations once per install to register its Secure-Enclave-attested
-      # key. After that, every realtime_tokens / synthesis call carries an
-      # assertion signed by that key (see WalksEntitlement).
-      namespace :walks do
-        resources :realtime_tokens, only: [:create]
-        post "synthesis", to: "synthesis#create"
-        namespace :app_attest do
-          resources :challenges, only: [:create]
-          resources :attestations, only: [:create]
-        end
-      end
-
-      # Gumhead points its Anthropic base URL at /v2/gumhead, so its
-      # runtime's /v1/messages calls land on these routes; the model key
-      # stays server-side and every call is metered per seller (see
-      # Api::V2::Gumhead::MessagesController).
-      namespace :gumhead do
-        scope "v1" do
-          post "messages", to: "messages#create"
-          post "messages/count_tokens", to: "messages#count_tokens"
-        end
-        get "client_version", to: "messages#client_version"
-      end
+      # Partner applications (client credentials, partner_api scope).
+      get "/partner/products", to: "partner/products#index"
+      get "/partner/creators/top", to: "partner/creators#top"
+      get "/partner/categories", to: "partner/categories#index"
+      post "/partner/migrations", to: "partner/migrations#create"
+      post "/partner/sellers", to: "partner/sellers#create"
+      get "/partner/migrations/:id", to: "partner/migrations#show"
     end
   end
 
@@ -252,6 +255,7 @@ Rails.application.routes.draw do
     purchases_invoice_routes
 
     get "/offer_codes/compute_discount", to: "offer_codes#compute_discount"
+    get "/offer_codes/selection_discounts", to: "offer_codes#selection_discounts"
     get "/products/search", to: "links#search"
 
     if named_routes
@@ -266,6 +270,7 @@ Rails.application.routes.draw do
       collection do
         post :billing_agreement_token
         post :billing_agreement
+        post :one_time_order
       end
     end
 
@@ -375,6 +380,7 @@ Rails.application.routes.draw do
         end
         resources :licenses, only: [:update]
         resources :calls, only: [:update]
+        resources :accounts, only: [:index, :create]
         resources :commissions, only: [] do
           member do
             post :complete
@@ -398,17 +404,15 @@ Rails.application.routes.draw do
           end
         end
         resources :products, only: [:index, :destroy]
+        # Tombstone for the removed mobile Agent chat: shipped builds call this on mount.
         get "/agent/meta", to: "agent#meta"
-        get "/agent/conversations/latest", to: "agent#latest_conversation"
-        get "/agent/turns/:client_turn_id", to: "agent#turn_status"
-        post "/agent/messages", to: "agent#create"
-        post "/agent/messages/stream", to: "agent_streams#create"
-        post "/agent/actions", to: "agent#execute"
         resources :devices, only: :create
         resources :installments, only: :show
         resources :consumption_analytics, only: [:create], format: :json
         resources :media_locations, only: [:create], format: :json
-        resources :sessions, only: [:create], format: :json
+        resources :sessions, only: [:create], format: :json do
+          post :resend_confirmation_email, on: :collection
+        end
         resources :feature_flags, only: [:show], format: :json
       end
 
@@ -419,6 +423,7 @@ Rails.application.routes.draw do
           namespace :auth do
             post :exchange
             post :revoke
+            post :rotate
           end
           get :whoami, to: "whoami#show"
 
@@ -453,10 +458,32 @@ Rails.application.routes.draw do
             end
           end
 
+          resources :piracy_reports, only: [:index, :show, :create] do
+            member do
+              post :start_screening
+              post :screen
+              post :counter_notice
+              post :resolve
+            end
+          end
+
           resources :stranded_buyers, only: [] do
             collection do
               get :scan
               post :recover
+            end
+          end
+
+          # Stripe court-order notices: the mail-side automation notifies the seller by acct_ id
+          # (gumroad-private#3598).
+          resources :stripe_restraint_notices, only: [:create]
+
+          resources :feature_announcement_campaigns, only: [:index, :show, :create, :update] do
+            member do
+              get :preview
+              post :approve
+              post :deliver
+              post :cancel
             end
           end
 
@@ -487,6 +514,22 @@ Rails.application.routes.draw do
               post :watch
               post :update_watch
               post :unwatch
+              post :restore_bank_payout_rail
+            end
+          end
+
+          # Explicit account lists only: preview signs a snapshot, execute re-checks each account.
+          resources :low_balance_probation_recoveries, only: [] do
+            collection do
+              post :preview
+              post :execute
+            end
+          end
+
+          # A blast the daily large-email limit deferred to the next night, sent now by staff.
+          resources :post_email_blasts, only: [] do
+            member do
+              post :send_now
             end
           end
 
@@ -508,6 +551,16 @@ Rails.application.routes.draw do
           resources :products, only: [:index, :show] do
             member do
               get "files/:file_id/download_url", action: :file_download, as: :file_download
+              post :hold_sales
+              post :release_sales_hold
+            end
+          end
+
+          # Per-buyer download grants for a file whose seller-facing download flag is off.
+          resources :url_redirects, only: [:show] do
+            member do
+              post :grant_download
+              delete :revoke_download
             end
           end
         end
@@ -524,13 +577,31 @@ Rails.application.routes.draw do
   get "/s3_utility/generate_multipart_signature", to: "s3_utility#generate_multipart_signature"
 
   constraints GumroadDomainConstraint do
+    get "/media_embeds/frame", to: "media_embeds#frame", as: :media_embeds_frame
     get "/about", to: "home#about"
-    get "/gumclaw", to: "gumclaw#index"
-    get "/careers", to: redirect("/gumclaw")
-    get "/careers/:slug", to: redirect("/gumclaw")
-    get "/jobs", to: redirect("/gumclaw")
+    get "/gumclaw", to: redirect("/about")
+    %w[muse claude chatgpt cursor antigravity].each do |client|
+      get "/#{client}", to: "mcp_connectors#show", defaults: { client: }, as: client
+    end
+    get "/mcp", to: "mcp_connectors#index", as: :mcp
+    %w[muse claude chatgpt cursor antigravity].each do |client|
+      get "/#{client}/v1/status" => "api/v2/mcp#status"
+      get "/#{client}/v1/oauth2/authorize/:code(.:format)" => "oauth/authorizations#show"
+      get "/#{client}/v1/oauth2/authorize(.:format)" => "oauth/authorizations#new"
+      post "/#{client}/v1/oauth2/token(.:format)" => "oauth/tokens#create"
+      post "/#{client}/v1/oauth2/register" => "api/v2/mcp#register"
+      match "/#{client}/v1/mcp" => "api/v2/mcp#mcp", via: [:get, :post], defaults: { client: }
+    end
+    get "/.well-known/mcp.json" => "api/v2/mcp#mcp_discovery"
+    get "/.well-known/openai-apps-challenge" => "api/v2/mcp#openai_apps_challenge"
+    get "/.well-known/oauth-authorization-server" => "api/v2/mcp#oauth_metadata"
+    get "/.well-known/oauth-protected-resource" => "api/v2/mcp#protected_resource_metadata"
+    get "/.well-known/oauth-protected-resource/*resource_path" => "api/v2/mcp#protected_resource_metadata"
+    get "/careers", to: redirect("/about")
+    get "/careers/:slug", to: redirect("/about")
+    get "/jobs", to: redirect("/about")
+    get "/features.md", to: "home#features_md", format: false
     get "/features", to: "home#features"
-    get "/features.md", to: "home#features_md"
     get "/pricing", to: "home#pricing"
     get "/terms", to: "home#terms"
     get "/prohibited", to: "home#prohibited"
@@ -540,7 +611,8 @@ Rails.application.routes.draw do
     get "/hackathon", to: "home#hackathon"
     get "/small-bets", to: "home#small_bets"
     get "/saas", to: "home#saas"
-    resource :github_stars, only: [:show]
+    get "/sell/3d", to: "home#sell_3d", as: :sell_3d
+    get "/:competitor-alternative", to: "home#alternative", as: :alternative, constraints: { competitor: /lemon-squeezy|patreon/ }
 
     namespace :gumroad_blog, path: "blog" do
       root to: "posts#index"
@@ -568,9 +640,6 @@ Rails.application.routes.draw do
     post "/notion/oauth2/token(.:format)" => "oauth/tokens#create"
     post "/notion/unfurl" => "api/v2/notion_unfurl_urls#create"
     delete "/notion/unfurl" => "api/v2/notion_unfurl_urls#destroy"
-
-    # /robots.txt
-    get "/robots.:format" => "robots#index"
 
     # /llms.txt — AI-assistant discoverability (https://llmstxt.org)
     get "/llms.:format" => "llms#index"
@@ -622,11 +691,14 @@ Rails.application.routes.draw do
           # Token-carrying variants for links in review reminder emails; these work without a session.
           get "subscribe_review_reminders/:id", to: "review_reminders#subscribe_by_token", as: :user_subscribe_review_reminders_by_token
           get "unsubscribe_review_reminders/:id", to: "review_reminders#unsubscribe_by_token", as: :user_unsubscribe_review_reminders_by_token
+          get "unsubscribe_feature_announcements/:token", to: "feature_announcements#confirm_unsubscribe", as: :user_unsubscribe_feature_announcements
+          post "unsubscribe_feature_announcements/:token", to: "feature_announcements#unsubscribe"
         end
       end
     end
 
     post "/instagram/deauthorize", to: "instagram_callbacks#deauthorize", as: :instagram_deauthorize
+    post "/tiktok/deauthorize", to: "tiktok_callbacks#deauthorize", as: :tiktok_deauthorize
     post "/instagram/data_deletion", to: "instagram_callbacks#data_deletion", as: :instagram_data_deletion
     get "/instagram/data_deletion/:confirmation_code", to: "instagram_callbacks#data_deletion_status", as: :instagram_data_deletion_status
 
@@ -708,6 +780,7 @@ Rails.application.routes.draw do
           post :unlink_twitter
           post :unlink_youtube
           post :unlink_instagram
+          post :unlink_tiktok
         end
       end
     end
@@ -716,6 +789,7 @@ Rails.application.routes.draw do
         post :resend_confirmation_email
       end
       resource :password, only: %i[show update], controller: "password"
+      resource :social_connections, only: :show, controller: "social_connections"
       resource :totp, only: %i[create destroy], controller: "totp" do
         post :confirm
         post :regenerate_recovery_codes
@@ -728,11 +802,14 @@ Rails.application.routes.draw do
       get "profile", as: :profile, to: redirect { |_params, request| "/profile?#{request.query_string}".chomp("?") }
       resource :third_party_analytics, only: %i[show update], controller: "third_party_analytics"
       resource :advanced, only: %i[show update], controller: "advanced"
+      # Nested in the resource they belong to, but named at the namespace level so the helper reads
+      # settings_rotate_ping_signing_secret_path rather than the resource's reversed member name.
+      post "advanced/rotate_ping_signing_secret", to: "advanced#rotate_ping_signing_secret", as: :rotate_ping_signing_secret
+      delete "advanced/disable_ping_signing", to: "advanced#disable_ping_signing", as: :disable_ping_signing
+
       resource :billing, only: %i[show update], controller: "billing"
       resources :authorized_applications, only: :index
       resource :payments, only: %i[show update] do
-        resource :verify_document, only: :create, controller: "payments/verify_document"
-        resource :verify_identity, only: %i[show create], controller: "payments/verify_identity"
         get :remediation
         get :verify_stripe_remediation
         post :set_country
@@ -752,9 +829,12 @@ Rails.application.routes.draw do
       end
       resource :team, only: %i[show], controller: "team"
       namespace :team do
+        # HTML accept URL. Nested format: nil under format: true requires :format on Rails 8.1.
+        resources :invitations, only: [] do
+          get :accept, on: :member
+        end
         scope format: true, constraints: { format: :json } do
           resources :invitations, only: %i[create update destroy] do
-            get :accept, on: :member, format: nil
             put :resend_invitation, on: :member
             put :restore, on: :member
           end
@@ -771,6 +851,9 @@ Rails.application.routes.draw do
     resources :profile_sections, only: [:create, :update, :destroy]
 
     namespace :checkout do
+      resource :flash_sale, only: %i[new create] do
+        post :preview
+      end
       resources :discounts, only: %i[index create update destroy] do
         get :paged, on: :collection
         get :statistics, on: :member
@@ -817,6 +900,7 @@ Rails.application.routes.draw do
       resource :dispute_evidence, controller: "purchases/dispute_evidence", only: %i[show update] do
         get :success
       end
+      resource :refund_request, controller: "purchases/refund_requests", only: %i[show create]
     end
 
     resources :orders, only: [:create] do
@@ -827,16 +911,6 @@ Rails.application.routes.draw do
       end
       collection do
         post :prepare
-      end
-    end
-
-    # service charges
-    resources :service_charges, only: :create do
-      member do
-        post :confirm
-        get :generate_service_charge_invoice
-        post :resend_receipt
-        post :send_invoice
       end
     end
 
@@ -885,14 +959,15 @@ Rails.application.routes.draw do
     resource :checkout, only: [:show, :update], controller: :checkout
 
     namespace :checkout do
-      resources :returns, only: [:show]
+      resources :returns, only: [:show] do
+        post :cancel, on: :member
+        get :voucher, on: :member
+      end
     end
 
     resources :licenses, only: [:update]
 
     post "/preorders/:id/charge_preorder", to: "purchases#charge_preorder", as: "charge_preorder"
-
-    resources :attachments, only: [:create]
 
     # users
     get "/users/current_user_data", to: "users#current_user_data", as: :current_user_data
@@ -911,6 +986,7 @@ Rails.application.routes.draw do
 
     resource :offer_codes, only: [] do
       get :compute_discount
+      get :selection_discounts
     end
 
     resources :bundles, only: [:show] do
@@ -921,7 +997,11 @@ Rails.application.routes.draw do
 
     resources :bundles, only: [] do
       scope module: :bundles do
-        resource :product, only: [:edit, :update], controller: "product"
+        resource :product, only: [:edit, :update], controller: "product" do
+          # Its own request: the product form is the bundle save, and a retained file is not
+          # part of it. See Bundles::ProductController#remove_file.
+          post :remove_file
+        end
         resource :content, only: [:edit, :update], controller: "content" do
           post :update_purchases_content
         end
@@ -938,6 +1018,7 @@ Rails.application.routes.draw do
 
     resources :links, except: [:edit, :show, :update, :new] do
       resources :asset_previews, only: [:create, :destroy]
+      resource :publish_schedule, only: [:create, :destroy], controller: "products/publish_schedules"
 
       resources :thumbnails, only: [:create, :destroy]
       resources :variants, only: [:index], controller: "products/variants"
@@ -950,6 +1031,10 @@ Rails.application.routes.draw do
         get :increment_views
         post :track_user_action
         put :sections, action: :update_sections
+        # One explicit action for the whole file set; the editor's save cannot do it,
+        # because it submits only the files embedded in the version being edited.
+        post :disable_downloads_for_all_files
+        post :stamp_all_pdfs
       end
     end
 
@@ -984,6 +1069,7 @@ Rails.application.routes.draw do
       resources :affiliated, only: %i[index destroy]
       resources :collabs, only: [:index]
       resources :archived, only: %i[index create destroy]
+      resource :pdf_stamping, only: :create, controller: :pdf_stamping
     end
 
     resources :products, only: [:new], controller: "links" do
@@ -991,11 +1077,24 @@ Rails.application.routes.draw do
         resources :other_refund_policies, only: :index
         resources :remaining_call_availabilities, only: :index
         resources :available_offer_codes, only: :index
+        resources :marketing_actions, only: %i[index show create] do
+          member do
+            post :approve
+            post :execute
+            post :cancel
+          end
+        end
+        resource :marketing_abandoned_cart, only: %i[show update], controller: "marketing_abandoned_carts"
+        resource :waitlist_email, only: :create
+        resources :builds, only: [:index, :create] do
+          member { post :promote }
+        end
       end
     end
 
     get "/products/:id/edit", to: "links#edit", as: :edit_link
     get "/products/:id/edit/*other", to: "links#edit"
+    get "/seller_plan/checkout", to: "seller_plan#checkout", as: :seller_plan_checkout
     get "/products/:id/card", to: "links#card", as: :product_card
     post "/products/:id/price_check", to: "links#price_check", as: :price_check_product, defaults: { format: :json }
     get "/products/search", to: "links#search"
@@ -1013,8 +1112,8 @@ Rails.application.routes.draw do
         collection do
           get :oauth_redirect
           get :server_info
-          get :join_server
-          get :leave_server
+          post :join_server
+          post :leave_server
         end
       end
 
@@ -1039,6 +1138,23 @@ Rails.application.routes.draw do
     post "/products/:id/release_preorder", to: "links#release_preorder", as: :release_preorder
 
 
+    # One-time links from a partner application to import a creator's products.
+    get "/partner_migration" => "partner_migrations#show", as: :partner_migration
+    post "/partner_migration" => "partner_migrations#create"
+    post "/partner_migration/switch_account" => "partner_migrations#switch_account", as: :switch_partner_migration_account
+    post "/partner_migration/create_account" => "partner_migrations#create_account", as: :create_partner_migration_account
+    post "/partner_migration/resend_setup" => "partner_migrations#resend_setup", as: :resend_partner_migration_account_setup
+    get "/partner_migration/setup" => "partner_migrations#setup", as: :partner_migration_account_setup
+    post "/partner_migration/setup" => "partner_migrations#complete_setup"
+
+    # A seller's own import from Lemon Squeezy. It ends on the partner migration confirmation page.
+    get "/imports/lemon-squeezy" => "lemon_squeezy_imports#new", as: :lemon_squeezy_import
+    post "/imports/lemon-squeezy" => "lemon_squeezy_imports#create"
+    get "/imports/itch-io" => "itch_io_imports#new", as: :itch_io_import
+    post "/imports/itch-io" => "itch_io_imports#create"
+    get "/imports/itch-io/projects" => "itch_io_imports#projects", as: :itch_io_import_projects
+    post "/imports/itch-io/projects" => "itch_io_imports#update_projects"
+
     get "/dashboard" => "dashboard#index", as: :dashboard
     get "/dashboard/customers_count" => "dashboard#customers_count", as: :dashboard_customers_count
     get "/dashboard/total_revenue" => "dashboard#total_revenue", as: :dashboard_total_revenue
@@ -1046,7 +1162,6 @@ Rails.application.routes.draw do
     get "/dashboard/monthly_recurring_revenue" => "dashboard#monthly_recurring_revenue", as: :dashboard_monthly_recurring_revenue
     get "/dashboard/download_tax_form" => "dashboard#download_tax_form", as: :dashboard_download_tax_form
     post "/dashboard/dismiss_getting_started_checklist" => "dashboard#dismiss_getting_started_checklist", as: :dashboard_dismiss_getting_started_checklist
-    post "/dashboard/dismiss_gumhead_promo" => "dashboard#dismiss_gumhead_promo", as: :dashboard_dismiss_gumhead_promo
 
     get "/products", to: "links#index", as: :products
 
@@ -1070,10 +1185,11 @@ Rails.application.routes.draw do
     # product files utility
     get "/product_files_utility/external_link_title", to: "product_files_utility#external_link_title", as: :external_link_title
     get "/product_files_utility/product_files/:product_id", to: "product_files_utility#download_product_files", as: :download_product_files
+    get "/product_files_utility/product_files/:product_id/read/:product_file_id", to: "product_files_utility#read_product_file", as: :read_product_file
     get "/product_files_utility/folder_archive/:folder_id", to: "product_files_utility#download_folder_archive", as: :download_folder_archive
 
-    # agent (conversational store assistant)
-    get "/agent", to: "agent#index", as: :agent
+    # The Agent tab is gone; kept for bookmarks and the mobile app's tombstone notice.
+    get "/agent", to: redirect("/mcp", status: 301)
 
     # analytics
     get "/analytics" => redirect("/dashboard/sales")
@@ -1082,6 +1198,9 @@ Rails.application.routes.draw do
     get "/analytics/data/by_date", to: "analytics#data_by_date", as: "analytics_data_by_date"
     get "/analytics/data/by_state", to: "analytics#data_by_state", as: "analytics_data_by_state"
     get "/analytics/data/by_referral", to: "analytics#data_by_referral", as: "analytics_data_by_referral"
+    get "/analytics/data/by_file", to: "analytics#data_by_file", as: "analytics_data_by_file"
+    get "/analytics/data/by_checkout", to: "analytics#data_by_checkout", as: "analytics_data_by_checkout"
+    post "/analytics/data/by_checkout", to: "analytics#data_by_checkout", constraints: { format: "csv" }, as: nil
 
     # audience
     get "/audience" => redirect("/dashboard/audience")
@@ -1161,6 +1280,14 @@ Rails.application.routes.draw do
       resources :utm_links, only: [:index, :new, :create, :edit, :update, :destroy]
     end
 
+    # piracy reports
+    get "/dashboard/piracy_reports", to: "piracy_reports#index"
+    get "/dashboard/piracy_reports/new", to: "piracy_reports#new", as: :new_piracy_report
+    post "/dashboard/piracy_reports", to: "piracy_reports#create", as: :piracy_reports
+    get "/dashboard/piracy_reports/:id", to: "piracy_reports#show", as: :piracy_report
+    post "/dashboard/piracy_reports/:id/sign", to: "piracy_reports#sign", as: :sign_piracy_report
+    post "/dashboard/piracy_reports/:id/cancel", to: "piracy_reports#cancel", as: :cancel_piracy_report
+
     # shipments
     post "/shipments/:purchase_id/mark_as_shipped", to: "shipments#mark_as_shipped", as: :mark_as_shipped
 
@@ -1198,6 +1325,7 @@ Rails.application.routes.draw do
     get "/r/:id/check_purchaser", to: "url_redirects#check_purchaser", as: :url_redirect_check_purchaser
     get "/r/:id/:product_file_id/stream.smil", to: "url_redirects#smil", as: :url_redirect_smil_for_product_file
     get "/r/:id/:product_file_id/index.m3u8", to: "url_redirects#hls_playlist", as: :hls_playlist_for_product_file
+    get "/r/:id/:product_file_id/cast_source", to: "url_redirects#cast_source", as: :url_redirect_cast_source
     get "/r/:id", to: "url_redirects#show", as: :url_redirect
     get "/r/:id/product_files", to: "url_redirects#download_product_files", as: :url_redirect_download_product_files
     get "/zip/:id", to: "url_redirects#download_archive", as: :url_redirect_download_archive
@@ -1206,6 +1334,7 @@ Rails.application.routes.draw do
     get "/s/:id", to: "url_redirects#stream", as: :url_redirect_stream_page
     get "/s/:id/:product_file_id", to: "url_redirects#stream", as: :url_redirect_stream_page_for_product_file
     get "/media_urls/:id", to: "url_redirects#media_urls", as: :url_redirect_media_urls
+    get "/cast/:token/:product_file_id/index.m3u8", to: "video_cast_playlists#show", as: :video_cast_playlist
 
     get "/read", to: "library#index"
     get "/read/:id", to: "url_redirects#read", as: :url_redirect_read
@@ -1217,6 +1346,15 @@ Rails.application.routes.draw do
     post "/r/:id/send_to_kindle", to: "url_redirects#send_to_kindle", as: :send_to_kindle
     post "/r/:id/change_purchaser", to: "url_redirects#change_purchaser", as: :url_redirect_change_purchaser
     post "/r/:id/save_last_content_page", to: "url_redirects#save_last_content_page", as: :url_redirect_save_last_content_page
+    get "/d/:id/play", to: "url_redirects#play", as: :url_redirect_play
+    post "/d/:id/play/:grant/save", to: "product_build_player_files#save", as: :product_build_player_save
+    post "/d/:id/play/:grant/heartbeat", to: "product_build_player_files#heartbeat", as: :product_build_player_heartbeat
+    get "/d/:id/play/:grant(/*path)", to: "product_build_player_files#show", as: :product_build_player_file, format: false
+    # A product's demo build, public for X player cards. Only on the app domain: the card must
+    # never point at a seller's subdomain or custom domain.
+    get "/demo/:id", to: "product_build_demos#show", as: :product_build_demo
+    get "/demo/:id/product", to: "product_build_demos#product", as: :product_build_demo_product
+    get "/demo/:id/:grant(/*path)", to: "product_build_demo_files#show", as: :product_build_demo_file, format: false
 
     get "crossdomain", to: "public#crossdomain"
 
@@ -1234,19 +1372,24 @@ Rails.application.routes.draw do
     # React Router routes
     scope module: :api, defaults: { format: :json } do
       namespace :internal do
+        resource :omnibar_search, only: [:show]
+        resource :media_embed, only: [:show]
         post "/customers/:purchase_id/single_customer_email", to: "customers/single_customer_emails#create", as: :single_customer_email
 
         resources :installments, only: [] do
           member do
             resource :audience_count, only: [:show], controller: "installments/audience_counts", as: :installment_audience_count
+            resource :clicked_urls, only: [:show], controller: "installments/clicked_urls", as: :installment_clicked_urls
             resource :preview_email, only: [:create], controller: "installments/preview_emails", as: :installment_preview_email
             resource :non_opener_resend, only: [:show, :create], controller: "installments/non_opener_resends", as: :installment_non_opener_resend
+            resource :remaining_send, only: [:create], controller: "installments/remaining_sends", as: :installment_remaining_send
           end
           collection do
             resource :recipient_count, only: [:show], controller: "installments/recipient_counts", as: :installment_recipient_count
           end
         end
-        resources :products, only: [:show] do
+        # No product CRUD: this only namespaces the product-scoped endpoints below.
+        resources :products, only: [] do
           resources :product_posts, only: [:index]
           resources :existing_product_files, only: [:index]
           resource :receipt_preview, only: [:show]
@@ -1261,19 +1404,7 @@ Rails.application.routes.draw do
         end
 
         resources :ai_product_details_generations, only: [:create]
-
-        # Conversational store agent
-        post "/agent/messages", to: "agent_messages#create", as: :agent_messages
-        post "/agent/messages/stream", to: "agent_message_streams#create", as: :agent_messages_stream
-        post "/agent/actions", to: "agent_messages#execute", as: :agent_actions
-        get "/agent/actions/status", to: "agent_conversations#action_status", as: :agent_action_status
-        get "/agent/conversations/latest", to: "agent_conversations#latest", as: :agent_conversations_latest
-        get "/agent/turns/:client_turn_id", to: "agent_conversations#turn_status", as: :agent_turn_status
-        post "/agent/custom_html_preview", to: "agent_custom_html_previews#create", as: :agent_custom_html_preview
-        # Serves a staged preview document by token. This must be a real URL (not JSON consumed
-        # into an iframe srcdoc) so the response can carry the custom-page CSP header — srcdoc
-        # documents inherit the dashboard's CSP, which blocks the page's inline scripts.
-        get "/agent/custom_html_previews/:token", to: "agent_custom_html_previews#show", as: :agent_custom_html_preview_document, defaults: { format: :html }
+        resource :relaunch, only: [:create]
       end
     end
 
@@ -1311,7 +1442,6 @@ Rails.application.routes.draw do
     post "/stripe-connect-webhook", to: "foreign_webhooks#stripe_connect"
     post "/paypal-webhook", to: "foreign_webhooks#paypal"
     post "/sendgrid-webhook", to: "foreign_webhooks#sendgrid"
-    post "/sns-webhook", to: "foreign_webhooks#sns"
     post "/sns-mediaconvert-webhook", to: "foreign_webhooks#mediaconvert"
     post "/sns-aws-config-webhook", to: "foreign_webhooks#sns_aws_config"
     post "/grmc-webhook", to: "foreign_webhooks#grmc"
@@ -1337,7 +1467,6 @@ Rails.application.routes.draw do
     get "/:username/landing/products", to: "users#landing_products", as: :user_landing_products, format: false
     get "/:username/follow", to: "followers#new", as: "follow_user_page"
     get "/:username/p/:slug", to: "posts#show", as: :view_post
-    get "/:username/posts_paginated", to: "users/posts#paginated", as: "user_posts_paginated"
     get "/:username/posts", to: redirect("/%{username}")
     get "/:username/subscribe_preview", to: "users#subscribe_preview", as: :user_subscribe_preview
     get "/:username/updates", to: redirect("/%{username}/posts")
@@ -1353,6 +1482,7 @@ Rails.application.routes.draw do
         post :disconnect
         post :billing_agreement_token
         post :billing_agreement
+        post :one_time_order
       end
     end
 
@@ -1388,6 +1518,17 @@ Rails.application.routes.draw do
       resource :upload_context, only: [:show]
     end
 
+    # The native "Notify me" form on a waitlist product page posts here. A product-owned domain
+    # is not matched by UserCustomDomainConstraint (that block holds the account-level /follow, and
+    # these domains carry no user), so without this route the form's POST 404s on the product's own
+    # host while the same page works on the gumroad.com one.
+    # format: false keeps the path from picking up a suffix that would slip past the Rack::Attack throttles.
+    post "/follow", to: "followers#create", format: false
+
+    # The waitlist bridge on a product's custom HTML page posts here on the product's own host.
+    # format: false keeps the path from picking up a suffix that would slip past the Rack::Attack throttles.
+    post "/follow_from_embed_form", to: "followers#from_embed_form", format: false
+
     get "/", to: "links#show", defaults: { format: "html" }
     get "/l/:id", to: "links#show", defaults: { format: "html" }
     get "/l/:id/landing/embed", to: "links#landing_iframe_content"
@@ -1400,13 +1541,11 @@ Rails.application.routes.draw do
     get "/.well-known/acme-challenge/:token", to: "acme_challenges#show", as: :acme_challenge
     product_info_and_purchase_routes(named_routes: false)
     devise_scope :user do
-      post "signup", to: "signup#create"
       post "save_to_library", to: "signup#save_to_library"
       post "add_purchase_to_library", to: "users#add_purchase_to_library"
     end
     post "/posts/:id/increment_post_views", to: "posts#increment_post_views"
     get "/p/:slug", to: "posts#show", as: :custom_domain_view_post
-    get "/:username/posts_paginated", to: "users/posts#paginated"
     get "/posts", to: redirect("/")
     get "/posts/:post_id/comments", to: "comments#index", as: :custom_domain_post_comments
     post "/posts/:post_id/comments", to: "comments#create", as: :custom_domain_create_post_comment
@@ -1431,6 +1570,7 @@ Rails.application.routes.draw do
     get "/r/:id/check_purchaser", to: "url_redirects#check_purchaser", as: :custom_domain_url_redirect_check_purchaser
     get "/r/:id/:product_file_id/stream.smil", to: "url_redirects#smil", as: :custom_domain_url_redirect_smil_for_product_file
     get "/r/:id/:product_file_id/index.m3u8", to: "url_redirects#hls_playlist", as: :custom_domain_hls_playlist_for_product_file
+    get "/r/:id/:product_file_id/cast_source", to: "url_redirects#cast_source", as: :custom_domain_url_redirect_cast_source
     get "/r/:id", to: "url_redirects#show", as: :custom_domain_url_redirect
     get "/r/:id/product_files", to: "url_redirects#download_product_files", as: :custom_domain_url_redirect_download_product_files
     get "/zip/:id", to: "url_redirects#download_archive", as: :custom_domain_url_redirect_download_archive
@@ -1449,6 +1589,10 @@ Rails.application.routes.draw do
     post "/r/:id/send_to_kindle", to: "url_redirects#send_to_kindle", as: :custom_domain_send_to_kindle
     post "/r/:id/change_purchaser", to: "url_redirects#change_purchaser", as: :custom_domain_url_redirect_change_purchaser
     post "/r/:id/save_last_content_page", to: "url_redirects#save_last_content_page", as: :custom_domain_url_redirect_save_last_content_page
+    get "/d/:id/play", to: "url_redirects#play", as: :custom_domain_url_redirect_play
+    post "/d/:id/play/:grant/save", to: "product_build_player_files#save", as: :custom_domain_product_build_player_save
+    post "/d/:id/play/:grant/heartbeat", to: "product_build_player_files#heartbeat", as: :custom_domain_product_build_player_heartbeat
+    get "/d/:id/play/:grant(/*path)", to: "product_build_player_files#show", as: :custom_domain_product_build_player_file, format: false
 
     get "/library", to: "library#index"
     patch "/library/purchase/:id/archive", to: "library#archive"
@@ -1464,8 +1608,8 @@ Rails.application.routes.draw do
       resources :discord, only: [], format: :json do
         collection do
           get :oauth_redirect
-          get :join_server
-          get :leave_server
+          post :join_server
+          post :leave_server
         end
       end
     end
@@ -1514,6 +1658,10 @@ Rails.application.routes.draw do
 
     get "/landing/embed", to: "users#landing_iframe_content"
     get "/landing/version", to: "users#landing_version"
+    # A seller subdomain shares the root domain's cart cookie, so the storefront reads the count with
+    # its own request from this route. Custom domains keep using the root-domain route, where the
+    # count is unreadable and is simply not shown.
+    get "/cart_items_count", to: "links#cart_items_count", as: :storefront_cart_items_count
     # The gumroad:products bridge fetches this relative to the wrapper page,
     # which is served on the seller's subdomain or custom domain — hosts this
     # block routes. The Rack::Attack throttle matches the path by regexp, so

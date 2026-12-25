@@ -81,13 +81,13 @@ describe AudienceMember::Searchable, :freeze_time do
       member = nil
       expect do
         member = create(:audience_member, purchases: [{ "id" => 1 }])
-      end.to change { ElasticsearchIndexerWorker.jobs.size }.by(2)
+      end.to change { ElasticsearchIndexerWorker.jobs.size }.by(1)
       expect(ElasticsearchIndexerWorker.jobs.last["args"]).to eq(["index", { "record_id" => member.id, "class_name" => "AudienceMember" }])
 
       expect do
         member.details["purchases"] << { "id" => 2, "product_id" => 2, "price_cents" => 200, "created_at" => 1.day.ago.iso8601 }
         member.save!
-      end.to change { ElasticsearchIndexerWorker.jobs.size }.by(2)
+      end.to change { ElasticsearchIndexerWorker.jobs.size }.by(1)
       operation, options = ElasticsearchIndexerWorker.jobs.last["args"]
       expect(operation).to eq("update")
       expect(options["record_id"]).to eq(member.id)
@@ -147,6 +147,41 @@ describe AudienceMember::Searchable, :freeze_time do
       expect { AudienceMember.filter_count(seller_id:, params: { type: "invalid_type" }) }.to raise_error(ArgumentError, /Invalid type: invalid_type/)
     end
 
+    it "excludes the given emails from both engines" do
+      create(:audience_member, seller:, email: "clicker@example.com")
+      create_list(:audience_member, 2, seller:)
+
+      expect_filter_count(2, exclude_emails: ["clicker@example.com"])
+    end
+
+    it "excludes them alongside another filter" do
+      create(:audience_member, seller:, email: "clicker@example.com", purchases: [{ product_id: 5 }])
+      create(:audience_member, seller:, email: "stayer@example.com", purchases: [{ product_id: 5 }])
+      create(:audience_member, seller:, email: "elsewhere@example.com", purchases: [{ product_id: 6 }])
+
+      expect_filter_count(1, bought_product_ids: [5], exclude_emails: ["clicker@example.com"])
+      expect_filter_count(2, exclude_emails: ["clicker@example.com"])
+    end
+
+    it "limits to the given emails in both engines, alone and with another filter" do
+      create(:audience_member, seller:, email: "opener@example.com", purchases: [{ product_id: 5 }])
+      create(:audience_member, seller:, email: "opener2@example.com", purchases: [{ product_id: 6 }])
+      create(:audience_member, seller:, email: "other@example.com", purchases: [{ product_id: 5 }])
+
+      expect_filter_count(2, include_emails: ["opener@example.com", "opener2@example.com"])
+      expect_filter_count(1, bought_product_ids: [5], include_emails: ["opener@example.com", "opener2@example.com"])
+    end
+
+    it "counts an email list longer than one search clause through SQL" do
+      create(:audience_member, seller:, email: "opener@example.com")
+      emails = Array.new(AudienceMember::Searchable::EMAIL_FILTER_SQL_FALLBACK_SIZE + 1) { |index| "post#{index}@example.com" }
+      emails << "opener@example.com"
+
+      expect(EsClient).not_to receive(:count)
+      expect(AudienceMember.filter_count(seller_id:, params: { include_emails: emails })).to eq(1)
+      expect(AudienceMember.filter_count(seller_id:, params: { exclude_emails: emails })).to eq(0)
+    end
+
     it "counts by purchased and not-purchased products and variants" do
       create_member(purchases: [{ "product_id" => 1 }])
       create_member(purchases: [{ "product_id" => 2 }])
@@ -203,6 +238,14 @@ describe AudienceMember::Searchable, :freeze_time do
       expect_filter_count(1, paid_more_than_cents: 100, bought_product_ids: [9], bought_variant_ids: [2])
     end
 
+    it "drops a non-numeric price bound instead of sending it to the long field" do
+      create_member(purchases: [{ "price_cents" => 100 }])
+      create_member(purchases: [{ "price_cents" => 200 }])
+
+      expect_filter_count(2, paid_more_than_cents: ";sleep 0.8")
+      expect_filter_count(2, paid_less_than_cents: "abc")
+    end
+
     it "counts members with multiple matching purchases once" do
       create_member(purchases: [
                       { "price_cents" => 100 },
@@ -229,6 +272,36 @@ describe AudienceMember::Searchable, :freeze_time do
       expect_filter_count(1, created_after: 4.days.ago.iso8601, created_before: 2.days.ago.iso8601)
       expect_filter_count(0, created_after: 4.days.ago.iso8601, created_before: 2.days.ago.iso8601, bought_product_ids: [6])
       expect_filter_count(1, created_after: 4.days.ago.iso8601, created_before: 1.day.ago.iso8601, bought_product_ids: [6])
+    end
+
+    it "counts by not_purchased_since like the recipients, keeping never-buyers" do
+      create_member(follower: { "created_at" => 1.hour.ago.iso8601 })
+      create_member(purchases: [{ "product_id" => 1, "created_at" => 3.days.ago.iso8601 }])
+      create_member(purchases: [{ "product_id" => 1, "created_at" => 2.days.ago.iso8601 }])
+      create_member(purchases: [{ "product_id" => 1, "created_at" => 1.day.ago.iso8601 }])
+      create_member(
+        follower: { "created_at" => 9.days.ago.iso8601 },
+        purchases: [
+          { "product_id" => 1, "created_at" => 5.days.ago.iso8601 },
+          { "product_id" => 2, "created_at" => 1.hour.ago.iso8601 },
+        ]
+      )
+      create(:audience_member, seller: create(:user), purchases: [{ "product_id" => 1, "created_at" => 5.days.ago.iso8601 }])
+
+      since = 2.days.ago.iso8601
+      expect_filter_count(2, not_purchased_since: since)
+      expect_filter_count(1, type: "follower", not_purchased_since: since)
+      expect_filter_count(1, type: "customer", not_purchased_since: since)
+      expect_filter_count(1, not_purchased_since: since, bought_product_ids: [1])
+      expect_filter_count(0, not_purchased_since: since, created_before: 4.days.ago.iso8601)
+      expect_filter_count(5, not_purchased_since: 1.minute.from_now.iso8601)
+    end
+
+    it "applies not_purchased_since at the seller's midnight when the cutoff carries an offset" do
+      create_member(purchases: [{ "product_id" => 1, "created_at" => "2026-11-20T07:59:59Z" }])
+      create_member(purchases: [{ "product_id" => 1, "created_at" => "2026-11-20T08:00:00Z" }])
+
+      expect_filter_count(1, not_purchased_since: "2026-11-20T00:00:00-08:00")
     end
 
     it "counts by type-specific creation dates" do

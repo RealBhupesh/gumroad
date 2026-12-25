@@ -26,7 +26,7 @@ module Follower::AudienceMember
       # See Purchase::AudienceMember#add_to_audience_member_details for the race, the `.lock`
       # requirement on retry, and the `retried ||=` gotcha.
       member = retried ? AudienceMember.lock.find_or_initialize_by(email:, seller: user) : AudienceMember.find_or_initialize_by(email:, seller: user)
-      member.details["follower"] = audience_member_details
+      (member.details ||= {})["follower"] = audience_member_details
       member.save!
     rescue ActiveRecord::RecordNotUnique
       raise if retried
@@ -35,17 +35,18 @@ module Follower::AudienceMember
     rescue ActiveRecord::LockWaitTimeout => e
       # See Purchase::AudienceMember#add_to_audience_member_details — do not retry.
       ErrorNotifier.notify(e)
-      AfterCommitEverywhere.after_commit { RefreshAudienceMemberJob.perform_async(email, followed_id) }
+      AfterCommitEverywhere.after_commit { RefreshAudienceMemberJob.enqueue(email, followed_id) }
     end
 
     def remove_from_audience_member_details(email = attributes["email"])
       member = AudienceMember.find_by(email:, seller: user)
       return if member.nil?
 
-      member.details.delete("follower")
+      # GDPR erasure nulls details in SQL; a row can be loaded with details == nil.
+      member.details&.delete("follower")
       member.valid? ? member.save! : member.destroy!
     rescue ActiveRecord::LockWaitTimeout => e
       ErrorNotifier.notify(e)
-      AfterCommitEverywhere.after_commit { RefreshAudienceMemberJob.perform_async(email, followed_id) }
+      AfterCommitEverywhere.after_commit { RefreshAudienceMemberJob.enqueue(email, followed_id) }
     end
 end

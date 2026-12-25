@@ -1,9 +1,13 @@
 import { Plus, Search } from "@boxicons/react";
 import { router, useForm, usePage } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
 
-import { BundleContentUpdatedStatus } from "$app/components/BundleEdit/ContentTab/BundleContentUpdatedStatus";
+import { cast } from "$app/utils/cast";
+
+import {
+  BundleContentUpdatedStatus,
+  type SkippedBuyers,
+} from "$app/components/BundleEdit/ContentTab/BundleContentUpdatedStatus";
 import { BundleProductItem } from "$app/components/BundleEdit/ContentTab/BundleProductItem";
 import { BundleProductSelector } from "$app/components/BundleEdit/ContentTab/BundleProductSelector";
 import { BundleEditLayout, useProductUrl } from "$app/components/BundleEdit/Layout";
@@ -12,6 +16,7 @@ import { Button } from "$app/components/Button";
 import { CartItemList } from "$app/components/CartItemList";
 import { LoadingSpinner } from "$app/components/LoadingSpinner";
 import { Card } from "$app/components/Product/Card";
+import { PublishSchedule } from "$app/components/PublishScheduleCard";
 import { Checkbox } from "$app/components/ui/Checkbox";
 import { Input } from "$app/components/ui/Input";
 import { InputGroup } from "$app/components/ui/InputGroup";
@@ -28,11 +33,16 @@ type ContentPageProps = {
     is_published: boolean;
     products: BundleProduct[];
     custom_permalink: string | null;
+    publish_schedule?: PublishSchedule | null;
+    can_create_publish_schedule?: boolean;
   };
   id: string;
   unique_permalink: string;
   products_count: number;
   has_outdated_purchases: boolean;
+  has_bundle_purchases: boolean;
+  has_pre_bundle_purchases: boolean;
+  skipped_buyers: SkippedBuyers | null;
   search_data?: {
     products: BundleProduct[];
     has_more: boolean;
@@ -49,13 +59,16 @@ type ContentFormData = {
 
 export default function BundlesContentEdit() {
   const page = usePage();
-  const props = typia.assert<ContentPageProps>(page.props);
+  const props = cast<ContentPageProps>(page.props);
   const {
     bundle,
     id,
     unique_permalink,
     products_count,
     has_outdated_purchases,
+    has_bundle_purchases,
+    has_pre_bundle_purchases,
+    skipped_buyers,
     search_data: initialSearchData,
   } = props;
 
@@ -72,35 +85,11 @@ export default function BundlesContentEdit() {
     products: bundle.products,
   });
 
-  const lastProcessedResultsRef = React.useRef<string>("");
-  React.useEffect(() => {
-    const urlParams = new URLSearchParams(window.location.search);
-    if (urlParams.get("all") === "true" && results.length > 0) {
-      const resultsKey = results
-        .map((p) => p.id)
-        .sort()
-        .join(",");
-      if (lastProcessedResultsRef.current !== resultsKey) {
-        lastProcessedResultsRef.current = resultsKey;
-        const currentProductIds = new Set(form.data.products.map((p) => p.id));
-        const newProductIds = new Set(results.map((p) => p.id));
-        const areEqual =
-          currentProductIds.size === newProductIds.size && [...currentProductIds].every((id) => newProductIds.has(id));
-        if (!areEqual) {
-          form.setData("products", results);
-        }
-      }
-    } else if (urlParams.get("all") !== "true") {
-      lastProcessedResultsRef.current = "";
-    }
-  }, [results, form.data.products, form]);
-
   const searchProducts = React.useCallback(
-    (options: { query?: string; page?: number; all?: boolean; reset?: string[]; preserveUrl?: boolean }) => {
-      const data: { query?: string; page?: number; all?: boolean } = {};
-      if (options.query) data.query = options.query;
+    (options: { query?: string; page?: number; reset?: string[]; preserveUrl?: boolean }) => {
+      const data: { query?: string | undefined; page?: number } = {};
+      if (options.query !== undefined) data.query = options.query || undefined;
       if (options.page !== undefined) data.page = options.page;
-      if (options.all !== undefined) data.all = options.all;
 
       router.reload({
         data,
@@ -118,6 +107,8 @@ export default function BundlesContentEdit() {
     searchProducts({ query: searchQuery, reset: ["search_data"] });
   }, 300);
 
+  React.useEffect(() => () => debouncedSearch.cancel(), [debouncedSearch]);
+
   useOnChange(() => debouncedSearch(query), [query]);
 
   const loadMore = () => {
@@ -126,7 +117,24 @@ export default function BundlesContentEdit() {
   };
 
   const loadAll = () => {
-    searchProducts({ query, all: true, reset: ["search_data"] });
+    debouncedSearch.cancel();
+    router.reload({
+      data: { query: query || undefined, all: true },
+      only: ["search_data"],
+      reset: ["search_data"],
+      preserveUrl: true,
+      onStart: () => setIsSearchLoading(true),
+      onFinish: () => setIsSearchLoading(false),
+      onSuccess: ({ props }) => {
+        const matches = cast<ContentPageProps>(props).search_data?.products;
+        if (!matches?.length) return;
+        form.setData((data) => {
+          const selectedById = new Map(data.products.map((product) => [product.id, product]));
+          if (selectedById.size === matches.length && matches.every(({ id }) => selectedById.has(id))) return data;
+          return { ...data, products: matches.map((product) => selectedById.get(product.id) ?? product) };
+        });
+      },
+    });
   };
 
   const formRef = React.useRef<HTMLFormElement>(null);
@@ -203,6 +211,8 @@ export default function BundlesContentEdit() {
       customPermalink={bundle.custom_permalink}
       uniquePermalink={unique_permalink}
       isPublished={bundle.is_published}
+      publishSchedule={bundle.publish_schedule ?? null}
+      canCreatePublishSchedule={bundle.can_create_publish_schedule ?? false}
       preview={
         <div>
           <header>
@@ -226,7 +236,14 @@ export default function BundlesContentEdit() {
     >
       <form onSubmit={(evt) => evt.preventDefault()} ref={formRef}>
         <section className="grid gap-8 p-4! md:p-8!">
-          {has_outdated_purchases ? <BundleContentUpdatedStatus id={id} /> : null}
+          {has_outdated_purchases ? (
+            <BundleContentUpdatedStatus
+              id={id}
+              hasBundlePurchases={has_bundle_purchases}
+              hasPreBundlePurchases={has_pre_bundle_purchases}
+              skippedBuyers={skipped_buyers}
+            />
+          ) : null}
           {isSelecting ? (
             <>
               <header

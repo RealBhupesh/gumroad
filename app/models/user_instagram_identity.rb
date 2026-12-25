@@ -5,4 +5,28 @@ class UserInstagramIdentity < ApplicationRecord
 
   validates :instagram_user_id, presence: true
   validates :user_id, uniqueness: true
+
+  def access_token
+    return if encrypted_access_token.blank?
+
+    self.class.token_encryptor.decrypt_and_verify(encrypted_access_token)
+  rescue ActiveSupport::MessageEncryptor::InvalidMessage
+    nil
+  end
+
+  def access_token=(token)
+    self.encrypted_access_token = token.presence && self.class.token_encryptor.encrypt_and_sign(token)
+  end
+
+  # Unified Login tokens never expire and are stored without an expiry. A token Meta has
+  # revoked is caught by the API's invalid-token reply, which asks the seller to reconnect.
+  def can_publish?
+    access_token.present? && (access_token_expires_at.nil? || access_token_expires_at.future?)
+  end
+
+  def self.token_encryptor
+    @token_encryptor ||= ActiveSupport::MessageEncryptor.new(
+      Rails.application.key_generator.generate_key("user_instagram_identity/access_token", ActiveSupport::MessageEncryptor.key_len)
+    )
+  end
 end

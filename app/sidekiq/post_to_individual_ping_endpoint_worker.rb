@@ -28,8 +28,12 @@ class PostToIndividualPingEndpointWorker
     HTTP::TimeoutError
   ].freeze
 
-  def perform(post_url, params, content_type = Mime[:url_encoded_form].to_s, user_id = nil)
+  # `ping` says what the POST is about so the attempt can be recorded for the seller and for
+  # support: { purchase_id:, subscription_id:, resource_name: }. Nil — no record — for jobs
+  # enqueued before this argument existed.
+  def perform(post_url, params, content_type = Mime[:url_encoded_form].to_s, user_id = nil, ping = nil)
     retry_count = params["retry_count"] || 0
+    ping = ping.stringify_keys if ping.is_a?(Hash)
 
     body = if content_type == Mime[:json]
       params.to_json
@@ -43,7 +47,7 @@ class PostToIndividualPingEndpointWorker
 
     options = {
       body:,
-      headers: { "Content-Type" => content_type },
+      headers: { "Content-Type" => content_type }.merge(ping_signature_headers(post_url:, body:, user_id:)),
       # Endpoints commonly answer with trailing-slash/https normalization redirects (gp#2058:
       # refusing them silently dropped sale pings), so follow a few — SsrfFilter re-validates
       # every hop's resolved IPs, and the same POST body is re-sent on each hop. Past the limit
@@ -65,13 +69,18 @@ class PostToIndividualPingEndpointWorker
 
     if response.is_a?(Net::HTTPRedirection)
       Rails.logger.info("PostToIndividualPingEndpointWorker exhausted redirect limit response=#{response.code} content_type=#{content_type} user_id=#{user_id}")
+      record_delivery(post_url:, user_id:, ping:, retry_count:, response_code: response.code, terminal_failure: true)
       return
     end
 
     Rails.logger.info("PostToIndividualPingEndpointWorker response=#{response.code} content_type=#{content_type} user_id=#{user_id}")
+    retryable_response = ERROR_CODES_TO_RETRY.include?(response.code.to_i)
+    record_delivery(post_url:, user_id:, ping:, retry_count:, response_code: response.code,
+                    succeeded: response.is_a?(Net::HTTPSuccess),
+                    terminal_failure: !response.is_a?(Net::HTTPSuccess) && (!retryable_response || retry_count.to_i >= BACKOFF_STRATEGY.length - 1))
 
     unless response.is_a?(Net::HTTPSuccess)
-      enqueue_retry(post_url, params, content_type, user_id, retry_count) if ERROR_CODES_TO_RETRY.include?(response.code.to_i)
+      enqueue_retry(post_url, params, content_type, user_id, retry_count, ping) if retryable_response
     end
 
   # Must precede the blanket INTERNET_EXCEPTIONS rescue: SsrfFilter::Error is in that
@@ -79,26 +88,63 @@ class PostToIndividualPingEndpointWorker
   # falling through to a plain drop.
   rescue *RETRYABLE_EXCEPTIONS => e
     Rails.logger.info("[#{e.class}] PostToIndividualPingEndpointWorker error content_type=#{content_type} user_id=#{user_id} retry_count=#{retry_count}")
-    enqueue_retry(post_url, params, content_type, user_id, retry_count)
+    record_delivery(post_url:, user_id:, ping:, retry_count:, error_class: e.class.name,
+                    terminal_failure: retry_count.to_i >= BACKOFF_STRATEGY.length - 1)
+    enqueue_retry(post_url, params, content_type, user_id, retry_count, ping)
   # Permanent URL / connect verdicts (private IP, bad scheme, invalid URI).
   rescue *INTERNET_EXCEPTIONS => e
     Rails.logger.info("[#{e.class}] PostToIndividualPingEndpointWorker error content_type=#{content_type} user_id=#{user_id}")
+    record_delivery(post_url:, user_id:, ping:, retry_count:, error_class: e.class.name, terminal_failure: true)
   end
 
   private
+    # Signs only the seller's own Ping endpoint, with the secret that seller can rotate in Settings;
+    # an application's resource subscription holds no seller secret to verify against. Read here, not
+    # passed in the job, so a delivery queued when the deploy lands is signed too.
+    def ping_signature_headers(post_url:, body:, user_id:)
+      return {} if user_id.blank?
+
+      # The primary, not a replica: a sale can land seconds after the seller enables signing.
+      user = ApplicationRecord.connected_to(role: :writing) { User.find_by(id: user_id) }
+      return {} if user.nil? || user.ping_signing_secret.blank? || user.notification_endpoint != post_url
+
+      PingSignature.headers(secret: user.ping_signing_secret, body:)
+    end
+
     def encode_brackets(key)
       key.to_s.gsub(/[\[\]]/) { |char| URI.encode_www_form_component(char) }
     end
 
-    def enqueue_retry(post_url, params, content_type, user_id, retry_count)
+    # Best-effort: the ping is the job's real work, so a failed write here is logged and dropped
+    # rather than raised inside a :critical queue.
+    def record_delivery(post_url:, user_id:, ping:, retry_count:, response_code: nil, error_class: nil, succeeded: false, terminal_failure: false)
+      return if user_id.blank? || !ping.is_a?(Hash)
+
+      delivery = PingDelivery.create!(
+        user_id:,
+        purchase_id: ping["purchase_id"],
+        subscription_id: ping["subscription_id"],
+        resource_name: ping["resource_name"].presence || ResourceSubscription::SALE_RESOURCE_NAME,
+        post_url:,
+        attempt: retry_count.to_i + 1,
+        response_code:,
+        error_class:,
+        succeeded:
+      )
+      FailedPingDeliveryNotifier.reset(delivery) if succeeded
+      FailedPingDeliveryNotifier.notify(delivery) if terminal_failure
+    rescue => e
+      Rails.logger.warn("PingDelivery record failed for user #{user_id}: #{e.class}: #{e.message}")
+    end
+
+    def enqueue_retry(post_url, params, content_type, user_id, retry_count, ping = nil)
       return unless retry_count < (BACKOFF_STRATEGY.length - 1)
 
-      PostToIndividualPingEndpointWorker.perform_in(
-        BACKOFF_STRATEGY[retry_count].seconds,
-        post_url,
-        params.merge("retry_count" => retry_count + 1),
-        content_type,
-        user_id
-      )
+      # Omits the ping context argument entirely when there is none, so a retry stays byte-identical
+      # to the jobs this worker enqueued before the argument existed.
+      args = [post_url, params.merge("retry_count" => retry_count + 1), content_type, user_id]
+      args << ping if ping.present?
+
+      PostToIndividualPingEndpointWorker.perform_in(BACKOFF_STRATEGY[retry_count].seconds, *args)
     end
 end

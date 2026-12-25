@@ -1,9 +1,11 @@
 import * as React from "react";
-import typia from "typia";
 
+import { cast } from "$app/utils/cast";
+import { isRecord } from "$app/utils/guards";
 import { request, ResponseError } from "$app/utils/request";
 
 import { Button } from "$app/components/Button";
+import { useCurrentSeller } from "$app/components/CurrentSeller";
 import { showAlert } from "$app/components/server-components/Alert";
 import { Alert } from "$app/components/ui/Alert";
 import { Checkbox } from "$app/components/ui/Checkbox";
@@ -97,6 +99,7 @@ const LegalGuardianSection = ({
   isFormDisabled: boolean;
   onSaved: () => void;
 }) => {
+  const currentSeller = useCurrentSeller();
   const uid = React.useId();
   const existing = legalGuardian.guardian;
   const [formState, setFormState] = React.useState<FormState>(() =>
@@ -116,8 +119,11 @@ const LegalGuardianSection = ({
           <h3 className="text-lg font-bold">Age requirement</h3>
         </header>
         <Alert variant="warning">
-          Our payment partner cannot verify a seller under 18 in your country, even with a legal guardian on the
-          account. You can keep selling, and your balance is safe — payouts will start once you turn 18.
+          You can't get payouts until you turn 18. Our payment partner can't verify sellers under 18 in your country,
+          even with a legal guardian.{" "}
+          {currentSeller?.can_publish_products
+            ? "This age requirement doesn't affect publishing."
+            : "You can create products now and keep them as drafts. Once you turn 18, add a payout method in your own name to publish them."}
         </Alert>
       </section>
     );
@@ -181,12 +187,14 @@ const LegalGuardianSection = ({
         data: { guardian: payload },
       });
       if (!response.ok) {
-        const body = typia.assert<{ error?: string }>(await response.json().catch(() => ({})));
+        const body = cast<{ error?: string }>(await response.json().catch(() => ({})));
         throw new ResponseError(body.error ?? "Something went wrong.");
       }
-      // typia rather than a cast, so a response shape that drifts from this contract fails loudly
-      // here instead of writing undefined into the form and reporting success.
-      const { guardian } = typia.assert<{ guardian: Guardian }>(await response.json());
+      // Checked, so a response without a guardian fails here instead of writing undefined into the
+      // form and reporting success.
+      const json: unknown = await response.json();
+      if (!isRecord(json) || !isRecord(json.guardian)) throw new ResponseError();
+      const guardian = cast<Guardian>(json.guardian);
 
       setFormState(guardianToFormState(guardian));
       // The incomplete branch names the terms specifically: it is the only required field a seller

@@ -43,14 +43,17 @@ class Link < ApplicationRecord
             31 => :created_via_cli,
             32 => :DEPRECATED_moderated_by_iffy,
             33 => :hide_sold_out_variants,
+            34 => :hide_bundle_product_reviews,
+            35 => :waitlist_enabled,
+            36 => :exclude_from_search,
             :column => "flags",
             :flag_query_mode => :bit_operator,
             check_for_column: false
 
-  include ProductsHelper, PreorderHelper, CurrencyHelper, SocialShareUrlHelper, Product::AsJson, Product::Stats, Product::Preview,
+  include ProductsHelper, PreorderHelper, CurrencyHelper, SocialShareUrlHelper, Product::AsJson, Product::WithdrawalConsent, Product::Stats, Product::Preview,
           Product::Validations, Product::Caching, Product::NativeTypeTemplates, Product::Recommendations,
           Product::Prices, Product::Shipping, Product::Searchable, Product::Tags, Product::Taxonomies,
-          Product::ReviewStat, Product::Utils, Product::StructuredData, ActionView::Helpers::SanitizeHelper,
+          Product::ReviewStat, Product::Utils, Product::PublicationStatus, Product::StructuredData, ActionView::Helpers::SanitizeHelper,
           ActionView::Helpers::NumberHelper, TimestampScopes, ExternalId,
           WithFileProperties, JsonData, Deletable, WithProductFiles, WithCdnUrl, MaxPurchaseCount,
           Integrations, Product::StaffPicked, RichContents, Product::Sorting, Product::CreationLimit
@@ -64,6 +67,11 @@ class Link < ApplicationRecord
 
   METADATA_CACHE_NAMESPACE = :product_metadata_cache
   REQUIRE_CAPTCHA_FOR_SELLERS_YOUNGER_THAN = 6.months
+  UNPUBLISHED_BY_ADMIN_MESSAGE = "This product was unpublished by Gumroad and cannot be republished by the seller."
+
+  # The section write runs on every product create, inside whatever transaction the caller
+  # opened, so its wait for the seller_profiles row is bounded well below MySQL's 50s default.
+  PROFILE_SECTIONS_LOCK_WAIT_TIMEOUT_SECONDS = 1
 
   # Tax categories: https://developers.taxjar.com/api/reference/#get-list-tax-categories
   # Categories mapping choices: https://www.notion.so/gumroad/System-support-for-US-sales-tax-collection-on-Gumroad-MPF-sales-9fa88740bf3c4453b476b7fa0a7af1e7#3404578361074b4ca24a6fb63464f522
@@ -86,7 +94,27 @@ class Link < ApplicationRecord
     self.const_set("NATIVE_TYPE_#{native_type.upcase}", native_type)
   end
   SERVICE_TYPES = [NATIVE_TYPE_COMMISSION, NATIVE_TYPE_CALL, NATIVE_TYPE_COFFEE].freeze
+
+  NEW_PAYPAL_SELLER_PERIOD = 30.days
+  MISSING_DELIVERABLE_MESSAGE = "Add a file or text for buyers on the Content tab before you publish."
   LEGACY_TYPES = ["podcast", "newsletter", "audiobook"].freeze
+  TAXJAR_SAAS_TAX_CODE = "30070"
+
+  # Callers classifying many links in one run pass `software_and_plugins_taxonomy_ids`
+  # (Taxonomy.software_and_plugins_subtree_ids) so the subtree is looked up once per run rather
+  # than once per link.
+  def taxjar_product_tax_code(software_and_plugins_taxonomy_ids: nil)
+    native_code = NATIVE_TYPES_TO_TAX_CODE[native_type]
+    return TAXJAR_SAAS_TAX_CODE if native_code == "31000" && software_discover_taxonomy?(software_and_plugins_taxonomy_ids:)
+
+    native_code
+  end
+
+  def software_discover_taxonomy?(software_and_plugins_taxonomy_ids: nil)
+    return false if taxonomy_id.blank?
+
+    (software_and_plugins_taxonomy_ids || Taxonomy.software_and_plugins_subtree_ids).include?(taxonomy_id)
+  end
 
   DEFAULT_BOOSTED_DISCOVER_FEE_PER_THOUSAND = 300
 
@@ -104,6 +132,9 @@ class Link < ApplicationRecord
   has_one :page, -> { roots }, as: :pageable, dependent: :destroy, autosave: true
   delegate :custom_html, to: :page, allow_nil: true
 
+  # The kill switch for everything after a build deploys: the player, and the editor's version history.
+  def build_player_enabled? = Feature.active?(:product_build_player, user)
+
   def custom_html=(value)
     if value.blank?
       page.custom_html = nil if page.present?
@@ -116,6 +147,8 @@ class Link < ApplicationRecord
   has_many :orders, through: :sales, source: :order
   has_many :sold_calls, through: :sales, source: :call
   has_many :asset_previews
+  has_many :product_builds, -> { order(:number) }, foreign_key: :product_id, dependent: :destroy, inverse_of: :product
+  has_many :waitlist_entries, foreign_key: :product_id
   has_one :thumbnail, foreign_key: "product_id"
   has_one :thumbnail_alive, -> { alive }, class_name: "Thumbnail", foreign_key: "product_id"
   has_many :display_asset_previews, -> { alive.in_order }, class_name:  "AssetPreview"
@@ -143,9 +176,12 @@ class Link < ApplicationRecord
   belongs_to :affiliate_application, class_name: "OauthApplication", optional: true
   has_many :affiliate_credits
   has_many :comments, as: :commentable
+  has_many :sales_holds, class_name: "ProductSalesHold", foreign_key: :product_id
+  has_one :publish_schedule, class_name: "ProductPublishSchedule", foreign_key: :product_id, inverse_of: :product
   has_many :workflows
   has_many :dropbox_files
   has_many :shipping_destinations
+  has_many :shipping_exclusions, foreign_key: :product_id
   has_many :product_affiliates
   has_many :affiliates, through: :product_affiliates
   has_many :direct_affiliates, -> { direct_affiliates }, through: :product_affiliates, source: :affiliate
@@ -184,6 +220,8 @@ class Link < ApplicationRecord
   has_many :bundle_products, foreign_key: "bundle_id", inverse_of: :bundle
   has_many :wishlist_products, foreign_key: "product_id"
   has_many :call_availabilities, foreign_key: "call_id"
+  has_many :call_availability_rules, foreign_key: "call_id"
+  has_many :call_availability_exceptions, foreign_key: "call_id"
   has_one :call_limitation_info, foreign_key: "call_id"
   has_many :seller_profile_sections, foreign_key: :product_id
   has_many :public_files, as: :resource
@@ -193,6 +231,7 @@ class Link < ApplicationRecord
 
   before_validation :associate_price, on: :create
   before_validation :set_unique_permalink
+  before_validation :lock_seller_for_permalink_checks
   before_validation :release_custom_permalink_if_possible, if: :custom_permalink_changed?
   after_save :stage_renamed_custom_permalink, if: :saved_change_to_custom_permalink?
   after_commit :redirect_renamed_custom_permalinks
@@ -217,6 +256,7 @@ class Link < ApplicationRecord
             uniqueness: { scope: :user_id, case_sensitive: false, message: "is already used by another one of your products" },
             allow_nil: true, allow_blank: true
   validate :suggested_price_greater_than_price
+  validate :suggested_price_must_be_within_storage_range
   validate :duration_multiple_of_price_options
   validate :custom_and_unique_permalink_uniqueness
   validate :custom_permalink_of_licensed_product, if: :custom_permalink_or_is_licensed_changed?
@@ -237,8 +277,13 @@ class Link < ApplicationRecord
   validate :calls_must_have_at_least_one_duration, on: :update
   validate :alive_category_variants_presence, on: :update
   validate :content_has_no_adult_keywords, if: -> { description_changed? || name_changed? }
+  validate :name_does_not_impersonate_gumroad, if: :name_changed?
   validate :custom_view_content_button_text_length
   validates :custom_receipt_text, length: { maximum: Product::Validations::MAX_CUSTOM_RECEIPT_TEXT_LENGTH }
+  validates :custom_failed_payment_text, length: { maximum: Product::Validations::MAX_CUSTOM_FAILED_PAYMENT_TEXT_LENGTH }
+  validate :custom_failed_payment_text_is_plain_text
+  validates :receipt_upsell_text, length: { maximum: Product::Validations::MAX_RECEIPT_UPSELL_TEXT_LENGTH }
+  validate :receipt_upsell_product_is_valid
   validates_presence_of :filetype
   validates_presence_of :filegroup
   validate :bundle_is_not_in_bundle, if: :is_bundle_changed?
@@ -256,6 +301,7 @@ class Link < ApplicationRecord
 
   attr_accessor :publishing
 
+  after_save :cancel_pending_publish_schedule, if: :publish_schedule_invalidated?
   before_save :downcase_filetype
   before_save :remove_xml_tags
   # The offer code guards only watch visible products, so a default discount can
@@ -268,6 +314,7 @@ class Link < ApplicationRecord
   after_save :clear_detached_default_offer_code, if: -> { saved_change_to_deleted_at?(to: nil) || (!previously_new_record? && saved_change_to_price_currency_type?) }
   after_save :set_customizable_price
   after_update :invalidate_cache, if: ->(link) { (link.saved_changes.keys - PURCHASE_PROPERTIES).present? }
+  after_update :bump_seller_reputation_version_for_rollup_change, if: -> { saved_changes.keys.intersect?(User::ReputationSummary::ROLLUP_LINK_COLUMNS) }
   after_save :note_default_offer_code_assignment
   after_commit :repair_detached_default_offer_code, if: -> { @default_offer_code_assignment_pending }
   after_rollback :forget_default_offer_code_assignment
@@ -275,27 +322,38 @@ class Link < ApplicationRecord
                if: ->(link) { link.saved_change_to_is_licensed? && link.is_licensed? }
   after_update :delete_unused_prices, if: :saved_change_to_purchase_type?
   after_commit :submit_to_indexnow, on: :update, if: :indexnow_submission_needed?
+  # Noted at save time: a later save in the same transaction resets saved_changes before commit.
+  after_save -> { @watched_price_points_check_pending = true }, if: :watched_price_points_check_needed?
+  after_commit :check_watched_price_points, if: -> { @watched_price_points_check_pending }
+  after_update -> { PartnerMigration.record_first_publication(self) }, if: -> { saved_change_to_first_published_at? && first_published_at.present? }
 
-  enum subscription_duration: %i[monthly yearly quarterly biannually every_two_years]
-  enum purchase_type: %i[buy_only rent_only buy_and_rent] # Indicates whether this product can be bought or rented or both.
+  enum :subscription_duration, %i[monthly yearly quarterly biannually every_two_years]
+  enum :purchase_type, %i[buy_only rent_only buy_and_rent] # Indicates whether this product can be bought or rented or both.
 
+  # Enum assignment raises on an unknown value. Keep the product's current mode instead of
+  # coercing to buy_only: the coercion converts the product and delete_unused_prices then
+  # drops its rental price, silently and with no editor control to undo it.
   def purchase_type=(value)
+    current = purchase_type
     super(value)
   rescue ArgumentError
-    super(:buy_only)
+    super(current || :buy_only)
   end
 
   def price_currency_type=(value)
     super(value.present? ? value.to_s.downcase : value)
   end
 
-  enum free_trial_duration_unit: %i[week month]
+  enum :free_trial_duration_unit, %i[week month]
 
   attr_json_data_accessor :excluded_sales_tax_regions, default: -> { [] }
   attr_json_data_accessor :sections, default: -> { [] }
   attr_json_data_accessor :main_section_index, default: -> { 0 }
   attr_json_data_accessor :custom_view_content_button_text
   attr_json_data_accessor :custom_receipt_text
+  attr_json_data_accessor :receipt_upsell_product_id
+  attr_json_data_accessor :receipt_upsell_text
+  attr_json_data_accessor :custom_failed_payment_text
   attr_json_data_accessor :content_moderation_disabled, default: -> { false }
   alias_method :content_moderation_disabled?, :content_moderation_disabled
 
@@ -313,6 +371,7 @@ class Link < ApplicationRecord
           SELECT 1 FROM offer_codes oc
           WHERE oc.id = links.default_offer_code_id
             AND oc.deleted_at IS NULL AND oc.code IS NOT NULL AND oc.code != ''
+            AND oc.new_customers_only = FALSE
         )
         OR EXISTS (
           SELECT 1 FROM offer_codes oc
@@ -352,6 +411,16 @@ class Link < ApplicationRecord
   }
   scope :membership, -> { is_recurring_billing }
   scope :non_membership, -> { not_is_recurring_billing }
+
+  # A flag change can make a closed tier purchasable again. Discover keeps the old price until this runs.
+  def self.refresh_discover_prices_for_closed_tiers(user: nil)
+    products = is_tiered_membership.joins(:tiers).merge(Variant.alive.closed_to_new_purchases).distinct
+    products = products.where(user_id: user.id) if user
+    products.find_each do |product|
+      product.touch
+      product.enqueue_index_update_for(["available_price_cents"])
+    end
+  end
   scope :with_min_price, ->(min_price) { min_price.present? ? distinct.joins(:prices).where("prices.deleted_at IS NULL AND prices.price_cents >= ?", min_price) : where("1 = 1") }
 
   # !! MySQL ONLY !! Retrieves products in the order specified by the ids array. Relies on MySQL FIELD.
@@ -471,6 +540,12 @@ class Link < ApplicationRecord
     deleted_at.nil? && purchase_disabled_at.nil? && !draft
   end
 
+  # Signups close at launch. A staff takedown also leaves the product unpublished, but it is not a launch
+  # to wait for.
+  def accepts_waitlist_signups?
+    waitlist_enabled? && !published? && deleted_at.nil? && banned_at.nil? && !is_unpublished_by_admin?
+  end
+
   def compliance_blocked(ip)
     return false if ip.blank?
 
@@ -493,11 +568,13 @@ class Link < ApplicationRecord
     buy_only? || buy_and_rent?
   end
 
-  def delete!
-    mark_deleted!
-    clear_featured_product_sections!
-    remove_from_profile_sections!
-    custom_domain&.mark_deleted!
+  # `validate: false` is for account closure, which deletes every product an account owns: a legacy
+  # product row that no longer validates must not raise and abort the whole closure.
+  def delete!(validate: true)
+    mark_deleted!(validate:)
+    clear_featured_product_sections!(validate:)
+    remove_from_profile_sections!(validate:)
+    custom_domain&.mark_deleted!(validate:)
     alive_public_files.update_all(scheduled_for_deletion_at: 10.minutes.from_now)
     CancelSubscriptionsForProductWorker.perform_in(10.minutes, id) if subscriptions.active.present?
     DeleteProductFilesWorker.perform_in(10.minutes, id)
@@ -506,14 +583,18 @@ class Link < ApplicationRecord
     DeleteWishlistProductsJob.perform_in(10.minutes, id)
   end
 
-  def publish!
-    enforce_not_unpublished_by_admin!
-    enforce_shipping_destinations_presence!
-    enforce_user_email_confirmation!
-    enforce_merchant_account_exits_for_new_users!
+  def publish!(skip_seller_plan_gate: false)
+    enforce_publish_gates!(skip_seller_plan_gate:)
     transcode_after_publish = auto_transcode_videos?
     caller_flags_change = changes["flags"]&.map(&:to_i)
 
+    # A listing's first-live date is recorded only on the publish that takes it live for the
+    # first time. `draft?` is the only "never been live" signal: unpublishing, an admin
+    # re-enable (both call publish! again) and a restore all leave draft false, so they must not
+    # stamp a date on a listing published long before this column existed — those stay NULL,
+    # which means "not recorded", never "never published". Sellers cite this date in copyright
+    # filings, so a later publish must not move it.
+    record_first_published_at = draft?
     self.purchase_disabled_at = nil
     self.deleted_at = nil
     self.draft = false
@@ -529,7 +610,13 @@ class Link < ApplicationRecord
       @content_moderation_checked_for_publish = true
       Link.transaction do
         AfterCommitEverywhere.after_commit { transaction_committed = true } unless caller_has_transaction
-        current_flags = Link.where(id:).lock.pick(:flags).to_i
+        # A restore takes the seller row before this product row, as a permalink claim does, so the two cannot deadlock.
+        lock_seller_for_permalink_checks
+        locked_values = Array(Link.where(id:).lock.pick(:flags, :first_published_at))
+        current_flags = locked_values[0].to_i
+        # Read the recorded date under the same lock: two overlapping publishes could otherwise
+        # both read NULL and each write its own time, moving a date that is meant to be permanent.
+        self.first_published_at = locked_values[1] || Time.current if record_first_published_at
         if caller_flags_change
           # Merge only the caller's changed bits because all Link flags share one column.
           previous_flags, requested_flags = caller_flags_change
@@ -538,6 +625,11 @@ class Link < ApplicationRecord
         else
           self.flags = current_flags
         end
+        # The checks at the top read this record as loaded; a takedown or hold that committed since is only visible now.
+        enforce_not_unpublished_by_admin!
+        enforce_no_active_sales_hold!(lock: true)
+        # Callers recheck their own preconditions here: under the product lock, before anything is written.
+        yield if block_given?
         self.transcode_videos_on_purchase = true
         save!
 
@@ -552,15 +644,13 @@ class Link < ApplicationRecord
           end
         end
 
-        unless is_collab?
-          user.direct_affiliates.alive.apply_to_all_products.order(:id).each do |affiliate|
-            next unless ProductAffiliate.create_if_missing!(affiliate:, product: self)
+        user.direct_affiliates.alive.apply_to_all_products.order(:id).each do |affiliate|
+          next unless ProductAffiliate.create_if_missing!(affiliate:, product: self)
 
-            affiliate_id = affiliate.id
-            product_id = id
-            AfterCommitEverywhere.after_commit do
-              AffiliateMailer.notify_direct_affiliate_of_new_product(affiliate_id, product_id).deliver_later
-            end
+          affiliate_id = affiliate.id
+          product_id = id
+          AfterCommitEverywhere.after_commit do
+            AffiliateMailer.notify_direct_affiliate_of_new_product(affiliate_id, product_id).deliver_later
           end
         end
       end
@@ -578,6 +668,53 @@ class Link < ApplicationRecord
     !!publishing
   end
 
+  # PayPal Connect sends funds straight to the seller. Even a free product can accept a payment.
+  def publish_deliverable_error(preorder_release: false)
+    return unless draft? || preorder_release
+
+    published_at = first_published_at if preorder_release
+    return if user.created_at + NEW_PAYPAL_SELLER_PERIOD <= (published_at || Time.current)
+    return unless Feature.active?(:new_paypal_seller_deliverable_gate, user)
+    return if user.paypal_connect_account.blank?
+    return if native_type == NATIVE_TYPE_COFFEE
+    # Preorders collect payment at release, when PreorderLink checks the content.
+    return if !preorder_release && is_in_preorder_state? && preorder_link.present?
+    if is_bundle?
+      return if bundle_products.alive.exists?
+
+      return "Add a product to this bundle on the Content tab before you publish."
+    end
+    return if community_chat_enabled? && communities.alive.exists?
+
+    case ContentModeration::ModerateRecordService.new(self, :product).publish_deliverable_status
+    when :present then return
+    when :unchecked
+      message = "We couldn't verify your files. Check that the upload finished or add text on the Content tab, then try again."
+      errors.add(:base, message)
+      raise DeliverableCheckIncomplete, message
+    end
+
+    return "Add a file or text for buyers on the Content tab before you release this pre-order." if preorder_release
+
+    MISSING_DELIVERABLE_MESSAGE
+  end
+
+  # The read-only checks publish! runs before it takes locks; the scheduler refuses to accept a
+  # product that already fails them. Returns the seller-facing message or nil.
+  def publish_precheck_error(check_deliverable: true)
+    return "To publish a product, we need you to have an email." if user.email.blank?
+
+    enforce_publish_gates!(check_deliverable:)
+    nil
+  rescue DeliverableCheckIncomplete
+    # A schedule can wait for storage. The job still needs confirmation before it publishes.
+    nil
+  rescue LinkInvalid => e
+    TextScrubber.plain_text(e.message)
+  ensure
+    errors.clear
+  end
+
   def unpublish!(is_unpublished_by_admin: false)
     self.purchase_disabled_at ||= Time.current
     self.is_unpublished_by_admin = true if is_unpublished_by_admin
@@ -589,7 +726,7 @@ class Link < ApplicationRecord
   # guards leaves the takedown intact.
   def publish_by_admin!
     self.is_unpublished_by_admin = false
-    publish!
+    publish!(skip_seller_plan_gate: true)
   end
 
   # Memberships are unpublished rather than deleted so existing members keep their access
@@ -604,6 +741,62 @@ class Link < ApplicationRecord
       delete!
       "deleted"
     end
+  end
+
+  SalesHoldSellerChanged = Class.new(StandardError)
+
+  # Takes the listing off sale until released, touching nothing else. Returns the active hold and
+  # whether this call created it.
+  def hold_sales!(seller:, held_by:)
+    transaction do
+      lock_for_sales_hold!(seller)
+      # Plain read: the product lock already serializes hold writers, and a locking read of a missing
+      # row takes a gap lock that two holds inserting at once can deadlock on.
+      hold = sales_holds.active.first
+      if hold.nil?
+        unpublished_listing = purchase_disabled_at.nil?
+        unpublish! if unpublished_listing
+        hold = sales_holds.create!(held_by:, unpublished_listing:)
+        [hold, true]
+      else
+        [hold, false]
+      end
+    end
+  end
+
+  # Lifts only this hold. The listing is not relisted here: publishing is the seller's, and goes
+  # through every check publish! makes. Returns false if the hold was already released.
+  def release_sales_hold!(hold, seller:, released_by:)
+    transaction do
+      lock_for_sales_hold!(seller)
+      hold.lock!
+      if hold.active?
+        hold.update!(released_at: Time.current, released_by:)
+        true
+      else
+        false
+      end
+    end
+  end
+
+  def active_sales_hold
+    sales_holds.active.first
+  end
+
+  # Purchases the seller's "Yes, update" on the bundle's Content tab gives newly added products to.
+  def updatable_bundle_purchases
+    with_bundle_content_access(sales.is_bundle_purchase)
+  end
+
+  # Bought before the product became a bundle. These buyers keep the original content only, unless the
+  # seller includes them in an update. A recurring charge never carries the bundle flag, so it says
+  # nothing about when the buyer bought. The date keeps out a new bundle sale that is not flagged yet.
+  def pre_bundle_purchases
+    first_product_added_at = bundle_products.minimum(:created_at)
+    return sales.none unless first_product_added_at && bundle_products.alive.exists?
+
+    with_bundle_content_access(sales.not_is_bundle_purchase.not_is_bundle_product_purchase.not_subscription_or_original_purchase)
+      .where(created_at: ...first_product_added_at.change(usec: 0))
   end
 
   def publishable?
@@ -697,7 +890,12 @@ class Link < ApplicationRecord
   end
 
   def allow_parallel_purchases?
-    !max_purchase_count? && native_type != NATIVE_TYPE_CALL
+    return false if native_type == NATIVE_TYPE_CALL
+
+    # A returning member can still take a seat on a retired version.
+    return max_purchase_count.nil? && !base_variants.where.not(max_purchase_count: nil).exists? if is_legacy_subscription?
+
+    !max_purchase_count?
   end
 
   def link
@@ -732,18 +930,26 @@ class Link < ApplicationRecord
       ActionController::Base.helpers.image_url("native_types/thumbnails/#{native_type}.png")
   end
 
+  # Both of these parse and sanitize the whole description, and one rendered product page asks for
+  # them several times (props, meta description, JSON-LD), so memoize them per description value.
   def plaintext_description
     return "" if description.blank?
+    return @plaintext_description if defined?(@plaintext_description) && @plaintext_description_source == description
 
-    escaped_description = sanitize(description, tags: [])
-    escaped_description = escaped_description.squish
-    escaped_description
+    @plaintext_description_source = description
+    @plaintext_description =
+      # to_text separates block elements — sanitize(tags: []) fused "</h2><p>" into
+      # "What you getA 25-page guide" — and decodes entities, so callers get real text
+      # rather than "Fish &amp; Chips".
+      Loofah.fragment(description).to_text(encode_special_chars: false).squish
   end
 
   def html_safe_description
     return unless description.present?
+    return @html_safe_description if defined?(@html_safe_description) && @html_safe_description_source == description
 
-    Rinku.auto_link(sanitize(description, scrubber: description_scrubber), :all, 'target="_blank" rel="noopener noreferrer nofollow"').html_safe
+    @html_safe_description_source = description
+    @html_safe_description = Rinku.auto_link(sanitize(MediaEmbeds::LegacyEmbeds.rewrite(description), scrubber: description_scrubber), :all, 'target="_blank" rel="noopener noreferrer nofollow"').html_safe
   end
 
   def to_param
@@ -780,7 +986,11 @@ class Link < ApplicationRecord
   end
 
   # Public: Returns the file info (size, dimensions, etc) if there's only one file associated with this product.
+  # A bundle's own files are not what its page describes — buyers get its members' files — so one of
+  # them must not stand in for the bundle's size.
   def multifile_aware_product_file_info
+    return {} if is_bundle?
+
     multifile_aware_product_file_info = {}
     if alive_product_files.count == 1
       multifile_aware_product_file_info = alive_product_files.first.file_info(require_shipping)
@@ -792,9 +1002,23 @@ class Link < ApplicationRecord
     currency.key?("single_unit")
   end
 
-  def remaining_for_sale_count
-    return 0 unless variants_available?
-    return tiers.first.quantity_left if tiers.size == 1
+  # True when the product, a live variant or SKU, or a product inside a bundle has a sales cap.
+  # Checkout offers no voucher method (Multibanco) on such a cart: an unpaid voucher keeps its
+  # purchase in_progress, which counts against the cap for up to 7 days.
+  def inventory_limited?
+    return true unless max_purchase_count.nil?
+    return true if variants_or_skus.where.not(max_purchase_count: nil).exists?
+    return false unless is_bundle?
+
+    bundle_products.alive.includes(:product, :variant).any? do
+      _1.product.inventory_limited? || !_1.variant&.max_purchase_count.nil?
+    end
+  end
+
+  # Profile cards load the counts in bulk. Checkout must read the committed counts again.
+  def remaining_for_sale_count(use_loaded_counts: false)
+    return 0 unless variants_available?(use_loaded_counts:)
+    return tiers.first.quantity_left(use_loaded_counts:) if tiers.size == 1
 
     minimum_bundle_product_quantity_left = if is_bundle?
       alive_bundles = if bundle_products.loaded?
@@ -803,11 +1027,14 @@ class Link < ApplicationRecord
         bundle_products.alive
       end
       alive_bundles.flat_map do
-        [_1.product.remaining_for_sale_count, _1.variant&.quantity_left]
+        [_1.product.remaining_for_sale_count(use_loaded_counts:), _1.variant&.quantity_left(use_loaded_counts:)]
       end.compact.min
     end
 
-    product_quantity_left = (max_purchase_count - sales_count_for_inventory.to_i) unless max_purchase_count.nil?
+    product_quantity_left = unless max_purchase_count.nil?
+      sold = use_loaded_counts ? sales_count_for_inventory_cache : sales_count_for_inventory
+      max_purchase_count - sold.to_i
+    end
 
     quantity_left = [product_quantity_left, minimum_bundle_product_quantity_left].compact.min
     return if quantity_left.nil?
@@ -820,17 +1047,21 @@ class Link < ApplicationRecord
   end
 
   def options
+    skus_enabled? ? option_records.map(&:to_option_for_product) : option_records.map(&:to_option)
+  end
+
+  # The SKU or Variant records behind #options, in the same order.
+  def option_records
     if skus_enabled?
-      skus_alive_not_default.map(&:to_option_for_product)
+      skus_alive_not_default.to_a
     elsif variant_categories_alive.any?
       first_category = variant_categories_alive.first
       if alive_variants.loaded?
         alive_variants
           .select { |v| v.variant_category_id == first_category.id }
           .sort_by { |v| [v.position_in_category.nil? ? 0 : 1, v.position_in_category.to_i, v.created_at || Time.at(0)] }
-          .map(&:to_option)
       else
-        variants.where(variant_category: first_category).in_order.alive.map(&:to_option)
+        variants.where(variant_category: first_category).in_order.alive.to_a
       end
     else
       []
@@ -842,10 +1073,17 @@ class Link < ApplicationRecord
   end
 
   def recurrences
-    is_recurring_billing ? {
-      default: default_price_recurrence.recurrence,
-      enabled: prices.alive.is_buy.sort_by { |price| BasePrice::Recurrence.number_of_months_in_recurrence(price.recurrence) }.map { |price| { recurrence: price.recurrence, price_cents: price.price_cents, id: price.external_id } }
-    } : nil
+    return nil unless is_recurring_billing
+
+    enabled_prices = prices.alive.is_buy.select { |price| BasePrice::Recurrence.number_of_months_in_recurrence(price.recurrence) }
+    reminders_on = Feature.active?(:membership_renewal_reminders, user)
+    enabled = enabled_prices.sort_by { |price| BasePrice::Recurrence.number_of_months_in_recurrence(price.recurrence) }.map { |price| { recurrence: price.recurrence, price_cents: price.price_cents, id: price.external_id, renewal_reminder_days: reminders_on ? BasePrice::Recurrence.renewal_reminder_lead_days(price.recurrence) : [] } }
+    default = default_price_recurrence&.recurrence || enabled.first&.fetch(:recurrence, nil)
+    return nil if default.nil?
+
+    # A trial's first charge gets only the trial-ending email; renewal reminders start after it.
+    free_trial_reminder_days = Subscription::FREE_TRIAL_EXPIRING_REMINDER_EMAIL.in_days.to_i if reminders_on && free_trial_enabled?
+    { default:, enabled:, free_trial_reminder_days: }
   end
 
   def rental
@@ -871,10 +1109,10 @@ class Link < ApplicationRecord
     self.class.where(id: id).pick(:sales_count_for_inventory_cache)
   end
 
-  def variants_available?
+  def variants_available?(use_loaded_counts: false)
     return true if variant_categories_alive.empty?
 
-    variant_categories_alive.any?(&:available?)
+    variant_categories_alive.any? { _1.available?(use_loaded_counts:) }
   end
 
   # Returns a visible (non-deleted) product identified by a permalink.
@@ -1026,6 +1264,59 @@ class Link < ApplicationRecord
     end
   end
 
+  # Full replacement of the exception list, like `save_shipping_destinations!`: the editor sends
+  # the whole list, so anything absent is dropped.
+  def save_shipping_exclusions!(country_codes)
+    country_codes = Array(country_codes).map { _1.to_s.strip }.reject(&:blank?).uniq
+    unexcludable = country_codes - ShippingExclusion.excludable_country_codes
+
+    if unexcludable.present?
+      message = "Sorry, #{unexcludable.to_sentence} cannot be excluded from shipping."
+      errors.add(:base, message)
+      raise LinkInvalid, message
+    end
+
+    # Checkout reads an empty coverage list as "no shipping restriction" and offers every
+    # country, so a product that excludes everything it ships to would show a normal checkout
+    # where every purchase then fails. Refuse that state rather than persisting it.
+    covered = shipping_destinations.alive.flat_map { |shipping_destination| shipping_destination.country_or_countries.keys }.uniq
+    if country_codes.present? && covered.present? && (covered - country_codes).empty?
+      message = "You've excluded every country this product ships to. Remove an excluded country or add a shipping destination."
+      errors.add(:base, message)
+      raise LinkInvalid, message
+    end
+
+    shipping_exclusions.where.not(country_code: country_codes).delete_all
+    (country_codes - shipping_exclusions.pluck(:country_code)).each do |country_code|
+      shipping_exclusions.create!(country_code:)
+    end
+    shipping_exclusions.reset
+  end
+
+  def shipping_excluded_country_codes
+    shipping_exclusions.order(:country_code).pluck(:country_code)
+  end
+
+  def excludes_shipping_to?(country_code)
+    return false if country_code.blank?
+
+    shipping_exclusions.exists?(country_code:)
+  end
+
+  # Country codes a physical product can actually ship to: the union of its destinations, minus
+  # its exclusions. Digital products have no shipping surface. `restrict_to_supported_countries:
+  # false` keeps an existing subscriber's country on the manage page, where they update their card.
+  def shippable_country_codes(restrict_to_supported_countries: true)
+    return [] unless is_physical
+
+    included = shipping_destinations.alive.flat_map { |shipping_destination| shipping_destination.country_or_countries.keys }
+    shippable = included.uniq - shipping_excluded_country_codes
+    if restrict_to_supported_countries && Product::Shipping.restricted_to_supported_countries?
+      shippable &= Product::Shipping::SUPPORTED_COUNTRY_CODES
+    end
+    shippable
+  end
+
   def save_default_sku!(sku_id, custom_sku)
     sku = skus.find_by_external_id(sku_id)
     sku.update!(custom_sku:) unless sku.nil?
@@ -1076,14 +1367,44 @@ class Link < ApplicationRecord
     offer_codes.alive.find_by_code(code) || universal_offer_codes.find_by_code(code)
   end
 
+  # The code that applies with no ?code= in the URL. An explicit per-product default wins over
+  # the seller's shop-wide auto-apply code only while buyers can still redeem it; a lapsed one
+  # would otherwise hold this product at full price through the shop-wide sale.
+  def effective_default_offer_code
+    # Checkout pins a default where the buyer can't remove it, so a new-customer default would
+    # block every returning buyer; the repairs clear these, and nothing prices with one meanwhile.
+    explicit = default_offer_code unless default_offer_code&.new_customers_only?
+    auto_code = user.auto_apply_offer_code_for(self)
+    return explicit if auto_code.nil?
+    return auto_code if explicit.nil?
+
+    # In-memory checks only: scope detachment (default_offer_code_detached?) costs a query per
+    # product on card pages, and OfferCode#repair_detached_default_discounts clears those defaults.
+    # An existing-customers-only default cannot price the page for an unknown buyer, so the sale
+    # takes over here; BestOfferCodeService still weighs it against the sale for a buyer who qualifies.
+    redeemable = !explicit.deleted? && explicit.code.present? && !explicit.inactive? && !explicit.existing_customers_only? &&
+                 explicit.is_currency_valid?(self) && default_offer_code_uses_left?(explicit)
+    redeemable ? explicit : auto_code
+  end
+
+  # The label for a discount produced by the seller's auto-applied code; "Sale" when they set none.
+  def auto_apply_sale_label
+    code = effective_default_offer_code
+    return if code.nil? || code != user.auto_apply_offer_code_for(self)
+
+    code.sale_label.presence || OfferCode::DEFAULT_SALE_LABEL
+  end
+
   # A default discount buyers can no longer redeem: the code was deleted,
   # carries no code (checkout resolves defaults by code, and legacy rows could
   # point at codeless upsell discounts), or stopped applying to this product.
-  # Checkout refuses such a discount while card surfaces still quote it.
+  # Checkout refuses such a discount while card surfaces still quote it. A new-customer code
+  # counts too: as a default it can't be removed at checkout, so returning buyers couldn't pay.
   def default_offer_code_detached?
     return false if default_offer_code_id.nil?
 
-    default_offer_code.nil? || default_offer_code.deleted? || default_offer_code.code.blank? || !default_offer_code.applicable?(self)
+    default_offer_code.nil? || default_offer_code.deleted? || default_offer_code.code.blank? || default_offer_code.new_customers_only? ||
+      !default_offer_code.applicable?(self)
   end
 
   def find_offer_code_by_external_id(external_id)
@@ -1099,13 +1420,18 @@ class Link < ApplicationRecord
   # Public: Find all alive offer codes associated with product and user in order of created at.
   #
   # Returns list of offer codes.
-  def product_and_universal_offer_codes(query = nil, limit = nil, reverse = false)
+  # Pass exclude_new_customers_only to drop those codes before the search and limit apply.
+  def product_and_universal_offer_codes(query = nil, limit = nil, reverse = false, exclude_new_customers_only: false)
     product_codes = offer_codes.alive
     universal_codes = universal_offer_codes
+    if exclude_new_customers_only
+      product_codes = product_codes.where(new_customers_only: false)
+      universal_codes = universal_codes.where(new_customers_only: false)
+    end
 
     if query.present?
-      product_codes = product_codes.search_by_name(query, reverse:)
-      universal_codes = universal_codes.search_by_name(query, reverse:)
+      product_codes = product_codes.search_by_name_or_code(query, reverse:)
+      universal_codes = universal_codes.search_by_name_or_code(query, reverse:)
     end
 
     combined_codes = (product_codes + universal_codes).sort_by(&:created_at)
@@ -1142,7 +1468,7 @@ class Link < ApplicationRecord
     eligible_purchases = if is_in_preorder_state
       eligible_purchases.preorder_authorization_successful_or_gift
     else
-      eligible_purchases.successful_gift_or_nongift.not_fully_refunded.not_chargedback.not_additional_contribution
+      eligible_purchases.successful_gift_or_nongift.not_fully_refunded.not_chargedback_or_chargedback_reversed.not_additional_contribution
     end
 
     bought_purchase = eligible_purchases.not_is_gift_sender_purchase.last
@@ -1155,6 +1481,13 @@ class Link < ApplicationRecord
     # by the _gumroad_guid cookie alone proves nothing about identity — anyone on a shared
     # or public browser would otherwise see the previous buyer's key.
     matched_signed_in_purchaser ? info : info.except(:license_key)
+  end
+
+  # True when the visitor presents a review-reminder link for this product: a purchase
+  # external id together with that purchase's email digest. The custom-HTML landing page
+  # has no review form, so the product page lets a verified review link skip it.
+  def review_link_purchase?(purchase_id, purchase_email_digest)
+    purchase_for_email_digest(purchase_id, purchase_email_digest).present?
   end
 
   def save_duration!(duration)
@@ -1308,9 +1641,7 @@ class Link < ApplicationRecord
   end
 
   def has_adult_keywords?
-    [name, description, user.name, user.username, user.bio].any? do |text|
-      AdultKeywordDetector.adult?(text)
-    end
+    AdultKeywordDetector.adult?(name) || AdultKeywordDetector.adult?(description) || user.adult_keyword_profile_match.present?
   end
   alias_method :has_adult_keywords, :has_adult_keywords?
 
@@ -1375,13 +1706,22 @@ class Link < ApplicationRecord
     is_adult? || user.all_adult_products? || has_adult_keywords?
   end
 
+  # Whether checkout hides PayPal on this product while disable_nsfw_paypal_connect_sales is
+  # active. Same as rated_as_adult?, except that an adult keyword in the seller's bio does not
+  # count: the bio is about the seller, not the product, and would hide PayPal on every product.
+  def hides_paypal_as_adult?
+    is_adult? ||
+      user.all_adult_products? ||
+      AdultKeywordDetector.adult?(name) ||
+      AdultKeywordDetector.adult?(description) ||
+      user.adult_keyword_profile_match(User::PAYPAL_ADULT_KEYWORD_PROFILE_FIELDS).present?
+  end
+
   def has_customizable_price_option?
     return customizable_price? unless is_tiered_membership?
-    if association(:tiers).loaded?
-      tiers.any? { |t| t.alive? && t.customizable_price? }
-    else
-      tiers.alive.exists?(customizable_price: true)
-    end
+
+    candidates = association(:tiers).loaded? ? tiers : nil
+    tiers_for_displayed_price(candidates).any?(&:customizable_price?)
   end
 
   def recurrence_price_enabled?(recurrence)
@@ -1407,19 +1747,29 @@ class Link < ApplicationRecord
     not_purchasing_power_parity_disabled? && user.purchasing_power_parity_enabled?
   end
 
-  def cart_item(params)
+  # prebuilt_options lets a caller pricing several options pass the list it already built. It is
+  # positional because callers pass params as bare keywords.
+  def cart_item(params, prebuilt_options = nil)
     attrs = {}
-    attrs[:rental] = !!params[:rent] && purchase_type != "buy_only"
-    attrs[:options] = options
-    attrs[:option] = attrs[:options].find { |o| o[:id] == params[:option] } || (native_type != NATIVE_TYPE_COFFEE ? attrs[:options].find { |o| o[:quantity_left] != 0 } : nil)
+    attrs[:rental] = ActiveModel::Type::Boolean.new.cast(params[:rent]) == true && purchase_type != "buy_only"
+    attrs[:options] = prebuilt_options || options
+    requested = attrs[:options].find { |o| o[:id] == params[:option] }
+    # A closed tier reports quantity 0. Selecting it here makes checkout add a zero-quantity item.
+    requested = nil if requested && Variant.find_by_external_id(requested[:id])&.closed_to_new_buyers?
+    attrs[:option] = requested || (native_type != NATIVE_TYPE_COFFEE ? attrs[:options].find { |o| o[:quantity_left] != 0 } : nil)
     variant = attrs[:option] ? Variant.find_by_external_id(attrs[:option][:id]) : nil
     prices = (is_tiered_membership && variant ? variant : self).prices.is_buy.alive
-    recurrence = is_recurring_billing ? prices.find { |price| price.recurrence == params[:recurrence] } || prices.find { |price| price.recurrence == default_price_recurrence.recurrence } : nil
+    recurrence = if is_recurring_billing
+      recurring_prices = prices.select { |price| BasePrice::Recurrence.number_of_months_in_recurrence(price.recurrence) }
+      recurring_prices.find { |price| price.recurrence == params[:recurrence] } ||
+        recurring_prices.find { |price| price.recurrence == default_price_recurrence&.recurrence } ||
+        recurring_prices.min_by { |price| BasePrice::Recurrence.number_of_months_in_recurrence(price.recurrence) }
+    end
     attrs[:recurrence] = recurrence&.recurrence
     attrs[:pay_in_installments] = !!params[:pay_in_installments] && allow_installment_plan?
     attrs[:price] = [
       customizable_price.present? || variant&.customizable_price.present? ? params[:price].to_i : 0,
-      (recurrence&.price_cents || (attrs[:rental] ? rental_price_cents : price_cents)) +
+      (recurrence&.price_cents || (attrs[:rental] ? rental_price_cents : price_cents).to_i) +
       (attrs[:option]&.fetch(:price_difference_cents) || 0)
     ].max
     attrs[:price] = currency["min_price"] if purchasing_power_parity_enabled? && attrs[:price] != 0 && attrs[:price] < currency["min_price"]
@@ -1456,10 +1806,32 @@ class Link < ApplicationRecord
     product_refund_policy || build_product_refund_policy(seller: user)
   end
 
+  PermalinkChangedDuringLock = Class.new(StandardError)
+
+  # Takes the seller lock before the product lock when claiming a permalink. If the stored permalink moved
+  # since this record loaded, raises for a retry rather than take the seller lock out of order. No plain read
+  # runs first: it would pin the transaction's snapshot ahead of the locks. Call inside the editor's bounded
+  # lock wait.
+  def lock_for_permalink_claim!(permalink)
+    seller_locked = false
+    if user_id.present? && permalink.present? && permalink != custom_permalink
+      User.where(id: user_id).lock.pick(:id)
+      seller_locked = true
+    end
+
+    lock!
+    return if seller_locked || permalink.blank? || permalink == custom_permalink
+
+    raise PermalinkChangedDuringLock
+  end
+
   # `.on_profile`: a duplicate's own per-product section starts as a copy of the
   # original's shown_products, so an unscoped write here can silently strip products
   # from a sibling duplicate's section.
   def show_in_sections!(section_external_ids)
+    # The profile editor locks the seller, then the profile row. Take them in that order here too, ahead of
+    # the profile lock below, so a save that also changes the permalink cannot deadlock with it.
+    lock_seller_for_permalink_checks
     user.with_profile_sections_lock do
       user.seller_profile_products_sections.on_profile.reload.each do |section|
         shown = section.shown_products.include?(id)
@@ -1473,6 +1845,31 @@ class Link < ApplicationRecord
     end
   end
 
+  # The add `add_to_profile_sections` makes on create, callable on its own by the retry job that
+  # re-adds a product whose create-time wait ran out (gp#5572). Under the bounded wait, and it
+  # raises User::ProfileSectionsLockTimeout so the caller decides what a lost wait means: the
+  # create reports and queues a retry, the retry job just raises and Sidekiq runs it again.
+  # A product already in a section is left alone, so a retry after a partial add cannot list it twice.
+  def add_to_profile_sections!
+    user.with_profile_sections_lock(lock_wait_timeout_seconds: PROFILE_SECTIONS_LOCK_WAIT_TIMEOUT_SECONDS) do
+      # A locking read sees edits committed since the import took its snapshot.
+      sections = user.seller_profile_products_sections.where("json_data->'$.add_new_products' = true")
+      # InnoDB can also scan a busy opted-out row. Retry after commit instead
+      # of blocking the import for the full session timeout.
+      begin
+        sections = sections.lock("FOR UPDATE NOWAIT").load
+      rescue ActiveRecord::StatementInvalid => e
+        raise unless e.cause.is_a?(Mysql2::Error) && e.cause.error_number == 3572 # ER_LOCK_NOWAIT
+
+        raise User::ProfileSectionsLockTimeout
+      end
+      sections.each do |section|
+        next if section.shown_products.include?(id)
+        section.update!(shown_products: section.shown_products + [id])
+      end
+    end
+  end
+
   def has_integration?(integration_type)
     active_integrations.where(type: integration_type).exists?
   end
@@ -1481,18 +1878,22 @@ class Link < ApplicationRecord
     active_integrations.where(type: integration_type).first
   end
 
-  def generate_product_files_archives!(for_files: [])
+  # Run inside the save transaction so a stale ready archive dies with the commit. Folder ZIPs are
+  # built only when someone asks for one (GenerateProductFilesArchivesJob).
+  def invalidate_stale_product_files_archives!(for_files: [])
     if has_product_level_rich_content?
-      generate_folder_archives!(for_files:)
+      invalidate_stale_folder_archives!(for_files:)
 
       alive_variants.find_each { _1.product_files_archives.alive.each(&:mark_deleted!) }
     else
-      alive_variants.find_each do |variant|
-        variant.generate_folder_archives!(for_files:)
-      end
+      alive_variants.find_each { _1.invalidate_stale_folder_archives!(for_files:) }
 
       product_files_archives.alive.each(&:mark_deleted!)
     end
+  end
+
+  def folder_archive_level?
+    has_product_level_rich_content?
   end
 
   def has_product_level_rich_content?
@@ -1527,6 +1928,14 @@ class Link < ApplicationRecord
     (has_product_level_rich_content? ? alive_rich_contents : alive_variants.flat_map(&:alive_rich_contents)).any?(&:has_license_key?)
   end
 
+  # The collections has_embedded_license_key? reads are stale mid-request when pages were written
+  # through another instance, so derive the flag from the stored rows instead.
+  def recompute_is_licensed!
+    alive_variants.reset
+    alive_rich_contents.reset
+    self.is_licensed = has_embedded_license_key?
+  end
+
   def has_another_collaborator?(collaborator: nil)
     query = pending_or_confirmed_collaborators.alive
     query = query.where.not(id: collaborator.id) if collaborator.present?
@@ -1543,11 +1952,16 @@ class Link < ApplicationRecord
 
   def toggle_community_chat!(enable)
     if enable
-      return if community_chat_enabled?
+      # The flag alone does not mean chat works: a row written by product duplication carries it
+      # with no Community row (the copy never got one), so a bare `community_chat_enabled?`
+      # early return made the seller's next save a no-op and left the row unrepairable except by
+      # toggling off and on again. Treat "flag on but no live community" as not enabled.
+      return if community_chat_enabled? && active_community.present?
 
       transaction do
         update!(community_chat_enabled: true)
-        return if active_community.present?
+        # Read the rows, not `active_community`: the guard above may have loaded it as nil.
+        return if communities.alive.exists?
         community = communities.deleted.order(deleted_at: :asc).last
         if community.present?
           community.mark_undeleted!
@@ -1597,13 +2011,60 @@ class Link < ApplicationRecord
       self.unique_permalink ||= generate_unique_permalink
     end
 
-    # Make sure custom permalink does not duplicate a unique permalink of another product by the same user
+    # Make sure custom permalink does not duplicate a unique permalink of another product by the same user.
+    # A deleted product no longer answers on its URL, so only visible (non-deleted) products hold a slug.
+    # Unpublished and banned products still resolve in fetch_leniently, so they keep theirs.
     def custom_and_unique_permalink_uniqueness
+      # The user_id hint keeps the locking reads below on this seller's own rows; the optimizer could otherwise
+      # pick a global permalink index and range-lock other sellers' rows.
+      other_products_by_user = (id.present? ? user.links.where.not(id:) : user.links).optimizer_hints("INDEX(links index_links_on_user_id)")
+      validate_restored_unique_permalink_is_free(other_products_by_user)
+      validate_claimed_custom_permalink_is_free(other_products_by_user)
+      # A repeat delete can keep a reused permalink. A new claim would prevent a later restore.
+      return if deleted? && !claiming_custom_permalink?
       return if unique_permalink == custom_permalink
 
-      other_products_by_user = id.present? ? user.links.where.not(id:) : user.links
-      duplicates_unique_permalink = other_products_by_user.where(unique_permalink: custom_permalink).exists?
+      duplicates_unique_permalink = other_products_by_user.visible.where(unique_permalink: custom_permalink).lock(serialize_permalink_checks?).exists?
       errors.add(:custom_permalink, "is already used by another one of your products") if duplicates_unique_permalink
+    end
+
+    # A custom permalink may reuse a deleted product's unique_permalink, and unique_permalink never
+    # changes, so restoring that product would make two live products answer on one slug and
+    # fetch_leniently would hand it to the older one.
+    def validate_restored_unique_permalink_is_free(other_products_by_user)
+      return unless restoring_deleted_product?
+      return unless other_products_by_user.visible.where(custom_permalink: unique_permalink).lock(serialize_permalink_checks?).exists?
+
+      errors.add(:base, "Can't restore this product: another one of your products already uses its URL as a custom permalink")
+    end
+
+    # The uniqueness validator reads from the transaction's snapshot, which can predate a claim that committed
+    # while this save waited for the seller lock. A locking read sees it.
+    def validate_claimed_custom_permalink_is_free(other_products_by_user)
+      return unless claiming_custom_permalink? && serialize_permalink_checks?
+      return if errors.added?(:custom_permalink, "is already used by another one of your products")
+      return unless other_products_by_user.where(custom_permalink:).lock.exists?
+
+      errors.add(:custom_permalink, "is already used by another one of your products")
+    end
+
+    def restoring_deleted_product?
+      will_save_change_to_deleted_at? && deleted_at.nil?
+    end
+
+    def claiming_custom_permalink?
+      custom_permalink.present? && will_save_change_to_custom_permalink?
+    end
+
+    def serialize_permalink_checks?
+      user_id.present? && (restoring_deleted_product? || claiming_custom_permalink?)
+    end
+
+    # The claim and the restore lock different product rows and no constraint spans them, so they take
+    # the seller's row to run one at a time. The checks above then read with FOR UPDATE: under
+    # REPEATABLE READ a plain read could still see the snapshot from before the other save committed.
+    def lock_seller_for_permalink_checks
+      User.where(id: user_id).lock.pick(:id) if serialize_permalink_checks?
     end
 
     def custom_permalink_of_licensed_product
@@ -1689,14 +2150,52 @@ class Link < ApplicationRecord
         errors.add(:default_offer_code, "cannot be expired")
       elsif !default_offer_code.applicable?(self)
         errors.add(:default_offer_code, "must apply to this product")
+      elsif default_offer_code.new_customers_only?
+        # Checkout keeps a default on the cart with no way to remove it, so a returning buyer could not pay.
+        errors.add(:default_offer_code, "cannot be limited to new customers")
       end
     end
 
     def enforce_not_unpublished_by_admin!
       return unless is_unpublished_by_admin?
 
-      errors.add(:base, "This product was unpublished by Gumroad and cannot be republished by the seller.")
-      raise LinkInvalid, "This product was unpublished by Gumroad and cannot be republished by the seller."
+      errors.add(:base, UNPUBLISHED_BY_ADMIN_MESSAGE)
+      raise LinkInvalid, UNPUBLISHED_BY_ADMIN_MESSAGE
+    end
+
+    def publish_schedule_invalidated?
+      (saved_change_to_deleted_at? && deleted_at.present?) || saved_change_to_draft?(to: false) ||
+        (saved_change_to_purchase_disabled_at? && purchase_disabled_at.present?) || (saved_change_to_banned_at? && banned_at.present?) ||
+        # A new draft already has purchase_disabled_at, so taking one down changes only this flag.
+        (saved_change_to_flags? && is_unpublished_by_admin? && !flags_before_last_save.to_i.anybits?(Link.flag_mapping["flags"][:is_unpublished_by_admin]))
+    end
+
+    def cancel_pending_publish_schedule
+      ProductPublishSchedule.cancel_pending!(id)
+    end
+
+    def enforce_publish_gates!(skip_seller_plan_gate: false, check_deliverable: true)
+      enforce_not_unpublished_by_admin!
+      enforce_no_active_sales_hold!
+      enforce_shipping_destinations_presence!
+      enforce_user_email_confirmation!
+      enforce_seller_plan! unless skip_seller_plan_gate
+      enforce_merchant_account_exits_for_new_users!
+      return unless check_deliverable
+
+      deliverable_error = publish_deliverable_error
+      return unless deliverable_error
+
+      errors.add(:base, deliverable_error)
+      raise LinkInvalid, deliverable_error
+    end
+
+    def enforce_no_active_sales_hold!(lock: false)
+      holds = sales_holds.active
+      return unless (lock ? holds.lock : holds).exists?
+
+      errors.add(:base, UNPUBLISHED_BY_ADMIN_MESSAGE)
+      raise LinkInvalid, UNPUBLISHED_BY_ADMIN_MESSAGE
     end
 
     def enforce_user_email_confirmation!
@@ -1706,12 +2205,36 @@ class Link < ApplicationRecord
       raise LinkInvalid, "You have to confirm your email address before you can do that."
     end
 
+    # Paid-publish experiment. Only a listing's first publish is held (`draft?` is the only
+    # never-been-live signal), and the experiment module returns nil for the control arm, an
+    # unconfigured Stripe price, or a seller outside the rollout — every one of those keeps the
+    # free flow instead of blocking a publish we could not charge for.
+    def enforce_seller_plan!
+      return unless draft?
+
+      offer = SellerPlan::Experiment.offer_for(self)
+      return if offer.nil? || offer.active?
+
+      checkout_path = Rails.application.routes.url_helpers.seller_plan_checkout_path
+      message = "<span>Publishing a product now requires the Gumroad seller plan " \
+                "($#{offer.price_cents / 100}/month). " \
+                "<a href=\"#{checkout_path}\">Start your plan</a> to continue.</span>"
+      errors.add(:base, message)
+      raise LinkInvalid, message
+    end
+
     def enforce_shipping_destinations_presence!
       return unless is_physical
-      return if shipping_destinations.alive.present?
+      # Not just destinations: a destination the product excludes still leaves nothing to ship to.
+      return if shippable_country_codes.present?
 
-      errors.add(:base, "The product needs to be shippable to at least one destination.")
-      raise LinkInvalid, "The product needs to be shippable to at least one destination."
+      message = if Product::Shipping.restricted_to_supported_countries? && shipping_destinations.alive.exists?
+        "Physical products can only ship to the United States, Canada, and the United Kingdom. Add one of those as a shipping destination."
+      else
+        "The product needs to be shippable to at least one destination."
+      end
+      errors.add(:base, message)
+      raise LinkInvalid, message
     end
 
     def enforce_merchant_account_exits_for_new_users!
@@ -1744,16 +2267,46 @@ class Link < ApplicationRecord
     class LinkInvalid < StandardError
     end
 
+    class DeliverableCheckIncomplete < LinkInvalid
+    end
+
     def self.short_url_base
       SHORT_DOMAIN.to_s
     end
 
   private
+    def with_bundle_content_access(purchases)
+      purchases.successful_gift_or_nongift.not_chargedback_or_chargedback_reversed.not_fully_refunded.not_is_access_revoked
+    end
+
+    # Seller before product, the order publish! and the permalink claim take them in. `seller` is the
+    # account the operator looked up; if it was deleted, changed email or stopped owning this product
+    # since, nothing is written.
+    def lock_for_sales_hold!(seller)
+      locked_seller_id, locked_email = User.alive.where(id: seller.id).lock.pick(:id, :email)
+      lock!
+      return if locked_seller_id.present? && locked_email == seller.email && user_id == locked_seller_id
+
+      raise SalesHoldSellerChanged, "The product's seller changed since it was looked up"
+    end
+
     # Publish/unpublish flips these columns; content edits to a live listing also
     # warrant a ping so search engines re-crawl the updated page.
     def indexnow_submission_needed?
       saved_change_to_purchase_disabled_at? || saved_change_to_deleted_at? || saved_change_to_draft? ||
         (published? && (saved_change_to_name? || saved_change_to_description? || saved_change_to_custom_permalink?))
+    end
+
+    # Price edits on a persisted product land on its Price rows, which enqueue their own check.
+    def watched_price_points_check_needed?
+      previously_new_record? ||
+        saved_change_to_purchase_disabled_at?(to: nil) ||
+        saved_change_to_deleted_at?(to: nil)
+    end
+
+    def check_watched_price_points
+      @watched_price_points_check_pending = false
+      CheckWatchedPricePointsJob.enqueue_for(user_id)
     end
 
     def submit_to_indexnow
@@ -1787,11 +2340,14 @@ class Link < ApplicationRecord
     # SellerProfileFeaturedProductSection.featured_product_id (a JSON column).
     # Without this, the section's cached props would point at a missing product
     # and crash the seller's profile page until the cache TTL elapsed.
-    def clear_featured_product_sections!
+    def clear_featured_product_sections!(validate: true)
       SellerProfileFeaturedProductSection
         .where(seller_id: user_id)
         .where('CAST(JSON_EXTRACT(json_data, "$.featured_product_id") AS UNSIGNED) = ?', id)
-        .find_each { |section| section.update!(json_data: section.json_data.except("featured_product_id")) }
+        .find_each do |section|
+          section.json_data = section.json_data.except("featured_product_id")
+          section.save!(validate:)
+        end
     end
 
     # When a product is soft-deleted, strip its id from any
@@ -1801,11 +2357,12 @@ class Link < ApplicationRecord
     # ProfileSectionsPresenter filters shown products by is_alive_on_profile.
     # Deliberately unscoped: per-product sections list other products too
     # (e.g. "Related"), so a dead id must be stripped from those as well.
-    def remove_from_profile_sections!
+    def remove_from_profile_sections!(validate: true)
       user.with_profile_sections_lock do
         user.seller_profile_products_sections.reload.each do |section|
           next unless section.shown_products.include?(id)
-          section.update!(shown_products: section.shown_products - [id])
+          section.shown_products -= [id]
+          section.save!(validate:)
         end
       end
     end
@@ -1896,18 +2453,27 @@ class Link < ApplicationRecord
 
     # Deliberately unscoped: "Add new products by default" is a seller-facing
     # toggle on per-product sections too (EditSections), so honor it there.
+    # Best-effort: a held profile row must not fail the create or roll back the caller's transaction.
+    # The add is dropped when that wait runs out, so report it and queue the retry that re-adds it:
+    # gp#5572 (an MCP draft that never reached the profile) and gp#5029 (the same drop mid-import)
+    # were both final losses. Only the acquisition is bounded — a section write timing out behind
+    # the lock still raises, and the retry job lets that raise so Sidekiq runs it again.
     def add_to_profile_sections
-      user.with_profile_sections_lock do
-        user.seller_profile_products_sections.reload.each do |section|
-          next unless section.add_new_products
-          section.update!(shown_products: section.shown_products + [id])
-        end
-      end
+      add_to_profile_sections!
+    rescue User::ProfileSectionsLockTimeout => e
+      ErrorNotifier.notify(e.cause || e, product_id: id, seller_id: user_id, profile_sections_lock_timeout: true)
+      # Queued after the create commits: the retry looks the product up, and a row this transaction
+      # has not committed yet is invisible to it.
+      AfterCommitEverywhere.after_commit { AddProductToProfileSectionsJob.perform_async(id) }
     end
 
     def alive_category_variants_presence
       return if deleted_at.present?
       return if archived?
+      # Mirrors valid_tier_version_structure: taking a product off sale must not be
+      # blocked by the structure it is taking off sale, or a broken product can never
+      # be unpublished (and admin takedowns that unpublish every product roll back).
+      return if purchase_disabled_at.present? && purchase_disabled_at_changed?
 
       has_alive_categories_without_variants = variant_categories.alive.left_joins(:alive_variants).where(base_variants: { id: nil }).exists?
 
@@ -1945,29 +2511,22 @@ class Link < ApplicationRecord
 
     def description_scrubber
       unless Loofah::HTML5::SafeList::ACCEPTABLE_CSS_PROPERTIES.include?("position")
-        # TODO (vishal): iframe.ly adds "position" style, which is not allowed by default.
+        # TODO (vishal): media embeds position their frame with a "position" style, which is not allowed by default.
         # We should be able to remove this once https://github.com/flavorjones/loofah/pull/258 is merged.
         Loofah::HTML5::SafeList::ACCEPTABLE_CSS_PROPERTIES.add("position")
       end
 
       Loofah::Scrubber.new do |node|
-        if %w[strong b em u s h1 h2 h3 h4 h5 h6 pre code ul ol li hr blockquote p a figure figcaption img div span iframe script br upsell-card public-file-embed review-card].exclude?(node.name) && !node.text?
+        if %w[strong b em u s h1 h2 h3 h4 h5 h6 pre code ul ol li hr blockquote p a figure figcaption img div span iframe br upsell-card public-file-embed review-card].exclude?(node.name) && !node.text?
           node.remove
         elsif node.name == "iframe"
-          iframe_host = (URI.parse(node["src"]) rescue nil)&.host if node["src"].present?
-          if %w[cdn.iframe.ly iframely.net].include?(iframe_host)
+          if MediaEmbeds::Providers.frame?(node["src"]) || MediaEmbeds::LegacyEmbeds.frame?(node["src"])
             node.attributes.each do |attr|
-              node.remove_attribute(attr.first) unless %w[src frameborder allowfullscreen scrolling allow style].include?(attr.first)
+              node.remove_attribute(attr.first) unless %w[src title frameborder allowfullscreen scrolling allow style].include?(attr.first)
             end
           else
             node.remove
           end
-        elsif node.name == "script" && !(
-          node["src"].present? &&
-            (URI.parse(node["src"]) rescue nil)&.host == "cdn.iframe.ly" &&
-            (URI.parse(node["src"]) rescue nil)&.path == "/embed.js"
-        )
-          node.remove
         elsif node.name == "upsell-card"
           node.attributes.each do |attr|
             node.remove_attribute(attr.first) unless %w[id productid variantid discount].include?(attr.first)
@@ -1986,7 +2545,7 @@ class Link < ApplicationRecord
           Loofah::HTML5::Scrub.scrub_attributes(node)
         end
         # WebViews in native apps don't have a base URL, so the protocol can't be determined automatically for URLs starting with //
-        if %w[iframe script img].include?(node.name) && node["src"]&.start_with?("//")
+        if node.name == "img" && node["src"]&.start_with?("//")
           node.attribute("src").value = "#{PROTOCOL}:#{node["src"]}"
         end
       end

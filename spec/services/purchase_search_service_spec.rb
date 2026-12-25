@@ -130,6 +130,16 @@ describe PurchaseSearchService do
       expect(get_records(revenue_sharing_user: [user_1, user_2])).to match_array(user_1_purchases + user_2_purchases)
     end
 
+    it "finds a purchase through the direct affiliate's credit" do
+      purchase = create(:purchase)
+      direct_affiliate_user = create(:user)
+      create(:affiliate_credit, purchase:, affiliate_user: direct_affiliate_user, is_direct_affiliate_credit: true)
+      index_model_records(Purchase)
+
+      expect(get_records(affiliate_user: direct_affiliate_user)).to match_array([purchase])
+      expect(get_records(revenue_sharing_user: direct_affiliate_user)).to match_array([purchase])
+    end
+
     it "can exclude purchases" do
       purchase_1, purchase_2 = create_list(:purchase, 2)
       index_model_records(Purchase)
@@ -305,6 +315,18 @@ describe PurchaseSearchService do
       expect(get_records(license_uses_greater_than_or_equal_to: 11)).to match_array([])
       # Purchases without licenses should not be matched
       expect(get_records(license_uses_greater_than_or_equal_to: 0)).not_to include(purchase_without_license)
+    end
+
+    it "can filter by subscription ids" do
+      subscription_1 = create(:membership_purchase).subscription
+      subscription_2 = create(:membership_purchase).subscription
+      purchase_1 = subscription_1.original_purchase
+      purchase_2 = subscription_2.original_purchase
+      index_model_records(Purchase)
+
+      expect(get_records(subscription_ids: [subscription_1.id])).to match_array([purchase_1])
+      expect(get_records(subscription_ids: [subscription_1.id, subscription_2.id])).to match_array([purchase_1, purchase_2])
+      expect(get_records(subscription_ids: [])).to be_empty
     end
 
     it "can filter by date ranges" do
@@ -499,6 +521,45 @@ describe PurchaseSearchService do
       expect(get_records(seller_query: purchase_6.license.serial)).to match_array([purchase_6])
     end
 
+    it "finds a buyer by a partial email longer than the indexed ngram window" do
+      purchase = create(:purchase, email: "longpartialbuyername@example.com")
+      paypal_purchase = create(:purchase, email: "someone@example.com", card_type: CardType::PAYPAL, card_visual: "longpaypaladdress@example.net")
+      buyer = create(:user, email: "longmemberaddress@example.org")
+      membership = create(:membership_purchase, purchaser: buyer, email: "signup@oldmail.example")
+      membership.subscription.update!(user: buyer)
+      index_model_records(Purchase)
+
+      # Tokens past 20 characters match no indexed gram, so only the raw prefix clauses reach these.
+      expect(get_records(seller_query: "longpartialbuyername@example")).to match_array([purchase])
+      expect(get_records(seller_query: "longpaypaladdress@example")).to match_array([paypal_purchase])
+      expect(get_records(seller_query: "longmemberaddress@example")).to match_array([membership])
+      # A long token that is not a prefix of any address still matches nothing.
+      expect(get_records(seller_query: "longpartialbuyername@elsewhere.example")).to match_array([])
+    end
+
+    it "does not widen an untracked search, whose response carries no total to compare" do
+      exact = create(:purchase, email: "rebecca.test@victoria.com")
+      create(:purchase, email: "rebecca.test@victoria.com.au")
+      index_model_records(Purchase)
+
+      # SellerMobileAnalyticsService searches with track_total_hits: false when it does not ask for
+      # :sales_count, so the response carries no total to compare. The address only the prefix
+      # clause reaches is what proves the fallback did not run.
+      result = described_class.search(seller_query: "rebecca.test@victoria.com", track_total_hits: false)
+
+      expect(result.results.total).to be_nil
+      expect(result.records.load).to match_array([exact])
+    end
+
+    it "does not widen a complete address to another buyer whose address starts with it" do
+      exact = create(:purchase, email: "rebecca.test@victoria.com")
+      create(:purchase, email: "rebecca.test@victoria.com.au")
+      index_model_records(Purchase)
+
+      # The fallback is for text that reached nothing, not for an address that already matched.
+      expect(get_records(seller_query: "rebecca.test@victoria.com")).to match_array([exact])
+    end
+
     it "finds a membership by the member's current email after an email change" do
       buyer = create(:user, email: "signup@oldmail.example")
       membership = create(:membership_purchase, purchaser: buyer, email: "signup@oldmail.example")
@@ -527,6 +588,18 @@ describe PurchaseSearchService do
 
       expect(get_records(seller_query: "shared@buyer.com")).to match_array([membership])
       expect(get_records(seller_query: "unrelated@elsewhere.com")).to match_array([other])
+    end
+
+    # `?query[]=x` and `?query[a]=x` reach the service as an Array or ActionController::Parameters,
+    # where `strip` in the fulltext build does not exist, so the request 500'd. A term is a scalar
+    # in every URL the clients build, so a non-scalar is not one to match on.
+    { "an array" => ["xavier"], "a hash" => { "a" => "xavier" } }.each do |label, shape|
+      it "ignores a seller query that arrives as #{label}" do
+        purchase = create(:purchase, email: "xavier@paypal.com")
+        index_model_records(Purchase)
+
+        expect(get_records(seller_query: shape)).to match_array([purchase])
+      end
     end
 
     it "supports fulltext/autocomplete search as a buyer" do

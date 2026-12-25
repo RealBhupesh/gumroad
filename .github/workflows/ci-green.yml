@@ -34,7 +34,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # bin/check-migration-versions lists db/migrate and reads two files, so
+          # history without file contents is enough; a file it cannot fetch fails
+          # it (exit 2), which leaves ci/green pending.
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       # ci/green is the only status the main ruleset requires, so this is the
@@ -136,3 +140,25 @@ jobs:
             -f context="ci/green" \
             -f description="$DESC" \
             -f target_url="$RUN_URL"
+
+  # A stale verification marker is pending only while ci/green is not. This turns it red as soon as
+  # the head can merge. It is a separate job so that it can never hold ci/green back.
+  settle_verification_marker:
+    needs: report
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: bin
+          persist-credentials: false
+      - name: Re-check a pending verification marker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bin/verification-readiness --commit "$SHA"

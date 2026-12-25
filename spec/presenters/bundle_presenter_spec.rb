@@ -103,6 +103,33 @@ describe BundlePresenter do
       expect(props).to include(:sales_count_for_inventory, :ratings)
       expect(props[:currency_type]).to eq(bundle.price_currency_type)
     end
+
+    it "lists the files the bundle itself still carries, so the editor can remove them" do
+      file = create(
+        :product_file,
+        link: bundle,
+        url: "#{S3_BASE_URL}specs/vol-1.zip",
+        display_name: "vol-1.zip",
+        size: 139.megabytes
+      )
+
+      expect(described_class.new(bundle:).edit_product_props[:bundle][:retained_files]).to eq(
+        [
+          {
+            id: file.external_id,
+            name: "vol-1.zip",
+            filetype: "zip",
+            size: "139 MB",
+          }
+        ]
+      )
+    end
+
+    it "omits files that are no longer attached to the bundle" do
+      create(:product_file, link: bundle, deleted_at: Time.current)
+
+      expect(described_class.new(bundle:).edit_product_props[:bundle][:retained_files]).to eq([])
+    end
   end
 
   describe "#edit_content_props" do
@@ -123,6 +150,85 @@ describe BundlePresenter do
       expect(props[:products_count]).to be_a(Integer)
       expect(props[:has_outdated_purchases]).to be_in([true, false])
       expect(props).not_to include(:currency_type, :thumbnail, :taxonomies, :refund_policies)
+    end
+
+    it "still offers earlier buyers when the bundle purchases are current" do
+      create(:purchase, link: bundle, created_at: 1.year.ago)
+      create(:purchase, link: bundle, is_bundle_purchase: true)
+      bundle.update!(has_outdated_purchases: false)
+
+      expect(described_class.new(bundle:).edit_content_props).to include(has_outdated_purchases: true, has_bundle_purchases: false, has_pre_bundle_purchases: true)
+    end
+
+    context "when an update skipped earlier customers" do
+      let!(:skipped) { create_list(:purchase, 12, link: bundle, created_at: 1.year.ago) }
+
+      def skipped_buyers(user: seller, as_seller: seller)
+        described_class.new(bundle:).edit_content_props(pundit_user: SellerContext.new(user:, seller: as_seller))[:skipped_buyers].call
+      end
+
+      before { Bundle::SkippedPurchases.new(bundle).replace("shipping" => skipped.first(2).map(&:id), "email" => skipped.drop(2).map(&:id)) }
+
+      it "groups the customers by reason, lists the first few and counts the rest" do
+        expect(skipped_buyers[:count]).to eq(12)
+        expect(skipped_buyers[:groups]).to match([
+                                                   include(reason: "shipping", count: 2),
+                                                   include(reason: "email", count: 10, buyers: skipped[2, 5].map { { id: _1.external_id, label: _1.email } }),
+                                                 ])
+      end
+
+      it "drops customers the update can no longer reach" do
+        [*skipped.first(5), skipped.last].each { _1.update!(is_access_revoked: true) }
+
+        expect(skipped_buyers[:count]).to eq(6)
+        expect(skipped_buyers[:groups]).to match([include(reason: "email", count: 6, buyers: skipped[5, 5].map { { id: _1.external_id, label: _1.email } })])
+      end
+
+      it "still counts customers beyond the ones it tracks" do
+        stub_const("Bundle::SkippedPurchases::MAX_TRACKED_PER_REASON", 2)
+        Bundle::SkippedPurchases.new(bundle).replace("email" => skipped.first(3).map(&:id))
+        skipped.first(2).each { _1.update!(is_access_revoked: true) }
+
+        expect(skipped_buyers).to eq(count: 1, groups: [{ reason: "email", count: 1, buyers: [] }])
+      end
+
+      it "gives a collaborator the count without anyone's email" do
+        collaborator = create(:collaborator, seller:, products: [bundle]).affiliate_user
+
+        expect(skipped_buyers(user: collaborator, as_seller: collaborator)).to eq(count: 12, groups: [])
+      end
+    end
+
+    context "when the bundle is flagged as having outdated purchases" do
+      before { bundle.update!(has_outdated_purchases: true) }
+
+      it "offers the update for earlier customers when only purchases from before the bundle exist" do
+        create(:purchase, link: bundle, created_at: 1.year.ago)
+
+        expect(described_class.new(bundle:).edit_content_props).to include(has_outdated_purchases: true, has_bundle_purchases: false, has_pre_bundle_purchases: true)
+      end
+
+      it "offers the update without earlier customers when every purchase is a bundle purchase" do
+        create(:purchase, link: bundle, is_bundle_purchase: true)
+
+        expect(described_class.new(bundle:).edit_content_props).to include(has_outdated_purchases: true, has_bundle_purchases: true, has_pre_bundle_purchases: false)
+      end
+
+      it "reports both kinds of customers" do
+        create(:purchase, link: bundle, is_bundle_purchase: true)
+        create(:purchase, link: bundle, created_at: 1.year.ago)
+
+        expect(described_class.new(bundle:).edit_content_props).to include(has_outdated_purchases: true, has_bundle_purchases: true, has_pre_bundle_purchases: true)
+      end
+
+      it "does not count refunded purchases, recurring charges or a new sale that is not flagged yet" do
+        create(:refunded_purchase, link: bundle, created_at: 1.year.ago)
+        recurring_charge = create(:purchase, link: bundle, created_at: 1.year.ago)
+        recurring_charge.update_columns(subscription_id: create(:subscription, link: bundle).id)
+        create(:purchase, link: bundle, created_at: 1.day.from_now)
+
+        expect(described_class.new(bundle:).edit_content_props).to include(has_outdated_purchases: false, has_bundle_purchases: false, has_pre_bundle_purchases: false)
+      end
     end
   end
 

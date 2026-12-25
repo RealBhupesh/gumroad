@@ -7,8 +7,15 @@ class Api::V2::CoversController < Api::V2::BaseController
   def create
     asset_preview = @product.asset_previews.build
 
-    if params[:signed_blob_id].present?
-      asset_preview.file.attach(params[:signed_blob_id])
+    signed_blob_id = params[:signed_blob_id]
+
+    if signed_blob_id.present?
+      # A non-String attachable raises ArgumentError, which the rescues below do not cover.
+      unless signed_blob_id.is_a?(String)
+        return render_response(false, message: "The signed_blob_id is invalid or expired.")
+      end
+
+      asset_preview.file.attach(signed_blob_id)
     elsif params[:url].present?
       asset_preview.url = params[:url]
     else
@@ -32,7 +39,9 @@ class Api::V2::CoversController < Api::V2::BaseController
   def destroy
     asset_preview = @product.asset_previews.alive.find_by(guid: params[:id])
 
-    if asset_preview&.mark_deleted!
+    # Product row first, as the product save takes it before cover writes; the
+    # cover's `touch: true` would otherwise take it second and invert the order.
+    if asset_preview && @product.with_lock { asset_preview.mark_deleted! }
       success_with_covers
     else
       render_response(false, message: "The cover was not found.")

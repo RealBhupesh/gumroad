@@ -2,6 +2,9 @@
 
 class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
   include PageMeta::Base
+  include SocialConnectReturn
+
+  before_action :set_social_connect_destination
 
   skip_before_action :verify_authenticity_token, only: [:apple]
 
@@ -77,17 +80,12 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
                             .find { |ma| ma.is_a_stripe_connect_account? }&.user
 
       if user.nil?
-        stripe_email = auth.dig("info", "email")
-        user = User.find_by(email: stripe_email) if stripe_email.present?
-
-        if user.nil?
-          if Feature.active?(:disable_stripe_signup)
-            flash[:alert] = "Sorry, we could not find an account associated with that Stripe account."
-            return safe_redirect_to referer
-          else
-            user = User.find_or_create_for_stripe_connect_account(auth)
-          end
+        if Feature.active?(:disable_stripe_signup)
+          flash[:alert] = "Sorry, we could not find an account associated with that Stripe account."
+          return safe_redirect_to referer
         end
+
+        user = User.find_or_create_for_stripe_connect_account(auth)
       end
 
       if user.nil?
@@ -134,7 +132,7 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
 
     unless Feature.active?(:youtube_connect, logged_in_user)
       flash[:alert] = "YouTube connect is not available."
-      return redirect_to profile_path
+      return redirect_to social_connect_destination
     end
 
     begin
@@ -146,8 +144,9 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
     end
 
     if channel.blank?
+      SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: "youtube", surface: "omniauth", extra: "no_channel")
       flash[:alert] = "Couldn't read a YouTube channel for that Google account."
-      return redirect_to profile_path
+      return redirect_to social_connect_destination
     end
 
     begin
@@ -156,11 +155,12 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
       identity.update!(channel_id: channel["id"], handle: channel["handle"])
     rescue StandardError => e
       Rails.logger.error("SocialConnectVerification youtube record failed for user #{logged_in_user.id}: #{e.class}")
+      SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: "youtube", surface: "omniauth", extra: e.class.name)
       flash[:alert] = "Couldn't save your YouTube connection. Please try again."
-      return redirect_to profile_path
+      return redirect_to social_connect_destination
     end
 
-    redirect_to profile_path
+    redirect_to social_connect_destination
   end
 
   def instagram
@@ -171,29 +171,75 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
 
     unless Feature.active?(:instagram_connect, logged_in_user)
       flash[:alert] = "Instagram connect is not available."
-      return redirect_to profile_path
+      return redirect_to social_connect_destination
     end
 
     token = request.env.dig("omniauth.auth", "credentials", "token")
-    token_user_id = request.env.dig("omniauth.auth", "uid")
     profile = InstagramProfileFetcher.new(token).fetch
     if profile.blank?
+      SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: "instagram", surface: "omniauth", extra: "no_profile")
       flash[:alert] = "Couldn't read an Instagram professional account."
-      return redirect_to profile_path
+      return redirect_to social_connect_destination
     end
+    # OmniAuth's uid is the id `/me` returns (app-scoped under Unified Login); the profile
+    # carries the Instagram account id. Meta's callbacks may send either, so keep both.
+    profile = profile.merge("app_scoped_uid" => request.env.dig("omniauth.auth", "uid"))
 
-    verification = SocialConnectVerification.record_from_instagram!(logged_in_user, profile.merge("token_user_id" => token_user_id))
+    verification = SocialConnectVerification.record_from_instagram!(logged_in_user, profile)
     if verification.blank?
+      SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: "instagram", surface: "omniauth", extra: "blank_verification")
       flash[:alert] = "Couldn't save your Instagram connection. Please try again."
-      return redirect_to profile_path
+      return redirect_to social_connect_destination
     end
     identity = logged_in_user.instagram_identity || logged_in_user.build_instagram_identity
-    identity.update!(instagram_user_id: verification.uid, handle: verification.handle)
-    redirect_to profile_path
+    identity.update!(instagram_user_id: verification.uid, handle: verification.handle,
+                     app_scoped_user_id: verification.app_scoped_uid,
+                     **instagram_publishing_token(token))
+    # The new token replaces the revoked one, so the card must stop asking for a reconnect.
+    if identity.can_publish?
+      Marketing::Action.clear_reconnect_reason!(user: logged_in_user, error_code: Marketing::Action::INSTAGRAM_PUBLISH_PERMISSION_MISSING)
+    end
+    redirect_to social_connect_destination
   rescue StandardError => e
     Rails.logger.error("Instagram connect failed for user #{logged_in_user.id}: #{e.class}")
+    SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: "instagram", surface: "omniauth", extra: e.class.name)
     flash[:alert] = "Couldn't save your Instagram connection. Please try again."
-    redirect_to profile_path
+    redirect_to social_connect_destination
+  end
+
+  def tiktok
+    if logged_in_user.blank?
+      flash[:alert] = "You need to be logged in to link your TikTok account."
+      return redirect_to login_path
+    end
+
+    unless Feature.active?(:tiktok_connect, logged_in_user)
+      flash[:alert] = "TikTok connect is not available."
+      return redirect_to social_connect_destination
+    end
+
+    token = request.env.dig("omniauth.auth", "credentials", "token")
+    profile = TiktokProfileFetcher.new(token).fetch
+    if profile.blank?
+      SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: "tiktok", surface: "omniauth", extra: "no_profile")
+      flash[:alert] = "Couldn't read a TikTok account."
+      return redirect_to social_connect_destination
+    end
+
+    verification = SocialConnectVerification.record_from_tiktok!(logged_in_user, profile)
+    if verification.blank?
+      SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: "tiktok", surface: "omniauth", extra: "blank_verification")
+      flash[:alert] = "Couldn't save your TikTok connection. Please try again."
+      return redirect_to social_connect_destination
+    end
+    identity = logged_in_user.tiktok_identity || logged_in_user.build_tiktok_identity
+    identity.update!(tiktok_open_id: verification.uid, handle: verification.handle)
+    redirect_to social_connect_destination
+  rescue StandardError => e
+    Rails.logger.error("TikTok connect failed for user #{logged_in_user.id}: #{e.class}")
+    SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: "tiktok", surface: "omniauth", extra: e.class.name)
+    flash[:alert] = "Couldn't save your TikTok connection. Please try again."
+    redirect_to social_connect_destination
   end
 
   def apple
@@ -203,13 +249,26 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
 
   def failure
     connect_provider = request.env["omniauth.error.strategy"]&.name.to_s
-    if %w[youtube instagram].include?(connect_provider)
-      provider_name = connect_provider == "youtube" ? "YouTube" : "Instagram"
+    twitter_link_failure = connect_provider == "twitter" && SocialConnectFunnel::TWITTER_LINK_STATES.include?(params[REQ_PARAM_STATE].to_s)
+    if %w[youtube instagram tiktok].include?(connect_provider) || twitter_link_failure
+      extra = sanitize_oauth_error_param(params[:error].presence || request.env["omniauth.error.type"].to_s.presence)
+      SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: connect_provider, surface: "omniauth", extra:)
+    end
+    if %w[youtube instagram tiktok].include?(connect_provider)
+      provider_name = { "youtube" => "YouTube", "instagram" => "Instagram", "tiktok" => "TikTok" }.fetch(connect_provider)
       flash[:alert] = "Couldn't connect #{provider_name}. Please try again."
-      redirect_to(logged_in_user.present? ? profile_path : login_path)
+      redirect_to(logged_in_user.present? ? social_connect_destination : login_path)
+    elsif connect_provider == "twitter" && request.env.dig("omniauth.params", REQ_PARAM_STATE) == "link_twitter_account" && logged_in_user.present?
+      flash[:alert] = "Couldn't connect X. Please try again."
+      redirect_to social_connect_destination
     elsif params[:error_description].present?
       redirect_to settings_payments_path, notice: params[:error_description]
     elsif params[REQ_PARAM_STATE] != :async_link_twitter_account.to_s
+      if connect_provider.blank?
+        # This route is reachable without an OmniAuth flow; super (Devise's #failure) reads
+        # failed_strategy.name and 500s when the request carries no strategy.
+        return redirect_to login_path
+      end
       Rails.logger.info("OAuth failure and request state unexpected: #{params}")
       Rails.logger.info("OAuth failure message: #{failure_message}")
       Rails.logger.info("OAuth failure kind: #{request.env['omniauth.error.type']}")
@@ -222,6 +281,35 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
   end
 
   private
+    # A configuration's permissions are granted all together, so a login through the
+    # publishing configuration can post. The token never expires. Any other login leaves
+    # nothing to post with, and a stale token is cleared.
+    def instagram_publishing_token(token)
+      config_id = request.env.dig("omniauth.auth", "extra", "config_id")
+      publishing = Feature.active?(:marketing_instagram_posting, logged_in_user) &&
+        INSTAGRAM_PUBLISH_CONFIG_ID.present? && config_id.to_s == INSTAGRAM_PUBLISH_CONFIG_ID.to_s
+
+      { access_token: publishing ? token : nil, access_token_expires_at: nil }
+    end
+
+    def sanitize_oauth_error_param(value)
+      return if value.blank?
+
+      value.to_s.downcase.gsub(/[^a-z0-9._-]/, "").presence&.truncate(64, omission: "")
+    end
+
+    def set_social_connect_destination
+      provider = action_name == "failure" ? request.env["omniauth.error.strategy"]&.name.to_s : action_name
+      connecting = %w[youtube instagram tiktok].include?(provider) ||
+        (provider == "twitter" && request.env.dig("omniauth.params", REQ_PARAM_STATE) == "link_twitter_account")
+      @social_connect_return_destination = consume_social_connect_return if connecting
+      session.delete(:social_connect_return) unless connecting || action_name == "failure"
+    end
+
+    def social_connect_destination
+      @social_connect_return_destination || settings_social_connections_path
+    end
+
     def hide_layouts
       @hide_layouts = true
     end
@@ -261,6 +349,9 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
       User.query_twitter(logged_in_user, data)
 
       logged_in_user.update!(twitter_oauth_token: access_token["credentials"]["token"], twitter_oauth_secret: access_token["credentials"]["secret"])
+      # The new token replaces the read-only one that produced the reason, so the card must
+      # stop telling the seller they cannot post.
+      Marketing::Action.clear_reconnect_reason!(user: logged_in_user, error_code: Marketing::Action::X_WRITE_PERMISSION_MISSING)
     end
 
     def async_link_twitter_account
@@ -276,6 +367,6 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
 
     def post_link_account
       logged_in_user.save
-      redirect_to profile_path
+      redirect_to social_connect_destination
     end
 end

@@ -10,7 +10,7 @@ class PublicController < ApplicationController
   layout "inertia", only: [:widgets, :ping, :api, :charge, :license_key_lookup]
 
   def home
-    redirect_to user_signed_in? ? after_sign_in_path_for(logged_in_user) : login_path
+    redirect_to(user_signed_in? ? after_sign_in_path_for(logged_in_user) : login_path, allow_other_host: true)
   end
 
   def widgets
@@ -26,8 +26,13 @@ class PublicController < ApplicationController
   end
 
   def charge_data
-    purchases = Purchase.successful_gift_or_nongift.where("email = ?", params[:email])
-    purchases = purchases.where("card_visual like ?", "%#{params[:last_4]}%") if params[:last_4].present? && params[:last_4].length == 4
+    last_4 = params[:last_4]
+    # A non-scalar last_4 is not a card suffix and must not reach `length`; matching nothing keeps
+    # a malformed request from widening to every purchase on the email.
+    return render json: { success: false } if last_4.present? && !last_4.is_a?(String)
+
+    purchases = Purchase.successful_gift_or_nongift.where("email = ?", scalar_param(:email))
+    purchases = purchases.where("card_visual like ?", "%#{last_4}%") if last_4.present? && last_4.length == 4
     purchases = scope_by_year_and_month(purchases, params[:year], params[:month])
     if purchases.none?
       render json: { success: false }
@@ -38,12 +43,13 @@ class PublicController < ApplicationController
   end
 
   def license_key_lookup_data
-    all_purchases = Purchase.successful_gift_or_nongift.where("email = ?", params[:email])
+    all_purchases = Purchase.successful_gift_or_nongift.where("email = ?", scalar_param(:email))
     all_purchases = scope_by_year_and_month(all_purchases, params[:year], params[:month])
     purchases = all_purchases
     recommendations = true
-    if params[:product_query].present?
-      query = extract_permalink_from_query(params[:product_query].strip)
+    product_query = scalar_param(:product_query)
+    if product_query.present?
+      query = extract_permalink_from_query(product_query.strip)
       scoped = all_purchases.joins(:link).where(
         "links.name LIKE ? OR links.unique_permalink = ? OR links.custom_permalink = ?",
         "%#{Purchase.sanitize_sql_like(query)}%", query, query
@@ -67,17 +73,25 @@ class PublicController < ApplicationController
   def paypal_charge_data
     return render json: { success: false } if params[:invoice_id].nil?
 
-    purchase = Purchase.find_by_external_id(params[:invoice_id])
-    if purchase.nil?
-      render json: { success: false }
+    invoice_id = params[:invoice_id].to_s
+    if invoice_id.start_with?(Charge::COMBINED_CHARGE_PREFIX)
+      charge = Charge.find_by_external_id(invoice_id.delete_prefix(Charge::COMBINED_CHARGE_PREFIX))
+      purchases = charge ? charge.successful_purchases.to_a : []
+      return render json: { success: false } if purchases.empty?
+
+      # The charge receipt is already marked sent, so resend each purchase's own receipt.
+      purchases.each { |purchase| SendPurchaseReceiptJob.perform_async(purchase.id, true) }
     else
-      SendPurchaseReceiptJob.set(queue: purchase.link.has_stampable_pdfs? ? "default" : "critical").perform_async(purchase.id)
-      render json: { success: true }
+      purchase = Purchase.find_by_external_id(invoice_id)
+      return render json: { success: false } if purchase.nil?
+
+      SendPurchaseReceiptJob.perform_async(purchase.id)
     end
+    render json: { success: true }
   end
 
   def license_key_lookup
-    set_meta_tag(title: "What is my license key?")
+    set_meta_tag(title: "Find your download or license key")
     render inertia: "Public/LicenseKeyLookup"
   end
 
@@ -104,6 +118,14 @@ class PublicController < ApplicationController
   private
     def set_on_public_page
       @body_class = "public"
+    end
+
+    # An array-shaped param (`?email[]=a`) arrives as a list: as a bind value it produces
+    # `email = 'a','b'` and MySQL rejects it (1241), and Array#strip raises. These public
+    # lookups are only ever sent scalars, so anything else reads as absent.
+    def scalar_param(key)
+      value = params[key]
+      value.is_a?(String) ? value : nil
     end
 
     # A buyer may paste the product's URL (any /l/:permalink form, with or without host)

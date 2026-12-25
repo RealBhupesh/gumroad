@@ -68,7 +68,7 @@ describe ProductPresenter do
     end
 
     context "physical products are enabled" do
-      before { existing_seller.update!(can_create_physical_products: true) }
+      before { allow(existing_seller).to receive(:can_create_physical_products?).and_return(true) }
 
       it "includes physical in the native product types" do
         expect(described_class.new_page_props(current_seller: existing_seller)[:native_product_types]).to include("physical")
@@ -81,6 +81,18 @@ describe ProductPresenter do
       it "sets eligible_for_service_products to true" do
         expect(described_class.new_page_props(current_seller: existing_seller)[:eligible_for_service_products]).to eq(true)
       end
+    end
+  end
+
+  describe "#edit_props receipt From preview" do
+    it "quotes a seller name containing an RFC 5322 special" do
+      seller = create(:named_user, name: "Smith, John")
+      product = create(:product, user: seller)
+      request = instance_double(ActionDispatch::Request, host: "test.gumroad.com", host_with_port: "test.gumroad.com:1234", protocol: "http", remote_ip: "0.0.0.0", params: {}, cookie_jar: {})
+
+      props = described_class.new(product:, request:).edit_props
+
+      expect(props[:receipt_email_from]).to eq(%("Smith, John" <noreply@#{CUSTOMERS_MAIL_DOMAIN}>))
     end
   end
 
@@ -161,6 +173,8 @@ describe ProductPresenter do
             has_third_party_analytics: false,
             ppp_details: nil,
             can_edit: false,
+            viewer_is_seller: false,
+            waitlist: nil,
             refund_policy: {
               title: "30-day money back guarantee",
               fine_print: nil,
@@ -168,8 +182,11 @@ describe ProductPresenter do
             },
             bundle_products: [],
             public_files: [],
+            file_summaries: { product: nil, options: {} },
           },
           discount_code: nil,
+          sale_label: nil,
+          selection_discounts: { url_code: nil, quantity: 1, recurrence: nil, option_id: nil, price_cents: nil, options: {}, rent_options: nil },
           purchase: {
             content_url: nil,
             id: purchase.external_id,
@@ -177,6 +194,7 @@ describe ProductPresenter do
             created_at: purchase.created_at,
             membership: nil,
             review: nil,
+            review_account_name: purchase.rater_account_name,
             should_show_receipt: true,
             was_paid: true,
             is_gift_receiver_purchase: false,
@@ -210,6 +228,63 @@ describe ProductPresenter do
                                                                                   sections: sections_props[:sections].reverse,
                                                                                   main_section_index: 1,
                                                                                 })
+    end
+  end
+
+  describe "product page cost with many profile sections (gp#4844)" do
+    let(:request) { ActionDispatch::TestRequest.create }
+    let(:visitor_pundit_user) { SellerContext.logged_out }
+
+    def build_page_props(section_count:)
+      # A fresh seller per call, so each measurement starts from exactly `section_count` sections.
+      seller = create(:user, product_page_storefront_enabled: true)
+      shown_products = create_list(:product, 4, user: seller)
+      page_product = create(:product, user: seller)
+      product_ids = shown_products.map(&:id)
+      allow_any_instance_of(ProfileSectionsPresenter).to receive(:section_search_results)
+        .and_wrap_original { |_original, *| { total: product_ids.size, filetypes_data: [], tags_data: [], products: product_ids.dup } }
+      create_list(:seller_profile_products_section, section_count, seller:, shown_products: shown_products.map(&:id))
+      Rails.cache.clear
+      props = nil
+      card_builds = 0
+      allow(ProductPresenter).to receive(:card_for_web).and_wrap_original { |original, **kwargs| card_builds += 1; original.call(**kwargs) }
+      queries = 0
+      subscriber = ActiveSupport::Notifications.subscribe("sql.active_record") do |_name, _start, _finish, _id, payload|
+        queries += 1 unless payload[:name] == "SCHEMA" || payload[:cached]
+      end
+      allocations_before = GC.stat(:total_allocated_objects)
+      begin
+        props = described_class.new(product: page_product.reload, request:, pundit_user: visitor_pundit_user).product_page_props(seller_custom_domain_url: nil)
+      ensure
+        ActiveSupport::Notifications.unsubscribe(subscriber)
+      end
+      { props:, shown_products:, card_builds:, queries:, allocations: GC.stat(:total_allocated_objects) - allocations_before }
+    end
+
+    it "builds each product card once however many sections list it, and keeps the rendered sections unchanged" do
+      few = build_page_props(section_count: 3)
+      many = build_page_props(section_count: 30)
+
+      expect(few[:props][:sections].size).to eq(3)
+      expect(many[:props][:sections].size).to eq(30)
+      expect(many[:card_builds]).to eq(many[:shown_products].size)
+      expect(many[:card_builds]).to eq(few[:card_builds])
+
+      cards = many[:props][:sections].map { |section| section[:search_results][:products] }
+      expect(cards.uniq.size).to eq(1)
+      expect(cards.first.map { _1[:id] }).to match_array(many[:shown_products].map(&:external_id))
+      # Sections must not share card objects, so one section's props can't be changed through another's.
+      expect(cards.first.first).not_to equal(cards.second.first)
+    end
+
+    it "does not grow queries or allocations in proportion to the section count" do
+      build_page_props(section_count: 3) # warm class-level caches
+      few = build_page_props(section_count: 3)
+      many = build_page_props(section_count: 30)
+
+      # 10x the sections. The per-section part is the section row's own props, never a card build.
+      expect(many[:queries]).to be <= few[:queries] + 30
+      expect(many[:allocations]).to be < few[:allocations] * 4
     end
   end
 
@@ -389,6 +464,128 @@ describe ProductPresenter do
     end
   end
 
+  describe "#edit_props waitlist" do
+    let(:seller) { create(:named_seller) }
+    let(:product) { create(:product, user: seller) }
+
+    before { create(:waitlist_entry, product:, follower: create(:active_follower, user: seller)) }
+
+    it "shows the waitlist to the product's seller only" do
+      collaborator = create(:user)
+
+      expect(described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props[:waitlist]).to include(count: 1)
+      expect(described_class.new(product:, pundit_user: SellerContext.new(user: collaborator, seller: collaborator)).edit_props[:waitlist]).to be_nil
+    end
+  end
+
+  describe "#edit_props discover_reasons" do
+    let(:seller) { create(:named_seller) }
+    let(:product) { create(:product, user: seller) }
+
+    it "names the Discover gates the product fails, so the Share tab can list them" do
+      reasons = described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props[:discover_reasons]
+
+      expect(reasons).to eq(product.recommendable_reasons)
+      expect(reasons[:taxonomy_filled]).to be(false)
+      expect(reasons[:sale_made]).to be(false)
+    end
+  end
+
+  describe "#edit_props user_under_review and risk_review_reason" do
+    let(:seller) { create(:named_seller) }
+    let(:product) { create(:product, user: seller) }
+    let(:props) { described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props }
+
+    it "says no review is open on an account nobody has reviewed" do
+      expect(seller).to be_not_reviewed
+
+      expect(props[:discover_reasons][:user_compliant]).to be(false)
+      expect(props[:user_under_review]).to be(false)
+      expect(props[:risk_review_reason]).to be_nil
+    end
+
+    it "says a review is open, with its category, on an account on probation" do
+      seller.put_on_probation!(author_name: "reviewer")
+
+      props = described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+
+      expect(props[:discover_reasons][:user_compliant]).to be(false)
+      expect(props[:user_under_review]).to be(true)
+      expect(props[:risk_review_reason]).to be_present
+    end
+
+    it "says a review is open on a flagged account" do
+      seller.flag_for_fraud!(author_name: "reviewer")
+
+      props = described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+
+      expect(props[:user_under_review]).to be(true)
+      expect(props[:risk_review_reason]).to be_present
+    end
+
+    it "says no review is open once the account is compliant" do
+      seller.mark_compliant!(author_name: "test")
+
+      props = described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+
+      expect(props[:discover_reasons][:user_compliant]).to be(true)
+      expect(props[:user_under_review]).to be(false)
+      expect(props[:risk_review_reason]).to be_nil
+    end
+  end
+
+  describe "#edit_props inventory caps on a SKU-backed product" do
+    let(:request) { instance_double(ActionDispatch::Request, host: "test.gumroad.com", host_with_port: "test.gumroad.com:1234", protocol: "http", remote_ip: "0.0.0.0", params: {}, cookie_jar: {}) }
+    let(:seller) { create(:named_seller) }
+    let(:product) { create(:physical_product, user: seller, skus_enabled: true, price_cents: 100) }
+    let(:category) { create(:variant_category, title: "Colour", link: product) }
+    let!(:blue) { create(:variant, variant_category: category, name: "Blue") }
+    let!(:red) { create(:variant, variant_category: category, name: "Red") }
+    let!(:blue_sku) { create(:sku, link: product, name: "Blue", max_purchase_count: 7, sales_count_for_inventory_cache: 3, variants: [blue]) }
+    let!(:red_sku) { create(:sku, link: product, name: "Red", max_purchase_count: 4, sales_count_for_inventory_cache: 1, variants: [red]) }
+
+    def variant_props(props, variant)
+      props[:product][:variants].find { _1[:id] == variant.external_id }
+    end
+
+    before { product.update!(skus_enabled: true) }
+
+    it "shows each colour's real cap from its SKU row instead of ∞" do
+      props = described_class.new(product:, request:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+
+      expect(variant_props(props, blue)[:max_purchase_count]).to eq(7)
+      expect(variant_props(props, blue)[:sales_count_for_inventory]).to eq(3)
+      expect(variant_props(props, red)[:max_purchase_count]).to eq(4)
+      expect(variant_props(props, red)[:sales_count_for_inventory]).to eq(1)
+    end
+
+    it "serves the SKU row's cap while the product is still on the SKU path, and the Variant's own once it is off" do
+      blue.update!(max_purchase_count: 9, sales_count_for_inventory_cache: 2)
+
+      on_sku_path = described_class.new(product:, request:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+      # The SKU row is what the storefront and the purchase validators read, so that is the
+      # number the drawer must show while the flag is on.
+      expect(variant_props(on_sku_path, blue)[:max_purchase_count]).to eq(7)
+
+      product.update!(skus_enabled: false)
+      off_sku_path = described_class.new(product:, request:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+      expect(variant_props(off_sku_path, blue)[:max_purchase_count]).to eq(9)
+      expect(variant_props(off_sku_path, blue)[:sales_count_for_inventory]).to eq(2)
+    end
+
+    it "shows no per-colour cap for a combination SKU, whose cap limits the combination" do
+      size = create(:variant_category, title: "Size", link: product)
+      small = create(:variant, variant_category: size, name: "Small")
+      blue_sku.variants = [blue, small]
+
+      props = described_class.new(product:, request:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+
+      expect(variant_props(props, blue)[:max_purchase_count]).to be_nil
+      expect(variant_props(props, small)[:max_purchase_count]).to be_nil
+      expect(variant_props(props, red)[:max_purchase_count]).to eq(4)
+    end
+  end
+
   describe "#edit_props" do
     let(:request) { instance_double(ActionDispatch::Request, host: "test.gumroad.com", host_with_port: "test.gumroad.com:1234", protocol: "http", remote_ip: "0.0.0.0", params: {}, cookie_jar: {}) }
     let(:circle_integration) { create(:circle_integration) }
@@ -419,7 +616,8 @@ describe ProductPresenter do
     let!(:asset_previews) { create_list(:asset_preview, 2, link: product) }
     let!(:thumbnail) { create(:thumbnail, product:) }
     let!(:refund_policy) { create(:product_refund_policy, product:, seller: product.user) }
-    let!(:other_refund_policy) { create(:product_refund_policy, product: create(:product, user: product.user, name: "Other product"), max_refund_period_in_days: 0, fine_print: "This is another refund policy") }
+    let!(:other_product) { create(:product, user: product.user, name: "Other product") }
+    let!(:other_refund_policy) { create(:product_refund_policy, product: other_product, max_refund_period_in_days: 0, fine_print: "This is another refund policy") }
     let!(:variant_category) { create(:variant_category, link: product, title: "Version") }
     let!(:version1) { create(:variant, variant_category:, name: "Version 1", description: "I am version 1") }
     let!(:version2) { create(:variant, variant_category:, name: "Version 2", price_difference_cents: 100, max_purchase_count: 100) }
@@ -427,7 +625,7 @@ describe ProductPresenter do
     let!(:custom_domain) { create(:custom_domain, :with_product, product:) }
     let(:product_files) do
       product_file = product.product_files.first
-      [{ attached_product_name: "Product",  extension: "PDF", file_name: "Display Name", display_name: "Display Name", description: "Description", file_size: 50, id: product_file.external_id, is_pdf: true, pdf_stamp_enabled: false, hide_kindle_and_read_buttons: false, is_streamable: false, stream_only: false, width: nil, height: nil, is_transcoding_in_progress: false, isbn: nil, pagelength: 3, duration: nil, subtitle_files: [], url: product_file.url, thumbnail: nil, status: { type: "saved" } }]
+      [{ attached_product_name: "Product",  extension: "PDF", file_name: "Display Name", display_name: "Display Name", description: "Description", file_size: 50, id: product_file.external_id, is_pdf: true, pdf_stamp_enabled: false, hide_kindle_and_read_buttons: false, is_streamable: false, can_disable_downloads: true, web_build: nil, stream_only: false, width: nil, height: nil, is_transcoding_in_progress: false, isbn: nil, pagelength: 3, duration: nil, subtitle_files: [], url: product_file.url, thumbnail: nil, status: { type: "saved" } }]
     end
     let(:available_countries) { ShippingDestination::Destinations.shipping_countries.map { { code: _1[0], name: _1[1] } } }
 
@@ -442,7 +640,7 @@ describe ProductPresenter do
     end
 
     it "returns the properties for the product edit page", :freeze_time do
-      expect(presenter.edit_props).to eq(
+      expect(presenter.edit_props.except(:discover_reasons, :user_under_review, :risk_review_reason)).to eq(
         {
           product: {
             name: "Product",
@@ -468,6 +666,15 @@ describe ProductPresenter do
             custom_view_content_button_text_max_length: 26,
             custom_receipt_text: "Thank you for purchasing! Feel free to contact us any time for support.",
             custom_receipt_text_max_length: 500,
+            receipt_upsell: {
+              enabled: false,
+              product_id: nil,
+              text: nil,
+              text_max_length: 200,
+              options: [{ id: other_product.external_id, name: "Other product" }],
+            },
+            custom_failed_payment_text: nil,
+            custom_failed_payment_text_max_length: 500,
             custom_attributes: { "Detail 1" => "Value 1" },
             file_attributes: [
               {
@@ -484,6 +691,8 @@ describe ProductPresenter do
             can_enable_quantity: true,
             should_show_sales_count: true,
             hide_sold_out_variants: false,
+            waitlist_enabled: false,
+            exclude_from_search: false,
             is_epublication: false,
             product_refund_policy_enabled: false,
             section_ids: [profile_section.external_id],
@@ -520,9 +729,13 @@ describe ProductPresenter do
               max_refund_period_in_days: 30,
               title: "30-day money back guarantee",
               fine_print: "This is a product-level refund policy",
-              fine_print_enabled: true
+              fine_print_enabled: true,
+              refund_approval_required: false
             },
             is_published: true,
+            first_published_at: nil,
+            can_create_publish_schedule: false,
+            publish_schedule: nil,
             covers: asset_previews.map(&:as_json),
             integrations: {
               "circle" => circle_integration.as_json,
@@ -582,6 +795,7 @@ describe ProductPresenter do
             ],
             availabilities: [],
             shipping_destinations: [],
+            shipping_excluded_country_codes: [],
             custom_domain: custom_domain.domain,
             free_trial_enabled: false,
             free_trial_duration_amount: nil,
@@ -619,6 +833,7 @@ describe ProductPresenter do
             }
           ],
           is_tiered_membership: false,
+          can_close_membership_tiers: false,
           is_listed_on_discover: false,
           is_physical: false,
           earliest_membership_price_change_date: BaseVariant::MINIMUM_DAYS_TIL_EXISTING_MEMBERSHIP_PRICE_CHANGE.days.from_now.in_time_zone(product.user.timezone).iso8601,
@@ -652,6 +867,7 @@ describe ProductPresenter do
             percentages: [0, 0, 0, 0, 0],
           },
           seller: UserPresenter.new(user: product.user).author_byline_props,
+          current_seller_external_id: product.user.external_id,
           existing_files: product_files,
           s3_url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}",
           aws_key: AWS_ACCESS_KEY,
@@ -665,14 +881,76 @@ describe ProductPresenter do
           cancellation_discounts_enabled: false,
           receipt_email_from: "#{product.user.name.presence || "Gumroad"} <noreply@#{CUSTOMERS_MAIL_DOMAIN}>",
           price_checker_enabled: false,
+          web_build_player_enabled: false,
+          has_web_builds: false,
           custom_html_pages_enabled: false,
+          auto_marketing_enabled: false,
+          waitlist: nil,
           custom_html_store_hostnames: product.user.custom_html_store_hostnames,
           custom_html_global_nav_hosts: VALID_REQUEST_HOSTS,
           custom_html_global_nav_paths: RendersCustomHtmlPages::GLOBAL_NAV_PATHS,
           ai_generated: false,
+          custom_attribute_name_suggestions: [],
           dropbox_api_key: DROPBOX_PICKER_API_KEY,
         }
       )
+    end
+
+    it "shows weekly call hours and closed dates in the call editor" do
+      seller = create(:user, :eligible_for_service_products)
+      call_product = create(:call_product, user: seller)
+      create(:call_availability_rule, call: call_product, day_of_week: 0, start_time: "09:00", end_time: "17:00")
+      create(:call_availability_exception, call: call_product, date: Date.new(2026, 12, 27))
+
+      props = described_class.new(product: call_product, request:).edit_props[:product]
+
+      expect(props[:weekly_availability_rules]).to eq([{ day_of_week: 0, start_time: "09:00", end_time: "17:00" }])
+      expect(props[:closed_weekly_dates]).to eq(["2026-12-27"])
+    end
+
+    describe "custom_attribute_name_suggestions" do
+      it "offers the detail names the seller uses on their other products" do
+        create(:product, user: product.user).save_custom_attributes([{ "name" => "Format", "value" => "PDF" }, { "name" => "Pages", "value" => "12" }])
+
+        expect(presenter.edit_props[:custom_attribute_name_suggestions]).to eq(["Format", "Pages"])
+      end
+
+      it "suggests a name used on several products once" do
+        create(:product, user: product.user).save_custom_attributes([{ "name" => "Format", "value" => "PDF" }])
+        create(:product, user: product.user).save_custom_attributes([{ "name" => "Format", "value" => "Hardcover" }])
+
+        expect(presenter.edit_props[:custom_attribute_name_suggestions]).to eq(["Format"])
+      end
+
+      it "leaves out the product being edited, other sellers, and blank names" do
+        create(:product).save_custom_attributes([{ "name" => "Format", "value" => "PDF" }])
+        create(:product, user: product.user).save_custom_attributes([{ "name" => "", "value" => "PDF" }])
+
+        expect(presenter.edit_props[:custom_attribute_name_suggestions]).to eq([])
+      end
+
+      it "returns the suggestions in name order, not the order the products were updated" do
+        create(:product, user: product.user).save_custom_attributes([{ "name" => "Pages", "value" => "12" }, { "name" => "Format", "value" => "PDF" }])
+
+        expect(presenter.edit_props[:custom_attribute_name_suggestions]).to eq(["Format", "Pages"])
+      end
+
+      it "caps the list at the first 20 names in order, not an arbitrary 20" do
+        # Inserted in reverse so "insertion order" and "name order" cannot agree by accident.
+        names = (1..25).map { format("Detail %02d", _1) }
+        create(:product, user: product.user).save_custom_attributes(names.reverse.map { { "name" => _1, "value" => "Value" } })
+
+        expect(presenter.edit_props[:custom_attribute_name_suggestions]).to eq(names.first(20))
+      end
+
+      it "suggests a detail name too long for a VARCHAR(255) column to hold" do
+        # JSON_TABLE returns NULL (it does not truncate) for a name wider than the column, and
+        # nothing caps the length of a name the editor stores.
+        long_name = "S" * 300
+        create(:product, user: product.user).save_custom_attributes([{ "name" => long_name, "value" => "PDF" }])
+
+        expect(presenter.edit_props[:custom_attribute_name_suggestions]).to eq([long_name])
+      end
     end
 
     context "when the shared-content flag hides recoverable variant content" do
@@ -714,6 +992,46 @@ describe ProductPresenter do
 
       it "exposes price_checker_enabled: true in edit_props" do
         expect(presenter.edit_props[:price_checker_enabled]).to eq(true)
+      end
+    end
+
+    context "when the product has web builds" do
+      before { create(:product_build, product:) }
+
+      it "exposes has_web_builds only while the player is on for the seller" do
+        expect(presenter.edit_props[:has_web_builds]).to eq(false)
+
+        Feature.activate_user(:product_build_player, product.user)
+
+        expect(presenter.edit_props[:has_web_builds]).to eq(true)
+      end
+    end
+
+    it "does not offer closing tiers on a product that is not a membership" do
+      Feature.activate_user(:close_membership_tier_to_new_buyers, product.user)
+
+      expect(presenter.edit_props[:can_close_membership_tiers]).to be(false)
+    end
+
+    context "when the auto_marketing feature flag is enabled for the seller" do
+      let(:holdout) { false }
+
+      before do
+        create(:marketing_holdout_assignment, user: product.user, marketing_holdout: holdout)
+        Feature.activate_user(:auto_marketing, product.user)
+      end
+
+      it "exposes auto_marketing_enabled: true in edit_props" do
+        expect(presenter.edit_props[:auto_marketing_enabled]).to eq(true)
+      end
+
+      context "when the seller is in the holdout" do
+        let(:holdout) { true }
+
+        it "never exposes the launch card even at 100 percent with an actor override" do
+          Feature.activate_percentage(:auto_marketing, 100)
+          expect(presenter.edit_props[:auto_marketing_enabled]).to eq(false)
+        end
       end
     end
 
@@ -787,6 +1105,24 @@ describe ProductPresenter do
       end
     end
 
+    context "when a collaborator opens the editor" do
+      let(:collaborator) { create(:collaborator, seller: product.user, products: [product]) }
+      let(:presenter) do
+        described_class.new(
+          product:,
+          request:,
+          pundit_user: SellerContext.new(user: collaborator.affiliate_user, seller: collaborator.affiliate_user),
+        )
+      end
+
+      it "keys uploads with the collaborator's own external id, while the byline stays the owner's" do
+        props = presenter.edit_props
+
+        expect(props[:current_seller_external_id]).to eq(collaborator.affiliate_user.external_id)
+        expect(props[:seller][:id]).to eq(product.user.external_id)
+      end
+    end
+
     context "membership" do
       let(:membership) do
         create(
@@ -825,7 +1161,7 @@ describe ProductPresenter do
       end
 
       it "returns the properties for the product edit page", :freeze_time do
-        expect(presenter.edit_props).to eq(
+        expect(presenter.edit_props.except(:discover_reasons, :user_under_review, :risk_review_reason)).to eq(
           {
             product: {
               name: "Membership",
@@ -846,6 +1182,15 @@ describe ProductPresenter do
               custom_view_content_button_text_max_length: 26,
               custom_receipt_text: nil,
               custom_receipt_text_max_length: 500,
+              receipt_upsell: {
+                enabled: false,
+                product_id: nil,
+                text: nil,
+                text_max_length: 200,
+                options: [],
+              },
+              custom_failed_payment_text: nil,
+              custom_failed_payment_text_max_length: 500,
               custom_attributes: [],
               file_attributes: [],
               max_purchase_count: nil,
@@ -853,6 +1198,8 @@ describe ProductPresenter do
               can_enable_quantity: false,
               should_show_sales_count: false,
               hide_sold_out_variants: false,
+              waitlist_enabled: false,
+              exclude_from_search: false,
               is_epublication: false,
               product_refund_policy_enabled: false,
               refund_policy: {
@@ -882,8 +1229,12 @@ describe ProductPresenter do
                 title: "30-day money back guarantee",
                 fine_print: nil,
                 fine_print_enabled: false,
+                refund_approval_required: false,
               },
               is_published: true,
+              first_published_at: nil,
+              can_create_publish_schedule: false,
+              publish_schedule: nil,
               covers: [],
               integrations: {
                 "circle" => nil,
@@ -935,6 +1286,7 @@ describe ProductPresenter do
               ],
               availabilities: [],
               shipping_destinations: [],
+              shipping_excluded_country_codes: [],
               section_ids: [],
               taxonomy_id: nil,
               taxonomy_attribute_values: {},
@@ -984,6 +1336,7 @@ describe ProductPresenter do
             thumbnail: nil,
             refund_policies: [],
             is_tiered_membership: true,
+            can_close_membership_tiers: false,
             is_listed_on_discover: false,
             is_physical: false,
             earliest_membership_price_change_date: BaseVariant::MINIMUM_DAYS_TIL_EXISTING_MEMBERSHIP_PRICE_CHANGE.days.from_now.in_time_zone(membership.user.timezone).iso8601,
@@ -1007,6 +1360,7 @@ describe ProductPresenter do
               percentages: [0, 0, 0, 0, 100],
             },
             seller: UserPresenter.new(user: membership.user).author_byline_props,
+            current_seller_external_id: membership.user.external_id,
             existing_files: [],
             s3_url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}",
             aws_key: AWS_ACCESS_KEY,
@@ -1020,14 +1374,28 @@ describe ProductPresenter do
             cancellation_discounts_enabled: true,
             receipt_email_from: "#{membership.user.name.presence || "Gumroad"} <noreply@#{CUSTOMERS_MAIL_DOMAIN}>",
             price_checker_enabled: false,
+            web_build_player_enabled: false,
+            has_web_builds: false,
             custom_html_pages_enabled: false,
+            auto_marketing_enabled: false,
+            waitlist: nil,
             custom_html_store_hostnames: membership.user.custom_html_store_hostnames,
             custom_html_global_nav_hosts: VALID_REQUEST_HOSTS,
             custom_html_global_nav_paths: RendersCustomHtmlPages::GLOBAL_NAV_PATHS,
             ai_generated: false,
+            custom_attribute_name_suggestions: [],
             dropbox_api_key: DROPBOX_PICKER_API_KEY,
           }
         )
+      end
+
+      it "serves a tier's close setting only when the seller may change it" do
+        tier.update!(closed_to_new_purchases: true)
+        expect(presenter.edit_props[:product][:variants].sole).not_to have_key(:closed_to_new_purchases)
+
+        Feature.activate_user(:close_membership_tier_to_new_buyers, membership.user)
+        expect(presenter.edit_props[:can_close_membership_tiers]).to be(true)
+        expect(presenter.edit_props[:product][:variants].sole[:closed_to_new_purchases]).to be(true)
       end
     end
 
@@ -1126,7 +1494,7 @@ describe ProductPresenter do
       let(:presenter) { described_class.new(product: new_product, request:) }
 
       it "returns the properties for the product edit page", :freeze_time do
-        expect(presenter.edit_props).to eq(
+        expect(presenter.edit_props.except(:discover_reasons, :user_under_review, :risk_review_reason)).to eq(
           {
             product: {
               name: "Product",
@@ -1147,6 +1515,15 @@ describe ProductPresenter do
               custom_view_content_button_text_max_length: 26,
               custom_receipt_text: nil,
               custom_receipt_text_max_length: 500,
+              receipt_upsell: {
+                enabled: false,
+                product_id: nil,
+                text: nil,
+                text_max_length: 200,
+                options: [],
+              },
+              custom_failed_payment_text: nil,
+              custom_failed_payment_text_max_length: 500,
               custom_attributes: [],
               file_attributes: [],
               max_purchase_count: nil,
@@ -1154,6 +1531,8 @@ describe ProductPresenter do
               can_enable_quantity: true,
               should_show_sales_count: false,
               hide_sold_out_variants: false,
+              waitlist_enabled: false,
+              exclude_from_search: false,
               is_epublication: false,
               product_refund_policy_enabled: false,
               section_ids: [],
@@ -1191,8 +1570,12 @@ describe ProductPresenter do
                 title: "30-day money back guarantee",
                 fine_print: nil,
                 fine_print_enabled: false,
+                refund_approval_required: false,
               },
               is_published: true,
+              first_published_at: nil,
+              can_create_publish_schedule: false,
+              publish_schedule: nil,
               covers: [],
               integrations: {
                 "circle" => nil,
@@ -1203,6 +1586,7 @@ describe ProductPresenter do
               variants: [],
               availabilities: [],
               shipping_destinations: [],
+              shipping_excluded_country_codes: [],
               custom_domain: "",
               free_trial_enabled: false,
               free_trial_duration_amount: nil,
@@ -1232,6 +1616,7 @@ describe ProductPresenter do
             thumbnail: nil,
             refund_policies: [],
             is_tiered_membership: false,
+            can_close_membership_tiers: false,
             is_listed_on_discover: false,
             is_physical: false,
             earliest_membership_price_change_date: BaseVariant::MINIMUM_DAYS_TIL_EXISTING_MEMBERSHIP_PRICE_CHANGE.days.from_now.in_time_zone(new_product.user.timezone).iso8601,
@@ -1255,6 +1640,7 @@ describe ProductPresenter do
               percentages: [0, 0, 0, 0, 0],
             },
             seller: UserPresenter.new(user: new_product.user).author_byline_props,
+            current_seller_external_id: new_product.user.external_id,
             existing_files: [],
             s3_url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}",
             aws_key: AWS_ACCESS_KEY,
@@ -1268,11 +1654,16 @@ describe ProductPresenter do
             cancellation_discounts_enabled: false,
             receipt_email_from: "#{new_product.user.name.presence || "Gumroad"} <noreply@#{CUSTOMERS_MAIL_DOMAIN}>",
             price_checker_enabled: false,
+            web_build_player_enabled: false,
+            has_web_builds: false,
             custom_html_pages_enabled: false,
+            auto_marketing_enabled: false,
+            waitlist: nil,
             custom_html_store_hostnames: new_product.user.custom_html_store_hostnames,
             custom_html_global_nav_hosts: VALID_REQUEST_HOSTS,
             custom_html_global_nav_paths: RendersCustomHtmlPages::GLOBAL_NAV_PATHS,
             ai_generated: false,
+            custom_attribute_name_suggestions: [],
             dropbox_api_key: DROPBOX_PICKER_API_KEY,
           }
         )
@@ -1328,14 +1719,14 @@ describe ProductPresenter do
 
     it "passes compute_description parameter to the card presenter" do
       expect(ProductPresenter::Card).to receive(:new).with(product:).and_call_original
-      expect_any_instance_of(ProductPresenter::Card).to receive(:for_web).with(request:, recommended_by: "discover", recommender_model_name: nil, target: nil, show_seller: true, affiliate_id: nil, query: nil, offer_code: nil, compute_description: false, compute_inventory: true)
+      expect_any_instance_of(ProductPresenter::Card).to receive(:for_web).with(request:, recommended_by: "discover", recommender_model_name: nil, target: nil, show_seller: true, affiliate_id: nil, query: nil, offer_code: nil, compute_description: false, compute_inventory: true, description_max_length: 100)
 
       described_class.card_for_web(product:, request:, recommended_by: "discover", compute_description: false)
     end
 
     it "defaults compute_description to true when not provided" do
       expect(ProductPresenter::Card).to receive(:new).with(product:).and_call_original
-      expect_any_instance_of(ProductPresenter::Card).to receive(:for_web).with(request:, recommended_by: "discover", recommender_model_name: nil, target: nil, show_seller: true, affiliate_id: nil, query: nil, offer_code: nil, compute_description: true, compute_inventory: true)
+      expect_any_instance_of(ProductPresenter::Card).to receive(:for_web).with(request:, recommended_by: "discover", recommender_model_name: nil, target: nil, show_seller: true, affiliate_id: nil, query: nil, offer_code: nil, compute_description: true, compute_inventory: true, description_max_length: 100)
 
       described_class.card_for_web(product:, request:, recommended_by: "discover")
     end
@@ -1429,11 +1820,49 @@ describe ProductPresenter do
     let(:presenter) { described_class.new(product: product) }
     let(:product_files) do
       product_file = product.product_files.first
-      [{ attached_product_name: product.name,  extension: "PDF", file_name: "Display Name", display_name: "Display Name", description: "Description", file_size: 50, id: product_file.external_id, is_pdf: true, pdf_stamp_enabled: false, hide_kindle_and_read_buttons: false, is_streamable: false, stream_only: false, width: nil, height: nil, is_transcoding_in_progress: false, isbn: nil, pagelength: 3, duration: nil, subtitle_files: [], url: product_file.url, thumbnail: nil, status: { type: "saved" } }]
+      [{ attached_product_name: product.name,  extension: "PDF", file_name: "Display Name", display_name: "Display Name", description: "Description", file_size: 50, id: product_file.external_id, is_pdf: true, pdf_stamp_enabled: false, hide_kindle_and_read_buttons: false, is_streamable: false, can_disable_downloads: true, web_build: nil, stream_only: false, width: nil, height: nil, is_transcoding_in_progress: false, isbn: nil, pagelength: 3, duration: nil, subtitle_files: [], url: product_file.url, thumbnail: nil, status: { type: "saved" } }]
     end
 
     it "returns existing files" do
       expect(presenter.existing_files).to eq(product_files)
+    end
+
+    it "caps the picker at the default limit when the Redis read stalls, and leaves an unset key unlimited" do
+      create(:product_file, link: product, position: 1, url: "#{S3_BASE_URL}attachments/two/one.pdf")
+      stub_const("ProductPresenter::DEFAULT_EXISTING_PRODUCT_FILES_LIMIT", 1)
+
+      expect(presenter.existing_files.size).to eq(2)
+
+      allow($redis).to receive(:get).and_call_original
+      allow($redis).to receive(:get).with(RedisKey.product_presenter_existing_product_files_limit)
+        .and_raise(Redis::TimeoutError.new("Waited 1.0 seconds"))
+
+      expect(presenter.existing_files.size).to eq(1)
+    end
+
+    context "when the seller has files on another product" do
+      let(:other_product) { create(:product, user: seller) }
+      let!(:other_file) { create(:product_file, link: other_product, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/other.pdf") }
+
+      it "offers the seller their whole library" do
+        seller_presenter = described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:))
+
+        expect(seller_presenter.existing_files.map { _1[:id] }).to match_array([product.product_files.first.external_id, other_file.external_id])
+      end
+
+      it "offers a collaborator only this product's files" do
+        collaborator = create(:collaborator, seller:, products: [product])
+        collaborator_presenter = described_class.new(product:, pundit_user: SellerContext.new(user: collaborator.affiliate_user, seller: collaborator.affiliate_user))
+
+        expect(collaborator_presenter.existing_files.map { _1[:id] }).to eq([product.product_files.first.external_id])
+      end
+
+      it "does not offer a collaborator the seller's other files from edit_props" do
+        collaborator = create(:collaborator, seller:, products: [product])
+        collaborator_presenter = described_class.new(product:, request: ActionDispatch::TestRequest.create, pundit_user: SellerContext.new(user: collaborator.affiliate_user, seller: collaborator.affiliate_user))
+
+        expect(collaborator_presenter.edit_props[:existing_files].map { _1[:id] }).to eq([product.product_files.first.external_id])
+      end
     end
 
     it "eager-loads variant_category and alive_rich_contents in edit_props variants (no N+1)" do

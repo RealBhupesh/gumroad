@@ -25,6 +25,8 @@ class Subscription < ApplicationRecord
   ALLOWED_TIME_BEFORE_FAIL_AND_UNSUBSCRIBE = 5.days
   # time before subscription fails to send reminder about card declined
   CHARGE_DECLINED_REMINDER_EMAIL = 2.days
+  # most retries of a soft-declined renewal, after the first failed attempt
+  MAX_SOFT_DECLINE_RETRIES = 4
   # time before free trial expires to send reminder email
   FREE_TRIAL_EXPIRING_REMINDER_EMAIL = 2.days
   # time to access membership manage page after requesting magic link
@@ -39,6 +41,8 @@ class Subscription < ApplicationRecord
   private_constant :AutoRenewalDiscount
 
   AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED = Object.new
+  INDIA_CARD_MANDATE_PENDING_RESTART_FEATURE = :india_card_mandate_pending_restart
+  INDIAN_CARD_MANDATE_REFUSAL_LIMIT = 3
   private_constant :AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED
 
   module ResubscriptionReason
@@ -54,6 +58,8 @@ class Subscription < ApplicationRecord
             7 => :is_installment_plan,
             8 => :renewal_disabled_due_to_indian_card_mandate,
             9 => :indian_card_mandate_requires_reauthorization,
+            10 => :vat_exempt_territory,
+            11 => :indian_card_mandate_hold_pending,
             :column => "flags",
             :flag_query_mode => :bit_operator,
             check_for_column: false
@@ -82,6 +88,7 @@ class Subscription < ApplicationRecord
   validate :installment_plans_cannot_be_cancelled_by_buyer
 
   before_create :enable_mor_fee
+  before_save :end_indian_card_mandate_hold, unless: :indian_card_mandate_held?
   after_create :update_last_payment_option
   after_save :create_interruption_event, if: -> { deactivated_at_previously_changed? }
   after_create :create_interruption_event, if: -> { deactivated_at.present? } # needed in addition to the `after_save`. See https://github.com/gumroad/web/pull/26305#discussion_r1336425626
@@ -227,10 +234,41 @@ class Subscription < ApplicationRecord
     auto_renewal_discounted_total_cents(auto, pre_discount)
   end
 
+  # The price the next charge will bill. Differs from current_subscription_price_cents only for an
+  # ownership-duration tiered code, whose tier is read as of the charge date instead of today.
+  def next_charge_price_cents(authenticated_offer_code_buyer: AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED, as_of: nil, restart_price: nil)
+    if is_installment_plan || reuse_original_discount_on_next_charge?
+      return original_purchase.minimum_paid_price_cents if restart_price
+      return current_subscription_price_cents(authenticated_offer_code_buyer:)
+    end
+
+    as_of = [as_of || (renews_at if persisted?), Time.current].compact.max
+    pre_discount = restart_price || renewal_pre_discount_total_cents
+    buyer = authenticated_offer_code_buyer.equal?(AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED) ? user : authenticated_offer_code_buyer
+    # A trial restart copies today's code to the new purchase before the renewal checks its minimum.
+    retained = auto_renewal_offer_code(authenticated_offer_code_buyer:) if restart_price
+    return auto_renewal_discounted_total_cents(retained, pre_discount) if retained && !retained.offer_code.tiered?
+
+    auto = compute_auto_renewal_offer_code(buyer, as_of:, pre_discount:, retained_code: retained&.offer_code)
+    return pre_discount unless auto
+
+    auto_renewal_discounted_total_cents(auto, pre_discount)
+  end
+
   def renewal_pre_discount_total_cents
     return cached_tiered_pwyw_renewal_pre_discount_total_cents if cached_tiered_pwyw_renewal_pre_discount_total_cents.present?
 
     original_purchase.displayed_price_cents_before_offer_code(include_deleted: true) || original_purchase.displayed_price_cents
+  end
+
+  # True only when the subscription renews at $0 for good: the next charge is free and the
+  # discount that makes it free has no end. A limited-duration code charges the pre-discount
+  # price once its cycles run out, so its receipt keeps the payment section.
+  def renews_free?
+    return false if current_subscription_price_cents.positive?
+    return true if renewal_pre_discount_total_cents.zero?
+
+    reuse_original_discount_on_next_charge? && original_purchase.purchase_offer_code_discount&.duration_in_billing_cycles.blank?
   end
 
   def auto_renewal_offer_code(authenticated_offer_code_buyer: AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED)
@@ -350,6 +388,7 @@ class Subscription < ApplicationRecord
       end
     end
     purchase.affiliate = original_purchase.affiliate if original_purchase.affiliate&.eligible_for_credit_on_renewal?(product: link)
+    purchase.inherit_direct_affiliate_from(original_purchase, eligible: ->(direct_affiliate) { direct_affiliate.eligible_for_credit_on_renewal?(product: link) })
     purchase.is_upgrade_purchase = is_upgrade_purchase if is_upgrade_purchase
     set_vat_id_for_purchase(purchase)
     purchase
@@ -369,7 +408,9 @@ class Subscription < ApplicationRecord
           )
         elsif !from_failed_charge_email
           if purchase.has_payment_network_error?
-            schedule_charge(1.hour.from_now)
+            # The money may have moved, so never follow a daily retry with this one. Booked inside a
+            # scheduled renewal it has the running job's arguments, and the job's lock drops it.
+            schedule_charge(1.hour.from_now) if earlier_renewal_failures(purchase).none?
           else
             if purchase.error_code == PurchaseErrorCode::BLOCKED_SANCTIONED_LOCATION
               # Sanctions screening rejects the renewal in a `before_create` validation, so no charge
@@ -377,12 +418,15 @@ class Subscription < ApplicationRecord
               # on the subscription is the only screened signal the subscriber can change.
               CustomerLowPriorityMailer.subscription_charge_blocked_location(id).deliver_later(queue: "low")
             elsif purchase.has_payment_error?
-              CustomerLowPriorityMailer.subscription_card_declined(id).deliver_later(queue: "low")
-              ChargeDeclinedReminderWorker.perform_in(ALLOWED_TIME_BEFORE_FAIL_AND_UNSUBSCRIBE - CHARGE_DECLINED_REMINDER_EMAIL, id)
+              # Once per missed renewal.
+              if earlier_renewal_failures(purchase).none?(&:has_retryable_payment_error?)
+                CustomerLowPriorityMailer.subscription_card_declined(id).deliver_later(queue: "low")
+                ChargeDeclinedReminderWorker.perform_in(ALLOWED_TIME_BEFORE_FAIL_AND_UNSUBSCRIBE - CHARGE_DECLINED_REMINDER_EMAIL, id)
+              end
             else
               CustomerLowPriorityMailer.subscription_charge_failed(id).deliver_later(queue: "low")
             end
-            schedule_charge(1.day.from_now) if purchase.has_retryable_payment_error?
+            schedule_soft_decline_retry(purchase) if purchase.has_retryable_payment_error?
           end
         end
 
@@ -475,7 +519,13 @@ class Subscription < ApplicationRecord
         return unless status.in?(%w[inactive missing pending])
         return unless alive?(include_pending_cancellation: false)
 
-        notify_buyer &&= !renewal_disabled_due_to_indian_card_mandate? || notify_buyer_if_already_disabled
+        if status != "pending" && indian_card_mandate_held?
+          # The hold told the buyer renewals resume once the bank confirms, so they must hear that they won't.
+          notify_buyer = true
+          self.indian_card_mandate_hold_pending = false
+        else
+          notify_buyer &&= !renewal_disabled_due_to_indian_card_mandate? || notify_buyer_if_already_disabled
+        end
         self.renewal_disabled_due_to_indian_card_mandate = true
       end
       save! if changed?
@@ -514,6 +564,29 @@ class Subscription < ApplicationRecord
         CustomerLowPriorityMailer.subscription_indian_card_mandate_invalid(id).deliver_later(queue: "low")
       end
     end
+  end
+
+  # Stripe can report a mandate active and still refuse every renewal on it (a mandate registered in another
+  # currency than the renewal's, for one). Each refusal pauses renewals again and emails the buyer, so the
+  # retries end here and the buyer is asked for a new mandate. The limit leaves room for a mandate that was
+  # only pending when the first attempts ran.
+  def end_refused_indian_card_mandate!
+    return false unless renewal_disabled_due_to_indian_card_mandate? && stripe_mandate_id.present?
+    return false if indian_card_mandate_requires_reauthorization? || indian_card_mandate_held?
+
+    card_id = credit_card_to_charge&.id
+    return false if card_id.nil?
+
+    refusals = purchases.failed
+                        .where(credit_card_id: card_id, stripe_error_code: "payment_intent_mandate_invalid")
+                        .where("created_at >= ?", end_time_of_last_paid_period || created_at)
+                        .count
+    return false if refusals < INDIAN_CARD_MANDATE_REFUSAL_LIMIT
+
+    ErrorNotifier.notify("Stripe keeps refusing an Indian card mandate it reports as usable", subscription: external_id, mandate_id: stripe_mandate_id, refusals:)
+    # The buyer was emailed at each refusal, so this sends nothing more.
+    require_indian_card_mandate_reauthorization!(clear_existing_mandate: true)
+    indian_card_mandate_requires_reauthorization?
   end
 
   def restore_indian_card_mandate_after_failed_reauthorization!(expected_credit_card_id: nil)
@@ -569,22 +642,184 @@ class Subscription < ApplicationRecord
       merchant_account.present? && !StripeIntentChargeRouting.direct_charge_account?(merchant_account)
   end
 
+  def india_card_mandate_pending_restart_enabled?
+    india_card_mandate_reliability_enabled? && Feature.active?(INDIA_CARD_MANDATE_PENDING_RESTART_FEATURE, seller)
+  end
+
+  # Pairs with `indian_card_mandate.pending_restart.held` to measure whether held buyers come back.
+  def log_indian_card_mandate_restart
+    return unless stripe_mandate_id.present? && india_card_mandate_pending_restart_enabled?
+
+    log_indian_card_mandate_hold_event("restarted")
+  end
+
+  # A live membership whose new card is saved while the bank confirms its mandate, with renewals still paused.
+  def indian_card_mandate_held?
+    indian_card_mandate_hold_pending? &&
+      renewal_disabled_due_to_indian_card_mandate? &&
+      !indian_card_mandate_requires_reauthorization? &&
+      stripe_mandate_id.present?
+  end
+
+  # True only when renewals resumed. An outdated fixing, or a mandate outside the in-force fixing's currency (or,
+  # unfixed, the listing currency), ends the hold for good; an INR listing records its fixing before resuming.
+  def resume_held_indian_card_mandate!(mandate: nil, status: nil)
+    return false unless indian_card_mandate_held?
+
+    card = credit_card_to_charge
+    return false if card.nil?
+
+    mandate, status, = indian_card_mandate_for(card.id) if status.nil?
+    unless status == "active"
+      update_renewal_for_indian_card_mandate!(status, expected_credit_card_id: card.id, mandate_id: mandate&.id)
+      return false
+    end
+
+    presentment_attributes = nil
+    fixing = current_later_charge_presentment
+    # An outdated fixing ends the hold under the lock below, whatever the SetupIntent or currency support.
+    unless fixing.present? && !indian_card_presentment_in_force?(fixing)
+      currency = fixing&.presentment_currency || indian_card_mandate_listing_currency
+      unless held_indian_card_setup_intent_matches?(card, mandate, currency)
+        ErrorNotifier.notify("Held Indian card mandate does not match its setup intent", subscription: external_id, mandate_id: mandate.id)
+        # The SetupIntent never changes, so retrying cannot help: ask the buyer for a new mandate instead.
+        transaction do
+          lock!
+          if held_indian_card_mandate_unchanged?(card, mandate)
+            require_indian_card_mandate_reauthorization!(clear_existing_mandate: true, notify_buyer_if_already_disabled: true)
+          end
+        end
+        return false
+      end
+
+      if fixing.present?
+        unless indian_card_renewal_presentment_supported?(currency)
+          ErrorNotifier.notify("Held Indian card mandate cannot bill its price fixing yet", subscription: external_id, mandate_id: mandate.id)
+          return false
+        end
+      elsif currency == Currency::INR
+        # The recovery currency can be briefly unavailable (e.g. a settlement mismatch marker), so wait it out.
+        if indian_card_recovery_presentment_currency != currency
+          ErrorNotifier.notify("Held Indian card mandate cannot record its INR fixing yet", subscription: external_id, mandate_id: mandate.id)
+          return false
+        end
+        presentment_attributes = indian_card_recovery_presentment_attributes(currency)
+        if presentment_attributes.nil?
+          ErrorNotifier.notify("Held Indian card mandate has no price fixing to record", subscription: external_id, mandate_id: mandate.id)
+          return false
+        end
+      end
+    end
+
+    resumed = false
+    outdated = false
+    transaction do
+      lock!
+      next unless held_indian_card_mandate_unchanged?(card, mandate)
+
+      fixing = current_later_charge_presentment
+      if fixing.nil?
+        later_charge_presentments.create!(**presentment_attributes, effective_from: Time.current) if presentment_attributes.present?
+      elsif !indian_card_presentment_in_force?(fixing)
+        # The mandate was approved off recovery terms, not this row, and a fixing is never superseded.
+        outdated = true
+        require_indian_card_mandate_reauthorization!(clear_existing_mandate: true, notify_buyer_if_already_disabled: true)
+        next
+      elsif fixing.presentment_currency != currency
+        # A fixing in another currency appeared after the SetupIntent check; the next run checks against it.
+        next
+      end
+      update_renewal_for_indian_card_mandate!("active", expected_credit_card_id: card.id, mandate_id: mandate.id)
+      resumed = !renewal_disabled_due_to_indian_card_mandate?
+    end
+    ErrorNotifier.notify("Held Indian card mandate has an outdated price fixing", subscription: external_id, mandate_id: mandate.id) if outdated
+    resumed
+  rescue ChargeProcessorError, ActiveRecord::RecordInvalid => e
+    ErrorNotifier.notify(e, subscription: external_id)
+    false
+  end
+
+  def log_indian_card_mandate_hold_event(event, mandate_id: stripe_mandate_id, **fields)
+    details = fields.map { |key, value| " #{key}=#{value}" }.join
+    Rails.logger.info("indian_card_mandate.pending_restart.#{event} subscription_id=#{id} mandate_id=#{mandate_id}#{details}")
+  end
+
+  # The card a restart stored while its e-mandate was still pending. Handing it back when the buyer enters the
+  # same card again stops each retry from creating another SetupIntent and mandate, and lets the retry restart
+  # once the bank confirms.
+  def reusable_pending_indian_card(billing_info: nil, authenticated_offer_code_buyer: AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED)
+    return unless india_card_mandate_pending_restart_enabled?
+    return unless renewal_disabled_due_to_indian_card_mandate? && stripe_mandate_id.present?
+    # The stored mandate was sized before the seller's price change, so the restart needs a new one.
+    return if restart_tier_price_cents.present?
+
+    card = credit_card
+    setup_intent_id = card&.stripe_setup_intent_id
+    return if setup_intent_id.blank?
+
+    _mandate, status, = indian_card_mandate_for(card.id)
+    return unless status.in?(%w[pending active])
+
+    setup_intent = ChargeProcessor.get_setup_intent(renewal_merchant_account, setup_intent_id)
+    return unless setup_intent&.succeeded? &&
+      setup_intent.mandate == stripe_mandate_id &&
+      setup_intent.customer_id == card.stripe_customer_id &&
+      setup_intent.payment_method_id == card.processor_payment_method_id &&
+      indian_card_setup_intent_terms_match?(setup_intent, billing_info:, authenticated_offer_code_buyer:)
+
+    card
+  end
+
+  def indian_card_setup_intent_terms_match?(setup_intent, billing_info: nil, authenticated_offer_code_buyer: AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED)
+    return false unless setup_intent&.usage == "off_session"
+    return false unless setup_intent.metadata[:gumroad_subscription_id] == external_id
+
+    mandate_options = setup_intent.card_mandate_options
+    return false if mandate_options.blank?
+
+    # Recompute the terms with the rate stamped when the setup intent was created, so a
+    # cached-rate refresh between setup and this validation cannot reject the mandate the
+    # buyer just approved. The stamp is server-authored metadata; a missing or unusable
+    # value falls back to the live rate (intents created before the stamp existed).
+    fixed_rate = BigDecimal(setup_intent.metadata[:gumroad_mandate_rate].to_s, exception: false)
+    fixed_rate = nil unless fixed_rate&.positive?
+    expected_terms = indian_card_mandate_terms(billing_info:, authenticated_offer_code_buyer:, fixed_rate:)
+    return false if expected_terms.blank?
+
+    mandate_options.amount_type == "maximum" &&
+      mandate_options.amount.to_i == expected_terms[:amount] &&
+      mandate_options.currency.to_s.downcase == expected_terms[:currency] &&
+      StripeChargeProcessor.indian_card_mandate_reference_for_subscription?(mandate_options.reference, external_id) &&
+      mandate_options.interval == expected_terms[:interval] &&
+      mandate_options.interval_count == expected_terms[:interval_count] &&
+      Array(mandate_options.supported_types).include?("india")
+  end
+
   def indian_card_mandate_terms(
     billing_info: nil,
     authenticated_offer_code_buyer: AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED,
-    fixed_rate: nil
+    fixed_rate: nil,
+    renewal_price_cents: nil
   )
     purchase = original_purchase
     return if purchase.nil?
 
-    renewal_price_cents = current_subscription_price_cents(authenticated_offer_code_buyer:)
+    price_override = renewal_price_cents.present?
+    renewal_price_cents ||= indian_card_mandate_renewal_price_cents(authenticated_offer_code_buyer:)
     presentment = current_later_charge_presentment
-    canonical_price_cents = LaterChargePresentment.canonical_price_cents_for(purchase)
-    canonical_price_cents = renewal_price_cents if canonical_price_cents.zero?
-    presentment_matches = presentment.present? &&
-      presentment.canonical_price_cents == canonical_price_cents &&
-      indian_card_renewal_presentment_supported?(presentment.presentment_currency) &&
-      indian_card_presentment_price_current?(presentment, purchase)
+    presentment_in_force = if presentment.nil?
+      false
+    elsif price_override
+      # The restart replaces the original purchase before the updater re-checks the fixing, so hold it against the
+      # restart price: a cross-currency row against its canonical value, a listed-currency row against its listed price too.
+      displayed_currency = (purchase[:displayed_price_currency_type].presence || link.price_currency_type).to_s.downcase
+      presentment.canonical_price_cents == indian_card_mandate_price_cents(purchase, renewal_price_cents, fixed_rate:, price_override:) &&
+        (presentment.presentment_currency != displayed_currency || presentment.presentment_price_cents == renewal_price_cents)
+    else
+      indian_card_presentment_in_force?(presentment, purchase, renewal_price_cents:)
+    end
+    presentment_matches = presentment_in_force &&
+      indian_card_renewal_presentment_supported?(presentment.presentment_currency)
     recovery_currency = indian_card_recovery_presentment_currency unless presentment_matches
     price_cap_rate = if presentment_matches
       purchase.rate_converted_to_usd.presence
@@ -594,10 +829,19 @@ class Subscription < ApplicationRecord
     price_cap_cents = indian_card_mandate_price_cents(
       purchase,
       renewal_price_cents,
-      fixed_rate: price_cap_rate
+      fixed_rate: price_cap_rate,
+      price_override:
     )
+    # update_current_plan! gives the re-priced purchase the original purchase's VAT ID when the
+    # subscription has none, and that purchase then stores it on the subscription.
+    buyer_vat_id = price_override ? business_vat_id.presence || purchase.purchase_sales_tax_info&.business_vat_id : business_vat_id
     canonical_cap_cents = if billing_info.present?
-      indian_card_mandate_amount_for_billing_info(purchase, billing_info, price_cap_cents)
+      indian_card_mandate_amount_for_billing_info(purchase, billing_info, price_cap_cents, buyer_vat_id:)
+    elsif price_override
+      # The purchase's stored total is the old price; re-derive tax on the restart price.
+      # A free-trial re-check sizes from the reloaded purchase, which has no VAT ID in memory.
+      indian_card_mandate_amount_for_billing_info(purchase, purchase.slice(:country, :state, :zip_code), price_cap_cents,
+                                                  buyer_vat_id: (buyer_vat_id unless purchase.is_free_trial_purchase?))
     else
       purchase.mandate_maximum_amount_cents(fixed_rate: (fixed_rate if recovery_currency.present?))
     end
@@ -619,11 +863,13 @@ class Subscription < ApplicationRecord
     end
     if price_rate.present?
       variable_cap_cents = [canonical_cap_cents - price_cap_cents, 0].max
-      if recovery_currency.present? && billing_info.blank?
+      if recovery_currency.present? && billing_info.blank? && !price_override
         # The canonical cap keeps signup-rate dollars while the recovery price cap uses the
         # current rate; FX drift between the two bases must not consume the tax/shipping
         # headroom. Floor the variable part at the cap's own non-price part — the same
         # pre-discount price basis mandate_maximum_amount_cents scaled, at the same rate.
+        # A restart override's canonical cap is already on today's basis; this floor would add
+        # phantom headroom that the post-restart exact-amount validation rejects.
         price_basis_cents = if purchase.is_free_trial_purchase?
           price_cap_cents
         else
@@ -642,7 +888,7 @@ class Subscription < ApplicationRecord
         # The listed price converts to rounded USD cents and back, which can land a few
         # paise below the exact amount the recovered fixing will bill; a cap below the
         # fixed renewal amount guarantees a decline. Floor at the exact listed price.
-        listed_price_floor_cents = purchase.mandate_maximum_displayed_price_cents.to_i
+        listed_price_floor_cents = price_override ? 0 : purchase.mandate_maximum_displayed_price_cents.to_i
         listed_price_floor_cents = renewal_price_cents.to_i if listed_price_floor_cents.zero?
         price_part_cents = [price_part_cents, listed_price_floor_cents].max
       end
@@ -660,42 +906,79 @@ class Subscription < ApplicationRecord
   # mandate the buyer just approved.
   def indian_card_mandate_terms_with_rate(
     billing_info: nil,
-    authenticated_offer_code_buyer: AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED
+    authenticated_offer_code_buyer: AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED,
+    renewal_price_cents: nil
   )
     2.times do
-      terms = indian_card_mandate_terms(billing_info:, authenticated_offer_code_buyer:)
+      terms = indian_card_mandate_terms(billing_info:, authenticated_offer_code_buyer:, renewal_price_cents:)
       return [terms, nil] if terms.blank? || terms[:currency] == Currency::USD
 
       rate = get_rate(terms[:currency])
-      pinned = indian_card_mandate_terms(billing_info:, authenticated_offer_code_buyer:, fixed_rate: rate)
+      pinned = indian_card_mandate_terms(billing_info:, authenticated_offer_code_buyer:, fixed_rate: rate, renewal_price_cents:)
       # A concurrent re-fixing can flip the terms currency between the two reads; the rate
       # must belong to the currency it prices, so retry, then give up on pinning.
       return [pinned, rate] if pinned.present? && pinned[:currency] == terms[:currency]
     end
 
-    [indian_card_mandate_terms(billing_info:, authenticated_offer_code_buyer:), nil]
+    [indian_card_mandate_terms(billing_info:, authenticated_offer_code_buyer:, renewal_price_cents:), nil]
+  end
+
+  def changed_tier_price_cents(authenticated_offer_code_buyer:)
+    price = tier_price&.price_cents
+    return if price.nil? || current_subscription_price_cents(authenticated_offer_code_buyer:) / original_purchase.quantity == price
+
+    price * original_purchase.quantity
+  end
+
+  # What restarting this ended membership will re-price it to: the tier's current price, when the
+  # seller changed it since purchase. Nil when the restart keeps the honored price.
+  def restart_tier_price_cents
+    return if alive?(include_pending_cancellation: false) || is_installment_plan
+    return if tier&.customizable_price?
+    # A discount changes the re-priced renewal total, so only the undiscounted restart has a known price.
+    return if original_purchase&.purchase_offer_code_discount.present? || auto_renewal_offer_code.present?
+
+    quantity = original_purchase&.quantity.to_i
+    tier_price_cents = tier_price&.price_cents
+    return if quantity < 1 || tier_price_cents.blank?
+
+    new_price_cents = tier_price_cents * quantity
+    new_price_cents if new_price_cents != current_subscription_price_cents
   end
 
   def future_subscription_charge?(authenticated_offer_code_buyer: AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED)
     return false if charges_completed?
     return true if current_subscription_price_cents(authenticated_offer_code_buyer:).positive?
+    # An ownership-tiered code can make this period free while the next charge is paid.
+    return true if next_charge_price_cents.positive?
 
     discount = original_purchase&.purchase_offer_code_discount
     discount&.duration_in_billing_cycles.present? && renewal_pre_discount_total_cents.positive?
   end
 
-  def indian_card_mandate_price_cents(purchase, renewal_price_cents, fixed_rate: nil)
-    displayed_price_cents = purchase.mandate_maximum_displayed_price_cents
+  # The renewal price a mandate must cover. An ownership-tiered code can make this period free while the next charge is
+  # paid; sizing at today's $0 would register no mandate. A positive current price keeps today's sizing unchanged.
+  def indian_card_mandate_renewal_price_cents(authenticated_offer_code_buyer: AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED)
+    current_price_cents = current_subscription_price_cents(authenticated_offer_code_buyer:)
+    current_price_cents.positive? ? current_price_cents : next_charge_price_cents
+  end
+
+  def indian_card_mandate_price_cents(purchase, renewal_price_cents, fixed_rate: nil, price_override: false)
+    if purchase.installment_plan_relisted_in_another_currency?
+      return get_usd_cents(link.price_currency_type, renewal_price_cents, rate: fixed_rate)
+    end
+
+    displayed_price_cents = price_override ? renewal_price_cents : purchase.mandate_maximum_displayed_price_cents
     displayed_price_cents = renewal_price_cents if displayed_price_cents.zero?
     displayed_currency = purchase[:displayed_price_currency_type].presence || link.price_currency_type
     get_usd_cents(displayed_currency, displayed_price_cents, rate: fixed_rate)
   end
 
-  def indian_card_mandate_amount_for_billing_info(purchase, billing_info, price_cents)
+  def indian_card_mandate_amount_for_billing_info(purchase, billing_info, price_cents, buyer_vat_id: business_vat_id)
     purchase.indian_card_mandate_amount_for_billing_info(
       billing_info,
       price_cents,
-      buyer_vat_id: business_vat_id
+      buyer_vat_id:
     )
   end
 
@@ -703,6 +986,15 @@ class Subscription < ApplicationRecord
     amount = BigDecimal(canonical_cents.to_s) * BigDecimal(currency_units_per_usd.to_s)
     amount /= 100 if is_currency_type_single_unit?(currency)
     amount.ceil
+  end
+
+  # Whether mandate terms are sized off this fixing, leaving out the transient renewal-currency support check.
+  def indian_card_presentment_in_force?(presentment, purchase = original_purchase, renewal_price_cents: nil)
+    return false if purchase.nil?
+
+    canonical_price_cents = LaterChargePresentment.canonical_price_cents_for(purchase)
+    canonical_price_cents = renewal_price_cents || current_subscription_price_cents if canonical_price_cents.zero?
+    presentment.canonical_price_cents == canonical_price_cents && indian_card_presentment_price_current?(presentment, purchase)
   end
 
   # A listed-currency fixing is only current while its fixed price equals the plan's listed
@@ -743,16 +1035,23 @@ class Subscription < ApplicationRecord
   def indian_card_recovery_presentment_currency
     return unless india_card_mandate_reliability_enabled?
 
-    purchase = original_purchase
-    return if purchase.nil?
+    return if original_purchase.nil?
 
     currency = Currency::INR
-    return unless link.price_currency_type.to_s.downcase == currency
-    displayed_currency = purchase[:displayed_price_currency_type].presence || link.price_currency_type
-    return unless displayed_currency.to_s.downcase == currency
+    return unless indian_card_mandate_listing_currency == currency
     return unless indian_card_renewal_presentment_supported?(currency)
 
     currency
+  end
+
+  # The currency a held mandate's SetupIntent was approved in. Unlike the recovery currency, it never changes.
+  def indian_card_mandate_listing_currency
+    displayed_currency = original_purchase&.[](:displayed_price_currency_type).presence || link.price_currency_type
+    if link.price_currency_type.to_s.downcase == Currency::INR && displayed_currency.to_s.downcase == Currency::INR
+      Currency::INR
+    else
+      Currency::USD
+    end
   end
 
   # The renewal lane refuses to invent a buyer-currency amount without a stored row, so a
@@ -762,6 +1061,40 @@ class Subscription < ApplicationRecord
     currency = indian_card_recovery_presentment_currency
     return if currency.blank?
 
+    attributes = indian_card_recovery_presentment_attributes(currency)
+    return if attributes.nil?
+
+    purchase = original_purchase
+    presentment_price_cents = attributes[:presentment_price_cents]
+    with_lock do
+      current = current_later_charge_presentment
+      if current.present?
+        # A same-currency fixing at the plan's current price stays authoritative: FX
+        # re-fixing keeps the price and only moves the canonical value, which the renewal
+        # lane re-fixes itself. At any other price the mandate was approved off recovery
+        # terms, so the row must be superseded even when its canonical value matches.
+        return if current.presentment_currency == currency &&
+                  current.presentment_price_cents == presentment_price_cents
+        # Keep a cross-currency row exactly when indian_card_mandate_terms would bill it —
+        # the mandate was then approved in that row's currency, not in the recovery
+        # currency. Same predicate set as presentment_matches.
+        return if current.presentment_currency != currency &&
+                  current.canonical_price_cents == LaterChargePresentment.canonical_price_cents_for(purchase) &&
+                  indian_card_renewal_presentment_supported?(current.presentment_currency) &&
+                  indian_card_presentment_price_current?(current, purchase)
+      end
+
+      later_charge_presentments.create!(**attributes, effective_from: Time.current)
+    end
+  rescue ActiveRecord::RecordInvalid => e
+    # The reauthorization already succeeded; a failed fixing only delays recovery until the
+    # next renewal pauses again, so report it instead of failing the buyer's update.
+    ErrorNotifier.notify(e, subscription: external_id)
+    nil
+  end
+
+  # The listed-currency fixing a recovery would record, or nil when there is none to record. May fetch a rate.
+  def indian_card_recovery_presentment_attributes(currency)
     # Record the price the renewal will actually bill — the currently authorized renewal
     # amount, not the signup price, which stays discounted after a limited-duration
     # discount ends. The signup canonical and rate apply only while the two agree.
@@ -781,38 +1114,13 @@ class Subscription < ApplicationRecord
     end
     return unless canonical_price_cents.positive?
 
-    with_lock do
-      current = current_later_charge_presentment
-      if current.present?
-        # A same-currency fixing at the plan's current price stays authoritative: FX
-        # re-fixing keeps the price and only moves the canonical value, which the renewal
-        # lane re-fixes itself. At any other price the mandate was approved off recovery
-        # terms, so the row must be superseded even when its canonical value matches.
-        return if current.presentment_currency == currency &&
-                  current.presentment_price_cents == presentment_price_cents
-        # Keep a cross-currency row exactly when indian_card_mandate_terms would bill it —
-        # the mandate was then approved in that row's currency, not in the recovery
-        # currency. Same predicate set as presentment_matches.
-        return if current.presentment_currency != currency &&
-                  current.canonical_price_cents == LaterChargePresentment.canonical_price_cents_for(purchase) &&
-                  indian_card_renewal_presentment_supported?(current.presentment_currency) &&
-                  indian_card_presentment_price_current?(current, purchase)
-      end
-
-      later_charge_presentments.create!(
-        processor: StripeChargeProcessor.charge_processor_id,
-        presentment_currency: currency,
-        presentment_price_cents:,
-        canonical_price_cents:,
-        signup_currency_units_per_usd: rate,
-        effective_from: Time.current
-      )
-    end
-  rescue ActiveRecord::RecordInvalid => e
-    # The reauthorization already succeeded; a failed fixing only delays recovery until the
-    # next renewal pauses again, so report it instead of failing the buyer's update.
-    ErrorNotifier.notify(e, subscription: external_id)
-    nil
+    {
+      processor: StripeChargeProcessor.charge_processor_id,
+      presentment_currency: currency,
+      presentment_price_cents:,
+      canonical_price_cents:,
+      signup_currency_units_per_usd: rate,
+    }
   end
 
   def indian_card_renewal_presentment_supported?(currency)
@@ -875,6 +1183,23 @@ class Subscription < ApplicationRecord
     [mandate, status, source]
   end
 
+  def active_indian_card_mandate_setup_intent
+    card = credit_card_to_charge
+    return if card.nil? || card.stripe_setup_intent_id.blank? || stripe_mandate_id.blank?
+
+    _mandate, status, = indian_card_mandate_for(card.id)
+    return unless status == "active"
+
+    setup_intent = ChargeProcessor.get_setup_intent(renewal_merchant_account, card.stripe_setup_intent_id)
+    setup_intent if setup_intent&.succeeded? &&
+      setup_intent.mandate == stripe_mandate_id &&
+      setup_intent.customer_id == card.stripe_customer_id &&
+      setup_intent.payment_method_id == card.processor_payment_method_id
+  rescue ChargeProcessorError => e
+    ErrorNotifier.notify(e, subscription: external_id)
+    nil
+  end
+
   def refresh_indian_card_mandate!
     card = credit_card_to_charge
     return "missing" if card.nil?
@@ -903,14 +1228,51 @@ class Subscription < ApplicationRecord
     process_purchase!(purchase, from_failed_charge_email, off_session:)
   end
 
-  def schedule_charge(scheduled_time)
-    RecurringChargeWorker.perform_at(scheduled_time, id)
+  # A soft decline is retried once a day while the subscription is inside its grace period, at most
+  # MAX_SOFT_DECLINE_RETRIES times for one missed renewal. Hard declines never reach this.
+  def schedule_soft_decline_retry(failed_purchase)
+    earlier_failures = earlier_renewal_failures(failed_purchase)
+    return if earlier_failures.size >= MAX_SOFT_DECLINE_RETRIES
+    # After any other failure the money may have moved.
+    return unless earlier_failures.all?(&:has_retryable_payment_error?)
+    # Can stay in progress for 26 hours, and paying by hand meanwhile would charge twice.
+    return if failed_purchase.is_an_async_off_session_charge_in_india?
+
+    retry_at = 1.day.from_now
+    return if retry_at >= terminate_by
+
+    schedule_charge(retry_at, retry_of: failed_purchase)
+  end
+
+  # Failures of the current missed renewal. A failed plan change inside the paid period is not one, and
+  # the grace period bounds the search when refunds move the end of the paid period far back.
+  def earlier_renewal_failures(purchase)
+    since = [end_time_of_last_paid_period, ALLOWED_TIME_BEFORE_FAIL_AND_UNSUBSCRIBE.ago].compact.max
+    purchases.failed.where("purchases.id < ? AND purchases.created_at >= ?", purchase.id, since)
+  end
+
+  def schedule_charge(scheduled_time, retry_of: nil)
+    # A retry is booked inside the job, whose lock drops one with the same arguments.
+    RecurringChargeWorker.perform_at(scheduled_time, *(retry_of ? [id, false, nil, retry_of.id] : [id]))
     Rails.logger.info("Scheduled RecurringChargeWorker(#{id}) to run at #{scheduled_time}")
   end
 
   def schedule_renewal_reminder
     return unless send_renewal_reminders?
     RecurringChargeReminderWorker.perform_at(send_renewal_reminder_at, id)
+    schedule_advance_renewal_reminder
+  end
+
+  def schedule_advance_renewal_reminder
+    remind_at = advance_renewal_reminder_at
+    return if remind_at.nil? || remind_at <= Time.current
+
+    RecurringChargeReminderWorker.perform_at(remind_at, id, RecurringChargeReminderWorker::ADVANCE)
+  end
+
+  def advance_renewal_reminder_at
+    lead = BasePrice::Recurrence.renewal_advance_reminder_email_days(recurrence)
+    renews_at - lead if lead
   end
 
   def send_renewal_reminders?
@@ -952,15 +1314,25 @@ class Subscription < ApplicationRecord
         return if renewal_disabled_due_to_indian_card_mandate?
       end
 
-      was_recently_failed = purchases.failed.where("created_at > ?", ALLOWED_TIME_BEFORE_SENDING_REPEATED_CANCELLATION_EMAIL_TO_CREATOR.ago).exists?
-
       self.failed_at = Time.current
       self.deactivate!
 
       CustomerLowPriorityMailer.subscription_autocancelled(id).deliver_later(queue: "low")
 
-      if seller.enable_payment_email? && !was_recently_failed
-        ContactingCreatorMailer.subscription_autocancelled(id).deliver_later(queue: "critical")
+      if seller.enable_payment_email?
+        creator_notices = SentEmailInfo.where(key: SentEmailInfo.mailer_key_digest("ContactingCreatorMailer", "subscription_autocancelled", id))
+        unless creator_notices.where("created_at > ?", ALLOWED_TIME_BEFORE_SENDING_REPEATED_CANCELLATION_EMAIL_TO_CREATOR.ago).exists?
+          # Retain expired notice identities for delayed deliveries and SMTP retries.
+          if (previous_notice = creator_notices.first)
+            previous_notice.update!(key: SentEmailInfo.mailer_key_digest("ContactingCreatorMailer", "subscription_autocancelled", id, previous_notice.id))
+          end
+          notice = creator_notices.create!
+
+          enqueued = SubscriptionCancellationEmailJob.set(queue: "critical").perform_later(
+            "ContactingCreatorMailer", "subscription_autocancelled", "deliver_now", args: [id], sent_email_info_id: notice.id
+          )
+          raise UpdateFailed, "Could not enqueue creator cancellation email" unless enqueued
+        end
       end
 
       send_cancelled_notification_webhook
@@ -1026,6 +1398,22 @@ class Subscription < ApplicationRecord
     end
   end
 
+  def variants_for_plan_change(selected, scheduled: false)
+    return selected unless link.is_legacy_subscription?
+
+    current = original_purchase.variant_attributes
+    return selected.compact if current.empty?
+
+    replacements = selected.compact.index_by(&:variant_category_id)
+    # Checkout can offer a new category. Older scheduled changes can name one the member never bought.
+    if !scheduled && replacements.one? && current.none? { |version| replacements.key?(version.variant_category_id) }
+      active_categories = link.variant_categories_alive.ids
+      return replacements.values + current.select { |version| active_categories.include?(version.variant_category_id) }
+    end
+
+    current.map { |version| replacements.fetch(version.variant_category_id, version) }
+  end
+
   # creates a new original subscription purchase & archives the existing one.
   # Any changes to the subscription made here must be reverted in `Subscription::UpdaterService#restore_original_purchase`
   def update_current_plan!(new_variants:, new_price:, new_quantity: nil, perceived_price_cents: nil, is_applying_plan_change: false, skip_preparing_for_charge: false, offer_code: nil, clear_discount: false, clear_deleted_discount: false, authenticated_offer_code_buyer: AUTHENTICATED_OFFER_CODE_BUYER_NOT_PROVIDED, submitted_pre_discount_price_cents: nil, once_per_cart_discount_allocation: nil)
@@ -1050,7 +1438,7 @@ class Subscription < ApplicationRecord
       new_purchase.is_applying_plan_change = is_applying_plan_change
       # avoid preparing chargeable, in cases where we simply want to calculate the new price
       new_purchase.skip_preparing_for_charge = skip_preparing_for_charge
-      new_purchase.variant_attributes = link.is_tiered_membership? ? new_variants : original_purchase.variant_attributes
+      new_purchase.variant_attributes = variants_for_plan_change(new_variants, scheduled: is_applying_plan_change)
       new_purchase.is_original_subscription_purchase = true
       new_purchase.perceived_price_cents = perceived_price_cents
       new_purchase.submitted_pre_discount_price_cents = submitted_pre_discount_price_cents
@@ -1059,9 +1447,6 @@ class Subscription < ApplicationRecord
       new_purchase.business_vat_id = business_vat_id.presence || original_purchase.purchase_sales_tax_info&.business_vat_id
       new_purchase.quantity = new_quantity if new_quantity.present?
       original_purchase.purchase_custom_fields.each { new_purchase.purchase_custom_fields << _1.dup }
-
-      license = original_purchase.license
-      license.purchase = new_purchase if license.present?
 
       # update price
       self.price = new_price
@@ -1075,9 +1460,11 @@ class Subscription < ApplicationRecord
       if once_per_cart_discount_allocation.present?
         new_purchase.offer_code = offer_code
         new_purchase.purchase_offer_code_discount = nil
+        new_purchase.is_discount_duration_start = true
       elsif offer_code.present?
         new_purchase.offer_code = offer_code
         new_purchase.purchase_offer_code_discount = nil
+        new_purchase.is_discount_duration_start = true
       elsif clear_discount && new_purchase.offer_code == original_purchase.offer_code && !new_purchase.offer_code&.tiered?
         new_purchase.offer_code = nil
         new_purchase.purchase_offer_code_discount = nil
@@ -1135,6 +1522,8 @@ class Subscription < ApplicationRecord
       # update email infos once new_purchase is successfully saved
       email_infos = original_purchase.email_infos
       email_infos.each { |email| email.update!(purchase_id: new_purchase.id) }
+
+      original_purchase.license&.update!(purchase_id: new_purchase.id)
 
       # update the purchase associated with comments
       Comment.where(purchase: original_purchase).update_all(purchase_id: new_purchase.id)
@@ -1224,20 +1613,26 @@ class Subscription < ApplicationRecord
     end
   end
 
-  def expected_completion_time
-    return nil unless has_fixed_length?
+  def expected_final_charge_time
+    return nil unless has_fixed_length? && remaining_charges_count.positive?
 
-    # end_time_of_last_paid_period is nil when the subscription has no
-    # successful, non-refunded/non-chargedback charge and no free trial (for
-    # example, when the only installment charge was refunded or charged back).
-    # In that case there is no anchor date to project the final charge from.
+    # Nil when no successful, non-refunded charge or free trial anchors the schedule.
     return nil if end_time_of_last_paid_period.nil?
 
-    end_time_of_last_paid_period + period * remaining_charges_count
+    # end_time_of_last_paid_period is already the next charge date, so only the charges after it add a period.
+    end_time_of_last_paid_period + period * (remaining_charges_count - 1)
   end
 
   def send_renewal_reminder_at
-    [end_time_of_subscription - BasePrice::Recurrence.renewal_reminder_email_days(recurrence), Time.current].max
+    [renews_at - BasePrice::Recurrence.renewal_reminder_email_days(recurrence), Time.current].max
+  end
+
+  # The charge date renewal reminders announce. end_time_of_subscription ends access now once the latest
+  # charge is refunded or charged back, but RecurringChargeWorker still bills a period after that charge
+  # unless every installment is disputed.
+  def renews_at
+    billed_after_reversal = purchases.last&.chargedback_not_reversed_or_refunded? && !all_charges_disputed? && last_purchase_at.present?
+    billed_after_reversal ? last_purchase_at + period : end_time_of_subscription
   end
 
   def overdue_for_charge?
@@ -1381,6 +1776,10 @@ class Subscription < ApplicationRecord
     update!(business_vat_id: vat_id) if vat_id.present? && business_vat_id.blank?
   end
 
+  def mark_vat_exempt_territory!
+    update!(vat_exempt_territory: true) unless vat_exempt_territory?
+  end
+
   def last_resubscribed_at
     if defined?(@_last_resubscribed_at)
       @_last_resubscribed_at
@@ -1407,7 +1806,7 @@ class Subscription < ApplicationRecord
 
   def send_restart_notifications!(reason = nil)
     CustomerMailer.subscription_restarted(id, reason).deliver_later(queue: "critical")
-    ContactingCreatorMailer.subscription_restarted(id).deliver_later(queue: "critical")
+    ContactingCreatorMailer.subscription_restarted(id).deliver_later(queue: "critical") if seller.enable_payment_email?
     send_restarted_notification_webhook
   end
 
@@ -1552,6 +1951,24 @@ class Subscription < ApplicationRecord
     free_trial_ends_at.to_fs(:formatted_date_full_month)
   end
 
+  # Memberships whose `status` is "pending_failure", as SQL mirroring `pending_failure?`. Only subscriptions with
+  # the Indian-mandate flag go through Ruby: that exception depends on the card and a feature flag.
+  # `purchases` has no (subscription_id, created_at) index, so finding a membership's newest purchase reads all of
+  # its renewals; the seller's failed purchases narrow that to memberships that have ever failed.
+  def self.pending_failure_ids_for(seller, product: nil)
+    ever_failed = Purchase.where(seller_id: seller.id, purchase_state: "failed").where.not(subscription_id: nil).select(:subscription_id)
+    newest_purchase_state = Purchase.where("purchases.subscription_id = subscriptions.id")
+      .order(created_at: :desc, id: :desc).limit(1).select(:purchase_state)
+    scope = active.not_is_installment_plan.where(seller_id: seller.id, deactivated_at: nil, id: ever_failed)
+      .where("(#{newest_purchase_state.to_sql}) = ?", "failed")
+    scope = scope.where(link_id: product.id) if product
+    mandate_flag = flag_mapping["flags"][:renewal_disabled_due_to_indian_card_mandate]
+    ids, mandate_ids = scope.pluck(:id, :flags).partition { |_, flags| flags & mandate_flag == 0 }.map { |rows| rows.map(&:first) }
+    return ids if mandate_ids.empty?
+
+    ids + where(id: mandate_ids).select { _1.status == "pending_failure" }.map(&:id)
+  end
+
   def pending_failure?
     return false unless alive?
     # Use in-memory traversal when `purchases` is already preloaded
@@ -1596,7 +2013,20 @@ class Subscription < ApplicationRecord
     return true if is_installment_plan
 
     duration = original_purchase.purchase_offer_code_discount&.duration_in_billing_cycles
-    duration.blank? || purchases.successful.count < duration
+    duration.blank? || charges_under_current_discount_count < duration
+  end
+
+  # Charges made since the current offer code was applied. A code applied when the membership
+  # changed plan or restarted starts its count on that plan's original purchase; a code carried over
+  # from the first purchase counts every charge.
+  def charges_under_current_discount_count
+    scope = purchases.successful
+    discount_start = purchases.is_original_subscription_purchase
+      .is_discount_duration_start
+      .where(id: ..original_purchase.id)
+      .order(:id)
+      .last
+    discount_start ? scope.where(id: discount_start.id..).count : scope.count
   end
 
   def cookie_key
@@ -1649,38 +2079,40 @@ class Subscription < ApplicationRecord
       PostToPingEndpointsWorker.perform_in(*args)
     end
 
-    def compute_auto_renewal_offer_code(offer_code_buyer)
+    def compute_auto_renewal_offer_code(offer_code_buyer, as_of: nil, pre_discount: nil, retained_code: nil)
       return nil if is_installment_plan
       return nil if link.nil? || original_purchase.nil?
       return nil if reuse_original_discount_on_next_charge?
 
-      product_codes = link.offer_codes.alive.renewal_eligible.includes(:ownership_products)
-      universal_codes = link.universal_offer_codes.renewal_eligible.includes(:ownership_products)
-      original_tiered_offer_code = original_renewal_offer_code if original_renewal_offer_code&.tiered?
+      product_codes = link.offer_codes.alive.renewal_eligible.includes(:ownership_products, :ownership_variants)
+      universal_codes = link.universal_offer_codes.renewal_eligible.includes(:ownership_products, :ownership_variants)
+      retained_code ||= original_renewal_offer_code
+      original_tiered_offer_code = retained_code if retained_code&.tiered?
       candidates = (product_codes.to_a + universal_codes.to_a + [original_tiered_offer_code].compact).uniq
       return nil if candidates.empty?
 
+      pre_discount ||= renewal_pre_discount_total_cents
       candidates
         .filter_map do |offer_code|
-          next unless eligible_auto_renewal_offer_code?(offer_code)
+          next unless eligible_auto_renewal_offer_code?(offer_code, pre_discount, retained_code)
 
-          resolved = offer_code.evaluate_for_buyer(offer_code_buyer, product: link, fallback_purchase: original_purchase)
+          resolved = offer_code.evaluate_for_buyer(offer_code_buyer, product: link, fallback_purchase: original_purchase, as_of:)
           auto_discount = auto_renewal_discount_for(offer_code, resolved)
           next if auto_discount.nil?
-          discounted_total = auto_renewal_discounted_total_cents(auto_discount, renewal_pre_discount_total_cents)
-          [auto_discount, renewal_pre_discount_total_cents - discounted_total]
+          discounted_total = auto_renewal_discounted_total_cents(auto_discount, pre_discount)
+          [auto_discount, pre_discount - discounted_total]
         end
         .max_by(&:last)
         &.first
     end
 
-    def eligible_auto_renewal_offer_code?(offer_code)
-      is_original = offer_code == original_renewal_offer_code
+    def eligible_auto_renewal_offer_code?(offer_code, pre_discount, retained_code)
+      is_original = offer_code == retained_code
       return false if offer_code.inactive? && !is_original
       return false if offer_code.duration_in_billing_cycles.present?
       return false unless is_original || offer_code.is_valid_for_purchase?(purchase_quantity: renewal_purchase_quantity)
       return false if !is_original && offer_code.minimum_quantity.present? && offer_code.minimum_quantity > renewal_purchase_quantity
-      return false if !is_original && offer_code.minimum_amount_cents.present? && offer_code.minimum_amount_cents > renewal_pre_discount_total_cents
+      return false if !is_original && offer_code.minimum_amount_cents.present? && offer_code.minimum_amount_cents > pre_discount
 
       true
     end
@@ -1758,6 +2190,9 @@ class Subscription < ApplicationRecord
     def installment_plans_cannot_be_cancelled_by_buyer
       return unless is_installment_plan?
       return unless cancelled_at_changed?(from: nil)
+      # An admin cancel runs on the buyer's behalf (support request), not from the buyer's
+      # manage page, so it stays allowed; buyers still cannot cancel plans themselves.
+      return if cancelled_by_admin?
 
       errors.add(:base, "Installment plans cannot be cancelled by the customer") if cancelled_by_buyer?
     end
@@ -1842,6 +2277,26 @@ class Subscription < ApplicationRecord
 
     def enable_mor_fee
       self.mor_fee_applicable = true
+    end
+
+    def end_indian_card_mandate_hold
+      self.indian_card_mandate_hold_pending = false
+    end
+
+    def held_indian_card_mandate_unchanged?(card, mandate)
+      indian_card_mandate_held? && credit_card_to_charge&.id == card.id && stripe_mandate_id == mandate.id
+    end
+
+    # Fetches the SetupIntent: it must be the one that created this mandate, for this subscription, in this currency.
+    def held_indian_card_setup_intent_matches?(card, mandate, currency)
+      return false if card.stripe_setup_intent_id.blank?
+
+      setup_intent = ChargeProcessor.get_setup_intent(renewal_merchant_account, card.stripe_setup_intent_id)
+      setup_intent.present? &&
+        setup_intent.mandate == mandate.id &&
+        mandate.id == stripe_mandate_id &&
+        setup_intent.metadata[:gumroad_subscription_id] == external_id &&
+        setup_intent.card_mandate_options&.currency.to_s.downcase == currency
     end
 
     def assign_seller

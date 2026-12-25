@@ -155,6 +155,42 @@ describe CreatorAnalytics::Web do
   end
 
   describe "#by_referral" do
+    %w[day hour].each do |interval|
+      it "combines domains with the same display name within each #{interval} bucket" do
+        %w[api.twitter.com t.co twitter.com].each.with_index do |domain, index|
+          (index + 1).times do
+            add_page_view(@products[0], Time.utc(2021, 1, 2, 10, 15), referrer_domain: domain)
+            create(:purchase, link: @products[0], created_at: Time.utc(2021, 1, 2, 10, 15), referrer: "https://#{domain}", price_cents: (index + 1) * 100)
+          end
+        end
+        add_page_view(@products[0], Time.utc(2021, 1, 2, 11), referrer_domain: "t.co")
+        create(:purchase, link: @products[0], created_at: Time.utc(2021, 1, 2, 11), referrer: "https://t.co", price_cents: 400)
+        add_page_view(@products[1], Time.utc(2021, 1, 2, 10), referrer_domain: "twitter.com")
+        create(:purchase, link: @products[1], created_at: Time.utc(2021, 1, 2, 10), referrer: "https://twitter.com", price_cents: 500)
+        ProductPageView.__elasticsearch__.refresh_index!
+        index_model_records(Purchase)
+
+        dates = interval == "day" ? (Date.new(2021, 1, 1)..Date.new(2021, 1, 3)).to_a : [Date.new(2021, 1, 2)]
+        result = described_class.new(user: @user, dates:, interval:).by_referral.fetch(:by_referral)
+
+        if interval == "day"
+          expect(result[:views][@products[0].unique_permalink]).to eq("Twitter" => [0, 7, 0], "Google" => [0, 0, 2], "direct" => [1, 0, 1])
+          expect(result[:sales][@products[0].unique_permalink]).to eq("Twitter" => [0, 7, 0], "Google" => [0, 0, 1], "direct" => [1, 0, 1])
+          expect(result[:totals][@products[0].unique_permalink]).to eq("Twitter" => [0, 1800, 0], "Google" => [0, 0, 100], "direct" => [100, 0, 100])
+          expect(result[:views][@products[1].unique_permalink]["Twitter"]).to eq([0, 1, 0])
+          expect(result[:sales][@products[1].unique_permalink]["Twitter"]).to eq([0, 1, 0])
+          expect(result[:totals][@products[1].unique_permalink]["Twitter"]).to eq([0, 500, 0])
+        else
+          expect(result[:views][@products[0].unique_permalink]).to eq("Twitter" => [0] * 10 + [6, 1] + [0] * 12)
+          expect(result[:sales][@products[0].unique_permalink]).to eq("Twitter" => [0] * 10 + [6, 1] + [0] * 12)
+          expect(result[:totals][@products[0].unique_permalink]).to eq("Twitter" => [0] * 10 + [1400, 400] + [0] * 12)
+          expect(result[:views][@products[1].unique_permalink]).to eq("Twitter" => [0] * 10 + [1] + [0] * 13)
+          expect(result[:sales][@products[1].unique_permalink]).to eq("Twitter" => [0] * 10 + [1] + [0] * 13)
+          expect(result[:totals][@products[1].unique_permalink]).to eq("Twitter" => [0] * 10 + [500] + [0] * 13)
+        end
+      end
+    end
+
     it "returns expected data" do
       expected_result = {
         dates_and_months: [
@@ -197,6 +233,73 @@ describe CreatorAnalytics::Web do
       }
 
       expect(@service.by_referral).to eq(expected_result)
+    end
+
+    context "when Elasticsearch returns buckets dated outside the requested window" do
+      def stub_referral_buckets(views:, sales:)
+        allow(CreatorAnalytics::ProductPageViews).to receive(:new).and_return(
+          instance_double(CreatorAnalytics::ProductPageViews, by_product_and_referrer_and_date: views)
+        )
+        allow(CreatorAnalytics::Sales).to receive(:new).and_return(
+          instance_double(CreatorAnalytics::Sales, by_product_and_referrer_and_date: sales)
+        )
+      end
+
+      it "skips the stray buckets before and after the window and keeps the in-window ones" do
+        product_id = @products[0].id
+        stub_referral_buckets(
+          views: {
+            [product_id, "google.com", "2020-12-31"] => 4,
+            [product_id, "google.com", "2021-01-01"] => 2,
+            [product_id, "google.com", "2021-01-03"] => 5,
+            [product_id, "google.com", "2021-01-04"] => 6,
+            [product_id, "t.co", "2021-01-04"] => 7,
+          },
+          sales: {
+            [product_id, "google.com", "2020-12-31"] => { count: 4, total: 400 },
+            [product_id, "google.com", "2021-01-01"] => { count: 1, total: 100 },
+            [product_id, "google.com", "2021-01-03"] => { count: 3, total: 300 },
+            [product_id, "google.com", "2021-01-04"] => { count: 6, total: 600 },
+            [product_id, "t.co", "2021-01-04"] => { count: 7, total: 700 },
+          }
+        )
+
+        expect(@service.by_referral[:by_referral]).to eq(
+          views: { @products[0].unique_permalink => { "Google" => [2, 0, 5] } },
+          sales: { @products[0].unique_permalink => { "Google" => [1, 0, 3] } },
+          totals: { @products[0].unique_permalink => { "Google" => [100, 0, 300] } }
+        )
+      end
+
+      {
+        "day" => ["2021-01-01", "2021-01-02", "2021-01-03"],
+        "hour" => ["2021-01-01T23:00", "2021-01-02T00:00", "2021-01-03T00:00"],
+      }.each do |interval, (before_key, first_key, after_key)|
+        it "keeps the first #{interval} bucket of a single-day window" do
+          product_id = @products[0].id
+          stub_referral_buckets(
+            views: {
+              [product_id, nil, before_key] => 4,
+              [product_id, nil, first_key] => 2,
+              [product_id, nil, after_key] => 6,
+            },
+            sales: {
+              [product_id, nil, before_key] => { count: 4, total: 400 },
+              [product_id, nil, first_key] => { count: 1, total: 100 },
+              [product_id, nil, after_key] => { count: 6, total: 600 },
+            }
+          )
+          padding = interval == "hour" ? [0] * 23 : []
+
+          result = described_class.new(user: @user, dates: [Date.new(2021, 1, 2)], interval:).by_referral[:by_referral]
+
+          expect(result).to eq(
+            views: { @products[0].unique_permalink => { "direct" => [2] + padding } },
+            sales: { @products[0].unique_permalink => { "direct" => [1] + padding } },
+            totals: { @products[0].unique_permalink => { "direct" => [100] + padding } }
+          )
+        end
+      end
     end
 
     it "keeps filters aligned with histogram buckets when midnight is skipped" do

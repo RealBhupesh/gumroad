@@ -259,8 +259,204 @@ describe PayoutsHelper do
       expect(self.payout_period_data(user)[:minimum_payout_amount_cents]).to eq(10000)
     end
 
+    it "flags the current period so its destination line reads in the future tense" do
+      user = create(:user)
+      create(:balance, user:, amount_cents: 100_00, date: Date.current)
+
+      expect(self.payout_period_data(user)[:is_current_period]).to eq(true)
+    end
+
+    it "keeps the current period flagged while payouts are paused" do
+      user = create(:user)
+      create(:balance, user:, amount_cents: 100_00, date: Date.current)
+      user.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+
+      data = self.payout_period_data(user)
+      expect(data[:status]).to eq("paused")
+      expect(data[:is_current_period]).to eq(true)
+    end
+
+    it "does not flag a period that already has a payment" do
+      user = create(:user)
+      payment = create(:payment, user:, amount_cents: 10_00)
+
+      expect(self.payout_period_data(user, payment)[:is_current_period]).to eq(false)
+    end
+
+    describe "settlement window" do
+      let(:user) { create(:user) }
+      let(:cutoff) { Date.new(2015, 3, 6) }
+
+      before do
+        travel_to(Time.find_zone("UTC").local(2015, 3, 1))
+        create(:ach_account, user:)
+      end
+
+      it "is not payable when only balances after the run's cut-off date push the total over the minimum" do
+        create(:balance, user:, amount_cents: 69_74, date: cutoff)
+        create(:balance, user:, amount_cents: 360_21, date: cutoff + 3.days)
+
+        data = self.payout_period_data(user)
+        expect(user.unpaid_balance_cents).to eq(429_95)
+        expect(data[:is_user_payable]).to eq(false)
+        expect(data[:status]).to eq("not_payable")
+      end
+
+      it "is payable when settled balances alone reach the minimum" do
+        create(:balance, user:, amount_cents: 100_00, date: cutoff)
+        create(:balance, user:, amount_cents: 20_00, date: cutoff + 3.days)
+
+        data = self.payout_period_data(user)
+        expect(data[:is_user_payable]).to eq(true)
+        expect(data[:payout_cents]).to eq(100_00)
+      end
+
+      it "reports the settled amount so the page can explain a below-minimum settled balance" do
+        create(:balance, user:, amount_cents: 69_74, date: cutoff)
+        create(:balance, user:, amount_cents: 360_21, date: cutoff + 3.days)
+
+        data = self.payout_period_data(user)
+        # The page reads balance_cents for its below-minimum notice; the total clears the minimum,
+        # so without the settled figure it told the seller to reach a balance they already had.
+        expect(data[:balance_cents]).to eq(429_95)
+        expect(data[:settled_balance_cents]).to eq(69_74)
+      end
+
+      it "leaves the settled amount out when the whole balance is already below the minimum" do
+        create(:balance, user:, amount_cents: 50_00, date: cutoff)
+
+        data = self.payout_period_data(user)
+        expect(data[:balance_cents]).to eq(50_00)
+        expect(data).not_to have_key(:settled_balance_cents)
+      end
+    end
+
+    it "adds the formatted local minimum only with the flag on" do
+      seller = create(:user)
+      Redis::Namespace.new(:currencies, redis: $redis).set("INR", "92.82")
+      create(:user_compliance_info_empty, user: seller, country: "India")
+      expect(payout_period_data(seller)).to include(minimum_payout_amount_cents: 100_00)
+      expect(payout_period_data(seller)).not_to have_key(:formatted_minimum_payout_amount)
+
+      Feature.activate_user(:local_payout_minimums, seller)
+      expect(payout_period_data(seller)).to include(minimum_payout_amount_cents: 10_00, formatted_minimum_payout_amount: "$10 (based on ₹1,000)")
+    end
+
     describe "below-minimum payout notes" do
       let(:user) { create(:user) }
+
+      it "stops showing the old minimum once settled funds clear the new threshold" do
+        create(:ach_account, user:)
+        create(:balance, user:, amount_cents: 150_00, date: 3.weeks.ago.to_date)
+        user.update!(payout_threshold_cents: 200_00)
+        Payouts.is_user_payable(user, Date.yesterday, add_comment: true)
+        note = user.latest_seller_visible_payout_note
+        expect(note.content).to include("below the $200 minimum")
+
+        user.update!(payout_threshold_cents: 100_00)
+        data = self.payout_period_data(user.reload)
+        expect(data[:is_user_payable]).to be(true)
+        expect(data[:payout_note]).to be_nil
+        expect(data[:skipped_payout_date]).to be_nil
+        expect(user.latest_seller_visible_payout_note).to eq(note)
+      end
+
+      it "retires the seller switch note even when the chargeback reserve stays in place" do
+        user.update!(user_risk_state: "compliant", payouts_paused_by_user: true, payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+        user.comments.create!(content: "Payouts automatically paused due to chargeback rate.",
+                              comment_type: Comment::COMMENT_TYPE_ON_PROBATION,
+                              author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate])
+        create(:ach_account, user:)
+        create(:balance, user:, amount_cents: 150_00, date: 3.weeks.ago.to_date)
+        Payouts.is_user_payable(user, Date.yesterday, add_comment: true)
+        note = user.latest_seller_visible_payout_note
+        expect(note.content).to include("Pause payouts")
+        data = self.payout_period_data(user)
+        expect(data).to include(payout_note: note.content, pause_checked_on: Time.current.to_fs(:formatted_date_full_month))
+        expect(data[:skipped_payout_date]).to be_nil
+
+        user.update!(payouts_paused_by_user: false, payout_threshold_cents: 200_00)
+        data = self.payout_period_data(user.reload)
+        expect(data[:status]).to eq("not_payable")
+        expect(data[:payout_note]).to be_nil
+        expect(user).to be_payouts_paused_internally
+        expect(user.latest_seller_visible_payout_note).to eq(note)
+      end
+
+      it "hides the reserve note when the reserve ends before the seller resumes payouts" do
+        user.update!(user_risk_state: "compliant", payouts_paused_by_user: true, payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+        user.comments.create!(content: "Payouts automatically paused due to chargeback rate.",
+                              comment_type: Comment::COMMENT_TYPE_ON_PROBATION,
+                              author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate])
+        create(:balance, user:, amount_cents: 150_00, date: 3.weeks.ago.to_date)
+        Payouts.is_user_payable(user, Date.yesterday, add_comment: true)
+        expect(self.payout_period_data(user)[:payout_note]).to include("chargeback reserve")
+
+        user.update!(payouts_paused_internally: false, payouts_paused_by: nil)
+        expect(self.payout_period_data(user.reload)[:payout_note]).to be_nil
+        expect(user).to be_payouts_paused_by_user
+      end
+
+      it "hides the processor note when an admin replaces the hold" do
+        user.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_STRIPE)
+        user.add_payout_note(content: "Payout on June 19, 2026 was skipped because payouts on the account were paused by the payout processor.")
+        expect(self.payout_period_data(user)[:payout_note]).to end_with("paused by the payout processor.")
+
+        user.update!(payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_ADMIN)
+        expect(self.payout_period_data(user.reload)[:payout_note]).to be_nil
+      end
+
+      it "hides legacy minimum notes and resolved pause notes but keeps other explanations" do
+        create(:ach_account, user:)
+        create(:balance, user:, amount_cents: 150_00, date: 3.weeks.ago.to_date)
+        user.add_payout_note(content: "Payout on June 12, 2026 was skipped because the account balance $59.72 USD was less than the minimum payout amount of $100 USD.")
+        expect(self.payout_period_data(user)[:payout_note]).to be_nil
+
+        user.add_payout_note(content: "Payout on June 19, 2026 was skipped because payouts on the account were paused by the system.")
+        expect(self.payout_period_data(user)[:payout_note]).to be_nil
+
+        user.add_payout_note(content: "Check the payout method in Settings.")
+        expect(self.payout_period_data(user)[:payout_note]).to eq("Check the payout method in Settings.")
+      end
+
+      it "uses the live settled amount when the minimum changed but the seller is still short" do
+        travel_to(Time.find_zone("UTC").local(2015, 3, 1)) do
+          create(:ach_account, user:)
+          create(:balance, user:, amount_cents: 50_00, date: Date.new(2015, 3, 6))
+          create(:balance, user:, amount_cents: 182_68, date: Date.new(2015, 3, 9))
+          user.add_payout_note(content: "Your payout on March 12, 2015 was skipped because your balance of $50 was below the $200 minimum. You'll be paid out automatically once your balance reaches $200.")
+
+          data = self.payout_period_data(user)
+          expect(data[:settled_balance_cents]).to eq(50_00)
+          expect(data[:minimum_payout_amount_cents]).to eq(100_00)
+          expect(data[:payout_note]).to be_nil
+          expect(data[:skipped_payout_date]).to be_nil
+        end
+      end
+
+      it "does not keep a resolved internal pause note just because the seller has since paused" do
+        user.update!(payouts_paused_by_user: true)
+        user.add_payout_note(content: "Payout on June 19, 2026 was skipped because payouts on the account were paused by the system.")
+        expect(self.payout_period_data(user)[:payout_note]).to be_nil
+        user.add_payout_note(content: "Payout on June 26, 2026 was skipped because payouts on the account were paused by the user.")
+        expect(self.payout_period_data(user)[:payout_note]).to end_with("paused by the user.")
+      end
+
+      it "keeps the stored note when the total clears the minimum but the settled amount does not" do
+        # The note explains the skip in the settled figure, and the below-minimum notice that
+        # normally absorbs it never fires for a seller whose total is above the minimum.
+        travel_to(Time.find_zone("UTC").local(2015, 3, 1)) do
+          create(:ach_account, user:)
+          create(:balance, user:, amount_cents: 50_00, date: Date.new(2015, 3, 6))
+          create(:balance, user:, amount_cents: 182_68, date: Date.new(2015, 3, 9))
+          user.add_payout_note(content: "Your payout on March 12, 2015 was skipped because your balance of $50 was below the $100 minimum. You'll be paid out automatically once your balance reaches $100.")
+
+          data = self.payout_period_data(user)
+          expect(data[:settled_balance_cents]).to eq(50_00)
+          expect(data[:payout_note]).to include("balance of $50 was below the $100 minimum")
+          expect(data[:skipped_payout_date]).to be_nil
+        end
+      end
 
       it "folds the current below-minimum note into skipped_payout_date instead of payout_note" do
         user.add_payout_note(content: "Your payout on June 12, 2026 was skipped because your balance of $59.72 was below the $100 minimum. You'll be paid out automatically once your balance reaches $100.")
@@ -586,16 +782,17 @@ describe PayoutsHelper do
         data = self.payout_period_data(user)
         expect(data[:payout_reserve_percent]).to eq(User::CHARGEBACK_RATE_PAYOUT_RESERVE_PERCENT)
         expect(data[:payout_reserve_cents]).to eq(100_00)
+        expect(data[:payout_waiting_cents]).to eq(0)
         expect(data[:payout_cents]).to eq(300_00)
       end
     end
 
-    it "holds unpaid minus payable when whole-row selection leaves more than 25% unpaid" do
+    it "puts the whole-row leftovers on the waiting line instead of inflating the 25% reserve" do
       travel_to(Time.find_zone("UTC").local(2015, 3, 1)) do
         user = create(:user_with_compliance_info, user_risk_state: "compliant")
         create(:ach_account, user:)
         create(:merchant_account, user:)
-        # Three $100 rows: 25% of $300 is $75 (cap $225), so only two rows pay => $100 held.
+        # Three $100 rows: 25% of $300 is $75 (cap $225), so only two rows pay => $25 waits.
         3.times { |i| create(:balance, user:, amount_cents: 100_00, date: Date.new(2015, 2, 24) + i.days) }
 
         user.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
@@ -607,8 +804,58 @@ describe PayoutsHelper do
 
         data = self.payout_period_data(user)
         expect(data[:payout_cents]).to eq(200_00)
-        expect(data[:payout_reserve_cents]).to eq(100_00)
+        expect(data[:payout_reserve_cents]).to eq(75_00)
+        expect(data[:payout_waiting_cents]).to eq(25_00)
         expect(data[:payout_reserve_percent]).to eq(25)
+      end
+    end
+
+    it "keeps the reserve at 25% on a cycle that pays nothing because the fitting rows are below the minimum" do
+      travel_to(Time.find_zone("UTC").local(2015, 3, 1)) do
+        user = create(:user_with_compliance_info, user_risk_state: "compliant")
+        create(:ach_account, user:)
+        create(:merchant_account, user:)
+        # $60 + $70 = $130 is payable, but 25% of it is $32.50 (cap $97.50), so only the $60 row
+        # fits and the whole-row prefix misses the $100 minimum.
+        create(:balance, user:, amount_cents: 60_00, date: Date.new(2015, 2, 24))
+        create(:balance, user:, amount_cents: 70_00, date: Date.new(2015, 2, 25))
+
+        user.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+        user.comments.create!(
+          content: "Payouts automatically paused due to chargeback rate.",
+          comment_type: Comment::COMMENT_TYPE_ON_PROBATION,
+          author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate]
+        )
+
+        data = self.payout_period_data(user)
+        expect(data[:payout_cents]).to eq(0)
+        expect(data[:payout_reserve_cents]).to eq(32_50)
+        expect(data[:payout_waiting_cents]).to eq(97_50)
+      end
+    end
+
+    it "keeps the waiting line whole when the oldest row does not fit under the reserve at all" do
+      travel_to(Time.find_zone("UTC").local(2015, 3, 1)) do
+        user = create(:user_with_compliance_info, user_risk_state: "compliant")
+        create(:ach_account, user:)
+        create(:merchant_account, user:)
+        # $60 + $200 = $260: 25% is $65 (cap $195), so only the $60 row fits and the prefix misses
+        # the $100 minimum. The waiting line carries $195, well above the minimum — the page must
+        # not describe the waiting amount as the thing below the minimum.
+        create(:balance, user:, amount_cents: 60_00, date: Date.new(2015, 2, 24))
+        create(:balance, user:, amount_cents: 200_00, date: Date.new(2015, 2, 25))
+
+        user.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+        user.comments.create!(
+          content: "Payouts automatically paused due to chargeback rate.",
+          comment_type: Comment::COMMENT_TYPE_ON_PROBATION,
+          author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate]
+        )
+
+        data = self.payout_period_data(user)
+        expect(data[:payout_cents]).to eq(0)
+        expect(data[:payout_reserve_cents]).to eq(65_00)
+        expect(data[:payout_waiting_cents]).to eq(195_00)
       end
     end
 
@@ -621,6 +868,7 @@ describe PayoutsHelper do
         data = self.payout_period_data(user)
         expect(data[:payout_reserve_cents]).to be_nil
         expect(data[:payout_reserve_percent]).to be_nil
+        expect(data[:payout_waiting_cents]).to be_nil
         expect(data[:payout_cents]).to eq(100_00)
       end
     end

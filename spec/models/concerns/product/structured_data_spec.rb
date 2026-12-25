@@ -396,6 +396,54 @@ describe Product::StructuredData do
           end
         end
 
+        context "when a multi-word description exceeds 160 characters" do
+          let(:long_description) { (1..40).map { |i| "word#{i}" }.join(" ") }
+
+          before do
+            product.update!(description: long_description)
+          end
+
+          it "truncates on a word boundary" do
+            description = product.structured_data["description"]
+            prefix = description.delete_suffix("...")
+
+            expect(description.length).to be <= 160
+            expect(long_description).to start_with(prefix)
+            expect(long_description[prefix.length]).to eq(" ")
+          end
+        end
+
+        context "when the cut lands on sentence punctuation" do
+          # 153 characters, then a period and a space: the word-boundary cut stops right after
+          # the period, so the JSON-LD snippet used to read "…day to day....".
+          let(:long_description) { ("a" * 153) + ". And then a lot more words to push past the cap." }
+
+          before do
+            product.update!(description: long_description)
+          end
+
+          it "replaces the punctuation with the omission instead of doubling it" do
+            expect(product.structured_data["description"]).to eq(("a" * 153) + "...")
+          end
+        end
+
+        context "when words in a long description are separated by newlines" do
+          let(:long_description) { (1..40).map { |i| "word#{i}" }.join("\n") }
+
+          before do
+            product.update!(description: long_description)
+          end
+
+          it "truncates on a word boundary" do
+            description = product.structured_data["description"]
+            prefix = description.delete_suffix("...")
+
+            expect(description.length).to be <= 160
+            expect(long_description.squish).to start_with(prefix)
+            expect(long_description.squish[prefix.length]).to eq(" ")
+          end
+        end
+
         context "when description contains HTML tags" do
           before do
             product.update!(description: "<p>This is <strong>bold</strong> text</p>")

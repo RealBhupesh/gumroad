@@ -13,10 +13,12 @@ class OfferCodeDiscountComputingService
   #   => A[2], B[3], C[2] --> A[2], C[2]
   #   => A[2], C[3]       --> A[2]
 
-  def initialize(code, products, buyer: nil, key_by_input: false, excluding_order: nil, excluding_purchases: nil, offer_code_id: nil)
+  def initialize(code, products, buyer: nil, gift: false, key_by_input: false, excluding_order: nil, excluding_purchases: nil, offer_code_id: nil)
     @code = code
     @products = products || {}
     @buyer = buyer
+    # A gift earns no ownership discount. A new-customer code still checks the sender.
+    @ownership_buyer = buyer unless gift
     @key_by_input = key_by_input
     @excluding_order = excluding_order
     @excluding_purchases = excluding_purchases
@@ -28,13 +30,18 @@ class OfferCodeDiscountComputingService
     products_data = {}
 
     product_entry_groups.each do |link, entries|
-      purchase_quantity = quantities_by_permalink[link.unique_permalink].to_i
       offer_code = find_applicable_offer_code_for(link)
 
       next unless offer_code
       track_applicable_offer_code(offer_code)
 
-      resolved_discount = offer_code.evaluate_for_buyer(buyer, product: link)
+      eligible_entries = entries_eligible_for_option_scope(offer_code, link, entries)
+      track_option_ineligibility if eligible_entries.size < entries.size
+      next if eligible_entries.empty?
+
+      entries = key_by_input ? eligible_entries : [[link.unique_permalink, aggregate_products(eligible_entries.map(&:last))]]
+      purchase_quantity = entries.sum { |_input_key, product| product[:quantity].to_i }
+      resolved_discount = offer_code.evaluate_for_buyer(@ownership_buyer, product: link) unless returning_customer?(offer_code)
 
       # Keep later covered lines in the response and carry any amount the first line could not
       # absorb. Checkout uses zero allocations to keep the code visible after it is fully spent.
@@ -97,7 +104,6 @@ class OfferCodeDiscountComputingService
         entries = entries_by_permalink[link.unique_permalink]
         next if entries.blank?
 
-        entries = [[link.unique_permalink, aggregate_products(entries.map(&:last))]] unless key_by_input
         [link, entries]
       end
     end
@@ -117,14 +123,12 @@ class OfferCodeDiscountComputingService
       aggregate
     end
 
-    # Callers key `products` however they like — by permalink, or by cart index.
-    # Only the permalink inside each entry is authoritative, so never index
-    # `products` by permalink: doing so 500s on any index-keyed payload.
-    # Index-keyed carts can also repeat a permalink across lines, so quantities
-    # sum — keeping only one line's would let a capped code over-apply.
-    def quantities_by_permalink
-      @_quantities_by_permalink ||= products.values.each_with_object(Hash.new(0)) do |entry, acc|
-        acc[entry[:permalink]] += entry[:quantity].to_i
+    # Product-page previews omit the option. Cart and order callers send the selected option.
+    def entries_eligible_for_option_scope(offer_code, link, entries)
+      return entries if offer_code.restricted_variants_for(link).empty?
+
+      entries.select do |_input_key, product|
+        !product.key?(:variant_external_id) || offer_code.applicable_to_variant?(link, product[:variant_external_id])
       end
     end
 
@@ -190,8 +194,9 @@ class OfferCodeDiscountComputingService
     end
 
     def find_applicable_offer_code_for(link)
+      # A fixed code left in a currency the product no longer uses would take the wrong amount off.
       offer_codes_by_user_id[link.user_id]
-        &.find { |offer_code| offer_code.applicable?(link) }
+        &.find { |offer_code| offer_code.applicable?(link) && offer_code.is_currency_valid?(link) }
     end
 
     def once_per_cart?(offer_code)
@@ -260,6 +265,17 @@ class OfferCodeDiscountComputingService
       @remaining_times_of_use[offer_code.id] ||= offer_code.quantity_left(excluding_order:, excluding_purchases:)
     end
 
+    # Only a signed-in buyer can be recognized here. A guest is checked against their checkout email
+    # when the purchase is created (Purchase#validate_offer_code).
+    def returning_customer?(offer_code)
+      return false unless buyer && offer_code.new_customers_only?
+
+      @returning_customer ||= {}
+      @returning_customer.fetch(offer_code.id) do
+        @returning_customer[offer_code.id] = offer_code.returning_customer?(purchaser_ids: [buyer.id], emails: [buyer.email])
+      end
+    end
+
     def track_applicable_offer_code(offer_code)
       @applicable_offer_codes ||= []
       @applicable_offer_codes << offer_code
@@ -278,6 +294,10 @@ class OfferCodeDiscountComputingService
         @product_level_ineligibilities[:not_existing_customer] = true
       end
 
+      if resolved_discount.nil? && offer_code.new_customers_only?
+        @product_level_ineligibilities[:not_new_customer] = true
+      end
+
       unless meets_minimum_purchase_quantity?(offer_code, purchase_quantity)
         @product_level_ineligibilities[:unmet_minimum_purchase_quantity] = true
       end
@@ -291,11 +311,20 @@ class OfferCodeDiscountComputingService
       end
     end
 
+    def track_option_ineligibility
+      @product_level_ineligibilities ||= {}
+      @product_level_ineligibilities[:option_not_eligible] = true
+    end
+
     PRODUCT_LEVEL_INELIGIBILITIES_BY_DISPLAY_PRIORITY = [
       :not_existing_customer,
+      :not_new_customer,
       :unmet_minimum_purchase_quantity,
       :insufficient_times_of_use,
       :sold_out,
+      # Ranks last: the other reasons are about the code's own terms, which the buyer can act on,
+      # while this one is only ever "pick the other option".
+      :option_not_eligible,
     ]
 
     def error_code(products_data)
@@ -340,7 +369,8 @@ class OfferCodeDiscountComputingService
         offer_code = find_applicable_offer_code_for(cross_sell.product)
         next unless offer_code
 
-        resolved_discount = offer_code.evaluate_for_buyer(buyer, product: cross_sell.product)
+        next if returning_customer?(offer_code)
+        resolved_discount = offer_code.evaluate_for_buyer(@ownership_buyer, product: cross_sell.product)
         next unless resolved_discount
 
         # A spent once-per-cart code covers the cross-sell at zero, same as a later

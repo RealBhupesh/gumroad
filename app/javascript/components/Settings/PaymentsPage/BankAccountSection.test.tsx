@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import * as React from "react";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -34,6 +34,10 @@ const makeUser = (countryCode: string, supportsIban = false): User => ({
   individual_tax_id_last_four: null,
   individual_tax_id_is_last_four: false,
   has_outstanding_full_ssn_requirement: false,
+  has_outstanding_identity_document_requirement: false,
+  has_outstanding_nationality_requirement: false,
+  has_outstanding_state_requirement: false,
+  has_outstanding_business_state_requirement: false,
   business_tax_id_entered: false,
   business_tax_id_last_four: null,
   requires_credit_card: false,
@@ -43,18 +47,24 @@ const makeUser = (countryCode: string, supportsIban = false): User => ({
 
 // The section keeps the entered account number in its parent, so a stateful wrapper is what
 // lets these tests exercise the rendered field rather than a single passed-in prop.
-const renderForCountry = (countryCode: string, supportsIban = false) => {
+const renderForCountry = (
+  countryCode: string,
+  supportsIban = false,
+  onUpdate: (next: Partial<BankAccount>) => void = () => {},
+) => {
   const Harness = () => {
     const [bankAccount, setBankAccount] = React.useState<Partial<BankAccount> | null>(null);
     return (
       <BankAccountSection
         bankAccountDetails={bankAccountDetails}
         bankAccount={bankAccount}
-        updateBankAccount={(next) => setBankAccount((prev) => ({ ...prev, ...next }))}
-        hasConnectedStripe={false}
+        updateBankAccount={(next) => {
+          onUpdate(next);
+          setBankAccount((prev) => ({ ...prev, ...next }));
+        }}
+        isBlockedByStripeConnect={false}
         user={makeUser(countryCode, supportsIban)}
         isFormDisabled={false}
-        feeInfoText=""
         showNewBankAccount
         setShowNewBankAccount={() => {}}
         errorFieldNames={new Set()}
@@ -85,8 +95,8 @@ const COUNTRY_EXAMPLES: {
   pattern: string;
 }[] = [
   { code: "MA", label: "IBAN", example: "MA64011519000001205000534921", pattern: "MA[0-9]{26}" },
-  { code: "SN", label: "IBAN", example: "SN08SN0100152000048500003035", pattern: "SN[0-9SN]{20,26}" },
-  { code: "RS", label: "IBAN", example: "RS35260005601001611379", pattern: "RS[0-9]{18,20}" },
+  { code: "SN", label: "IBAN", example: "SN08SN0100152000048500003035", pattern: "SN[0-9]{2}[0-9A-Z]{2}[0-9]{22}" },
+  { code: "RS", label: "IBAN", example: "RS35908000000001650142", pattern: "RS[0-9]{20}" },
   { code: "MD", label: "IBAN", example: "MD24AG000225100013104168", pattern: "MD[0-9]{2}[A-Z0-9]{20}" },
   { code: "GM", label: "Account #", example: "000123000456000789", pattern: "[0-9A-Za-z]{18}" },
   { code: "MZ", label: "Account #", example: "001234567890123456789", pattern: "[0-9A-Za-z]{21}" },
@@ -94,14 +104,14 @@ const COUNTRY_EXAMPLES: {
   { code: "MK", label: "IBAN", example: "MK49250120000058907", pattern: "[0-9A-Za-z]{19}" },
   { code: "GA", label: "Account #", example: "00001234567890123456789", pattern: "[0-9]{23}" },
   { code: "DZ", label: "Account #", example: "00001234567890123456", pattern: "[0-9]{20}" },
-  { code: "ET", label: "Account #", example: "0000000012345", pattern: "[0-9A-Za-z]{13,16}" },
-  { code: "BD", label: "Account #", example: "0000123456789", pattern: "[0-9A-Za-z]{13,17}" },
+  { code: "ET", label: "Account #", example: "0000000012345", pattern: "[0-9]{13,16}" },
+  { code: "BD", label: "Account #", example: "1234567890123", pattern: "[0-9A-Za-z]{13,17}" },
   { code: "AM", label: "Account #", example: "00001234567890", pattern: "[0-9]{11,16}" },
   { code: "AR", label: "Account number", example: "0110000600000000000000", pattern: "[0-9]{22}" },
-  { code: "PE", label: "Account number", example: "99934500012345670024", pattern: "[0-9]{20}" },
+  { code: "PE", label: "Account number", example: "12345678901234567890", pattern: "[0-9]{20}" },
   { code: "MX", label: "Account number", example: "032180000118359719", pattern: "[0-9]{18}" },
   { code: "KR", label: "Account #", example: "00012345678901", pattern: "[0-9]{11,16}" },
-  { code: "NZ", label: "Account #", example: "1100000000000010", pattern: "[0-9]{15,16}" },
+  { code: "NZ", label: "Account #", example: "1234567890123456", pattern: "[0-9]{15,16}" },
   { code: "JP", label: "Account #", example: "1234567", pattern: "[0-9]{4,8}" },
   { code: "GI", label: "Account #", example: "01234567", pattern: "[0-9]{8}" },
 ];
@@ -190,10 +200,10 @@ describe("BankAccountSection account-number hints", () => {
     renderForCountry("OM");
     const field = accountNumberField("Account #");
 
-    expect(field.placeholder).toBe("000123456789");
+    expect(field.placeholder).toBe("123456789012");
     expect(field.pattern).toBe("[0-9]{6,16}");
     const pattern = new RegExp(`^(?:${field.pattern})$`, "u");
-    expect(pattern.test("000123456789")).toBe(true);
+    expect(pattern.test("123456789012")).toBe(true);
     expect(pattern.test("OM810180000001299123456")).toBe(false);
   });
 
@@ -211,23 +221,196 @@ describe("BankAccountSection account-number hints", () => {
   );
 });
 
-describe("BankAccountSection Bolivia bank code", () => {
-  // gp#1967: the placeholder used to read as a real value ("060"), and 0/128 submissions
-  // ever linked a live Stripe account because sellers copied that literal placeholder
-  // instead of their bank's actual ASFI code. The placeholder must not look like a value.
-  it("advertises a real ASFI code is required without a copyable-looking placeholder", () => {
-    renderForCountry("BO");
+describe("BankAccountSection IBAN-box placeholders", () => {
+  // spec/models/iban_account_number_placeholder_spec.rb checks every value in the table against its
+  // bank-account model; this checks the IBAN box actually renders it.
+  it.each([
+    ["JO", "JO00CBJO0010000000000131000303"],
+    ["DE", "DE00370400440532013001"],
+    ["MG", "MG0000005030010101914016057"],
+  ])("shows %s a full-length IBAN example in both boxes", (code, example) => {
+    renderForCountry(code, true);
 
-    const field = screen.getByLabelText<HTMLInputElement>("Bank code");
-    expect(field.maxLength).toBe(3);
-    // The old placeholder was a specific-looking value sellers copied literally.
-    expect(/\d{3}/u.test(field.placeholder)).toBe(false);
-    expect(field.placeholder.toLowerCase()).toContain("asfi");
+    expect(accountNumberField("IBAN").placeholder).toBe(example);
+    expect(accountNumberField("Confirm IBAN").placeholder).toBe(example);
+  });
 
-    expect(screen.getByText(/3-digit ASFI code/u)).toBeTruthy();
+  it("never falls back to the country code followed by 1234567890", () => {
+    renderForCountry("XX", true);
+
+    expect(accountNumberField("IBAN").placeholder).toBe("");
   });
 });
 
+describe("BankAccountSection Bolivia bank picker", () => {
+  it("lists banks by name and stores the processor's 3-digit code", () => {
+    renderForCountry("BO");
+
+    const select = screen.getByLabelText<HTMLSelectElement>("Bank");
+    const options = [...select.options].filter((o) => !o.disabled);
+    expect(options).toHaveLength(47);
+    expect(options.find((o) => o.value === "006")?.textContent).toBe("Banco Unión");
+    expect(options.some((o) => o.value === "048" || o.value === "020")).toBe(false);
+    expect(screen.queryByText(/ASFI|support/u)).toBeNull();
+  });
+
+  it("passes the selected bank's 3-digit code to the account state", () => {
+    const updates: Partial<BankAccount>[] = [];
+    renderForCountry("BO", false, (next) => updates.push(next));
+
+    fireEvent.change(screen.getByLabelText("Bank"), { target: { value: "006" } });
+
+    expect(updates).toContainEqual({ bank_code: "006" });
+    expect(screen.getByLabelText<HTMLSelectElement>("Bank").value).toBe("006");
+  });
+
+  it("shows the saved account's bank by name", () => {
+    render(
+      <BankAccountSection
+        bankAccountDetails={{ ...bankAccountDetails, routing_number: "040", account_number_visual: "******6789" }}
+        bankAccount={null}
+        updateBankAccount={() => {}}
+        isBlockedByStripeConnect={false}
+        user={makeUser("BO")}
+        isFormDisabled={false}
+        showNewBankAccount={false}
+        setShowNewBankAccount={() => {}}
+        errorFieldNames={new Set()}
+      />,
+    );
+
+    expect(screen.getByLabelText<HTMLInputElement>("Bank").value).toBe("Cooperativa San Joaquín");
+  });
+});
+
+describe("BankAccountSection bank-code placeholders", () => {
+  // A placeholder equal to a country's Stripe test routing number is refused outright in live
+  // mode, and a seller cannot tell it apart from a real branch code.
+  it.each([["ID", "Bank code", "123", "000", false]])(
+    "does not hint %s with a value Stripe reserves for tests",
+    (code, label, expected, reserved, supportsIban) => {
+      renderForCountry(code, supportsIban);
+      const field = screen.getByLabelText<HTMLInputElement>(label);
+
+      expect(field.placeholder).toBe(expected);
+      expect(field.placeholder).not.toBe(reserved);
+    },
+  );
+});
+describe("BankAccountSection copyable example hints", () => {
+  it.each([
+    ["BD", "Bank code", false],
+    ["VN", "Bank code", false],
+    ["JM", "Bank code", false],
+    ["JM", "Branch code", false],
+    ["AZ", "Bank code", true],
+    ["AZ", "Branch code", true],
+  ])("%s %s has no copyable example", (code, label, supportsIban) => {
+    renderForCountry(code, supportsIban);
+
+    expect(screen.getByLabelText<HTMLInputElement>(label).placeholder).toBe("");
+  });
+});
+const IBAN_BIC_COUNTRIES = new Set(["PK", "TR", "GT", "MU", "KZ", "AL", "BH", "JO", "AO", "SM", "KW"]);
+
+describe("BankAccountSection BIC placeholders", () => {
+  it.each([
+    "TW",
+    "MA",
+    "AG",
+    "LC",
+    "TZ",
+    "NA",
+    "RW",
+    "EC",
+    "BW",
+    "OM",
+    "MG",
+    "MD",
+    "PA",
+    "NG",
+    "AM",
+    "LK",
+    "ET",
+    "BN",
+    "GY",
+    "MK",
+    "BT",
+    "LA",
+    "MZ",
+    "GA",
+    "BS",
+    "KH",
+    "MN",
+    "DZ",
+    "MO",
+    "SV",
+    "PK",
+    "TR",
+    "GT",
+    "MU",
+    "KZ",
+    "AL",
+    "BH",
+    "JO",
+    "AO",
+    "SM",
+    "KW",
+  ])("%s shows a hint that is not a well-formed BIC", (code) => {
+    renderForCountry(code, IBAN_BIC_COUNTRIES.has(code));
+    const field = screen.getByLabelText<HTMLInputElement>(/^(SWIFT \/ BIC|Bank) code$/iu);
+
+    expect(field.placeholder).toBe("Your bank's SWIFT / BIC code");
+    expect(field.placeholder).not.toMatch(/AAAA/u);
+  });
+});
+describe("BankAccountSection Ghana bank code", () => {
+  it("has no copyable example and refuses 123456", () => {
+    renderForCountry("GH");
+    const field = screen.getByLabelText<HTMLInputElement>("Bank code");
+
+    expect(field.placeholder).toBe("");
+    expect(new RegExp(`^(?:${field.pattern})$`, "u").test("123456")).toBe(false);
+    expect(new RegExp(`^(?:${field.pattern})$`, "u").test("040101")).toBe(true);
+  });
+});
+describe("BankAccountSection account-number placeholders", () => {
+  // The bank-code rule above, applied to the account-number field: Stripe publishes a test account
+  // number per country and refuses it in live mode. Every published value for the country is listed,
+  // both the one that succeeds and the ones that fail, so a rewrite cannot land on a neighbour.
+  const RESERVED_ACCOUNT_NUMBERS: Record<string, string[]> = {
+    BD: ["0000123456789", "0000000011116", "0000000011113", "0000000022227", "0000000033335", "0000000044440"],
+    NZ: [
+      "1100000000000010",
+      "1100001111111016",
+      "1100001111111013",
+      "1100002222222027",
+      "1100003333333035",
+      "1100004444444040",
+    ],
+    OM: ["000123456789", "001111111116", "001111111113", "002222222227", "003333333335", "004444444440"],
+    PE: [
+      "99934500012345670024",
+      "99934500012345670122",
+      "99934500012345670220",
+      "99934500012345670328",
+      "99934500012345670426",
+      "99934500012345670523",
+    ],
+  };
+
+  it.each([
+    ["BD", "Account #"],
+    ["NZ", "Account #"],
+    ["OM", "Account #"],
+    ["PE", "Account number"],
+  ])("does not hint %s with a value Stripe reserves for tests", (code, label) => {
+    renderForCountry(code);
+    const field = accountNumberField(label);
+
+    expect(RESERVED_ACCOUNT_NUMBERS[code]).not.toContain(field.placeholder);
+  });
+});
 describe("BankAccountSection Indonesian bank code", () => {
   // Stripe resolves the ID bank from its 3-digit Sandi Bank directory. The old field advertised
   // maxLength 4 and no shape at all, so `BBSB` and `0140` typed cleanly and were only refused once
@@ -246,5 +429,37 @@ describe("BankAccountSection Indonesian bank code", () => {
     // maxLength alone cannot reject these — they are already 3 characters.
     expect(pattern.test("BCA")).toBe(false);
     expect(pattern.test("IDR")).toBe(false);
+  });
+});
+describe("BankAccountSection Egyptian bank code", () => {
+  // Egyptian banks publish an 8-char BIC and a separate branch number, and an 11-char "BIC + branch"
+  // code resolves only when Stripe's directory lists that branch. So the field advertises the 8-char
+  // form, which resolves for every bank.
+  it("advertises the 8-character BIC rather than a branch-suffixed code", () => {
+    renderForCountry("EG", true);
+    const field = screen.getByLabelText<HTMLInputElement>("SWIFT / BIC Code");
+
+    expect(field.placeholder).toBe("NBEGEGCX");
+    expect(field.placeholder).not.toHaveLength(11);
+  });
+});
+describe("BankAccountSection Korean bank code", () => {
+  // Stripe resolves only the 8-character SWIFT/BIC and its 11-character branch-suffixed form. The
+  // old placeholder `ABCDKR00123` was an 11-character code with a digit tail — the shape that saves
+  // and then fails at bank-sync — so the field's own example advertised an unresolvable code.
+  it("advertises a SWIFT/BIC that Stripe resolves rather than a digit-tailed example", () => {
+    renderForCountry("KR");
+    const field = screen.getByLabelText<HTMLInputElement>("Bank code");
+
+    expect(field.placeholder).toBe("NACFKRSEXXX");
+    expect(field.placeholder).not.toBe("ABCDKR00123");
+  });
+
+  it("states the two accepted lengths next to the field", () => {
+    renderForCountry("KR");
+
+    expect(
+      screen.getByText("Your bank's SWIFT/BIC code, 8 or 11 uppercase characters (e.g. NACFKRSE or NACFKRSEXXX)."),
+    ).toBeTruthy();
   });
 });

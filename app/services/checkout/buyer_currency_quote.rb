@@ -66,6 +66,7 @@ class Checkout::BuyerCurrencyQuote
                         :charge_seller_tax_cents, :charge_gumroad_tax_cents,
                         :charge_shipping_cents, :later_charge_kind,
                         :later_charge_price_cents, :listed_currency_rate,
+                        :australian_gst,
                         keyword_init: true) do
     # Builds a line from one product's surcharge calculation. The submitted price includes
     # the buyer's tip share, so the tip is carved back out here; the tax lands in the same
@@ -137,7 +138,8 @@ class Checkout::BuyerCurrencyQuote
         charge_shipping_cents: (charge_shipping_usd_cents.nil? ? shipping_usd_cents : charge_shipping_usd_cents).round.to_i,
         later_charge_kind:,
         later_charge_price_cents:,
-        listed_currency_rate:
+        listed_currency_rate:,
+        australian_gst: !seller_responsible && tax_cents.positive? && Charge::PresentmentAllocator.australian_gst_rate?(tax_result.zip_tax_rate)
       )
     end
 
@@ -439,6 +441,16 @@ class Checkout::BuyerCurrencyQuote
     nil
   end
 
+  # The merchant account this seller's charge was quoted on, from a signature-checked token, or
+  # nil. Non-authoritative like .quoted_currency_hint: verify! still binds the account.
+  def self.signed_merchant_account_id(token, seller:)
+    return if token.blank? || seller.blank?
+
+    charge_payload_for(verifier.verify(token), seller)["merchant_account_id"]
+  rescue ActiveSupport::MessageVerifier::InvalidSignature, InvalidToken, TypeError, ArgumentError, NoMethodError
+    nil
+  end
+
   def self.verifier
     Rails.application.message_verifier(TOKEN_PURPOSE)
   end
@@ -473,7 +485,7 @@ class Checkout::BuyerCurrencyQuote
     # A negative component means the submitted request was malformed (prices and tips
     # are sanitized above, but defense in depth: never lock a quote whose lines could
     # not represent a real cart).
-    return false if line_items.any? { |line| line.to_h.except(:permalink, :uid, :product, :later_charge_kind, :listed_currency_rate).values.compact.any?(&:negative?) }
+    return false if line_items.any? { |line| line.to_h.except(:permalink, :uid, :product, :later_charge_kind, :listed_currency_rate, :australian_gst).values.compact.any?(&:negative?) }
     # A line item can carry a nil product when the caller built it from a product lookup
     # that found nothing (seen from an ad-hoc QA script — Sentry GUMROAD-Z5). The surcharge
     # endpoint already withholds the quote for unknown products, but the service must not
@@ -632,7 +644,7 @@ class Checkout::BuyerCurrencyQuote
     # the rate a tip is converted at.
     def display_rate_for(charge_quotes, buyer_currency)
       if charge_quotes.one?
-        return BigDecimal(subunit_to_unit(buyer_currency)) /
+        return BigDecimal(StripeChargeProcessor.charge_subunit_to_unit(buyer_currency)) /
                (subunit_to_unit(Currency::USD) * charge_quotes.sole.fx_rate)
       end
 
@@ -682,6 +694,14 @@ class Checkout::BuyerCurrencyQuote
       merchant_account = seller.merchant_account(StripeChargeProcessor.charge_processor_id) ||
                          MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id)
       return unless merchant_account&.stripe_charge_processor?
+      # A destination-charge seller in the native EUR USD-transfer ramp is charged on the
+      # platform account, so the token must name that account (gumroad-private#5481).
+      merchant_account = Checkout::BuyerCurrencyEligibility.eur_native_charging_merchant_account(
+        seller:,
+        merchant_account:,
+        buyer_currency:,
+        products: charge_line_items.map(&:product)
+      )
       return unless Checkout::BuyerCurrencyEligibility.supported_merchant_account?(merchant_account, seller:)
       if charge_line_items.any? { _1.product.is_recurring_billing? }
         return unless Checkout::BuyerCurrencyEligibility.indian_card_mandate_presentment_supported?(
@@ -695,7 +715,13 @@ class Checkout::BuyerCurrencyQuote
       # suppress quoting for its GBP, nor for a seller charging on a different account. Sellers
       # without their own Stripe Connect account share the Gumroad platform account, so they do
       # share a marker with each other (see the rescue in #create).
-      return unless Checkout::BuyerCurrencyEligibility.usd_settling_merchant_account?(merchant_account, presentment_currency: buyer_currency, seller:)
+      native_eur = Checkout::BuyerCurrencyEligibility.eur_native_charging_shape?(
+        seller:,
+        merchant_account:,
+        buyer_currency:,
+        products: charge_line_items.map(&:product)
+      )
+      return unless native_eur || Checkout::BuyerCurrencyEligibility.usd_settling_merchant_account?(merchant_account, presentment_currency: buyer_currency, seller:)
 
       # The quote must be minted on the account this seller's PaymentIntent will be created on,
       # which for a destination charge is the Gumroad platform account rather than the seller's
@@ -715,24 +741,29 @@ class Checkout::BuyerCurrencyQuote
       # the buyer's hands.
       return unless charge_canonical_total_cents.positive?
 
-      quote = begin
-        StripeFxQuote.create(
-          to_currency: Currency::USD,
-          from_currency: buyer_currency,
-          stripe_account_id: quote_merchant_account.charge_processor_merchant_id,
-          # Declared up front because Stripe matches the quote's destination against the
-          # intent's transfer_data[destination] exactly; see StripeFxQuote#create.
-          destination_account_id: Checkout::BuyerCurrencyEligibility.fx_quote_destination_account_id(merchant_account)
-        )
-      rescue StripeFxQuote::SettlementCurrencyMismatch
-        # Record which account rejected the currency so the next checkout on that account
-        # skips the doomed round trip, then re-raise: #create turns it into the quiet
-        # cart-wide canonical-USD fallback. The marker goes on the account the quote was
-        # MINTED on (the platform account for a destination charge), because that is the
-        # account whose settlement currency Stripe objected to.
-        record_settlement_currency_mismatch(quote_merchant_account, buyer_currency)
-        raise
+      quote = if native_eur
+        cached_rate_quote(buyer_currency)
+      else
+        begin
+          StripeFxQuote.create(
+            to_currency: Currency::USD,
+            from_currency: buyer_currency,
+            stripe_account_id: quote_merchant_account.charge_processor_merchant_id,
+            # Declared up front because Stripe matches the quote's destination against the
+            # intent's transfer_data[destination] exactly; see StripeFxQuote#create.
+            destination_account_id: Checkout::BuyerCurrencyEligibility.fx_quote_destination_account_id(merchant_account)
+          )
+        rescue StripeFxQuote::SettlementCurrencyMismatch
+          # Record which account rejected the currency so the next checkout on that account
+          # skips the doomed round trip, then re-raise: #create turns it into the quiet
+          # cart-wide canonical-USD fallback. The marker goes on the account the quote was
+          # MINTED on (the platform account for a destination charge), because that is the
+          # account whose settlement currency Stripe objected to.
+          record_settlement_currency_mismatch(quote_merchant_account, buyer_currency)
+          raise
+        end
       end
+      return if quote.blank?
       converted_total_cents = presentment_cents_for(charge_canonical_total_cents, quote.fx_rate, buyer_currency)
       # Give the converted total the same price ending the seller chose in USD ($9.99 →
       # €8,99, $10 → €9), HERE, before the token is signed, so the rounded amount is the one
@@ -889,7 +920,8 @@ class Checkout::BuyerCurrencyQuote
         lines: charge_line_items.map do |line_item|
           Charge::PresentmentAllocator::Line.new(
             canonical_total_cents: line_item.canonical_total_cents,
-            canonical_component_cents: line_item.canonical_component_cents
+            canonical_component_cents: line_item.canonical_component_cents,
+            australian_gst: line_item.australian_gst
           )
         end
       ).each_with_index.map do |line_allocation, index|
@@ -1036,8 +1068,19 @@ class Checkout::BuyerCurrencyQuote
     end
 
     def presentment_cents_for(canonical_usd_cents, fx_rate, currency)
-      raise ArgumentError, "FX rate must be positive" unless fx_rate.positive?
+      StripeChargeProcessor.presentment_cents_for(canonical_usd_cents, fx_rate, currency)
+    end
 
-      ((BigDecimal(canonical_usd_cents.to_s) / subunit_to_unit(Currency::USD)) / fx_rate * subunit_to_unit(currency)).round
+    # Same Stripe-shaped rate the product page shows inverted (USD per EUR), locked for
+    # an hour so verify! still has an expiry. No Stripe FX quote id.
+    def cached_rate_quote(buyer_currency)
+      rate = buyer_local_currency_rate(from_currency: buyer_currency, to_currency: Currency::USD)
+      return if rate.blank?
+
+      StripeFxQuote::Quote.new(
+        id: nil,
+        expires_at: Checkout::BuyerCurrencyEligibility::EUR_NATIVE_QUOTE_TTL.from_now,
+        fx_rate: rate
+      )
     end
 end

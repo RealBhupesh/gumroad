@@ -43,9 +43,24 @@ class CreatePublicMediaService
   # cap's order of magnitude). This download happens synchronously inside a web request, so it stays bounded.
   MAX_IMAGE_BYTES = 10.megabytes
 
+  # The download runs inside the web request, so it takes the same request-budget bound as the cover
+  # and thumbnail URL fetches: Net::HTTP's 60s defaults and the gem's 10 redirect hops otherwise
+  # outlive Rack::Timeout and hold the worker.
+  FETCH_OPEN_TIMEOUT_SECONDS = 5
+  FETCH_READ_TIMEOUT_SECONDS = 10
+  FETCH_MAX_REDIRECTS = 3
+
   # Simple ceiling so public hosting can't be farmed as free unlimited storage. Counts only the
-  # seller's own media files (resource = the seller), not the per-product public files.
+  # seller's own media files (resource = the seller), not the per-product public files. This is
+  # the default: support can raise it for one seller with User#media_library_file_limit.
   MAX_ALIVE_MEDIA_FILES_PER_SELLER = 500
+
+  # @param seller [User]
+  # @return [Integer] how many alive media files the seller may hold at once
+  def self.file_limit_for(seller)
+    override = seller.media_library_file_limit.to_i
+    override.positive? ? override : MAX_ALIVE_MEDIA_FILES_PER_SELLER
+  end
 
   MODERATION_NOUN = "file"
 
@@ -69,7 +84,7 @@ class CreatePublicMediaService
     return failure("Please provide a url or signed_blob_id.") if url.blank? && signed_blob_id.blank?
     # Cheap fast-fail before we spend a download on a request that can't succeed. The
     # authoritative, race-safe check happens again under a lock right before the record is saved.
-    if alive_media_files.count >= MAX_ALIVE_MEDIA_FILES_PER_SELLER
+    if alive_media_files.count >= file_limit
       return failure(quota_error_message)
     end
 
@@ -142,13 +157,18 @@ class CreatePublicMediaService
     def save_within_quota(public_file)
       PublicFile.transaction do
         seller.lock!
-        raise QuotaExceeded if alive_media_files.count >= MAX_ALIVE_MEDIA_FILES_PER_SELLER
+        # lock! reloads the seller, so this reads the limit as it stands under the lock.
+        raise QuotaExceeded if alive_media_files.count >= file_limit
         public_file.save
       end
     end
 
+    def file_limit
+      self.class.file_limit_for(seller)
+    end
+
     def quota_error_message
-      "You've reached the limit of #{MAX_ALIVE_MEDIA_FILES_PER_SELLER} uploaded files. Delete some before uploading more."
+      "You've reached the limit of #{file_limit} uploaded files. Delete some before uploading more."
     end
 
     def existing_blob
@@ -185,7 +205,14 @@ class CreatePublicMediaService
 
       tempfile = Tempfile.new(binmode: true)
       begin
-        response = SsrfFilter.get(normalized_url) do |http_response|
+        response = SsrfFilter.get(
+          normalized_url,
+          max_redirects: FETCH_MAX_REDIRECTS,
+          http_options: {
+            open_timeout: FETCH_OPEN_TIMEOUT_SECONDS,
+            read_timeout: FETCH_READ_TIMEOUT_SECONDS,
+          }
+        ) do |http_response|
           raise RemoteFileTooLarge if http_response["content-length"].to_i > MAX_IMAGE_BYTES
 
           write_file = http_response.is_a?(Net::HTTPSuccess)
@@ -262,18 +289,29 @@ class CreatePublicMediaService
       return nil unless Feature.active?(:content_moderation)
       return nil if seller&.verified?
 
-      text = [name, blob.filename.to_s].compact_blank.uniq.join(" ")
+      names = [name, blob.filename.to_s].compact_blank.uniq.join(" ")
       image_urls = content_type.start_with?("image/") ? [blob.url] : []
 
+      # PromptStrategy's spam preset expects prose (a listing, post, or affiliate email) and is
+      # told to flag "random tokens" — which an asset-pipeline name like "tjn_<sha>.png" is by
+      # construction. The prose presets get the seller-authored display name only; the blocklist
+      # and the classifier still get the file name (one exact-matches it, the other judges the image).
+      prompt_strategy = ContentModeration::Strategies::PromptStrategy.new(text: name.to_s, image_urls:)
       strategies = [
-        ContentModeration::Strategies::BlocklistStrategy.new(text:, image_urls:),
-        ContentModeration::Strategies::ClassifierStrategy.new(text:, image_urls:),
-        ContentModeration::Strategies::PromptStrategy.new(text:, image_urls:),
+        ContentModeration::Strategies::BlocklistStrategy.new(text: names, image_urls:),
+        ContentModeration::Strategies::ClassifierStrategy.new(text: names, image_urls:),
+        prompt_strategy,
       ]
 
       strategies.each do |strategy|
         result = strategy.perform
         if result.status == "flagged"
+          reasons = Array(result.reasoning)
+          if name.present? && strategy.equal?(prompt_strategy) &&
+             reasons.any? && reasons.all? { |reason| reason.to_s.start_with?("spam:") }
+            return "This file can’t be saved because its display name looks like spam. Change the display name and try again."
+          end
+
           return ContentModeration::ModerateRecordService.seller_message(result.reasoning, MODERATION_NOUN)
         end
       end

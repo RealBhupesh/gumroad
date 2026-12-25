@@ -1,6 +1,26 @@
 # frozen_string_literal: true
 
 module CheckoutHelpers
+  # Mirrors ctaNames in app/javascript/components/Product/CtaButton.tsx.
+  CTA_LABELS = {
+    "i_want_this_prompt" => "I want this!",
+    "buy_this_prompt" => "Buy this",
+    "pay_prompt" => "Pay",
+    "donate_prompt" => "Donate",
+    "support_prompt" => "Support",
+    "tip_prompt" => "Tip",
+  }.freeze
+
+  # The pay button names the amount once the checkout knows it ("Pay US$10", "Pay EUR 9"), and stays
+  # plain ("Pay") while the quote settles — match the label plus a boundary, so "PayPal", which has
+  # its own button, is never the match.
+  PAY_BUTTON_TEXT = /\APay\b/
+
+  # The buy CTA's text follows the seller's call to action, so find the checkout link itself.
+  def product_page_cta
+    within(find(:article)) { first(:link, href: %r{/checkout\?}) }
+  end
+
   def add_to_cart(product, cart: false, pwyw_price: nil, option: nil, rent: false, recurrence: nil, logged_in_user: nil, quantity: 1, offer_code: nil, ppp_factor: nil, **params)
     choose "Rent" if rent && product.purchase_type != "rent_only"
     choose option == "Untitled" ? product.name : option if option.present?
@@ -14,14 +34,19 @@ module CheckoutHelpers
     purchase_info = product.purchase_info_for_product_page(logged_in_user, Capybara.current_session.driver.browser.manage.all_cookies.find { |cookie| cookie[:name] == "_gumroad_guid" }&.[](:value))
     if purchase_info && (purchase_info[:was_paid] || product.is_recurring_billing)
       buy_text = "Purchase again"
-    elsif cart
-      buy_text = "Add to cart"
     elsif product.is_recurring_billing
       buy_text = "Subscribe"
     elsif product.purchase_type == "rent_only" || rent
       buy_text = "Rent"
+    elsif product.custom_button_text_option.present?
+      buy_text = CTA_LABELS.fetch(product.custom_button_text_option)
     else
       buy_text = "I want this!"
+    end
+
+    if cart
+      # Cart-layout pages carry the seller's CTA now, so assert the surface rather than its label.
+      expect(page).to have_css("#app[data-page*='Products/Profile/Show'], #app[data-page*='Products/Discover/Show']", visible: :all)
     end
 
     within find(:article) do
@@ -63,8 +88,8 @@ module CheckoutHelpers
     if gift&.dig(:email).present?
       check "Give as a gift"
       expect(page).to have_text("Note: Free trials will be charged immediately. The membership will not auto-renew.") if product.is_recurring_billing
-      fill_in "Recipient email address", with: gift[:email]
-      fill_in "A personalized message (optional)", with: gift[:note]
+      fill_in "Recipient email", with: gift[:email]
+      fill_in "Message (optional)", with: gift[:note]
     end
 
     if country.present?
@@ -153,7 +178,11 @@ module CheckoutHelpers
     block.call if block_given?
 
     expect do
-      click_on is_free ? "Get" : "Pay", exact: true
+      if is_free
+        click_on "Get", exact: true
+      else
+        click_on "Pay", text: PAY_BUTTON_TEXT
+      end
 
       case sca
       when nil then nil
@@ -166,13 +195,16 @@ module CheckoutHelpers
       if error.present?
         expect(page).to have_alert(text: error) if error != true
       else
+        buyer_email = logged_in_user&.email&.downcase || email&.downcase
         if gift.present? || product.is_in_preorder_state
           # Specific cases where we show the receipt instead of the product content
-          expect(page).to have_text("Your purchase was successful!", wait: 60)
-          expect(page).to have_text(logged_in_user&.email&.downcase || email&.downcase)
+          expect(page).to have_text(is_free ? "You signed up with #{product.user.name_or_username} for free" : "Your purchase was successful!", wait: 60)
+          expect(page).to have_text(is_free ? "We emailed the details to #{buyer_email}" : buyer_email)
+        elsif is_free
+          expect(page).to have_alert(text: "You signed up with #{product.user.name_or_username} for free. We emailed the details to #{buyer_email}", visible: :all, wait: 60)
         else
           # The alert show/hide timing can cause specs to be flaky
-          expect(page).to have_alert(text: "Your purchase was successful! We sent a receipt to #{logged_in_user&.email&.downcase || email&.downcase}", visible: :all, wait: 60)
+          expect(page).to have_alert(text: "Your purchase was successful! We sent a receipt to #{buyer_email}", visible: :all, wait: 60)
         end
 
         expect(page).to have_text("You bought this for #{gift[:email] || gift[:name]}") if gift&.dig(:email).present? || gift&.dig(:name).present?
@@ -194,10 +226,10 @@ end
 def fill_in_credit_card(number: "4242424242424242", expiry: StripePaymentMethodHelper::EXPIRY_MMYY, cvc: "123", zip_code: nil)
   within_fieldset "Card information" do
     within_credit_card_frame do
-      fill_in "Card number", with: number, visible: false if number.present?
-      fill_in "MM / YY", with: expiry, visible: false if expiry.present?
-      fill_in "CVC", with: cvc, visible: false if cvc.present?
-      fill_in "ZIP", with: zip_code, visible: false if zip_code.present?
+      fill_in_stripe_field ["Card number"], with: number if number.present?
+      fill_in_stripe_field ["MM / YY"], with: expiry if expiry.present?
+      fill_in_stripe_field ["CVC"], with: cvc if cvc.present?
+      fill_in_stripe_field ["ZIP"], with: zip_code if zip_code.present?
     end
   end
 end
@@ -209,6 +241,7 @@ end
 
 def fill_in_payment_element(number: "4242424242424242", expiry: StripePaymentMethodHelper::EXPIRY_MMYY, cvc: "123")
   within_payment_element_frame do
+    wait_for_link_email_prefill_in_payment_element
     fill_in_stripe_field ["Card number"], with: number
     fill_in_stripe_field ["Expiration date", "Expiration", "MM / YY"], with: expiry
     fill_in_stripe_field ["Security code", "CVC", "CVV"], with: cvc
@@ -216,14 +249,29 @@ def fill_in_payment_element(number: "4242424242424242", expiry: StripePaymentMet
   end
 end
 
+PAYMENT_ELEMENT_RENDER_WAIT_SECONDS = 20
+LINK_PANE_RENDER_WAIT_SECONDS = 2
+
+# The checkout email reaches Link through PaymentElementInput's debounced prefill. Until it lands, Link's save
+# pane has no opt-in checkbox to uncheck; when it lands later it re-checks the opt-in with an empty mobile number,
+# and confirm then fails Link's validation without a request. Typing first also races the re-render.
+def wait_for_link_email_prefill_in_payment_element
+  has_field?("Card number", visible: :all, wait: PAYMENT_ELEMENT_RENDER_WAIT_SECONDS)
+  return unless has_css?("#payment-linkEmailInput", visible: :all, wait: LINK_PANE_RENDER_WAIT_SECONDS)
+
+  expect(page).to have_field("payment-linkEmailInput", with: /\S/, visible: :all)
+end
+
 # With Link always enabled, the Payment Element may render Link's pre-checked
 # "Save my information for faster checkout" pane, whose required mobile-number
 # field would block confirm. Specs pay as a plain card guest, so uncheck it.
 def uncheck_link_save_in_payment_element
-  save_checkbox = first(:checkbox, "Save my information for faster checkout", visible: false, wait: 0)
-  save_checkbox.click if save_checkbox&.checked?
-rescue Capybara::ElementNotFound, Selenium::WebDriver::Error::ElementNotInteractableError
-  # Older Element layouts (no Link pane) simply don't render the checkbox.
+  save_checkbox = all(:checkbox, "Save my information for faster checkout", visible: false, wait: false).first
+  return unless save_checkbox
+
+  save_checkbox.click if save_checkbox.checked?
+  expect(page).to have_unchecked_field("Save my information for faster checkout", visible: false)
+  expect(page).to have_no_css("#payment-linkMobilePhoneInput", visible: :all)
 end
 
 def within_payment_element_frame(&block)
@@ -236,14 +284,26 @@ def within_payment_element_frame(&block)
 end
 
 def fill_in_stripe_field(labels, with:)
-  field = labels.lazy.filter_map { |label| first(:fillable_field, label, visible: false, wait: 0) }.first
-  field ||= first(:fillable_field, labels.first, visible: false)
-  raise Capybara::ElementNotFound, "Unable to find Stripe field matching #{labels.join(', ')}" if field.nil?
+  page.document.synchronize do
+    field = labels.lazy.filter_map { |label| all(:fillable_field, label, visible: false, wait: false).first }.first
+    raise Capybara::ElementNotFound, "Unable to find Stripe field matching #{labels.join(', ')}" if field.nil?
 
-  field.fill_in(with:)
+    field.fill_in(with:)
+    # Stripe can lose focus mid-entry; verify every requested character, ignoring its formatting.
+    unless field.value.delete(" /") == with.to_s.delete(" /")
+      raise Capybara::ExpectationNotMet, "Stripe field #{labels.join(', ')} did not retain the complete requested value"
+    end
+  end
 end
 
 SCA_CHALLENGE_IFRAME = "iframe[src^='https://js.stripe.com/v3/three-ds-2-challenge']"
+
+# Chrome reaches the app from 127.0.0.1, which has no GeoIP country. Stripe's 3DS test card is
+# issued in France, so with no IP country Purchase#tax_location_valid? rejects the United States
+# selection and checkout never creates the challenge.
+def use_united_states_buyer_ip
+  allow_any_instance_of(ActionDispatch::Request).to receive(:remote_ip).and_return("104.193.168.19")
+end
 
 def within_sca_frame(wait: 240, &block)
   expect(page).to have_selector(SCA_CHALLENGE_IFRAME, wait:)

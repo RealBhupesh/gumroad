@@ -2,7 +2,8 @@ import { ArrowUp } from "@boxicons/react";
 import { NodeViewProps, Node as TiptapNode } from "@tiptap/core";
 import { NodeViewWrapper, ReactNodeViewRenderer } from "@tiptap/react";
 import * as React from "react";
-import typia from "typia";
+
+import { assertString } from "$app/utils/guards";
 
 import { Button } from "$app/components/Button";
 import { FileInput } from "$app/components/Download/CustomField/FileInput";
@@ -37,11 +38,11 @@ export const FileUpload = TiptapNode.create({
   },
 });
 
-const FileUploadNodeView = ({ editor, node }: NodeViewProps) => {
+const FileUploadNodeView = ({ editor, node, getPos }: NodeViewProps) => {
   if (!editor.isEditable) {
     return (
       <NodeViewWrapper>
-        <FileInput customFieldId={typia.assert<string>(node.attrs.id)} />
+        <FileInput customFieldId={assertString(node.attrs.id)} />
       </NodeViewWrapper>
     );
   }
@@ -49,7 +50,7 @@ const FileUploadNodeView = ({ editor, node }: NodeViewProps) => {
   return (
     <NodeActionsWrapper asChild>
       <NodeViewWrapper contentEditable={false} data-input-embed>
-        <NodeActionsMenu editor={editor} />
+        <NodeActionsMenu editor={editor} getPos={getPos} />
         <Placeholder>
           <Button color="primary">
             <ArrowUp pack="filled" className="size-5" />

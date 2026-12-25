@@ -24,11 +24,53 @@ describe "Profile custom HTML rendering", type: :request do
     expect(response.body).not_to include("<h1>Profile landing</h1>")
   end
 
+  it "keeps the storage bridge absent until it is enabled for this seller" do
+    get "http://seller.example.com/"
+    expect(response.body).not_to include("gumroad:storage")
+    expect(response.body).not_to include("#gumroad-storage=")
+
+    get "http://seller.example.com/landing/embed"
+    expect(response.body).not_to include("data-gumroad-storage-bridge")
+  end
+
+  it "adds a scoped storage bridge without changing the iframe or embed sandbox" do
+    Feature.activate_user(:custom_page_storage_bridge, seller)
+
+    get "http://seller.example.com/"
+    expect(response.body).to match(/#gumroad-storage=[0-9a-f]{32}/)
+    expect(response.body).to include('src="about:blank"')
+    expect(response.body).to include("frame.contentWindow.location.replace(frameSrc)")
+    expect(response.body).not_to include("pageshow")
+    expect(response.body.index("data-gumroad-storage-frame-navigation")).to be > response.body.index('id="gumroad-landing-frame"')
+    expect(response.body).to include('referrerpolicy="no-referrer"')
+    expect(response.body).to include("data-gumroad-storage-wrapper")
+    expect(response.body).to include(%(sandbox="#{RendersCustomHtmlPages::CUSTOM_HTML_SANDBOX}"))
+
+    get "http://seller.example.com/landing/embed"
+    expect(response.body).to include("data-gumroad-storage-bridge")
+    expect(response.body).to include("window.history.replaceState")
+    expect(response.body).to include("window.gumroadStorage = Object.freeze")
+    expect(response.headers["Content-Security-Policy"]).to eq(RendersCustomHtmlPages::CUSTOM_HTML_CSP)
+  end
+
   it "renders the wrapper for Accept: */* clients (crawlers/unfurlers), not just text/html" do
     get "http://seller.example.com/", headers: { "Accept" => "*/*" }
 
     expect(response).to be_successful
     expect(response.body).to include(%(src="/landing/embed"))
+  end
+
+  it "shows the follow acknowledgement the layout-less wrapper has nowhere to render" do
+    follower = create(:follower, user: seller)
+
+    get "http://#{seller.subdomain}#{confirm_follow_path(follower.external_id)}"
+    expect(response).to redirect_to(seller.profile_url)
+
+    follow_redirect!
+    expect(response).to be_successful
+    expect(response.body).to include(%(id="gumroad-flash-banner"))
+    expect(response.body).to include("Thanks for the follow!")
+    expect(follower.reload.confirmed_at).to be_present
   end
 
   it "serves the embed with the strict CSP on the custom domain" do
@@ -413,7 +455,7 @@ describe "Profile custom HTML rendering", type: :request do
       get "http://seller.example.com/landing/embed"
 
       prices = JSON.parse(response.body[%r{<script id="gumroad-prices"[^>]*>(.*?)</script>}m, 1])
-      expect(prices[membership.general_permalink]).to eq(
+      expect(prices[membership.general_permalink].except("options")).to eq(
         "price" => "€4 a month", "price_cents" => 400, "currency_code" => "eur", "localized" => true
       )
       expect(response.body).to include(">€4 a month<")

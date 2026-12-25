@@ -54,10 +54,14 @@ RSpec.describe ContentModeration::ModerateRecordService, :vcr do
         end
         method.call(*args, &block)
       end
+      # Rails 7.2 routes its own reads/writes through with_connection(prevent_permanent_checkout:),
+      # so materialize the record first and only count checkouts made from the strategy threads.
+      product
+      main_thread = Thread.current
       checkouts = 0
-      allow(ActiveRecord::Base.connection_pool).to receive(:with_connection).and_wrap_original do |method, *args, &block|
-        checkouts += 1
-        method.call(*args, &block)
+      allow(ActiveRecord::Base.connection_pool).to receive(:with_connection).and_wrap_original do |method, *args, **kwargs, &block|
+        checkouts += 1 unless Thread.current == main_thread
+        method.call(*args, **kwargs, &block)
       end
       %w[ClassifierStrategy PromptStrategy].each do |name|
         klass = ContentModeration::Strategies.const_get(name)
@@ -178,6 +182,16 @@ RSpec.describe ContentModeration::ModerateRecordService, :vcr do
 
         expect(result.passed).to eq(false)
         expect(result.reasons).to eq(["spam: outbound link farm"])
+        expect(result.empty_storefront).to eq(true)
+      end
+
+      it "does not mark a non-spam block as an empty-storefront block" do
+        allow(ContentModeration::Strategies::PromptStrategy).to receive(:new).and_return(
+          instance_double(ContentModeration::Strategies::PromptStrategy,
+                          perform: strategy_result.new(status: "flagged", reasoning: ["adult_content: explicit imagery described"]))
+        )
+
+        expect(described_class.check(page, :page).empty_storefront).to eq(false)
       end
 
       it "leaves no admin note for a dry-run preview candidate, which was never published" do
@@ -216,6 +230,26 @@ RSpec.describe ContentModeration::ModerateRecordService, :vcr do
                                       perform: strategy_result.new(status: "compliant", reasoning: [])))
 
         expect(described_class.check(page, :page).passed).to eq(true)
+      end
+
+      it "tells the classifier a page's image URLs came out of the stored document" do
+        # Nothing re-signs a URL a page holds, so an unfetchable one has to be
+        # reported as permanent rather than as an outage to retry through.
+        expect(ContentModeration::Strategies::ClassifierStrategy).to receive(:new)
+          .with(hash_including(image_urls_are_stored: true))
+          .and_return(instance_double(ContentModeration::Strategies::ClassifierStrategy,
+                                      perform: strategy_result.new(status: "compliant", reasoning: [])))
+
+        described_class.check(page, :page)
+      end
+
+      it "leaves a product's URLs renewable, since the caller mints them per save" do
+        expect(ContentModeration::Strategies::ClassifierStrategy).to receive(:new)
+          .with(hash_including(image_urls_are_stored: false))
+          .and_return(instance_double(ContentModeration::Strategies::ClassifierStrategy,
+                                      perform: strategy_result.new(status: "compliant", reasoning: [])))
+
+        described_class.check(product, :product)
       end
 
       context "when the page carries more images than we will review" do
@@ -711,6 +745,15 @@ RSpec.describe ContentModeration::ModerateRecordService, :vcr do
         expect(described_class.check(product.reload, :product).passed).to eq(false)
       end
 
+      it "accepts text on a tier page when the membership has no other content" do
+        membership = create(:membership_product, user: seller, name: "Members", description: "Join us")
+        create(:rich_content, entity: membership.tiers.first, description: [
+                 { "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Welcome to lesson one." }] }
+               ])
+
+        expect(described_class.check(membership.reload, :product).passed).to eq(true)
+      end
+
       it "still blocks when the only file on a tier is an unfinished upload" do
         stub_missing_storage_objects
         membership = create(:membership_product, user: seller, name: "Members", description: "Join us")
@@ -928,8 +971,49 @@ RSpec.describe ContentModeration::ModerateRecordService, :vcr do
         expect(described_class.check(bundle.reload, :product).passed).to eq(true)
       end
 
-      it "still blocks a coffee listing, which has no deliverable by design" do
+      it "still blocks a coffee listing from a seller with nothing else published" do
         coffee = create(:coffee_product, name: "Buy me a coffee", description: "Support my work")
+
+        expect(described_class.check(coffee.reload, :product).passed).to eq(false)
+      end
+
+      it "publishes a coffee listing when the seller has other live products" do
+        ContentModerationAdminCommentJob.clear
+        aged_seller = create(:user, created_at: 60.days.ago)
+        coffee = create(:coffee_product, user: aged_seller, name: "Buy me a coffee", description: "Support my work")
+        create(:product, user: aged_seller)
+
+        result = described_class.check(coffee.reload, :product)
+
+        expect(result.passed).to eq(true)
+        contents = ContentModerationAdminCommentJob.jobs.map { |j| j["args"].second }
+        expect(contents).to contain_exactly(
+          a_string_including("flagged but did not block").and(
+            a_string_including("not blocked: seller has a live storefront")
+          )
+        )
+      end
+
+      it "publishes a coffee listing when the seller has a sale but no other live product" do
+        aged_seller = create(:user, created_at: 60.days.ago)
+        coffee = create(:coffee_product, user: aged_seller, name: "Buy me a coffee", description: "Support my work")
+        create(:purchase, link: create(:product, user: aged_seller, deleted_at: Time.current))
+
+        expect(described_class.check(coffee.reload, :product).passed).to eq(true)
+      end
+
+      it "still blocks a coffee listing when the seller's only other product is an unpublished draft" do
+        aged_seller = create(:user, created_at: 60.days.ago)
+        coffee = create(:coffee_product, user: aged_seller, name: "Buy me a coffee", description: "Support my work")
+        create(:product, user: aged_seller, draft: true)
+
+        expect(described_class.check(coffee.reload, :product).passed).to eq(false)
+      end
+
+      it "still blocks a coffee listing when the seller's only other product was deleted" do
+        aged_seller = create(:user, created_at: 60.days.ago)
+        coffee = create(:coffee_product, user: aged_seller, name: "Buy me a coffee", description: "Support my work")
+        create(:product, user: aged_seller, deleted_at: Time.current)
 
         expect(described_class.check(coffee.reload, :product).passed).to eq(false)
       end
@@ -953,10 +1037,40 @@ RSpec.describe ContentModeration::ModerateRecordService, :vcr do
         expect(result.reasons).to eq(["spam: reads like a sales pitch and lacks coherent prose"])
       end
 
-      it "still blocks a post, which has no deliverable of its own" do
+      it "still blocks a post from a seller with no products and no sales, which has no deliverable of its own" do
         post = create(:installment, seller: seller, name: "Post", message: "<p>Body</p>")
+        expect(seller.links.alive).to be_empty
 
         expect(described_class.check(post, :post).passed).to eq(false)
+      end
+
+      # A draft is not a storefront: the carve-out is for sellers who already have an
+      # audience, and `alive` alone counts a product that was never published.
+      it "still blocks a post when the seller's only product is an unpublished draft" do
+        create(:product, user: seller, draft: true)
+        post = create(:installment, seller: seller, name: "Post", message: "<p>Body</p>")
+
+        expect(seller.links.alive.not_draft).to be_empty
+        expect(described_class.check(post, :post).passed).to eq(false)
+      end
+
+      # The seller is writing to their own audience, so the flag stays as a review note
+      # (gumroad-private#2755).
+      it "publishes a post with a review note when the seller has a live storefront" do
+        ContentModerationAdminCommentJob.clear
+        create(:product, user: seller)
+        post = create(:installment, seller: seller, name: "Update", message: "<p>New version. Get it here.</p>")
+
+        result = described_class.check(post, :post)
+
+        expect(result.passed).to eq(true)
+        expect(result.reasons).to eq([])
+        contents = ContentModerationAdminCommentJob.jobs.map { |j| j["args"].second }
+        expect(contents).to contain_exactly(
+          a_string_including("flagged but did not block").and(
+            a_string_including("not blocked: seller has a live storefront")
+          )
+        )
       end
 
       it "still blocks on a non-spam reason flagged alongside the spam one" do
@@ -1053,6 +1167,39 @@ RSpec.describe ContentModeration::ModerateRecordService, :vcr do
       expect(message).to eq("The email \"Email #7\" can’t be saved because it looks like it contains content that reads as promotional spam. Please update the content to follow our content guidelines.")
     end
 
+    it "tells a seller with no storefront to publish a product rather than reword a spam-flagged page" do
+      message = described_class.seller_message(["spam: link farm"], "page", empty_storefront: true)
+
+      expect(message).to eq(
+        "This page can’t be saved yet. It reads as promotional, and your account doesn’t have a published product " \
+        "or a sale yet, so we can’t publish promotional pages for it. Publish a product first, then save this page again."
+      )
+    end
+
+    it "still names a concrete flag raised alongside an empty-storefront spam block" do
+      message = described_class.seller_message(["spam: link farm", "adult_content: explicit"], "post", title: "Launch", empty_storefront: true)
+
+      expect(message).to start_with("The post \"Launch\" can’t be saved yet.")
+      expect(message).to include("This post can’t be saved because it looks like it contains adult content.")
+    end
+
+    it "keeps the replace-the-image fix when an unreviewable image is flagged alongside an empty-storefront spam block" do
+      message = described_class.seller_message(
+        ["spam: link farm", ContentModeration::Strategies::ClassifierStrategy::UNFETCHABLE_IMAGE_REASON],
+        "page",
+        empty_storefront: true
+      )
+
+      expect(message).to include("Publish a product first")
+      expect(message).to include("Replace that image with a new upload")
+    end
+
+    it "keeps the reword copy for a spam flag when the storefront was not the reason" do
+      message = described_class.seller_message(["spam: link farm"], "product")
+
+      expect(message).to include("Please update the content")
+    end
+
     it "keeps the generic subject when no title is given" do
       message = described_class.seller_message(["OpenAI moderation flagged: violence"], "product")
 
@@ -1072,6 +1219,37 @@ RSpec.describe ContentModeration::ModerateRecordService, :vcr do
         "or the file is too large. Replace it with a smaller PNG, JPEG, GIF, or WebP and try again."
       )
       expect(message).not_to include("temporary issue")
+    end
+
+    it "tells the seller to replace the image, not to retry, when the block is an image URL we couldn’t download" do
+      message = described_class.seller_message(
+        [ContentModeration::Strategies::ClassifierStrategy::UNFETCHABLE_IMAGE_REASON],
+        "page"
+      )
+
+      expect(message).to eq(
+        "This page includes an image we couldn’t download from its link, so we couldn’t review it. " \
+        "Replace that image with a new upload and save again."
+      )
+      expect(message).not_to include("temporary issue")
+      expect(message).not_to include("try again")
+    end
+
+    it "tells the seller to replace the image when the endpoint kept failing on it" do
+      # The endpoint refused this image while serving the rest of the save
+      # (gumroad-private#5227), so the transient copy would send the seller into
+      # the retry loop the block cannot clear.
+      message = described_class.seller_message(
+        [ContentModeration::Strategies::ClassifierStrategy::ENDPOINT_FAILURE_IMAGE_REASON],
+        "page"
+      )
+
+      expect(message).to eq(
+        "This page includes an image we couldn’t review. Replace it with a fresh export of the same image " \
+        "(a JPEG usually works) and save again."
+      )
+      expect(message).not_to include("temporary issue")
+      expect(message).not_to include("try again")
     end
 
     it "does not tell a seller whose asset is only oversized to re-encode a format they are already using" do

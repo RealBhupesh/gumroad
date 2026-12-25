@@ -1,6 +1,8 @@
 ARG WEB_BASE_DOCKERFILE_FROM
 FROM ${WEB_BASE_DOCKERFILE_FROM}
 
+# Keep in step with .node-version and docker/base/Dockerfile.
+ARG NODE_VERSION=22.24.0
 
 # Customizations copied from:
 # https://github.com/circleci/circleci-images/blob/master/shared/images/Dockerfile-basic.template
@@ -11,8 +13,7 @@ FROM ${WEB_BASE_DOCKERFILE_FROM}
 RUN mkdir -p /usr/share/man/man1
 
 # chrome
-RUN sed -i "s/bullseye main/bullseye main contrib non-free/" /etc/apt/sources.list \
-  && apt-get update -y -qq \
+RUN apt-get update -y -qq \
   && apt-get install -yq --no-install-recommends \
     ca-certificates \
     curl \
@@ -28,11 +29,10 @@ RUN sed -i "s/bullseye main/bullseye main contrib non-free/" /etc/apt/sources.li
     default-libmysqlclient-dev \
     libssl-dev \
     libtag1-dev \
-    libvips-dev \
     libxrender1 \
     locales \
-    netcat \
-    pdftk \
+    netcat-openbsd \
+    pdftk-java \
     qpdf \
     screen \
     vim \
@@ -43,7 +43,7 @@ RUN sed -i "s/bullseye main/bullseye main contrib non-free/" /etc/apt/sources.li
   && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --batch --yes --dearmor -o /etc/apt/keyrings/nodesource.gpg \
   && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" | tee /etc/apt/sources.list.d/nodesource.list \
   && apt-get update \
-  && apt-get install -y nodejs \
+  && apt-get install -y nodejs=${NODE_VERSION}-1nodesource1 \
   && corepack enable \
 # git
   && apt-get install -y git \

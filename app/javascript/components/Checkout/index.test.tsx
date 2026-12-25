@@ -4,6 +4,7 @@ import * as React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SurchargesResponse } from "$app/data/customer_surcharge";
+import type { CardProduct } from "$app/parsers/product";
 
 import type { CartItem, CartState, Product as CartProduct } from "$app/components/Checkout/cartState";
 import { Checkout } from "$app/components/Checkout/index";
@@ -13,8 +14,21 @@ vi.stubGlobal("Routes", new Proxy({}, { get: () => () => "#" }));
 
 // Subtrees that talk to Stripe/network or need browser APIs irrelevant to the amounts
 // being asserted.
-vi.mock("$app/components/Checkout/PaymentForm", () => ({ PaymentForm: () => null }));
-vi.mock("$app/components/server-components/Alert", () => ({ showAlert: vi.fn() }));
+// The stub exposes the pay recap the summary hands the real form, so tests can assert the button amount.
+vi.mock("$app/components/Checkout/PaymentForm", async () => {
+  const { PayRecapContext } = await vi.importActual<typeof import("$app/components/Checkout/payment")>(
+    "$app/components/Checkout/payment",
+  );
+  return {
+    PaymentForm: () => (
+      <div aria-label="Payment form" data-pay-recap={JSON.stringify(React.useContext(PayRecapContext))} />
+    ),
+  };
+});
+vi.mock("$app/components/Product/Card", () => ({
+  Card: ({ product }: { product: { name: string } }) => <article>{product.name}</article>,
+}));
+vi.mock("$app/components/server-components/Alert", () => ({ showAlert: vi.fn(), dismissAlert: vi.fn() }));
 // Pulls in vendor analytics scripts ($vendor/facebook_pixel) that vitest cannot resolve.
 vi.mock("$app/utils/user_analytics", () => ({ trackUserProductAction: vi.fn(), startTrackingForSeller: vi.fn() }));
 // Needs the logged-in-user context (for lazy loading), irrelevant to the amounts asserted.
@@ -66,6 +80,7 @@ const cartProduct = (overrides: Partial<CartProduct> = {}): CartProduct => ({
   custom_fields: [],
   require_shipping: false,
   supports_paypal: null,
+  paypal_card_funding_disabled: false,
   has_offer_codes: false,
   has_tipping_enabled: false,
   analytics: { google_analytics_id: null, facebook_pixel_id: null, tiktok_pixel_id: null, free_sales: false },
@@ -110,6 +125,7 @@ const stateProduct = (overrides: Partial<State["products"][number]> = {}): State
   customFields: [],
   bundleProductCustomFields: [],
   supportsPaypal: null,
+  paypalCardFundingDisabled: false,
   testPurchase: false,
   requirePayment: true,
   hasFreeTrial: false,
@@ -173,6 +189,7 @@ const buildState = (overrides: Partial<State> = {}): State => ({
   checkoutPaymentStale: false,
   resumeSubmitAfterCheckoutPayment: false,
   validationFailedCount: 0,
+  awaitingBuyerConfirmation: false,
   ...overrides,
 });
 
@@ -182,6 +199,16 @@ const renderCheckout = (state: State, cart: CartState, dispatch = vi.fn()) =>
       <Checkout discoverUrl="#" cart={cart} updateCart={vi.fn()} />
     </StateContext.Provider>,
   );
+
+const percent = (percents: number) => ({
+  type: "percent" as const,
+  percents,
+  product_ids: null,
+  expires_at: null,
+  minimum_quantity: null,
+  duration_in_billing_cycles: null,
+  minimum_amount_cents: null,
+});
 
 afterEach(cleanup);
 
@@ -252,6 +279,103 @@ describe("Checkout cart editing", () => {
     const premium = view.getByRole("radio", { name: "Premium" });
     expect(premium.textContent).toContain("$5");
     expect(premium.textContent).not.toContain("$10");
+  });
+});
+
+describe("Checkout PWYW edit hint with a discount code", () => {
+  it("hints the suggested amount before the code, since the cart stores that amount", () => {
+    const product = cartProduct({ price_cents: 2_400, pwyw: { suggested_price_cents: 2_400 }, has_offer_codes: true });
+    const discount = {
+      type: "percent" as const,
+      percents: 30,
+      product_ids: null,
+      expires_at: null,
+      minimum_quantity: null,
+      duration_in_billing_cycles: null,
+      minimum_amount_cents: null,
+    };
+    const cart: CartState = {
+      items: [cartItem({ product, price: 2_400 })],
+      discountCodes: [{ code: "SAVE30", products: { prod: discount }, fromUrl: false }],
+    };
+
+    const view = renderCheckout(buildState({ products: [stateProduct({ price: 2_400 })] }), cart);
+    const [editButton] = view.getAllByText("Edit");
+    if (!editButton) throw new Error("Expected an edit button");
+    fireEvent.click(editButton);
+
+    expect(view.getByLabelText("Name a fair price:").getAttribute("placeholder")).toBe("24+");
+  });
+});
+
+describe("Checkout discounted cart line", () => {
+  const loaded = (subtotal: number, quote: SurchargesResponse["buyer_currency_quote"] = null): State["surcharges"] => ({
+    type: "loaded",
+    result: {
+      vat_id_valid: false,
+      has_vat_id_input: false,
+      shipping_rate_cents: 0,
+      tax_cents: 0,
+      tax_included_cents: 0,
+      subtotal,
+      buyer_currency_quote: quote,
+    },
+  });
+  const discountedCart = (): CartState => ({
+    items: [cartItem({ product: cartProduct({ has_offer_codes: true }), price: 2_000 })],
+    discountCodes: [{ code: "SAVE25", products: { prod: percent(25) }, fromUrl: false }],
+  });
+
+  it("strikes the listed price beside the discounted price", () => {
+    const view = renderCheckout(
+      buildState({ products: [stateProduct({ price: 2_000 })], surcharges: loaded(1_500) }),
+      discountedCart(),
+    );
+
+    expect(view.getByLabelText("Original price").textContent).toBe("US$20");
+    expect(view.getByLabelText("Original price").tagName).toBe("S");
+    expect(view.getByLabelText("Price").textContent).toBe("US$15");
+  });
+
+  it("shows only the listed price when no discount applies", () => {
+    const view = renderCheckout(buildState({ products: [stateProduct({ price: 2_000 })] }), {
+      items: [cartItem({ price: 2_000 })],
+      discountCodes: [],
+    });
+
+    expect(view.queryByLabelText("Original price")).toBeNull();
+    expect(view.getByLabelText("Price").textContent).toBe("US$20");
+  });
+
+  it("renders both prices from the server allocation in the buyer currency", () => {
+    const view = renderCheckout(
+      buildState({
+        products: [stateProduct({ price: 2_000 })],
+        surcharges: loaded(1_500, {
+          token: "quote-token",
+          currency: "cad",
+          canonical_total_cents: 1_500,
+          presentment_total_cents: 1_875,
+          rate: 1.25,
+          subunit_to_unit: 100,
+          expires_at: "2999-01-01T00:00:00Z",
+          line_allocations: [
+            {
+              permalink: "prod",
+              price_cents: 1_875,
+              tip_cents: 0,
+              tax_cents: 0,
+              shipping_cents: 0,
+              total_cents: 1_875,
+            },
+          ],
+        }),
+      }),
+      discountedCart(),
+    );
+
+    expect(view.getByLabelText("Original price").textContent).toBe("CA$25.00");
+    expect(view.getByLabelText("Price").textContent).toBe("CA$18.75");
   });
 });
 
@@ -504,7 +628,9 @@ describe("Checkout method-forced listed-currency amounts", () => {
       cart,
     );
 
-    expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["US$9.15", "US$10"]);
+    // The first line is not a whole dollar, so the second one shows its cents too rather than
+    // sitting next to it as US$10.
+    expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["US$9.15", "US$10.00"]);
   });
 
   // The tip is canonical USD cents in state on every lane (`computeTip` takes its percentage of
@@ -573,7 +699,7 @@ describe("Checkout method-forced listed-currency amounts", () => {
     );
 
     expect(getByLabelText("Tip").getAttribute("value")).toBe("10");
-    expect(getAllByText("R$10").length).toBeGreaterThan(0);
+    expect(getAllByText("R$10.00").length).toBeGreaterThan(0);
     expect(queryByText("R$9.97")).toBeNull();
     expect(queryByText("R$9.96")).toBeNull();
   });
@@ -704,6 +830,88 @@ describe("Checkout method-forced listed-currency amounts", () => {
 
     expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["CA$11.44"]);
     expect(queryByText("R$49.90")).toBeNull();
+  });
+});
+
+describe("Checkout same-currency membership amounts", () => {
+  // The case from gp#2502 (seller lumoria8): a €20/month plan, buyer in Belgium, so the server
+  // mounts the Payment Element in EUR at the listed 2 000 cents. The cart is recurring, so it can
+  // never reach client-confirm; before this the summary above that EUR sheet divided the listed
+  // price by the plan's stored rate and printed US$21.73 / US$4.56 / US$26.29 beside it.
+  const membershipPayment: CheckoutPaymentConfig = {
+    integration: "payment_element",
+    fallback_reason: null,
+    disable_wallets: true,
+    request_apple_pay_merchant_tokens: false,
+    payment_element_wallets: false,
+    flat_payment_methods: true,
+    elements_options: {
+      stripe_elements_mode: "payment",
+      currency: "eur",
+      buyer_currency_presentment: false,
+      direct_listed_membership: true,
+      presentment_amount_cents: 2_000,
+      listed_currency_display: { currency: "eur", subunit_to_unit: 100 },
+      direct_listed_currency_rate: 0.920513,
+      payment_method_types: ["card"],
+      payment_method_creation: "manual",
+      payment_method_list_token: "signed-token",
+      stripe_link_enabled: false,
+    },
+  };
+
+  const eurProduct = (overrides: Partial<CartProduct> = {}) =>
+    cartProduct({
+      id: "test2",
+      permalink: "test2",
+      name: "test2",
+      currency_code: "eur",
+      exchange_rate: 0.920513,
+      ...overrides,
+    });
+
+  // The surcharge response is canonical USD: €20.00 is US$21.73 at the plan's stored rate, and
+  // Belgian VAT on it is US$4.56.
+  const membershipState = (overrides: Partial<State> = {}): State =>
+    buildState({
+      checkoutPayment: membershipPayment,
+      products: [stateProduct({ permalink: "test2", name: "test2", price: 2_173, recurrence: "monthly" })],
+      surcharges: {
+        type: "loaded",
+        result: {
+          vat_id_valid: false,
+          has_vat_id_input: false,
+          shipping_rate_cents: 0,
+          tax_cents: 456,
+          tax_included_cents: 0,
+          subtotal: 2_173,
+          buyer_currency_quote: null,
+        },
+      },
+      ...overrides,
+    });
+
+  const membershipCart = (): CartState => ({
+    items: [cartItem({ product: eurProduct(), price: 2_000, recurrence: "monthly" })],
+    discountCodes: [],
+  });
+
+  it("shows the listed EUR amounts the sheet beside it charges, not a USD conversion", () => {
+    const { getAllByText, queryByText } = renderCheckout(membershipState(), membershipCart());
+
+    expect(getAllByText("€20.00")).toHaveLength(2); // the cart line and the Subtotal row
+    expect(getAllByText("€24.20")).toHaveLength(1); // 2 000 + VAT 420
+    expect(getAllByText("€4.20")).toHaveLength(1);
+    // The reported rendering: the canonical USD figures for the same cart.
+    expect(queryByText("US$21.73")).toBeNull();
+    expect(queryByText("US$26.29")).toBeNull();
+  });
+
+  it("falls back to canonical USD when the buyer switches to a saved card", () => {
+    const { getAllByLabelText } = renderCheckout(membershipState({ usingSavedCard: true }), membershipCart());
+
+    // The canonical USD charge for the same plan: 2 000 listed cents at the stored rate.
+    expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["US$21.72"]);
   });
 });
 
@@ -924,7 +1132,7 @@ describe("Checkout direct-listed currency picker", () => {
       "usd",
       "cad",
     ]);
-    expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["US$10"]);
+    expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["US$10.00"]);
     expect(getByLabelText("Tip").getAttribute("value")).toBe("3.50");
   });
 
@@ -974,7 +1182,105 @@ describe("Checkout direct-listed currency picker", () => {
       "cad",
     ]);
     expect(picker).toHaveProperty("value", "cad");
-    expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["CA$15"]);
+    expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["CA$15.00"]);
+  });
+});
+
+describe("Checkout order summary decimals", () => {
+  const cart: CartState = { items: [cartItem()], discountCodes: [] };
+  const surchargesWithTax = (taxCents: number): SurchargesResponse => ({
+    vat_id_valid: false,
+    has_vat_id_input: false,
+    shipping_rate_cents: 0,
+    tax_cents: taxCents,
+    tax_included_cents: 0,
+    subtotal: 1_000,
+    buyer_currency_quote: null,
+  });
+
+  it("keeps the whole-unit look when every amount in the summary is whole", () => {
+    const { getAllByLabelText, getAllByText, queryByText } = renderCheckout(buildState(), cart);
+
+    expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["US$10"]);
+    // The item price, Subtotal and Total.
+    expect(getAllByText("US$10")).toHaveLength(3);
+    expect(queryByText("US$10.00")).toBeNull();
+  });
+
+  it("shows cents on every amount once one of them has them", () => {
+    const { getAllByText } = renderCheckout(
+      buildState({ surcharges: { type: "loaded", result: surchargesWithTax(210) } }),
+      cart,
+    );
+
+    // The item price and Subtotal are whole dollars and the tax line is not, so the column shows
+    // cents throughout instead of US$10 beside US$2.10.
+    expect(getAllByText("US$10.00")).toHaveLength(2);
+    expect(getAllByText("US$2.10").length).toBeGreaterThan(0);
+    expect(getAllByText("US$12.10").length).toBeGreaterThan(0);
+  });
+
+  it("leaves a zero-decimal currency whole even when another amount is fractional", () => {
+    // KRW is stored in 100 subunits but has no fractional unit to show, so the column's cents
+    // decision cannot put decimals on it.
+    const krwQuote: NonNullable<SurchargesResponse["buyer_currency_quote"]> = {
+      token: "quote-token",
+      currency: "krw",
+      canonical_total_cents: 100_000,
+      presentment_total_cents: 1_000_005,
+      rate: 10,
+      subunit_to_unit: 100,
+      expires_at: "2999-01-01T00:00:00Z",
+      line_allocations: [
+        {
+          permalink: "prod",
+          price_cents: 1_000_000,
+          tip_cents: 5,
+          tax_cents: 0,
+          shipping_cents: 0,
+          total_cents: 1_000_005,
+        },
+      ],
+    };
+    const { getAllByText, queryByText } = renderCheckout(
+      buildState({
+        products: [stateProduct({ hasTippingEnabled: true })],
+        tip: { type: "fixed", amount: 1 },
+        surcharges: {
+          type: "loaded",
+          result: {
+            ...surchargesWithTax(0),
+            subtotal: 100_000,
+            detected_buyer_currency: "krw",
+            buyer_currency_quote: krwQuote,
+          },
+        },
+      }),
+      cart,
+    );
+
+    // Item price, Subtotal and Total.
+    expect(getAllByText("₩10,000").length).toBeGreaterThanOrEqual(3);
+    expect(queryByText(/₩10,000\./u)).toBeNull();
+  });
+
+  it("shows cents on the whole rows when a free trial's renewal price has them", () => {
+    const trialCart: CartState = {
+      items: [
+        cartItem({
+          price: 999,
+          recurrence: "monthly",
+          product: cartProduct({ price_cents: 999, free_trial: { duration: { amount: 1, unit: "week" } } }),
+        }),
+      ],
+      discountCodes: [],
+    };
+    const { getAllByLabelText, getAllByText } = renderCheckout(buildState(), trialCart);
+
+    // Nothing is charged today, so the line price and the summary are whole. The renewal price the
+    // trial prints under the line price is in the same column and is not, so the column shows cents.
+    expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["US$0.00"]);
+    expect(getAllByText(/US\$9\.99/u).length).toBeGreaterThan(0);
   });
 });
 
@@ -1100,6 +1406,42 @@ describe("Checkout currency picker", () => {
     expect(queryByLabelText("Currency")).toBeNull();
   });
 
+  it("keeps the picker on a client-confirm checkout while the save-card box is checked", () => {
+    // The client-confirm payload never sends `save_card`, so the box cannot change the charge and
+    // must not take the local-currency choice (and its forced-currency methods, UPI included) away.
+    const checkoutPayment: CheckoutPaymentConfig = {
+      integration: "payment_element_client_confirm",
+      fallback_reason: null,
+      recurring_upi_registration: false,
+      disable_wallets: true,
+      request_apple_pay_merchant_tokens: false,
+      payment_element_wallets: false,
+      flat_payment_methods: true,
+      elements_options: {
+        stripe_elements_mode: "payment",
+        currency: "usd",
+        buyer_currency_presentment: false,
+        presentment_amount_cents: null,
+        listed_currency_display: null,
+        payment_method_types: ["card"],
+        payment_method_list_token: null,
+        stripe_link_enabled: false,
+        stripe_connect_account_id: null,
+      },
+    };
+    const { getByLabelText, getAllByLabelText } = renderCheckout(
+      buildState({
+        checkoutPayment,
+        willSaveCard: true,
+        surcharges: { type: "loaded", result: quotedSurcharges },
+      }),
+      cart,
+    );
+
+    expect(getByLabelText("Currency")).toBeTruthy();
+    expect(getAllByLabelText("Price").map((node) => node.textContent)).toEqual(["CA$12.50"]);
+  });
+
   it("keeps the picker and the summary in place while the chosen currency is re-quoted", () => {
     const { getByLabelText, getByText } = renderCheckout(
       buildState({
@@ -1114,6 +1456,28 @@ describe("Checkout currency picker", () => {
     expect(getByText("Total")).toBeTruthy();
     expect(getByText("Subtotal")).toBeTruthy();
     expect(getByText("Updating total…")).toBeTruthy();
+  });
+
+  it("holds skeletons over the held quote's amounts while the new currency is quoted", () => {
+    renderCheckout(
+      buildState({
+        buyerCurrency: "usd",
+        surcharges: { type: "pending" },
+        buyerCurrencyRemint: { surcharges: quotedSurcharges, previousCurrency: "cad" },
+      }),
+      cart,
+    );
+
+    // The price rows and the Total footer, the two blocks that carry the amounts still on screen.
+    const busy = Array.from(document.querySelectorAll('[aria-busy="true"]'));
+    expect(busy).toHaveLength(2);
+    for (const block of busy) {
+      // Those amounts belong to the currency the buyer just left, and a dimmed wrong-currency
+      // number reads as the new price — so the amount is replaced, not faded.
+      expect(block.textContent).not.toContain("CA$12.50");
+      expect(block.querySelectorAll('[data-slot="skeleton"]').length).toBeGreaterThan(0);
+      expect(block.className).not.toContain("opacity-50");
+    }
   });
 
   it("leaves the focused select in the document across the re-quote", () => {
@@ -1241,5 +1605,579 @@ describe("Checkout currency picker", () => {
 
     expect(getByLabelText("Currency")).toBeTruthy();
     expect(dispatch).toHaveBeenCalledWith({ type: "set-value", buyerCurrency: "cad" });
+  });
+});
+
+describe("Checkout layout while content loads", () => {
+  const recommendation: CardProduct = {
+    id: "rec-1",
+    permalink: "rec",
+    name: "Recommended thing",
+    seller: { id: "seller-a", name: "Seller A", profile_url: "#", avatar_url: null, is_verified: false },
+    ratings: null,
+    price_cents: 500,
+    currency_code: "usd",
+    thumbnail_url: null,
+    native_type: "digital",
+    url: "#",
+    is_pay_what_you_want: false,
+    quantity_remaining: null,
+    is_sales_limited: false,
+    duration_in_months: null,
+    recurrence: null,
+  };
+  const cart: CartState = { items: [cartItem()], discountCodes: [] };
+  const renderLayout = (state: State) =>
+    render(
+      <StateContext.Provider value={[state, vi.fn()]}>
+        <Checkout discoverUrl="#" cart={cart} updateCart={vi.fn()} recommendedProducts={[recommendation]} />
+      </StateContext.Provider>,
+    );
+  const followsPaymentForm = (view: ReturnType<typeof render>, text: string) =>
+    !!(
+      view.getByLabelText("Payment form").compareDocumentPosition(view.getByText(text)) &
+      Node.DOCUMENT_POSITION_FOLLOWING
+    );
+
+  it("holds the Subtotal and Total rows while the first quote loads", () => {
+    const view = renderLayout(buildState({ surcharges: { type: "pending" } }));
+    expect(view.getByText("Subtotal")).toBeTruthy();
+    expect(view.getByText("Total")).toBeTruthy();
+  });
+
+  it("puts recommendations after the payment form, so their arrival cannot move it", () => {
+    const view = renderLayout(buildState());
+    expect(followsPaymentForm(view, "Recommended thing")).toBe(true);
+  });
+});
+
+describe("Checkout summary when an item ships nowhere", () => {
+  it("asks for the unshippable item to be removed while the country is still set", () => {
+    const cart: CartState = {
+      items: [cartItem(), cartItem({ product: cartProduct({ id: "lantern", permalink: "lantern", name: "Lantern" }) })],
+      discountCodes: [],
+    };
+    const view = renderCheckout(
+      buildState({
+        products: [
+          stateProduct({ requireShipping: true, nativeType: "physical", shippableCountryCodes: ["US"] }),
+          stateProduct({
+            permalink: "lantern",
+            requireShipping: true,
+            nativeType: "physical",
+            shipsNowhere: true,
+            shippableCountryCodes: [],
+          }),
+        ],
+        country: "US",
+      }),
+      cart,
+    );
+
+    expect(view.getByText("Remove the item that can't be shipped to see your total.")).toBeTruthy();
+    // The quote on screen is for a cart that cannot be paid for, so no amounts may be shown.
+    expect(view.queryByText("Subtotal")).toBeNull();
+    expect(view.queryByText("Total")).toBeNull();
+  });
+});
+
+describe("Checkout renewal reminder notice", () => {
+  const recurrences = (
+    renewalReminderDays: { monthly: number[]; yearly: number[] },
+    freeTrialReminderDays: number | null = null,
+  ) => ({
+    default: "yearly" as const,
+    enabled: [
+      {
+        recurrence: "monthly" as const,
+        price_cents: 1_000,
+        id: "monthly",
+        renewal_reminder_days: renewalReminderDays.monthly,
+      },
+      {
+        recurrence: "yearly" as const,
+        price_cents: 10_000,
+        id: "yearly",
+        renewal_reminder_days: renewalReminderDays.yearly,
+      },
+    ],
+    free_trial_reminder_days: freeTrialReminderDays,
+  });
+  const reminderDays = { monthly: [1], yearly: [30, 7] };
+  const membershipCart = (item: Partial<CartItem> = {}, product: Partial<CartProduct> = {}): CartState => ({
+    items: [
+      cartItem({
+        price: 10_000,
+        recurrence: "yearly",
+        product: cartProduct({
+          native_type: "membership",
+          price_cents: 10_000,
+          recurrences: recurrences(reminderDays),
+          ...product,
+        }),
+        ...item,
+      }),
+    ],
+    discountCodes: [],
+  });
+  const yearlyNotice = "We'll email you a reminder 30 days and 7 days before each renewal.";
+
+  it("states the lead times of the item's recurrence and follows a recurrence change", () => {
+    const view = renderCheckout(buildState(), membershipCart());
+
+    expect(view.queryByText(yearlyNotice)).not.toBeNull();
+
+    view.rerender(
+      <StateContext.Provider value={[buildState(), vi.fn()]}>
+        <Checkout discoverUrl="#" cart={membershipCart({ price: 1_000, recurrence: "monthly" })} updateCart={vi.fn()} />
+      </StateContext.Provider>,
+    );
+
+    expect(view.queryByText(yearlyNotice)).toBeNull();
+    expect(view.queryByText("We'll email you a reminder 1 day before each renewal.")).not.toBeNull();
+  });
+
+  it("shows the full amount for an overdue restart without a trial reminder", () => {
+    const cart = membershipCart(
+      {},
+      { restarts_lapsed_membership: true, free_trial: { duration: { amount: 1, unit: "week" } } },
+    );
+    const view = renderCheckout(buildState(), cart);
+    expect(view.getByLabelText("Price").textContent).toBe("US$100");
+    expect(view.queryByText(/free trial/iu)).toBeNull();
+    expect(view.queryByRole("link", { name: "Review membership" })).toBeNull();
+  });
+
+  it("shows the overdue price when this tab restores the restart intent", () => {
+    const cart = membershipCart(
+      { restart_intent: "signed" },
+      {
+        restart_url: "/subscriptions/123/manage",
+        restarts_lapsed_membership: true,
+        free_trial: { duration: { amount: 1, unit: "week" } },
+      },
+    );
+    const view = renderCheckout(buildState(), cart);
+    expect(view.queryByRole("link", { name: "Review membership" })).toBeNull();
+    expect(view.getByLabelText("Price").textContent).toBe("US$100");
+  });
+
+  it("keeps a new subscription at checkout even if the offered product has a restart link", () => {
+    const cart = membershipCart(
+      { force_new_subscription: true },
+      { restart_url: "/subscriptions/123/manage", free_trial: { duration: { amount: 1, unit: "week" } } },
+    );
+    const view = renderCheckout(buildState(), cart);
+    expect(view.queryByRole("link", { name: "Review membership" })).toBeNull();
+    expect(view.getByLabelText("Price").textContent).toContain("US$0");
+  });
+
+  it("offers a restart review before showing a trial or asking for payment", () => {
+    const cart = membershipCart(
+      {},
+      {
+        restart_url: "/subscriptions/123/manage",
+        free_trial: { duration: { amount: 1, unit: "week" } },
+        restarts_lapsed_membership: true,
+      },
+    );
+    const view = renderCheckout(buildState(), cart);
+    expect(view.getByRole("link", { name: "Review membership" }).getAttribute("href")).toBe(
+      "/subscriptions/123/manage",
+    );
+    expect(view.queryByText(/free trial/iu)).toBeNull();
+    expect(view.queryByText("Email address")).toBeNull();
+  });
+
+  it("lets a buyer remove the membership and pay for the other items", () => {
+    const cart = membershipCart(
+      {},
+      { restart_url: "/subscriptions/123/manage", free_trial: { duration: { amount: 1, unit: "week" } } },
+    );
+    const other = cartItem({ product: cartProduct({ permalink: "other" }) });
+    cart.items.push(other);
+    const updateCart = vi.fn();
+    const view = render(
+      <StateContext.Provider value={[buildState(), vi.fn()]}>
+        <Checkout discoverUrl="#" cart={cart} updateCart={updateCart} />
+      </StateContext.Provider>,
+    );
+    fireEvent.click(view.getByRole("button", { name: "Remove from cart" }));
+    expect(updateCart).toHaveBeenCalledWith(
+      expect.objectContaining({ items: [expect.objectContaining({ product: other.product })] }),
+    );
+  });
+
+  it("lets returning members give the membership as a gift", () => {
+    const view = renderCheckout(
+      buildState({ gift: { type: "normal", email: "giftee@example.com", note: "" } }),
+      membershipCart(
+        {},
+        { restart_url: "/subscriptions/123/manage", free_trial: { duration: { amount: 1, unit: "week" } } },
+      ),
+    );
+    expect(view.queryByRole("link", { name: "Review membership" })).toBeNull();
+    expect(view.getByText("Remove")).toBeTruthy();
+  });
+
+  it("names the trial-ending email when the item starts with a free trial", () => {
+    const view = renderCheckout(
+      buildState(),
+      membershipCart(
+        {},
+        { free_trial: { duration: { amount: 1, unit: "week" } }, recurrences: recurrences(reminderDays, 2) },
+      ),
+    );
+
+    expect(
+      view.queryByText(
+        "If this purchase starts your free trial, we'll email you a reminder 2 days before it ends. We'll also email you 30 days and 7 days before each renewal after your first payment.",
+      ),
+    ).not.toBeNull();
+    expect(view.queryByText(yearlyNotice)).toBeNull();
+  });
+
+  // The cart cannot tell before checkout whether a trial line restarts a lapsed membership, which is
+  // charged at once with no new trial, so the trial email is promised only for a purchase that starts one.
+  it("does not promise the trial-ending email unconditionally, since a restarted membership gets no trial", () => {
+    const view = renderCheckout(
+      buildState(),
+      membershipCart(
+        {},
+        { free_trial: { duration: { amount: 1, unit: "week" } }, recurrences: recurrences(reminderDays, 2) },
+      ),
+    );
+
+    expect(view.queryByText(/^We'll email you a reminder 2 days before your free trial ends/u)).toBeNull();
+    expect(view.queryByText(/^If this purchase starts your free trial, /u)).not.toBeNull();
+  });
+
+  it("renders the notice across the line below the row, after Edit and Remove", () => {
+    const tier: CartProduct["options"][number] = {
+      id: "studio",
+      name: "Studio",
+      quantity_left: null,
+      description: "",
+      price_difference_cents: 0,
+      recurrence_price_values: null,
+      is_pwyw: false,
+      duration_in_minutes: null,
+      upsell_offered_variant_id: null,
+    };
+    const view = renderCheckout(buildState(), membershipCart({ option_id: tier.id }, { options: [tier] }));
+
+    // Source order, not compareDocumentPosition: happy-dom does not report it reliably.
+    const nodes = Array.from(view.container.querySelectorAll("*"));
+    const tierLine = nodes.findIndex((node) => node.tagName === "SPAN" && node.textContent === "Tier: Studio");
+    const actions = nodes.findIndex((node) => node.tagName === "BUTTON" && node.textContent === "Remove");
+    const notice = nodes.findIndex((node) => node.tagName === "SPAN" && node.textContent === yearlyNotice);
+    expect(tierLine).toBeGreaterThan(-1);
+    expect(actions).toBeGreaterThan(tierLine);
+    expect(notice).toBeGreaterThan(actions);
+    // The notice sits in its own section under the row, so it is not squeezed into the details column.
+    const row = nodes[actions]?.closest("section");
+    expect(row?.contains(nodes[tierLine] ?? null)).toBe(true);
+    expect(row?.contains(nodes[notice] ?? null)).toBe(false);
+    expect(nodes[notice]?.closest("[role=listitem]")).toBe(nodes[actions]?.closest("[role=listitem]"));
+  });
+
+  it("shows nothing for a gift", () => {
+    const view = renderCheckout(
+      buildState({ gift: { type: "normal", email: "giftee@example.com", note: "" } }),
+      membershipCart(),
+    );
+
+    expect(view.queryByText(/before each renewal/u)).toBeNull();
+  });
+
+  it("shows nothing for a fixed-length membership that charges only once", () => {
+    const view = renderCheckout(buildState(), membershipCart({}, { duration_in_months: 12 }));
+
+    expect(view.queryByText(/before each renewal/u)).toBeNull();
+  });
+
+  it("shows nothing when renewal reminders are off for the seller", () => {
+    const view = renderCheckout(
+      buildState(),
+      membershipCart({}, { recurrences: recurrences({ monthly: [], yearly: [] }, 2) }),
+    );
+
+    expect(view.queryByText(/before each renewal|free trial ends/u)).toBeNull();
+  });
+});
+
+describe("Checkout pay recap", () => {
+  const surcharges = (subtotal: number): State["surcharges"] => ({
+    type: "loaded",
+    result: {
+      vat_id_valid: false,
+      has_vat_id_input: false,
+      shipping_rate_cents: 0,
+      tax_cents: 0,
+      tax_included_cents: 0,
+      subtotal,
+      buyer_currency_quote: null,
+    },
+  });
+  const freeProduct = cartProduct({ id: "free", permalink: "free", name: "Free guide", price_cents: 0 });
+  const paidProduct = cartProduct({ id: "paid", permalink: "paid", name: "Course", price_cents: 4_900 });
+  const mixedCart = (): CartState => ({
+    items: [cartItem({ product: freeProduct, price: 0 }), cartItem({ product: paidProduct, price: 4_900 })],
+    discountCodes: [],
+  });
+  const mixedState = (overrides: Partial<State> = {}) =>
+    buildState({
+      products: [stateProduct({ permalink: "free", price: 0 }), stateProduct({ permalink: "paid", price: 4_900 })],
+      surcharges: surcharges(4_900),
+      ...overrides,
+    });
+  const recapOf = (view: ReturnType<typeof renderCheckout>): unknown =>
+    JSON.parse(view.getByLabelText("Payment form").getAttribute("data-pay-recap") ?? "null");
+
+  it("restates the total and names the paid item of a mixed cart", () => {
+    expect(recapOf(renderCheckout(mixedState(), mixedCart()))).toEqual({
+      amount: "US$49",
+      paidLines: [{ name: "Course", price: "US$49" }],
+    });
+  });
+
+  it("uses post-discount prices and treats an item discounted to zero as free", () => {
+    const first = cartProduct({ id: "a", permalink: "a", name: "Ebook", price_cents: 1_000, has_offer_codes: true });
+    const second = cartProduct({ id: "b", permalink: "b", name: "Course", price_cents: 4_000, has_offer_codes: true });
+    const cart: CartState = {
+      items: [cartItem({ product: first, price: 1_000 }), cartItem({ product: second, price: 4_000 })],
+      discountCodes: [{ code: "SAVE", products: { a: percent(100), b: percent(25) }, fromUrl: false }],
+    };
+    const state = buildState({
+      products: [stateProduct({ permalink: "a", price: 0 }), stateProduct({ permalink: "b", price: 3_000 })],
+      surcharges: surcharges(3_000),
+    });
+
+    expect(recapOf(renderCheckout(state, cart))).toEqual({
+      amount: "US$30",
+      paidLines: [{ name: "Course", price: "US$30" }],
+    });
+  });
+
+  it("names paid lines in the buyer's currency from the server allocation", () => {
+    const state = mixedState({
+      surcharges: {
+        type: "loaded",
+        result: {
+          vat_id_valid: false,
+          has_vat_id_input: false,
+          shipping_rate_cents: 0,
+          tax_cents: 0,
+          tax_included_cents: 0,
+          subtotal: 4_900,
+          buyer_currency_quote: {
+            token: "quote-token",
+            currency: "cad",
+            canonical_total_cents: 4_900,
+            presentment_total_cents: 6_713,
+            rate: 1.37,
+            subunit_to_unit: 100,
+            expires_at: "2999-01-01T00:00:00Z",
+            line_allocations: [
+              { permalink: "free", price_cents: 0, tip_cents: 0, tax_cents: 0, shipping_cents: 0, total_cents: 0 },
+              {
+                permalink: "paid",
+                price_cents: 6_713,
+                tip_cents: 0,
+                tax_cents: 0,
+                shipping_cents: 0,
+                total_cents: 6_713,
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    expect(recapOf(renderCheckout(state, mixedCart()))).toEqual({
+      amount: "CA$67.13",
+      paidLines: [{ name: "Course", price: "CA$67.13" }],
+    });
+  });
+
+  it("keeps the plain label for a pre-order, which charges nothing today", () => {
+    const state = mixedState({
+      products: [
+        stateProduct({ permalink: "free", price: 0 }),
+        stateProduct({ permalink: "paid", price: 4_900, isPreorder: true }),
+      ],
+    });
+
+    expect(recapOf(renderCheckout(state, mixedCart()))).toBeNull();
+  });
+
+  it("keeps the plain label for a test purchase, which charges nothing", () => {
+    const state = mixedState({
+      products: [
+        stateProduct({ permalink: "free", price: 0 }),
+        stateProduct({ permalink: "paid", price: 4_900, testPurchase: true }),
+      ],
+    });
+
+    expect(recapOf(renderCheckout(state, mixedCart()))).toBeNull();
+  });
+
+  const pendingRecap = { amount: null, paidLines: [{ name: "Course", price: null }] };
+
+  it("keeps the plain label and drops the line while a failed requote still shows the previous quote", () => {
+    const loaded = surcharges(4_900);
+    if (loaded.type !== "loaded") throw new Error("expected a loaded quote");
+    const state = mixedState({
+      surcharges: { type: "error" },
+      buyerCurrencyRemint: { previousCurrency: null, surcharges: loaded.result },
+    });
+
+    expect(recapOf(renderCheckout(state, mixedCart()))).toBeNull();
+  });
+
+  it("keeps the plain label and pending prices while the payment setup is being refreshed", () => {
+    expect(recapOf(renderCheckout(mixedState({ checkoutPaymentStale: true }), mixedCart()))).toEqual(pendingRecap);
+  });
+
+  it("keeps naming the paid item, without its old price, while the cart is requoted", () => {
+    const loaded = surcharges(4_900);
+    if (loaded.type !== "loaded") throw new Error("expected a loaded quote");
+    const state = mixedState({
+      surcharges: { type: "pending" },
+      buyerCurrencyRemint: { previousCurrency: null, surcharges: loaded.result },
+    });
+
+    expect(recapOf(renderCheckout(state, mixedCart()))).toEqual(pendingRecap);
+  });
+
+  it("drops an item from the line as soon as a discount makes it free, before the requote lands", () => {
+    const loaded = surcharges(4_900);
+    if (loaded.type !== "loaded") throw new Error("expected a loaded quote");
+    const cart: CartState = {
+      ...mixedCart(),
+      discountCodes: [
+        {
+          code: "FREE",
+          products: {
+            paid: {
+              type: "percent",
+              percents: 100,
+              product_ids: null,
+              expires_at: null,
+              minimum_quantity: null,
+              duration_in_billing_cycles: null,
+              minimum_amount_cents: null,
+            },
+          },
+          fromUrl: false,
+        },
+      ],
+    };
+    const state = mixedState({
+      surcharges: { type: "pending" },
+      buyerCurrencyRemint: { previousCurrency: null, surcharges: loaded.result },
+    });
+
+    expect(recapOf(renderCheckout(state, cart))).toBeNull();
+  });
+
+  it("lists shipping, which a free physical item can carry", () => {
+    const loaded = surcharges(4_900);
+    if (loaded.type !== "loaded") throw new Error("expected a loaded quote");
+    const state = mixedState({
+      surcharges: { type: "loaded", result: { ...loaded.result, shipping_rate_cents: 500 } },
+    });
+
+    expect(recapOf(renderCheckout(state, mixedCart()))).toEqual({
+      amount: "US$54",
+      paidLines: [
+        { name: "Course", price: "US$49" },
+        { name: "Shipping", price: "US$5" },
+      ],
+    });
+  });
+});
+
+describe("Checkout already-owned warning", () => {
+  const ownedCart = (names: string[], discountCodes: CartState["discountCodes"] = []): CartState => ({
+    items: names.map((name) =>
+      cartItem({ product: cartProduct({ id: name, permalink: name, name, has_offer_codes: true }) }),
+    ),
+    discountCodes,
+  });
+  const renderOwnedCart = (
+    cart: CartState,
+    ownedInCart: { permalink: string; option_id: string | null; name: string }[],
+  ) =>
+    render(
+      <StateContext.Provider value={[buildState(), vi.fn()]}>
+        <Checkout discoverUrl="#" cart={cart} updateCart={vi.fn()} ownedInCart={ownedInCart} />
+      </StateContext.Provider>,
+    );
+  const ownedByName = (names: string[]) => names.map((name) => ({ permalink: name, option_id: null, name }));
+  const renderOwned = (names: string[], ownedNames: string[]) =>
+    renderOwnedCart(ownedCart(names), ownedByName(ownedNames));
+
+  it("leads with the second charge and joins several names with 'and'", () => {
+    const view = renderOwned(["A", "B", "C"], ["A", "B", "C"]);
+    expect(
+      view.getByText(
+        "You already own A, B, and C. Checking out charges you again. Remove them from your cart if you don't want to buy again.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("joins two names without a comma and notes only the owned line", () => {
+    const view = renderOwned(["A", "B", "C"], ["A", "B"]);
+    expect(view.getByText(/You already own A and B\. Checking out charges you again\./u)).toBeTruthy();
+    expect(view.getAllByText("You already own this. Checking out charges you again.")).toHaveLength(2);
+  });
+
+  it("does not claim a second charge for an owned line a discount code makes free", () => {
+    const view = renderOwnedCart(
+      ownedCart(["A", "B"], [{ code: "FREE", products: { A: percent(100) }, fromUrl: false }]),
+      ownedByName(["A", "B"]),
+    );
+    expect(view.getAllByText("You already own this.")).toHaveLength(1);
+    expect(view.getAllByText("You already own this. Checking out charges you again.")).toHaveLength(1);
+    expect(
+      view.getByText(
+        "You already own A and B. Checking out charges you again for B. Remove them from your cart if you don't want to buy again.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("does not mention a second charge when every owned line is free", () => {
+    const view = renderOwnedCart(
+      ownedCart(["A", "B"], [{ code: "FREE", products: { A: percent(100), B: percent(100) }, fromUrl: false }]),
+      ownedByName(["A", "B"]),
+    );
+    expect(
+      view.getByText("You already own A and B. Remove them from your cart if you don't want to buy again."),
+    ).toBeTruthy();
+    expect(view.queryByText(/charges you again/u)).toBeNull();
+  });
+
+  it("notes only the owned version when another version of the same product is in the cart", () => {
+    const option = (id: string): CartProduct["options"][number] => ({
+      id,
+      name: id,
+      quantity_left: null,
+      description: "",
+      price_difference_cents: 0,
+      recurrence_price_values: null,
+      is_pwyw: false,
+      duration_in_minutes: null,
+      upsell_offered_variant_id: null,
+    });
+    const product = cartProduct({ options: [option("owned"), option("other")] });
+    const view = renderOwnedCart(
+      {
+        items: [cartItem({ product, option_id: "owned" }), cartItem({ product, option_id: "other" })],
+        discountCodes: [],
+      },
+      [{ permalink: product.permalink, option_id: "owned", name: product.name }],
+    );
+    expect(view.getAllByText("You already own this. Checking out charges you again.")).toHaveLength(1);
   });
 });

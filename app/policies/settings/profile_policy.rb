@@ -29,11 +29,14 @@ class Settings::ProfilePolicy < ApplicationPolicy
     [
       :profile_picture_blob_id,
       :profile_version,
+      :known_product_id_limit,
       {
         user: user_attributes,
-        seller_profile: [:font, :background_color, :highlight_color],
+        seller_profile: [:font, :background_color, :highlight_color, :border_radius, :button_hover],
         tabs: [:name, { sections: [] }],
-        sections: [:id, *ProfileSectionPolicy::CREATE_ATTRIBUTES]
+        # shown_products_version is the editor's copy of a products section's list fingerprint, not a
+        # section attribute: the save uses it to detect a list another tab changed.
+        sections: [:id, :shown_products_version, *ProfileSectionPolicy::CREATE_ATTRIBUTES, { displayed_posts: [] }]
       }
     ]
   end

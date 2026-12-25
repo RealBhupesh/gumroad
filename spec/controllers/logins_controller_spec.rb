@@ -85,6 +85,7 @@ describe LoginsController, type: :controller, inertia: true do
         expect(response).to be_successful
         expect(inertia.component).to eq("Logins/New")
         expect(inertia.props[:application_name]).to eq(@oauth_application.name)
+        expect(inertia.props[:application_icon_url]).to eq(ActionController::Base.helpers.image_path("gumroad_app.png"))
       end
 
       it "responds with bad request if format is json" do
@@ -195,6 +196,20 @@ describe LoginsController, type: :controller, inertia: true do
       post "create", params: { user: { login_identifier: @user.email, password: "hunter2" } }
       expect(response).to redirect_to(login_path)
       expect(flash[:warning]).to eq("Please try another password. The one you entered was incorrect.")
+    end
+
+    it "logs in when the login identifier has leading or trailing whitespace" do
+      post "create", params: { user: { login_identifier: "  #{@user.email}\t", password: "password" } }
+
+      expect(response).to redirect_to(dashboard_path)
+    end
+
+    it "logs in with a username that has leading or trailing whitespace" do
+      @user.update!(username: "loginbyusername")
+
+      post "create", params: { user: { login_identifier: " loginbyusername ", password: "password" } }
+
+      expect(response).to redirect_to(dashboard_path)
     end
 
     it "shows proper error if email doesn't exist" do
@@ -391,6 +406,32 @@ describe LoginsController, type: :controller, inertia: true do
       expect(response.cookies["last_viewed_dashboard"]).to be_nil
     end
 
+    context "when the referrer is another site" do
+      before do
+        @request.env["HTTP_REFERER"] = "https://mail.google.com/"
+      end
+
+      it "signs out and redirects to the homepage" do
+        get :destroy
+
+        expect(response).to redirect_to(root_path)
+        expect(controller.user_signed_in?).to be(false)
+      end
+    end
+
+    context "when no one is signed in" do
+      before do
+        sign_out user
+        @request.env["HTTP_REFERER"] = "https://mail.google.com/"
+      end
+
+      it "redirects to the homepage" do
+        get :destroy
+
+        expect(response).to redirect_to(root_path)
+      end
+    end
+
     context "when impersonating" do
       let(:admin) { create(:admin_user) }
 
@@ -423,6 +464,13 @@ describe LoginsController, type: :controller, inertia: true do
       expect(response).to redirect_to(root_path)
       expect(flash[:notice]).to eq("Signed out successfully.")
       expect(controller.user_signed_in?).to be(false)
+    end
+
+    it "redirects back to a referrer on this host" do
+      @request.env["HTTP_REFERER"] = "https://#{@request.host}/library"
+      delete :destroy
+
+      expect(response).to redirect_to("https://#{@request.host}/library")
     end
 
     it "clears cookies on sign out" do

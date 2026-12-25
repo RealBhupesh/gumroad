@@ -4,7 +4,6 @@ import type { Book, Rendition, Location as EpubLocation } from "epubjs";
 import type { PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
 import type { PDFSinglePageViewer } from "pdfjs-dist/legacy/web/pdf_viewer.mjs";
 import * as React from "react";
-import typia from "typia";
 
 import { trackMediaLocationChanged } from "$app/data/media_location";
 import {
@@ -16,6 +15,9 @@ import {
   getLinearSectionRank,
   sanitizeSerializedEpubSection,
 } from "$app/pages/UrlRedirects/epub";
+import { cast } from "$app/utils/cast";
+import { isBoolean, isNumber, isOneOf, isRecord, isString } from "$app/utils/guards";
+import { selectAdjacentRadio } from "$app/utils/radioGroupKeyboard";
 
 import { Button } from "$app/components/Button";
 import { Popover, PopoverContent, PopoverTrigger } from "$app/components/Popover";
@@ -41,6 +43,13 @@ type Props = {
   } | null;
   title: string;
   file_type: "pdf" | "epub";
+};
+
+// A reader opened in a tab of its own (the seller's View in the product editor) has nothing to go back
+// to, so Back closes that tab; a browser lets a page close itself only when its history holds one entry.
+export const leaveReader = () => {
+  if (window.history.length > 1) window.history.back();
+  else window.close();
 };
 
 export const MAX_EPUB_ARCHIVE_BYTES = 32 * 1024 * 1024;
@@ -90,11 +99,58 @@ export const downloadEpubArchive = async (
   return archive.buffer;
 };
 
+// The container is an absolutely positioned 100%-height child of the reading area, so the space it
+// can actually fill is that area's height — not the viewport, which also holds the menubar and the
+// other reader chrome and would let the engines paginate past the fold.
+const getReadingAreaHeight = (container: HTMLElement): number => {
+  const readingArea = container.closest<HTMLElement>('[role="document"]');
+  return readingArea?.clientHeight || window.innerHeight;
+};
+
+// epub.js and pdf.js paginate by measuring the element they render into. A percentage height that
+// resolves against an indefinite ancestor collapses to 0, and a long chapter then paginates to a
+// single spread that clips mid-word, so pin a definite pixel height when the measurement is unusable.
+export const ensureDefiniteReaderHeight = (container: HTMLElement): number => {
+  const measuredHeight = container.clientHeight;
+  if (measuredHeight > 0) return measuredHeight;
+  const pinnedHeight = getReadingAreaHeight(container);
+  container.style.height = `${pinnedHeight}px`;
+  return pinnedHeight;
+};
+
+// Both engines re-measure only on a resize event, so a pinned height has to move with the window —
+// a pin left at its first value would paginate the next resize against the old reading area.
+export const syncPinnedReaderHeight = (container: HTMLElement): (() => void) => {
+  const handleResize = () => {
+    if (container.style.height) container.style.height = `${getReadingAreaHeight(container)}px`;
+  };
+  window.addEventListener("resize", handleResize);
+  return () => window.removeEventListener("resize", handleResize);
+};
+
+const isDisplayedEpubLocation = (value: unknown) =>
+  isRecord(value) &&
+  isNumber(value.index) &&
+  isString(value.href) &&
+  isString(value.cfi) &&
+  isNumber(value.location) &&
+  isNumber(value.percentage) &&
+  isRecord(value.displayed) &&
+  isNumber(value.displayed.page) &&
+  isNumber(value.displayed.total);
+
+export const isEpubLocation = (value: unknown): value is EpubLocation =>
+  isRecord(value) &&
+  isDisplayedEpubLocation(value.start) &&
+  isDisplayedEpubLocation(value.end) &&
+  isBoolean(value.atStart) &&
+  isBoolean(value.atEnd);
+
 const getCurrentEpubLocation = (rendition: Rendition): EpubLocation | null => {
   // epub.js types this as always present, but it is undefined until the first
   // relocation event for some books and rendering modes.
   const location: unknown = Reflect.get(rendition, "location");
-  return typia.is<EpubLocation>(location) ? location : null;
+  return isEpubLocation(location) ? location : null;
 };
 
 // The reading position we persist in a cookie so an anonymous (or same-browser)
@@ -107,6 +163,15 @@ type StoredMediaLocation = {
   cfi?: string | null;
   unit?: "page_number" | "percentage" | "seconds";
 };
+
+const isNullable = <T,>(value: unknown, check: (value: unknown) => value is T) => value == null || check(value);
+
+export const isStoredMediaLocation = (value: unknown): value is StoredMediaLocation =>
+  isRecord(value) &&
+  isNullable(value.timestamp, isString) &&
+  isNullable(value.location, isNumber) &&
+  isNullable(value.cfi, isString) &&
+  (value.unit === undefined || isOneOf(value.unit, ["page_number", "percentage", "seconds"]));
 
 export const canResumePdfFromLocation = (location: StoredMediaLocation) =>
   location.location != null && (location.unit === "page_number" || (location.unit == null && location.cfi == null));
@@ -121,7 +186,7 @@ const getMediaLocationFromCookies = (readId: string): StoredMediaLocation => {
   if (cookieValue) {
     try {
       const json: unknown = JSON.parse(decodeURIComponent(cookieValue));
-      if (typia.is<StoredMediaLocation>(json)) return json;
+      if (isStoredMediaLocation(json)) return json;
     } catch {
       // Ignore cookies we can't parse — e.g. ones written before values were
       // URI-encoded, or ones truncated by the browser. Resuming from the server
@@ -131,8 +196,12 @@ const getMediaLocationFromCookies = (readId: string): StoredMediaLocation => {
   return {};
 };
 
+// `pagesinit` normally needs only the first ranges of the file, so a minute is generous; the
+// deadline surfaces the error state rather than rejecting the document.
+const PDF_STALL_DEADLINE_MS = 60_000;
+
 const Read = () => {
-  const props = typia.assert<Props>(usePage().props);
+  const props = cast<Props>(usePage().props);
   return props.file_type === "epub" ? <EpubReader {...props} /> : <PdfReader {...props} />;
 };
 
@@ -144,46 +213,23 @@ const PdfReader = ({
   product_file_id,
   latest_media_location,
   title,
+  file_type,
 }: Props) => {
   const [pageNumber, setPageNumber] = React.useState(1);
   const [pageCount, setPageCount] = React.useState(0);
   const [isLoading, setIsLoading] = React.useState(true);
+  const [readerError, setReaderError] = React.useState(false);
   const [pageTooltip, setPageTooltip] = React.useState<{ left: number; pageNumber: number } | null>(null);
   const contentRef = React.useRef<HTMLDivElement>(null);
   const pdfViewerRef = React.useRef<PDFSinglePageViewer | null>(null);
 
-  const updatePage = React.useCallback(
-    (val: "previous" | "next" | number, pages: number = pageCount) => {
-      let newPageNumber = pageNumber;
-      if (val === "next") {
-        newPageNumber += 1;
-      } else if (val === "previous") {
-        newPageNumber -= 1;
-      } else {
-        newPageNumber = val;
-      }
-      newPageNumber = Math.max(1, Math.min(newPageNumber, pages));
-      setPageNumber(newPageNumber);
-      if (pdfViewerRef.current) {
-        pdfViewerRef.current.currentPageNumber = newPageNumber;
-      }
-      if (purchase_id) {
-        void trackMediaLocationChanged({
-          urlRedirectId: url_redirect_id,
-          productFileId: product_file_id,
-          purchaseId: purchase_id,
-          location: newPageNumber,
-        });
-      }
-      document.cookie = `${encodeURIComponent(read_id)}=${encodeURIComponent(
-        JSON.stringify({
-          location: newPageNumber,
-          timestamp: new Date(),
-        }),
-      )}`;
-    },
-    [pageNumber, pageCount, purchase_id, url_redirect_id, product_file_id, read_id],
-  );
+  const updatePage = React.useCallback((val: "previous" | "next" | number) => {
+    const viewer = pdfViewerRef.current;
+    if (!viewer?.pdfDocument) return;
+    const requestedPage =
+      val === "next" ? viewer.currentPageNumber + 1 : val === "previous" ? viewer.currentPageNumber - 1 : val;
+    viewer.currentPageNumber = Math.max(1, Math.min(requestedPage, viewer.pdfDocument.numPages));
+  }, []);
 
   const zoomIn = () => {
     if (!pdfViewerRef.current) return;
@@ -206,6 +252,30 @@ const PdfReader = ({
     // document to a viewer nobody can see, keeping the whole parsed PDF in memory.
     let isCancelled = false;
     let teardown: (() => void) | undefined;
+    let releaseHeightSync: (() => void) | undefined;
+
+    const showReaderError = () => {
+      setIsLoading(false);
+      setReaderError(true);
+    };
+
+    // A stalled fetch never rejects (pdf.js reports no byte progress on a range-capable stream), so
+    // without a deadline the overlay stays up for the life of the page. Armed before the imports
+    // below, which are themselves a network window on a first visit.
+    const stallTimer = window.setTimeout(showReaderError, PDF_STALL_DEADLINE_MS);
+
+    // Every await below can reject — an expired or rejected signed URL, a failed worker or chunk
+    // fetch, a parse failure, an out-of-memory load — and getDocument's rejection used to be
+    // unhandled, which left isLoading true and the loading overlay up for good.
+    const handleLoadError = () => {
+      if (isCancelled) return;
+      window.clearTimeout(stallTimer);
+      const release = teardown;
+      teardown = undefined;
+      release?.();
+      pdfViewerRef.current = null;
+      showReaderError();
+    };
 
     const resumeFromLastLocation = (pageCount: number) => {
       const storedCookieLocation = getMediaLocationFromCookies(read_id);
@@ -217,12 +287,12 @@ const PdfReader = ({
           new Date(latest_media_location.timestamp) > new Date(latestMediaLocationFromCookies.timestamp))
       ) {
         const location = latest_media_location.location;
-        updatePage(location >= pageCount ? 1 : location, pageCount);
+        updatePage(location >= pageCount ? 1 : location);
       } else if (latestMediaLocationFromCookies.location != null) {
         const location = latestMediaLocationFromCookies.location;
-        updatePage(location >= pageCount ? 1 : location, pageCount);
+        updatePage(location >= pageCount ? 1 : location);
       } else {
-        updatePage(1, pageCount);
+        updatePage(1);
       }
     };
 
@@ -230,13 +300,17 @@ const PdfReader = ({
       if (!contentRef.current) return;
 
       const container = contentRef.current;
+      ensureDefiniteReaderHeight(container);
+      releaseHeightSync = syncPinnedReaderHeight(container);
 
       const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-      pdfjs.GlobalWorkerOptions.workerSrc = typia.assert<{ default: string }>(
+      pdfjs.GlobalWorkerOptions.workerSrc = cast<{ default: string }>(
         await import("pdfjs-dist/legacy/build/pdf.worker.mjs?url"),
       ).default;
 
-      const { EventBus, PDFLinkService, PDFSinglePageViewer } = await import("pdfjs-dist/legacy/web/pdf_viewer.mjs");
+      const { EventBus, LinkTarget, PDFLinkService, PDFSinglePageViewer } = await import(
+        "pdfjs-dist/legacy/web/pdf_viewer.mjs"
+      );
       // The three dynamic imports above are a real network window on a first visit (the pdf_viewer
       // chunk is not small). Bail before constructing anything if the reader closed during them,
       // or we build a viewer against a detached container, overwrite the ref the cleanup just
@@ -244,15 +318,36 @@ const PdfReader = ({
       if (isCancelled) return;
 
       const eventBus = new EventBus();
-      const pdfLinkService = new PDFLinkService({ eventBus });
+      // pdf.js leaves externalLinkTarget null by default, so an in-PDF link would navigate the
+      // current tab away from the reader.
+      const pdfLinkService = new PDFLinkService({ eventBus, externalLinkTarget: LinkTarget.BLANK });
       const pdfSinglePageViewer = new PDFSinglePageViewer({ container, eventBus, linkService: pdfLinkService });
       pdfLinkService.setViewer(pdfSinglePageViewer);
       pdfViewerRef.current = pdfSinglePageViewer;
 
+      const onPageChange = ({ pageNumber }: { pageNumber: number }) => {
+        setPageNumber(pageNumber);
+        if (purchase_id) {
+          void trackMediaLocationChanged({
+            urlRedirectId: url_redirect_id,
+            productFileId: product_file_id,
+            purchaseId: purchase_id,
+            location: pageNumber,
+          });
+        }
+        document.cookie = `${encodeURIComponent(read_id)}=${encodeURIComponent(
+          JSON.stringify({ location: pageNumber, timestamp: new Date() }),
+        )}`;
+      };
       const onPagesInit = () => {
+        window.clearTimeout(stallTimer);
         pdfSinglePageViewer.currentScaleValue = "page-fit";
         setIsLoading(false);
+        setReaderError(false);
+        const previousPage = pdfSinglePageViewer.currentPageNumber;
         resumeFromLastLocation(pdfViewerRef.current?.pdfDocument?.numPages ?? 1);
+        // Setting the current page to itself does not emit pagechanging.
+        if (pdfSinglePageViewer.currentPageNumber === previousPage) onPageChange({ pageNumber: previousPage });
       };
       const onPageRender = () => {
         const page = container.querySelector(".page");
@@ -263,12 +358,14 @@ const PdfReader = ({
 
       eventBus.on("pagesinit", onPagesInit);
       eventBus.on("pagerender", onPageRender);
+      eventBus.on("pagechanging", onPageChange);
 
       // Named handlers so they can be removed by reference — eventBus.off is a no-op against an
       // anonymous function, which is why these were extracted above.
       teardown = () => {
         eventBus.off("pagesinit", onPagesInit);
         eventBus.off("pagerender", onPageRender);
+        eventBus.off("pagechanging", onPageChange);
         pdfSinglePageViewer.cleanup();
       };
 
@@ -303,10 +400,12 @@ const PdfReader = ({
       pdfSinglePageViewer.setDocument(pdf);
       pdfLinkService.setDocument(pdf, null);
     };
-    void showDocument();
+    void showDocument().catch(handleLoadError);
 
     return () => {
       isCancelled = true;
+      window.clearTimeout(stallTimer);
+      releaseHeightSync?.();
       teardown?.();
       pdfViewerRef.current = null;
     };
@@ -329,11 +428,11 @@ const PdfReader = ({
 
   return (
     <div style={{ display: "contents" }}>
-      {isLoading ? <ReaderLoadingOverlay /> : null}
-      <div role="application" className="scoped-tailwind-preflight flex min-h-screen flex-col">
+      {readerError ? <ReaderErrorOverlay fileType={file_type} /> : isLoading ? <ReaderLoadingOverlay /> : null}
+      <div role="application" className="scoped-tailwind-preflight flex h-dvh flex-col">
         <div role="menubar" className="flex text-sm md:text-base">
           <div className="border-r">
-            <button aria-label="Back" onClick={() => history.back()} className="cursor-pointer p-4 all-unset">
+            <button aria-label="Back" onClick={leaveReader} className="cursor-pointer p-4 all-unset">
               <X className="size-5" />
             </button>
           </div>
@@ -348,10 +447,10 @@ const PdfReader = ({
               <Fieldset>
                 <FieldsetTitle>Appearance</FieldsetTitle>
                 <div>
-                  <Button size="icon" className="mr-2" onClick={zoomOut}>
+                  <Button size="icon" className="mr-2" aria-label="Zoom out" onClick={zoomOut}>
                     <SearchMinus className="size-5" />
                   </Button>
-                  <Button size="icon" onClick={zoomIn}>
+                  <Button size="icon" aria-label="Zoom in" onClick={zoomIn}>
                     <SearchPlus className="size-5" />
                   </Button>
                 </div>
@@ -402,7 +501,7 @@ const PdfReader = ({
           />
         </WithTooltip>
 
-        <div className="main relative flex-1 overflow-auto bg-background" role="document">
+        <div className="main relative min-h-0 flex-1 overflow-auto bg-background" role="document">
           <div className="pdf-reader-container">
             <div ref={contentRef} style={{ position: "absolute", height: "100%", width: "100%" }}>
               <div className="pdfViewer"></div>
@@ -436,6 +535,7 @@ const EpubReader = ({
   product_file_id,
   latest_media_location,
   title,
+  file_type,
 }: Props) => {
   const [sectionNumber, setSectionNumber] = React.useState(1);
   const [sectionCount, setSectionCount] = React.useState(0);
@@ -516,6 +616,7 @@ const EpubReader = ({
   React.useEffect(() => {
     let book: Book | null = null;
     let cancelled = false;
+    let releaseHeightSync: (() => void) | undefined;
     const archiveDownloadController = new AbortController();
     const isCancelled = () => cancelled;
     const destroyBook = () => {
@@ -549,9 +650,10 @@ const EpubReader = ({
       try {
         // ProductFile#size is seller-writeable and may be missing, so enforce
         // the compressed limit against the bytes received from storage.
-        const archive = await downloadEpubArchive(url, archiveDownloadController.signal);
-        if (isCancelled()) return;
-        const ePub = (await import("epubjs")).default;
+        const [archive, { default: ePub }] = await Promise.all([
+          downloadEpubArchive(url, archiveDownloadController.signal),
+          import("epubjs"),
+        ]);
         if (isCancelled()) return;
 
         // Passing the bounded buffer also avoids a second, unbounded XHR inside
@@ -592,6 +694,10 @@ const EpubReader = ({
         linearSectionIndexesRef.current = linearSectionIndexes;
         setSectionCount(linearSectionCount);
 
+        // Pin the container before epub.js measures it: a collapsed box would otherwise be
+        // paginated against for the whole session.
+        ensureDefiniteReaderHeight(container);
+        releaseHeightSync = syncPinnedReaderHeight(container);
         const rendition = openedBook.renderTo(container, { width: "100%", height: "100%" });
         renditionRef.current = rendition;
         let isInitialFallbackSuppressed = true;
@@ -700,6 +806,7 @@ const EpubReader = ({
 
     return () => {
       window.removeEventListener("pagehide", handlePageHide);
+      releaseHeightSync?.();
       linearSectionIndexesRef.current = [];
       cleanupReader();
       if (cleanupReaderRef.current === cleanupReader) cleanupReaderRef.current = () => undefined;
@@ -729,11 +836,11 @@ const EpubReader = ({
 
   return (
     <div style={{ display: "contents" }}>
-      {readerError ? <ReaderErrorOverlay /> : isLoading ? <ReaderLoadingOverlay /> : null}
-      <div role="application" className="scoped-tailwind-preflight flex min-h-screen flex-col">
+      {readerError ? <ReaderErrorOverlay fileType={file_type} /> : isLoading ? <ReaderLoadingOverlay /> : null}
+      <div role="application" className="scoped-tailwind-preflight flex h-dvh flex-col">
         <div role="menubar" className="flex text-sm md:text-base">
           <div className="border-r">
-            <button aria-label="Back" onClick={() => history.back()} className="cursor-pointer p-4 all-unset">
+            <button aria-label="Back" onClick={leaveReader} className="cursor-pointer p-4 all-unset">
               <X className="size-5" />
             </button>
           </div>
@@ -767,14 +874,15 @@ const EpubReader = ({
               </Fieldset>
               <Fieldset>
                 <FieldsetTitle>Background</FieldsetTitle>
-                <div role="radiogroup" aria-label="Background" className="flex gap-2">
+                <div role="radiogroup" aria-label="Background" className="flex gap-2" onKeyDown={selectAdjacentRadio}>
                   {Object.entries(epubThemes).map(([name, { label, background, color }]) => (
                     <button
                       key={name}
                       role="radio"
                       aria-checked={theme === name}
+                      tabIndex={theme === name ? 0 : -1}
                       aria-label={label}
-                      onClick={() => updateTheme(typia.assert<EpubThemeName>(name))}
+                      onClick={() => updateTheme(cast<EpubThemeName>(name))}
                       className="cursor-pointer rounded border p-2 all-unset"
                       style={{
                         background,
@@ -828,7 +936,7 @@ const EpubReader = ({
         ) : null}
 
         <div
-          className="main relative flex-1 overflow-auto"
+          className="main relative min-h-0 flex-1 overflow-auto"
           role="document"
           style={{ background: epubThemes[theme].background }}
         >
@@ -859,16 +967,16 @@ const ReaderLoadingOverlay = () => (
   </div>
 );
 
-const ReaderErrorOverlay = () => (
+const ReaderErrorOverlay = ({ fileType }: { fileType: Props["file_type"] }) => (
   <div
     role="alert"
     className="scoped-tailwind-preflight absolute flex size-full flex-col items-center justify-center gap-4 bg-background p-6 text-center"
     style={{ zIndex: "var(--z-index-tooltip)" }}
   >
-    <h3>We couldn&apos;t open this EPUB</h3>
+    <h3>We couldn&apos;t open this {fileType === "epub" ? "EPUB" : "PDF"}</h3>
     <p>You can try loading it again or go back to your files.</p>
     <div className="flex gap-3">
-      <Button onClick={() => history.back()}>Back</Button>
+      <Button onClick={leaveReader}>Back</Button>
       <Button color="primary" onClick={() => location.reload()}>
         Try again
       </Button>

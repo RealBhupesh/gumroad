@@ -61,84 +61,21 @@
   --shadow: 0.25rem 0.25rem 0 currentColor;
   --shadow-lg: 0.5rem 0.5rem 0 currentColor;
 
+  /*
+   * Seller custom styles override --radius and --button-hover-offset per store. Declaring --radius
+   * here makes `rounded` compile to var(--radius) instead of a fixed value. --radius-sm resolves on
+   * :root, so a subtree that overrides --radius must override --radius-sm too.
+   */
+  --radius: 0.25rem;
+  --radius-sm: var(--radius);
+  --button-hover-offset: 0.25rem;
+
   --spacing-product-page: 75.25rem;
   --grid-cols-sidebar: 1fr 3fr;
 
   --logo: url("/images/logo.svg");
   --loading-spinner: url("/images/loading-rainbow.svg");
   --product-cover-placeholder: url("/images/placeholders/product-cover.png");
-
-  --animate-gumhead-blink: gumhead-blink 4s step-end infinite;
-  /* One 0.55s entrance, split across four stacked sprite frames: lift (0–50%),
-     landing squash (50–72%), rebound (72–90%), then the settled idle base. */
-  --animate-gumhead-lift: gumhead-lift 0.55s step-end both;
-  --animate-gumhead-land: gumhead-land 0.55s step-end both;
-  --animate-gumhead-rebound: gumhead-rebound 0.55s step-end both;
-  --animate-gumhead-settle: gumhead-settle 0.55s step-end both;
-
-  @keyframes gumhead-blink {
-    0%,
-    91% {
-      opacity: 0;
-    }
-    92%,
-    96% {
-      opacity: 1;
-    }
-    97%,
-    100% {
-      opacity: 0;
-    }
-  }
-
-  @keyframes gumhead-lift {
-    0% {
-      opacity: 1;
-    }
-    50%,
-    100% {
-      opacity: 0;
-    }
-  }
-
-  @keyframes gumhead-land {
-    0%,
-    49% {
-      opacity: 0;
-    }
-    50% {
-      opacity: 1;
-    }
-    72%,
-    100% {
-      opacity: 0;
-    }
-  }
-
-  @keyframes gumhead-rebound {
-    0%,
-    71% {
-      opacity: 0;
-    }
-    72% {
-      opacity: 1;
-    }
-    90%,
-    100% {
-      opacity: 0;
-    }
-  }
-
-  @keyframes gumhead-settle {
-    0%,
-    89% {
-      opacity: 0;
-    }
-    90%,
-    100% {
-      opacity: 1;
-    }
-  }
 }
 
 @layer base {
@@ -167,6 +104,30 @@
   }
 }
 
+/*
+ * The hover lift translates an element up and left, leaving a pointer on its right or bottom edge
+ * outside it, so hover and idle alternate; this covers the strip it vacates (`contain: layout`
+ * anchors the ::after to the element, where a `position` would lose to a caller's own className).
+ * `z-index: -1` keeps the halo under the element's own content: painted above it, the halo swallows
+ * the click on any control inside the element (the cover tab's "Remove cover") and the element's own
+ * click handler runs instead. `contain: layout` makes the element a stacking context, so -1 still
+ * leaves the halo above the element's background, where a pointer resting on the vacated strip has
+ * to land, and below its in-flow and positioned children.
+ */
+@utility lift-halo {
+  contain: layout;
+
+  &:hover::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: calc(-1 * (var(--lift-halo-offset, 0.25rem) + 1px));
+    bottom: calc(-1 * (var(--lift-halo-offset, 0.25rem) + 1px));
+    z-index: -1;
+  }
+}
+
 /* Coins parallax animation */
 .parallax-up {
   transform: translateY(0);
@@ -179,15 +140,71 @@
   animation-fill-mode: forwards;
 }
 
-.jwplayer {
-  position: absolute !important;
-  width: 100% !important;
-  height: 100% !important;
-}
+/* The video player (utils/videoPlayer.ts) fills the box around it. */
+.video-player {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background-color: black;
 
-/* So that the `jwplayer` time tooltip isn't squished */
-.jwplayer .jw-time-tip {
-  min-width: max-content;
+  > video {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  > .video-quality:not([hidden]) {
+    position: absolute;
+    top: 0.75rem;
+    left: 0.75rem;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.25rem 0.5rem;
+    border-radius: 0.25rem;
+    background: rgb(0 0 0 / 75%);
+    color: white;
+    font-size: 0.875rem;
+  }
+
+  > .video-quality select {
+    background-color: white;
+    color: black;
+    color-scheme: light;
+  }
+
+  > [role="alert"],
+  > [role="status"] {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+    background-color: black;
+    color: white;
+    text-align: center;
+  }
+
+  /* Google's cast button (utils/castSender.ts), which shows only while a cast device is near. */
+  > google-cast-launcher {
+    position: absolute;
+    top: 0.75rem;
+    right: 0.75rem;
+    /* Above the "Playing on" message, so the buyer can stop casting from here. */
+    z-index: 1;
+    width: 2rem;
+    height: 2rem;
+    cursor: pointer;
+    --disconnected-color: white;
+    --connected-color: white;
+
+    &[hidden] {
+      display: none;
+    }
+  }
 }
 
 @keyframes parallax-scroll {

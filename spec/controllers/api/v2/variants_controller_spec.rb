@@ -294,6 +294,27 @@ describe Api::V2::VariantsController do
           expect(@variant.alive_rich_contents.count).to eq 0
         end
 
+        it "rejects a non-array description instead of wiping the page" do
+          existing_rc = create(:rich_content, entity: @variant, title: "Page 1", description: [{ "type" => "paragraph" }], position: 0)
+          put @action, params: @params.merge(
+            rich_content: [{ id: existing_rc.external_id, title: "Page 1", description: "Hello" }]
+          )
+
+          expect(response.parsed_body["success"]).to eq false
+          expect(response.parsed_body["message"]).to include("description must be a JSON object or array")
+          expect(existing_rc.reload.description).to eq([{ "type" => "paragraph" }])
+        end
+
+        it "rejects description nodes that normalize into arrays" do
+          put @action, params: @params.merge(
+            rich_content: [{ title: "Page", description: [{ "0" => { type: "paragraph" } }] }]
+          ), as: :json
+
+          expect(response).to be_successful
+          expect(response.parsed_body["success"]).to eq false
+          expect(response.parsed_body["message"]).to include("content node must be a JSON object")
+        end
+
         it "updates variant with rich content pages" do
           put @action, params: @params.merge(
             rich_content: [
@@ -305,6 +326,32 @@ describe Api::V2::VariantsController do
           expect(@variant.alive_rich_contents.count).to eq 1
           expect(@variant.alive_rich_contents.first.title).to eq "Getting Started"
           expect(@variant.alive_rich_contents.first.description).to eq [{ "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Welcome!" }] }]
+        end
+
+        it "sets a content page's layout" do
+          put @action, params: @params.merge(rich_content: [{ title: "Files", layout: "grid" }])
+
+          expect(response.parsed_body["success"]).to eq true
+          expect(@variant.reload.alive_rich_contents.sole.layout).to eq "grid"
+          expect(response.parsed_body["variant"]["rich_content"].sole["layout"]).to eq "grid"
+        end
+
+        it "keeps a content page's layout when the page is sent without the key" do
+          existing_rc = create(:rich_content, entity: @variant, title: "Files", description: [], position: 0, layout: "grid")
+
+          put @action, params: @params.merge(rich_content: [{ id: existing_rc.external_id, title: "Renamed" }])
+
+          expect(response.parsed_body["success"]).to eq true
+          expect(existing_rc.reload).to have_attributes(title: "Renamed", layout: "grid")
+        end
+
+        it "rejects a content page with an unknown layout" do
+          existing_rc = create(:rich_content, entity: @variant, title: "Files", description: [], position: 0)
+
+          put @action, params: @params.merge(rich_content: [{ id: existing_rc.external_id, title: "Renamed", layout: "masonry" }])
+
+          expect(response.parsed_body).to eq("success" => false, "message" => "Layout must be one of: list, grid")
+          expect(existing_rc.reload).to have_attributes(title: "Files", layout: "list")
         end
 
         it "replaces existing variant rich content" do

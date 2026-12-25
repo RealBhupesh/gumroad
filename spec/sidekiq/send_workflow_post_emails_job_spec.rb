@@ -37,18 +37,44 @@ describe SendWorkflowPostEmailsJob, :freeze_time do
       expect(SendWorkflowInstallmentWorker.jobs).to be_empty
     end
 
-    it "reads the primary database for a required rule version" do
-      expect(ActiveRecord::Base.connection).to receive(:stick_to_primary!).at_least(:once).and_call_original
+    [false, true].each do |cutoff_scan|
+      it "pins rule reads, #{cutoff_scan ? "pins cutoff recovery" : "releases ordinary scans"}, and releases enqueueing" do
+        cutoff = 3.days.ago.iso8601 if cutoff_scan
+        writing = false
+        phases = []
+        allow(ApplicationRecord).to receive(:connected_to).and_wrap_original do |original, **options, &block|
+          previous = writing
+          writing = options[:role] == :writing
+          original.call(**options, &block)
+        ensure
+          writing = previous
+        end
+        job = described_class.new
+        allow(Installment).to receive(:find_by).and_wrap_original do |original, **options|
+          phases << [:post, writing]
+          original.call(**options)
+        end
+        allow(job).to receive(:cache_rule_version).and_wrap_original do |original, rule|
+          phases << [:rule, writing]
+          original.call(rule)
+        end
+        allow(AudienceMember).to receive(:filter).and_wrap_original do |original, **options|
+          phases << [:audience, writing]
+          original.call(**options)
+        end
+        allow(job).to receive(:enqueue_all_member_jobs).and_wrap_original do |original|
+          phases << [:enqueue, writing]
+          original.call
+        end
 
-      described_class.new.perform(@post.id, nil, false, @post_rule.version)
-    end
+        job.perform(@post.id, cutoff, false, @post_rule.version)
 
-    it "keeps a cutoff scan on the primary database until the audience loads" do
-      expect(ActiveRecord::Base.connection).to receive(:stick_to_primary!).ordered.and_call_original
-      expect(WithMaxExecutionTime).to receive(:timeout_queries).exactly(3).times.ordered.and_call_original
-      expect(Makara::Context).to receive(:release_all).ordered
-
-      described_class.new.perform(@post.id, 1.day.ago.iso8601)
+        # Every recording for a phase, not just one: `include` would pass a pin that
+        # leaked into half the calls, which is the regression this guards.
+        expect(phases.group_by(&:first).transform_values { |pairs| pairs.map(&:last).uniq }).to eq(
+          post: [true], rule: [true], audience: [cutoff.present?], enqueue: [false]
+        )
+      end
     end
 
     it "retries if the required rule version is not visible" do
@@ -824,6 +850,8 @@ describe SendWorkflowPostEmailsJob, :freeze_time do
   end
 
   describe "one large blast per seller per day" do
+    let(:deferred_run_at) { Time.zone.tomorrow.beginning_of_day + 5.hours }
+
     before do
       @product = create(:product, user: @seller, price_cents: 0)
       @post.update!(
@@ -839,13 +867,17 @@ describe SendWorkflowPostEmailsJob, :freeze_time do
       end
     end
 
-    after { $redis.del(RedisKey.seller_large_blast_quota(@seller.id, Date.current)) }
+    after do
+      $redis.del(RedisKey.seller_large_blast_quota(@seller.id, Date.current))
+      $redis.del(RedisKey.seller_large_workflow_quota(@seller.id, Date.current))
+    end
 
-    it "fans out the first large post and holds the next one until tomorrow" do
+    it "fans out the first large post and holds the next one until the quota's overnight window" do
       second_post = create(:installment, :published, seller: @seller, link: @product, workflow: @workflow,
                                                      installment_type: Installment::PRODUCT_TYPE,
                                                      bought_products: [@product.unique_permalink])
       create(:post_rule, installment: second_post, delayed_delivery_time: 0)
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(deferred_run_at)
 
       described_class.new.perform(@post.id)
       expect(SendWorkflowInstallmentWorker.jobs.size).to eq(4)
@@ -857,7 +889,7 @@ describe SendWorkflowPostEmailsJob, :freeze_time do
       expect(SendWorkflowInstallmentWorker.jobs).to be_empty
       expect(described_class).to have_enqueued_sidekiq_job(
         second_post.id, nil, false, nil, nil, nil
-      ).at(Time.zone.tomorrow.beginning_of_day)
+      ).at(deferred_run_at)
     end
 
     it "does not consume the day for a small audience" do
@@ -867,9 +899,27 @@ describe SendWorkflowPostEmailsJob, :freeze_time do
 
       expect(SendWorkflowInstallmentWorker.jobs.size).to eq(4)
       expect($redis.get(RedisKey.seller_large_blast_quota(@seller.id, Date.current))).to be_nil
+      expect($redis.get(RedisKey.seller_large_workflow_quota(@seller.id, Date.current))).to be_nil
+    end
+
+    it "claims the workflow slot and leaves the post blast slot free" do
+      described_class.new.perform(@post.id)
+
+      expect(SendWorkflowInstallmentWorker.jobs.size).to eq(4)
+      expect($redis.get(RedisKey.seller_large_workflow_quota(@seller.id, Date.current))).to eq("workflow:#{@post.id}")
+      expect($redis.get(RedisKey.seller_large_blast_quota(@seller.id, Date.current))).to be_nil
+    end
+
+    it "fans out even when a post blast already holds the day's post blast slot" do
+      $redis.set(RedisKey.seller_large_blast_quota(@seller.id, Date.current), "post_blast:1")
+
+      described_class.new.perform(@post.id)
+
+      expect(SendWorkflowInstallmentWorker.jobs.size).to eq(4)
     end
 
     it "holds a started schedule intent until the deferred job, so recovery cannot steal it" do
+      allow(SellerLargeBlastQuota).to receive(:deferred_run_at).and_return(deferred_run_at)
       described_class.new.perform(@post.id)
       SendWorkflowInstallmentWorker.jobs.clear
       described_class.jobs.clear
@@ -891,12 +941,10 @@ describe SendWorkflowPostEmailsJob, :freeze_time do
       expect(SendWorkflowInstallmentWorker.jobs).to be_empty
       expect(described_class).to have_enqueued_sidekiq_job(
         second_post.id, nil, false, nil, intent.token, fanout_token
-      ).at(Time.zone.tomorrow.beginning_of_day)
+      ).at(deferred_run_at)
       expect(intent.reload.processed_at).to be_nil
       expect(intent.fanout_token).to eq(fanout_token)
-      expect(intent.fanout_expires_at).to eq(
-        Time.zone.tomorrow.beginning_of_day + WorkflowInstallmentScheduleIntent::FANOUT_LEASE
-      )
+      expect(intent.fanout_expires_at).to eq(deferred_run_at + WorkflowInstallmentScheduleIntent::FANOUT_LEASE)
       expect(WorkflowInstallmentScheduleIntent.dispatchable).not_to include(intent)
     end
   end

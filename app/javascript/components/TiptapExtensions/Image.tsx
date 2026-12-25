@@ -5,11 +5,11 @@ import { Transaction } from "@tiptap/pm/state";
 import { EditorView } from "@tiptap/pm/view";
 import { NodeViewContent, NodeViewProps, NodeViewWrapper, ReactNodeViewRenderer } from "@tiptap/react";
 import * as React from "react";
-import typia from "typia";
 
 import { assertDefined } from "$app/utils/assert";
 import { classNames } from "$app/utils/classNames";
 import FileUtils from "$app/utils/file";
+import { assertString } from "$app/utils/guards";
 import { isLikelyImageFile, prepareImageForUpload, heicDecodingLikely } from "$app/utils/prepareImageForUpload";
 import {
   canResetFileInputAfterSnapshot,
@@ -45,6 +45,12 @@ const deleteImageInView = (view: EditorView, src: string) =>
   forEachImage(view, src, (descendant, nodePos) => {
     view.dispatch(view.state.tr.deleteRange(nodePos, nodePos + descendant.nodeSize));
   });
+
+// Object URLs created here for uploads that have not settled yet. A section saved during a failed
+// upload can reload holding a dead blob: src from an earlier session; only URLs recorded here are
+// in flight, so ProfileSectionsForm can tell the two apart instead of blocking edits forever.
+const pendingUploadUrls = new Set<string>();
+export const isPendingUploadUrl = (src: string): boolean => pendingUploadUrls.has(src);
 
 // Keep insertAt valid while decode/resize runs. Callers may already map through
 // file snapshotting; this covers the slower prepareImageForUpload window.
@@ -136,6 +142,7 @@ export const uploadImages = ({
       // We reverse the files so their order in the editor is the same as the order they were selected
       const filesWithUrls = [...prepared].reverse().map((file) => {
         const src = URL.createObjectURL(file);
+        pendingUploadUrls.add(src);
         const node = imageSchema.create({ src, uploading: true });
         view.dispatch(view.state.tr.insert(pos, node));
         return { file, src };
@@ -145,8 +152,14 @@ export const uploadImages = ({
         filesWithUrls.map(
           ({ file, src }) =>
             imageSettings.onUpload(file, src)?.then(
-              (newSrc) => setImageSrcInView(view, src, newSrc),
-              () => deleteImageInView(view, src),
+              (newSrc) => {
+                pendingUploadUrls.delete(src);
+                setImageSrcInView(view, src, newSrc);
+              },
+              () => {
+                pendingUploadUrls.delete(src);
+                deleteImageInView(view, src);
+              },
             ) ?? Promise.resolve(),
         ),
       );
@@ -192,7 +205,7 @@ const ImageNodeView = ({ node, editor, getPos }: NodeViewProps) => {
     <NodeViewWrapper>
       <figure ref={nodeRef} style={isUploading ? { position: "relative" } : undefined}>
         {attrs.link ? (
-          <a href={typia.assert<string>(attrs.link)} target="_blank" rel="noopener noreferrer nofollow">
+          <a href={assertString(attrs.link)} target="_blank" rel="noopener noreferrer nofollow">
             {imageMarkup}
           </a>
         ) : (
@@ -240,6 +253,7 @@ export const Image = TiptapNode.create({
   isolating: true,
   addAttributes: () => ({
     src: { default: null },
+    alt: { default: null },
     link: { default: null },
     uploading: { default: undefined },
   }),
@@ -252,9 +266,9 @@ export const Image = TiptapNode.create({
         if (childNode instanceof HTMLAnchorElement) {
           const img = childNode.childNodes[0];
           if (!(img instanceof HTMLImageElement)) return false;
-          return { src: img.src, link: childNode.href };
+          return { src: img.src, alt: img.getAttribute("alt"), link: childNode.href };
         } else if (childNode instanceof HTMLImageElement) {
-          return { src: childNode.src };
+          return { src: childNode.src, alt: childNode.getAttribute("alt") };
         }
 
         return false;

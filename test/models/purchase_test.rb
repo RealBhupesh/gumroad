@@ -2743,19 +2743,72 @@ class PurchaseTest < ActiveSupport::TestCase
   end
 
   # context "purchasing licensed products"
-  test "not_double_charged purchasing licensed products prohibits double-charges within 10 seconds" do
+  # A minute apart is a buyer reading a checkout error banner and resubmitting, not a
+  # same-second double submit.
+  test "not_double_charged purchasing licensed products requires confirmation when retried a minute later" do
     product = create_product(is_licensed: true)
     ip = unique_ip
-    create_purchase(link: product, seller: product.user, ip_address: ip, email: "bob@gumroad.com", created_at: 8.seconds.ago)
+    create_purchase(link: product, seller: product.user, ip_address: ip, email: "bob@gumroad.com", created_at: 99.seconds.ago)
     purchase2 = build_purchase(link: product, ip_address: ip, email: "bob@gumroad.com")
     assert_not purchase2.valid?
+    assert_equal PurchaseErrorCode::DUPLICATE_PURCHASE_CONFIRMATION_REQUIRED, purchase2.error_code
     assert_equal ["You have already paid for this product. It has been emailed to you. Do you want to buy it again?"], purchase2.errors[:base]
   end
 
-  test "not_double_charged purchasing licensed products allows double-charges after 10 seconds" do
+  test "not_double_charged purchasing licensed products allows a confirmed repeat within 2 hours" do
     product = create_product(is_licensed: true)
     ip = unique_ip
-    create_purchase(link: product, seller: product.user, ip_address: ip, email: "bob@gumroad.com", created_at: 11.seconds.ago)
+    create_purchase(link: product, seller: product.user, ip_address: ip, email: "bob@gumroad.com", created_at: 90.minutes.ago)
+    purchase2 = build_purchase(link: product, ip_address: ip, email: "bob@gumroad.com")
+    purchase2.confirmed_duplicate_purchase = true
+    assert purchase2.valid?
+  end
+
+  test "not_double_charged purchasing licensed products requires confirmation just inside 2 hours" do
+    travel_to(Time.current)
+    product = create_product(is_licensed: true)
+    ip = unique_ip
+    create_purchase(link: product, seller: product.user, ip_address: ip, email: "bob@gumroad.com", created_at: 119.minutes.ago)
+    purchase2 = build_purchase(link: product, ip_address: ip, email: "bob@gumroad.com")
+    assert_not purchase2.valid?
+    assert_equal PurchaseErrorCode::DUPLICATE_PURCHASE_CONFIRMATION_REQUIRED, purchase2.error_code
+  end
+
+  test "not_double_charged purchasing licensed products allows double-charges after 2 hours" do
+    travel_to(Time.current)
+    product = create_product(is_licensed: true)
+    ip = unique_ip
+    create_purchase(link: product, seller: product.user, ip_address: ip, email: "bob@gumroad.com", created_at: 121.minutes.ago)
+    purchase2 = build_purchase(link: product, ip_address: ip, email: "bob@gumroad.com")
+    assert purchase2.valid?
+  end
+
+  # context "purchasing quantity-enabled products"
+  test "not_double_charged purchasing quantity-enabled products requires confirmation when retried a minute later" do
+    product = create_product(quantity_enabled: true)
+    assert product.quantity_enabled
+    assert_not product.is_physical
+    ip = unique_ip
+    create_purchase(link: product, seller: product.user, ip_address: ip, email: "bob@gumroad.com", created_at: 99.seconds.ago)
+    purchase2 = build_purchase(link: product, ip_address: ip, email: "bob@gumroad.com")
+    assert_not purchase2.valid?
+    assert_equal PurchaseErrorCode::DUPLICATE_PURCHASE_CONFIRMATION_REQUIRED, purchase2.error_code
+  end
+
+  test "not_double_charged purchasing quantity-enabled products allows a confirmed repeat within 2 hours" do
+    product = create_product(quantity_enabled: true)
+    ip = unique_ip
+    create_purchase(link: product, seller: product.user, ip_address: ip, email: "bob@gumroad.com", created_at: 90.minutes.ago)
+    purchase2 = build_purchase(link: product, ip_address: ip, email: "bob@gumroad.com")
+    purchase2.confirmed_duplicate_purchase = true
+    assert purchase2.valid?
+  end
+
+  test "not_double_charged purchasing quantity-enabled products allows double-charges after 2 hours" do
+    travel_to(Time.current)
+    product = create_product(quantity_enabled: true)
+    ip = unique_ip
+    create_purchase(link: product, seller: product.user, ip_address: ip, email: "bob@gumroad.com", created_at: 121.minutes.ago)
     purchase2 = build_purchase(link: product, ip_address: ip, email: "bob@gumroad.com")
     assert purchase2.valid?
   end
@@ -2986,10 +3039,13 @@ class PurchaseTest < ActiveSupport::TestCase
                    is_following: false,
                    product_rating: 4,
                    review: ProductReviewPresenter.new(purchase.product_review).review_form_props,
+                   review_account_name: purchase.rater_account_name,
                    view_content_button_text: view_content_button_text(link),
                    account_by_this_email_exists: false,
                    display_product_reviews: true,
                    currency_type: "usd",
+                   is_free_purchase: false,
+                   seller_name: link.user.name_or_username,
                    non_formatted_price: 100,
                    non_formatted_seller_tax_amount: "0",
                    has_sales_tax_to_show: false,
@@ -4332,10 +4388,18 @@ class PurchaseTest < ActiveSupport::TestCase
   end
 
   test "email on create invalid email is invalid" do
-    # email invalid because it contains trailing whitespace
-    purchase = build_purchase(email: "hi@gumroad.com ")
+    purchase = build_purchase(email: "hi@example.com@")
     purchase.save
     assert_not purchase.valid?
+  end
+
+  test "email on create strips surrounding whitespace" do
+    # Surrounding whitespace is normalized away rather than rejected, so the stored address is
+    # one we can deliver to — the same behavior User#email has.
+    purchase = build_purchase(email: " hi@example.com ")
+    purchase.save
+    assert purchase.valid?
+    assert_equal "hi@example.com", purchase.email
   end
 
   test "email on update valid email is valid" do
@@ -5379,26 +5443,22 @@ class PurchaseTest < ActiveSupport::TestCase
     assert_equal "$10.81", purchase.formatted_affiliate_credit_amount
   end
 
-  # --- #format_price_in_currency ---------------------------------------------
+  # --- #format_displayed_price_cents -----------------------------------------
 
-  test "#format_price_in_currency formats the amount in the purchase's currency" do
-    Purchase.any_instance.stubs(:rate_converted_to_usd).returns(0.5)
-
+  test "#format_displayed_price_cents formats the amount in the purchase's currency" do
     purchase = create_purchase
-    assert_equal "$5.50", purchase.format_price_in_currency(5_50)
+    assert_equal "$5.50", purchase.format_displayed_price_cents(5_50)
 
     purchase.displayed_price_currency_type = "gbp"
-    assert_equal "£2.75", purchase.format_price_in_currency(5_50)
+    assert_equal "£5.50", purchase.format_displayed_price_cents(5_50)
   end
 
-  test "#format_price_in_currency formats the amount for a subscription purchase in the purchase's currency" do
-    Purchase.any_instance.stubs(:rate_converted_to_usd).returns(0.5)
-
+  test "#format_displayed_price_cents formats the amount for a subscription purchase in the purchase's currency" do
     purchase = create_membership_purchase
-    assert_equal "$5.50 a month", purchase.format_price_in_currency(5_50)
+    assert_equal "$5.50 a month", purchase.format_displayed_price_cents(5_50)
 
     purchase.displayed_price_currency_type = "eur"
-    assert_equal "€2.75 a month", purchase.format_price_in_currency(5_50)
+    assert_equal "€5.50 a month", purchase.format_displayed_price_cents(5_50)
   end
 
   # --- #enqueue_update_sales_related_products_infos_job -----------------------
@@ -6179,6 +6239,102 @@ class PurchaseTest < ActiveSupport::TestCase
 
     assert_equal "month", mandate_options[:payment_method_options][:card][:mandate_options][:interval]
     assert_equal 1, mandate_options[:payment_method_options][:card][:mandate_options][:interval_count]
+  end
+
+  test "#mandate_options_for_stripe maps the plan recurrence for an installment-plan purchase (not sporadic)" do
+    purchase = create_installment_plan_purchase(card_country: "IN")
+    chargeable = mock("chargeable")
+    chargeable.stubs(:requires_mandate?).returns(true)
+    purchase.stubs(:chargeable).returns(chargeable)
+    # The price row of an installment plan carries no recurrence — the plan does, so the
+    # purchase's own subscription_duration is nil.
+    assert_nil purchase.send(:subscription_duration)
+
+    mandate_options = purchase.mandate_options_for_stripe
+
+    assert_equal "month", mandate_options[:payment_method_options][:card][:mandate_options][:interval]
+    assert_equal 1, mandate_options[:payment_method_options][:card][:mandate_options][:interval_count]
+  end
+
+  test "#mandate_options_for_stripe maps the plan recurrence for a new installment-plan checkout before its subscription exists" do
+    link = create_product_with_installment_plan
+    purchase = build_purchase(link:, is_original_subscription_purchase: true, is_installment_payment: true,
+                              purchase_state: "in_progress", card_country: "IN")
+    purchase.installment_plan = link.installment_plan
+    chargeable = mock("chargeable")
+    chargeable.stubs(:requires_mandate?).returns(true)
+    purchase.stubs(:chargeable).returns(chargeable)
+    assert_nil purchase.subscription
+    assert_nil purchase.send(:subscription_duration)
+
+    mandate_options = purchase.mandate_options_for_stripe
+
+    assert_equal "month", mandate_options[:payment_method_options][:card][:mandate_options][:interval]
+    assert_equal 1, mandate_options[:payment_method_options][:card][:mandate_options][:interval_count]
+  end
+
+  test "#mandate_options_for_stripe maps the plan recurrence for an installment-plan restart (not sporadic)" do
+    original = create_installment_plan_purchase(card_country: "IN")
+    restart = create_purchase(charge_processor_id: StripeChargeProcessor.charge_processor_id, link: original.link,
+                              purchase_state: "in_progress", card_country: "IN", subscription: original.subscription,
+                              is_original_subscription_purchase: false, is_installment_payment: true,
+                              price_cents: 36_75, total_transaction_cents: 36_75, displayed_price_cents: 36_75)
+    restart.setup_future_charges = true
+    chargeable = mock("chargeable")
+    chargeable.stubs(:requires_mandate?).returns(true)
+    restart.stubs(:chargeable).returns(chargeable)
+    assert_nil restart.send(:subscription_duration)
+
+    mandate_options = restart.mandate_options_for_stripe
+
+    assert_equal "month", mandate_options[:payment_method_options][:card][:mandate_options][:interval]
+    assert_equal 1, mandate_options[:payment_method_options][:card][:mandate_options][:interval_count]
+  end
+
+  test "#mandate_options_for_stripe sizes an installment restart cap from the original purchase, not this charge" do
+    original = create_installment_plan_purchase(card_country: "IN")
+    snapshot = original.subscription.last_payment_option.installment_plan_snapshot
+    snapshot.update!(total_price_cents: 36_31 * snapshot.number_of_installments)
+    original.update_columns(displayed_price_cents: 36_31, price_cents: 36_31, total_transaction_cents: 36_31)
+    original.reload
+    restart = create_purchase(charge_processor_id: StripeChargeProcessor.charge_processor_id, link: original.link,
+                              purchase_state: "in_progress", card_country: "IN", subscription: original.subscription,
+                              is_original_subscription_purchase: false, is_installment_payment: true,
+                              price_cents: 31_75, total_transaction_cents: 31_75, displayed_price_cents: 31_75)
+    restart.setup_future_charges = true
+    chargeable = mock("chargeable")
+    chargeable.stubs(:requires_mandate?).returns(true)
+    restart.stubs(:chargeable).returns(chargeable)
+
+    mandate_options = restart.mandate_options_for_stripe
+    terms = original.subscription.indian_card_mandate_terms
+
+    # This attempt charges 3175. The registered cap stays on the original purchase's 3631,
+    # which is also the subscription terms amount.
+    assert_equal 36_31, terms[:amount]
+    assert_equal 36_31, mandate_options[:payment_method_options][:card][:mandate_options][:amount]
+    assert_equal 31_75, restart.total_transaction_cents
+  end
+
+  test "#mandate_options_for_stripe keeps the installment restart charge as the cap when it exceeds the original" do
+    original = create_installment_plan_purchase(card_country: "IN")
+    snapshot = original.subscription.last_payment_option.installment_plan_snapshot
+    snapshot.update!(total_price_cents: 20_00 * snapshot.number_of_installments)
+    original.update_columns(displayed_price_cents: 20_00, price_cents: 20_00, total_transaction_cents: 20_00)
+    original.reload
+    restart = create_purchase(charge_processor_id: StripeChargeProcessor.charge_processor_id, link: original.link,
+                              purchase_state: "in_progress", card_country: "IN", subscription: original.subscription,
+                              is_original_subscription_purchase: false, is_installment_payment: true,
+                              price_cents: 31_75, total_transaction_cents: 31_75, displayed_price_cents: 31_75)
+    restart.setup_future_charges = true
+    chargeable = mock("chargeable")
+    chargeable.stubs(:requires_mandate?).returns(true)
+    restart.stubs(:chargeable).returns(chargeable)
+
+    mandate_options = restart.mandate_options_for_stripe
+
+    # A cap below this PaymentIntent would be rejected by Stripe, so the charge-sized cap remains.
+    assert_equal 31_75, mandate_options[:payment_method_options][:card][:mandate_options][:amount]
   end
 
   # ---- #is_an_async_off_session_charge_in_india? ----------------------------
@@ -7828,7 +7984,7 @@ class PurchaseTest < ActiveSupport::TestCase
       user ||= create_user
       create_tos_agreement(user:)
       create_user_compliance_info(user:)
-      merchant_account = StripeMerchantAccountManager.create_account(user, passphrase: GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD"))
+      merchant_account = StripeMerchantAccountManager.create_account(user)
       StripeMerchantAccountHelper.upload_verification_document(merchant_account.charge_processor_merchant_id)
       # Mirrors StripeMerchantAccountHelper.ensure_charges_enabled (retry Account.retrieve
       # until charges are enabled), but without its RSpec.current_example logging, which is

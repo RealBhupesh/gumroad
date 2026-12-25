@@ -1,10 +1,10 @@
-import UnpluginTypia from "@typia/unplugin/vite";
 import { resolve } from "path";
 import { defineConfig } from "vite";
 
 const widgets: Record<string, string> = {
   gumroad: "app/javascript/widget/overlay.ts",
   "gumroad-embed": "app/javascript/widget/embed.ts",
+  "build-player-indexeddb": "app/javascript/build_player/indexeddb_entry.ts",
 };
 
 const target = process.env.WIDGET_TARGET || "gumroad";
@@ -12,13 +12,12 @@ const entry = widgets[target];
 if (!entry) throw new Error(`Unknown WIDGET_TARGET: ${target}. Expected one of: ${Object.keys(widgets).join(", ")}`);
 
 export default defineConfig({
-  plugins: [UnpluginTypia({ cache: true })],
   publicDir: false,
   build: {
     outDir: "public/js",
     emptyOutDir: false,
     lib: {
-      entry: resolve(__dirname, entry),
+      entry: resolve(import.meta.dirname, entry),
       name: target.replace(/-/gu, "_"),
       formats: ["iife"],
       fileName: () => `${target}-bundle.js`,
@@ -35,7 +34,7 @@ export default defineConfig({
   css: {
     preprocessorOptions: {
       scss: {
-        loadPaths: [resolve(__dirname, "app/assets")],
+        loadPaths: [resolve(import.meta.dirname, "app/assets")],
       },
     },
   },

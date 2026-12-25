@@ -49,6 +49,40 @@ describe AffiliatesPresenter do
       })
     end
 
+    it "loads every affiliate's products without a query per affiliate" do
+      # Requests run with the query cache on, which serves each row's identical seller product count.
+      index_queries = -> { ActiveRecord::Base.cache { count_queries { described_class.new(pundit_user).index_props } } }
+      index_queries.call
+      one_affiliate = index_queries.call
+
+      2.times { create(:direct_affiliate, seller:, products: [create(:product, user: seller)]) }
+
+      expect(index_queries.call).to eq(one_affiliate)
+    end
+
+    context "when the requested page is past the last page" do
+      it "returns the last page instead of raising" do
+        props = described_class.new(pundit_user, page: "2").index_props
+
+        expect(props[:affiliates]).to be_present
+        expect(props[:pagination]).to eq({ page: 1, pages: 1 })
+      end
+
+      it "includes the pending affiliate requests the first page shows" do
+        props = described_class.new(pundit_user, page: "2", should_get_affiliate_requests: false).index_props
+
+        expect(props[:affiliate_requests]).to eq([affiliate_request.as_json(pundit_user:)])
+      end
+    end
+
+    context "when the page is not a page number" do
+      it "returns the first page" do
+        props = described_class.new(pundit_user, page: "-1").index_props
+
+        expect(props[:pagination]).to eq({ page: 1, pages: 1 })
+      end
+    end
+
     context "when search query is present" do
       context "when partially matching an affiliate user" do
         let(:query) { "affil" }
@@ -103,6 +137,32 @@ describe AffiliatesPresenter do
     end
   end
 
+  describe "#index_props sales sort" do
+    let(:seller) { create(:named_user) }
+    let(:admin_for_seller) { create(:user, username: "salessortadmin1") }
+    let(:pundit_user) { SellerContext.new(user: admin_for_seller, seller:) }
+    let(:products) { create_list(:product, 4, user: seller) }
+    # Four product assignments and one $1 sale against one assignment and two $1.50 sales: read
+    # through the assignment join, the $1 affiliate's sales come out as 4 x $1, which outranks
+    # the $3, so the seller's Sales column arrives in the wrong order.
+    let!(:many_assignments) { create(:direct_affiliate, seller:, products:) }
+    let!(:one_assignment) { create(:direct_affiliate, seller:, products: [products.first]) }
+
+    before do
+      create(:team_membership, user: admin_for_seller, seller:, role: TeamMembership::ROLE_ADMIN)
+      create(:purchase_with_balance, link: products.first, affiliate: many_assignments, price_cents: 100)
+      create_list(:purchase_with_balance, 2, link: products.first, affiliate: one_assignment, price_cents: 150)
+    end
+
+    it "sorts by what each affiliate actually sold, counting every sale once" do
+      ascending = described_class.new(pundit_user, sort: { key: "volume_cents", direction: "asc" }).index_props[:affiliates]
+      descending = described_class.new(pundit_user, sort: { key: "volume_cents", direction: "desc" }).index_props[:affiliates]
+
+      expect(ascending.map { _1[:id] }).to eq([many_assignments.external_id, one_assignment.external_id])
+      expect(descending.map { _1[:id] }).to eq([one_assignment.external_id, many_assignments.external_id])
+    end
+  end
+
   describe "#onboarding_form_props" do
     let(:seller) { create(:named_user) }
     let(:admin_for_seller) { create(:user, username: "adminforseller") }
@@ -144,6 +204,32 @@ describe AffiliatesPresenter do
         global_affiliate_percentage: 10,
         affiliates_disabled_reason: nil,
       })
+    end
+
+    context "when the seller has no global affiliate" do
+      it "returns nil for the global affiliate percentage" do
+        seller.global_affiliate.mark_deleted!
+        seller.reload
+
+        props = described_class.new(pundit_user).onboarding_props
+
+        expect(props[:global_affiliate_percentage]).to be_nil
+      end
+    end
+  end
+
+  describe "#onboarding_props for collab products" do
+    let(:seller) { create(:named_user) }
+    let(:admin_for_seller) { create(:user, username: "adminforseller") }
+    let(:pundit_user) { SellerContext.new(user: admin_for_seller, seller:) }
+    let!(:collab_product) { create(:product, :is_collab, user: seller, name: "Collab product") }
+
+    before { create(:team_membership, user: admin_for_seller, seller:, role: TeamMembership::ROLE_ADMIN) }
+
+    it "lists them" do
+      props = described_class.new(pundit_user).onboarding_props
+
+      expect(props[:products].map { _1[:id] }).to eq([collab_product.external_id_numeric])
     end
   end
 

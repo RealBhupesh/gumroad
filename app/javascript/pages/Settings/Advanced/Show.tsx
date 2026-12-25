@@ -1,20 +1,24 @@
 import { useForm, usePage } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
 
 import { type SettingPage } from "$app/parsers/settings";
+import { cast } from "$app/utils/cast";
 
 import AccountDeletionSection from "$app/components/Settings/AdvancedPage/AccountDeletionSection";
 import ApplicationsSection, { type Application } from "$app/components/Settings/AdvancedPage/ApplicationsSection";
 import BlockEmailsSection from "$app/components/Settings/AdvancedPage/BlockEmailsSection";
 import CustomDomainSection from "$app/components/Settings/AdvancedPage/CustomDomainSection";
-import NotificationEndpointSection from "$app/components/Settings/AdvancedPage/NotificationEndpointSection";
+import NotificationEndpointSection, {
+  type PingDelivery,
+} from "$app/components/Settings/AdvancedPage/NotificationEndpointSection";
 import { Layout } from "$app/components/Settings/Layout";
 
 type AdvancedPageProps = {
   settings_pages: SettingPage[];
   user_id: string;
   notification_endpoint: string;
+  ping_signing_secret: string | null;
+  recent_ping_deliveries: PingDelivery[];
   blocked_customer_emails: string;
   custom_domain_verification_status: { success: boolean; message: string } | null;
   custom_domain_name: string;
@@ -24,7 +28,7 @@ type AdvancedPageProps = {
 };
 
 export default function AdvancedPage() {
-  const props = typia.assert<AdvancedPageProps>(usePage().props);
+  const props = cast<AdvancedPageProps>(usePage().props);
   const form = useForm({
     domain: props.custom_domain_name,
     blocked_customer_emails: props.blocked_customer_emails,
@@ -65,7 +69,9 @@ export default function AdvancedPage() {
         <NotificationEndpointSection
           pingEndpoint={form.data.user.notification_endpoint}
           setPingEndpoint={(value) => form.setData("user.notification_endpoint", value)}
+          pingSigningSecret={props.ping_signing_secret}
           userId={props.user_id}
+          recentDeliveries={props.recent_ping_deliveries}
         />
 
         <ApplicationsSection applications={props.applications} />

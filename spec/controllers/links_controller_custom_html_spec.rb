@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "spec_helper"
+require "inertia_rails/rspec"
 
 describe LinksController, :vcr, type: :controller do
   CUSTOM_HTML_CSP = LinksController::CUSTOM_HTML_CSP
@@ -60,6 +61,24 @@ describe LinksController, :vcr, type: :controller do
       get :show, params: { id: product.unique_permalink, code: "DISCOUNT20" }
 
       expect(response.body).to include(%(BASE_CHECKOUT = "/l/#{product.unique_permalink}?wanted=true\\u0026code=DISCOUNT20"))
+    end
+
+    # The sandboxed document prices its own markers, so it needs the same code the wrapper
+    # carries into checkout; otherwise the page shows full price beside a discounted checkout.
+    it "passes the URL offer code to the sandboxed landing frame" do
+      get :show, params: { id: product.unique_permalink, code: "DISCOUNT20" }
+
+      expect(response.body).to include(%(src="/l/#{product.unique_permalink}/landing/embed?code=DISCOUNT20"))
+    end
+
+    # A reload swaps the frame's src to pick up an edited page; rebuilding it from the path alone
+    # dropped the code and raised every price back to full price mid-edit.
+    it "keeps the offer code when the frame reloads for an edited page" do
+      sign_in seller
+      get :show, params: { id: product.unique_permalink, code: "DISCOUNT20" }
+
+      expect(response.body).to include(%(url.searchParams.set("version", current)))
+      expect(response.body).not_to include(%(frame.src.split("#")[0].split("?")[0]))
     end
 
     it "only honors selection-state keys the checkout actually accepts in the structured postMessage form" do
@@ -186,6 +205,26 @@ describe LinksController, :vcr, type: :controller do
         expect(response.body).to include(%(<meta property="og:description" content="A hands-on guide to etching sliders.">))
       end
 
+      it "caps the meta and og description at the standard product page's snippet length" do
+        product.update!(description: "<p>#{'Long marketing copy about the product. ' * 40}</p>")
+
+        get :show, params: { id: product.unique_permalink }
+
+        plaintext = product.reload.plaintext_description
+        expect(plaintext.length).to be > SnippetText::MAX_LENGTH
+        capped = SnippetText.truncate(plaintext)
+        expect(capped.length).to be <= SnippetText::MAX_LENGTH
+
+        # Same cut as PageMeta::Product, so the two surfaces cannot disagree.
+        expect(response.body).to include(%(<meta name="description" content="#{ERB::Util.h(capped)}">))
+        expect(response.body).to include(%(<meta property="og:description" content="#{ERB::Util.h(capped)}">))
+        # The uncapped description must not reach the head...
+        expect(response.body).not_to include(%(<meta name="description" content="#{ERB::Util.h(plaintext)}">))
+        expect(response.body).not_to include(%(<meta property="og:description" content="#{ERB::Util.h(plaintext)}">))
+        # ...but the full text still reaches crawlers through the hidden summary.
+        expect(response.body).to include("<p>#{ERB::Util.h(plaintext)}</p>")
+      end
+
       it "falls back to the standard page's default description when the product has none" do
         product.update!(description: nil)
 
@@ -254,7 +293,7 @@ describe LinksController, :vcr, type: :controller do
     it "escapes the checkout URL for JavaScript string context" do
       allow(product).to receive(:unique_permalink).and_return(%(abc</script><script>alert(1)</script>))
 
-      html = controller.send(:custom_html_wrapper_document, product, nonce: "nonce")
+      html = controller.send(:product_custom_html_wrapper_document, product, nonce: "nonce")
 
       expect(html).to include("\\u003c/script\\u003e")
       expect(html).not_to include(%(abc</script><script>alert(1)</script>))
@@ -276,15 +315,128 @@ describe LinksController, :vcr, type: :controller do
       expect(response.body).not_to include(%(src="/l/#{product.unique_permalink}/landing/embed"))
     end
 
+    it "serves the custom page to a team member of the store while the product is unpublished" do
+      product.update!(purchase_disabled_at: Time.current)
+      member = create(:user)
+      create(:team_membership, user: member, seller:, role: TeamMembership::ROLE_ADMIN)
+      sign_in member
+
+      get :show, params: { id: product.unique_permalink }
+
+      expect(response.body).to include(%(src="/l/#{product.unique_permalink}/landing/embed"))
+    end
+
     it "skips the wrapper when ?wanted=true and lets the checkout redirect fire" do
       get :show, params: { id: product.unique_permalink, wanted: "true" }
       expect(response).to be_redirect
       expect(response.location).to include("/checkout")
       expect(response.body).not_to include(%(src="/l/#{product.unique_permalink}/landing/embed"))
     end
+
+    describe "?native=true", inertia: true do
+      it "serves the standard product page instead of the custom page" do
+        get :show, params: { id: product.unique_permalink, native: "true" }
+
+        expect(response).to be_successful
+        expect(inertia).to render_component("Products/Show")
+        expect(response.body).not_to include(%(src="/l/#{product.unique_permalink}/landing/embed"))
+      end
+
+      it "still serves the custom page for any other value" do
+        get :show, params: { id: product.unique_permalink, native: "false" }
+
+        expect(response.body).to include(%(src="/l/#{product.unique_permalink}/landing/embed"))
+      end
+    end
+
+    describe "review-reminder links", inertia: true do
+      let(:product) { create(:product, :bundle, user: seller, custom_html: "<section><h1>Live landing page</h1></section>") }
+      let(:purchase) { create(:free_purchase, link: product, is_bundle_purchase: true) }
+      let(:review_params) { { id: product.unique_permalink, purchase_id: purchase.external_id, purchase_email_digest: purchase.email_digest } }
+
+      it "falls through to the standard page and hands the bundle purchase to the review form" do
+        expect(controller).to receive(:prepare_product_page).and_call_original
+
+        get :show, params: review_params
+
+        expect(response).to be_successful
+        expect(response.body).not_to include(%(src="/l/#{product.unique_permalink}/landing/embed"))
+        expect(inertia).to render_component("Products/Show")
+        expect(inertia.props[:purchase]).to include(id: purchase.external_id, email_digest: purchase.email_digest, review: nil)
+      end
+
+      it "verifies the link on the primary database" do
+        pinned = nil
+        allow_any_instance_of(Link).to receive(:review_link_purchase?).and_wrap_original do |method, *args|
+          pinned = ApplicationRecord.connected_to_stack.any? do |entry|
+            entry[:role] == :writing && entry[:klasses].include?(ApplicationRecord)
+          end
+          method.call(*args)
+        end
+
+        get :show, params: review_params
+
+        expect(pinned).to eq(true)
+      end
+
+      it "still serves the custom page when the digest does not match the purchase" do
+        get :show, params: review_params.merge(purchase_email_digest: "not-the-digest")
+
+        expect(response.body).to include(%(src="/l/#{product.unique_permalink}/landing/embed"))
+      end
+
+      it "still serves the custom page when only the purchase id is present" do
+        get :show, params: review_params.except(:purchase_email_digest)
+
+        expect(response.body).to include(%(src="/l/#{product.unique_permalink}/landing/embed"))
+      end
+    end
+  end
+
+  describe "GET show for a coffee product" do
+    let(:seller) { create(:user, :eligible_for_service_products) }
+    let(:coffee) { create(:product, user: seller, native_type: Link::NATIVE_TYPE_COFFEE, custom_html: "<section><h1>Live landing page</h1></section>") }
+
+    it "serves the custom landing page at the short link instead of redirecting to /coffee" do
+      get :show, params: { id: coffee.unique_permalink }
+
+      expect(response).to be_successful
+      expect(response.body).to include(%(src="/l/#{coffee.unique_permalink}/landing/embed"))
+    end
+
+    it "carries ?wanted=true across the /coffee redirect so the buy button still reaches checkout" do
+      get :show, params: { id: coffee.unique_permalink, wanted: "true" }
+
+      expect(response).to redirect_to(custom_domain_coffee_path(wanted: "true"))
+    end
+
+    it "carries ?native=true across the /coffee redirect" do
+      get :show, params: { id: coffee.unique_permalink, native: "true" }
+
+      expect(response).to redirect_to(custom_domain_coffee_path(native: "true"))
+    end
+
+    # Same stub as the affiliate-confirmation pin: the custom-domain edge terminates TLS without
+    # forwarding the scheme, so the Location has to come from the app's PROTOCOL.
+    it "keeps the app protocol on the /coffee redirect behind the edge" do
+      stub_const("PROTOCOL", "https")
+
+      get :show, params: { id: coffee.unique_permalink, wanted: "true" }
+
+      expect(response.location).to start_with("https://")
+      expect(response.location).to end_with("/coffee?wanted=true")
+    end
   end
 
   describe "GET landing_iframe_content" do
+    it "skips the PPP lookup when the page has no price markers" do
+      expect_any_instance_of(Link).not_to receive(:ppp_details)
+
+      get :landing_iframe_content, params: { id: product.unique_permalink }
+
+      expect(response).to be_successful
+    end
+
     it "renders the seller's HTML inside a chromeless document" do
       get :landing_iframe_content, params: { id: product.unique_permalink }
       expect(response).to be_successful
@@ -292,28 +444,103 @@ describe LinksController, :vcr, type: :controller do
       expect(response.body).to start_with("<!doctype html>")
     end
 
-    it "sticks to primary before fetching the product for the landing page HTML" do
-      steps = []
-      allow(ActiveRecord::Base.connection).to receive(:stick_to_primary!).and_wrap_original do |method, *args|
-        steps << :stick_to_primary
-        method.call(*args)
+    context "with a discount code in the visitor's link" do
+      let(:offer_code) { seller.offer_codes.create!(code: "half", amount_percentage: 50, products: [product]) }
+      let(:product) { create(:product, user: seller, price_cents: 2000, custom_html: "<section><span data-gumroad-field=\"price\">$20</span><s data-gumroad-field=\"original-price\"></s></section>") }
+
+      it "prices the page's markers with the code, as the native page would" do
+        get :landing_iframe_content, params: { id: product.unique_permalink, code: offer_code.code }
+
+        expect(response).to be_successful
+        expect(response.body).to include(%(<span data-gumroad-field="price">$10</span>))
+        expect(response.body).to include(%(<s data-gumroad-field="original-price">$20</s>))
       end
+
+      it "reads ?offer_code= the same way as ?code=" do
+        get :landing_iframe_content, params: { id: product.unique_permalink, offer_code: offer_code.code }
+
+        expect(response.body).to include(%(<span data-gumroad-field="price">$10</span>))
+      end
+
+      it "marks the response uncacheable, since its body depends on the visitor's code" do
+        get :landing_iframe_content, params: { id: product.unique_permalink, code: offer_code.code }
+
+        expect(response.headers["Cache-Control"]).to include("private")
+        expect(response.headers["Cache-Control"]).to include("no-store")
+      end
+
+      it "prices at full price when no code is in the URL" do
+        get :landing_iframe_content, params: { id: product.unique_permalink }
+
+        expect(response.body).to include(%(<span data-gumroad-field="price">$20</span>))
+        expect(response.body).to include(%(<s data-gumroad-field="original-price"></s>))
+      end
+    end
+
+    context "with a visitor from a purchasing power parity country" do
+      let(:product) { create(:product, user: seller, price_cents: 2000, custom_html: "<section><span data-gumroad-field=\"price\">$20</span><s data-gumroad-field=\"original-price\"></s></section>") }
+
+      def geoip_result(country_name, country_code)
+        GeoIp::Result.new(country_name:, country_code:, region_name: nil, city_name: nil, postal_code: nil, latitude: nil, longitude: nil)
+      end
+
+      before do
+        seller.update!(purchasing_power_parity_enabled: true)
+        allow(GeoIp).to receive(:lookup).and_call_original
+        allow(GeoIp).to receive(:lookup).with("203.0.113.60").and_return(geoip_result("India", "IN"))
+        allow(GeoIp).to receive(:lookup).with("203.0.113.61").and_return(geoip_result("United States", "US"))
+        allow_any_instance_of(PurchasingPowerParityService).to receive(:get_factor) { |_, country_code, _| country_code == "IN" ? 0.5 : 1 }
+      end
+
+      it "prices the markers at the PPP price the native page and checkout give that visitor" do
+        request.remote_addr = "203.0.113.60"
+        get :landing_iframe_content, params: { id: product.unique_permalink }
+
+        expect(response.body).to include(%(<span data-gumroad-field="price">$10</span>))
+        expect(response.body).to include(%(<s data-gumroad-field="original-price">$20</s>))
+      end
+
+      it "prices the next visitor from another country at their own price" do
+        request.remote_addr = "203.0.113.60"
+        get :landing_iframe_content, params: { id: product.unique_permalink }
+        expect(response.body).to include(%(<span data-gumroad-field="price">$10</span>))
+
+        request.remote_addr = "203.0.113.61"
+        get :landing_iframe_content, params: { id: product.unique_permalink }
+        expect(response.body).to include(%(<span data-gumroad-field="price">$20</span>))
+        expect(response.body).to include(%(<s data-gumroad-field="original-price"></s>))
+        expect(response.headers["Cache-Control"]).to include("no-store")
+      end
+
+      it "keeps the set price when the seller has PPP turned off" do
+        seller.update!(purchasing_power_parity_enabled: false)
+        request.remote_addr = "203.0.113.60"
+        get :landing_iframe_content, params: { id: product.unique_permalink }
+
+        expect(response.body).to include(%(<span data-gumroad-field="price">$20</span>))
+      end
+    end
+
+    it "fetches the product for the landing page HTML on the primary" do
+      pinned_during_fetch = nil
       allow(controller).to receive(:fetch_product_for_show).and_wrap_original do |method, *args|
-        steps << :fetch_product
+        pinned_during_fetch = ApplicationRecord.connected_to_stack.any? do |entry|
+          entry[:role] == :writing && entry[:klasses].include?(ApplicationRecord)
+        end
         method.call(*args)
       end
 
       get :landing_iframe_content, params: { id: product.unique_permalink }
 
       expect(response).to be_successful
-      expect(steps.index(:stick_to_primary)).to be < steps.index(:fetch_product)
+      expect(pinned_during_fetch).to eq(true)
     end
 
     it "applies the strict CSP and iframe-friendly response headers" do
       get :landing_iframe_content, params: { id: product.unique_permalink }
       expect(response.headers["Content-Security-Policy"]).to eq(CUSTOM_HTML_CSP)
       expect(response.headers["Content-Security-Policy"]).to include("sandbox #{RendersCustomHtmlPages::CUSTOM_HTML_SANDBOX}")
-      expect(response.headers["Content-Security-Policy"]).to include("frame-src https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com")
+      expect(response.headers["Content-Security-Policy"]).not_to include("frame-src")
       # The shared Tailwind build loads from the asset host as an external
       # stylesheet, so style-src must allow it.
       expect(response.headers["Content-Security-Policy"]).to include("style-src 'unsafe-inline' #{RendersCustomHtmlPages::PAGES_TAILWIND_ASSET_HOST}")
@@ -349,6 +576,27 @@ describe LinksController, :vcr, type: :controller do
       expect(response.body).to include("<h1>Live landing page</h1>")
     end
 
+    it "allows a team member of the store to preview unpublished custom_html" do
+      product.update!(purchase_disabled_at: Time.current)
+      member = create(:user)
+      create(:team_membership, user: member, seller:, role: TeamMembership::ROLE_ADMIN)
+      sign_in member
+
+      get :landing_iframe_content, params: { id: product.unique_permalink }
+
+      expect(response).to be_successful
+      expect(response.body).to include("<h1>Live landing page</h1>")
+    end
+
+    it "404s for a signed-in visitor who is not on the store's team" do
+      product.update!(purchase_disabled_at: Time.current)
+      sign_in create(:user)
+
+      get :landing_iframe_content, params: { id: product.unique_permalink }
+
+      expect(response).to have_http_status(:not_found)
+    end
+
     it "404s when requested through another seller's custom domain" do
       custom_domain = create(:custom_domain, user: create(:user), domain: "seller-a.example.com")
       @request.host = custom_domain.domain
@@ -367,6 +615,15 @@ describe LinksController, :vcr, type: :controller do
       expect(response.body).to include(">#{product.name}<")
       expect(response.body).not_to include(">placeholder<")
       expect(response.body).to include(%(href="/l/#{product.unique_permalink}?wanted=true"))
+    end
+
+    it "writes a tier's live price into an option-scoped price element" do
+      membership = create(:membership_product_with_preset_tiered_pricing, user: seller)
+      membership.update!(custom_html: %(<span data-gumroad-field="price" data-gumroad-option="Second Tier">$0</span><a data-gumroad-action="buy">Buy</a>))
+
+      get :landing_iframe_content, params: { id: membership.unique_permalink }
+
+      expect(response.body).to include(%(data-gumroad-option="Second Tier">$5 a month</span>))
     end
 
     it "serves a Rocket Loader-safe delegated checkout bridge" do

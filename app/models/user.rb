@@ -33,6 +33,10 @@ class User < ApplicationRecord
   has_many :social_connect_verifications, dependent: :destroy
   has_one :youtube_identity, class_name: "UserYoutubeIdentity", dependent: :destroy
   has_one :instagram_identity, class_name: "UserInstagramIdentity", dependent: :destroy
+  # The Ping signing secret sits in its own table: CONTRIBUTING forbids schema changes on `users`.
+  has_one :ping_signing_setting, dependent: :destroy
+  has_one :meta_conversions_setting, dependent: :destroy
+  has_one :tiktok_identity, class_name: "UserTiktokIdentity", dependent: :destroy
 
   stripped_fields :name, :facebook_meta_tag, :google_analytics_id, :username, :email, :support_email
 
@@ -45,7 +49,15 @@ class User < ApplicationRecord
   # Max length for facebook_meta_tag
   MAX_LENGTH_FACEBOOK_META_TAG = 100
 
+  # Max length for google_meta_tag. Google's token is 43 characters, so the whole tag is 94.
+  MAX_LENGTH_GOOGLE_META_TAG = 100
+
+  MAX_LENGTH_REVIEW_REMINDER_MESSAGE = 500
+
   MAX_LENGTH_NAME = 100
+
+  # Length of the random password set on accounts that have no password of their own.
+  RANDOM_PASSWORD_LENGTH = 20
 
   INVALID_NAME_FOR_EMAIL_DELIVERY_REGEX = /:/
 
@@ -58,6 +70,10 @@ class User < ApplicationRecord
 
   DELETED_ACCOUNT_LOGIN_ERROR = "You cannot log in because your account was deleted. Email support@gumroad.com if you'd like to use this email address for a new account."
 
+  # Support frees a closed account's address by parking it on this reserved domain, which is what
+  # lets the address move to another account while the row keeps its other identifiers.
+  DELETED_ACCOUNT_EMAIL_DOMAIN = "deleted.invalid"
+
   MIN_AU_BACKTAX_OWED_CENTS_FOR_CONTACT = 100_00
 
   MIN_AGE_FOR_SERVICE_PRODUCTS = 30.days
@@ -68,6 +84,11 @@ class User < ApplicationRecord
   MIN_SALES_CENTS_VALUE_FOR_AI_PRODUCT_GENERATION = 10_000
 
   MIN_SALES_CENTS_VALUE_FOR_STORE_AGENT = 10_000
+
+  # Physical goods are earned, not granted by hand (gp#3730): physical-goods fraud on Gumroad has
+  # come from accounts weeks old with a first small payout, so the bar is age + paid + $1k sold.
+  MIN_ACCOUNT_AGE_FOR_PHYSICAL_PRODUCTS = 90.days
+  MIN_SALES_CENTS_VALUE_FOR_PHYSICAL_PRODUCTS = 100_000
 
   # 5% once month-to-date GMV reaches $20k; resets each calendar month (gp#2177).
   # Eligibility is cached so purchase fee calc does not SUM the seller's sales (closed #4283).
@@ -84,6 +105,10 @@ class User < ApplicationRecord
   # lookups per variant to about one per window.
   AVATAR_VARIANT_PRESENCE_CACHE_TTL = 5.minutes
 
+  # 400x400 so avatars stay sharp on Retina/high-DPI screens: the profile
+  # settings preview box is 200 CSS px, which is 400 device px at 2x.
+  AVATAR_VARIANT_TRANSFORMATIONS = { resize_to_limit: [400, 400] }.freeze
+
   has_many :affiliate_credits, foreign_key: "affiliate_user_id"
   has_many :affiliate_partial_refunds, foreign_key: "affiliate_user_id"
   has_many :affiliate_requests, foreign_key: :seller_id
@@ -96,6 +121,7 @@ class User < ApplicationRecord
            class_name: "OauthApplication",
            as: :owner
   has_many :resource_subscriptions
+  has_many :ping_deliveries
   has_many :devices
 
   belongs_to :credit_card, optional: true
@@ -123,6 +149,9 @@ class User < ApplicationRecord
   has_many :imported_customers, foreign_key: :importing_user_id
   has_many :invites, foreign_key: :sender_id
   has_many :offer_codes
+  # Card listings preload this (see ProductPresenter::Card::ASSOCIATIONS); read it through
+  # #auto_apply_offer_code, which falls back to a per-request memo when it is not loaded.
+  has_one :auto_apply_offer_code, -> { alive.universal.active.where(auto_apply: true, new_customers_only: false).order(:id) }, class_name: "OfferCode"
   has_many :user_compliance_infos
   has_many :guardians
   has_many :user_compliance_info_requests
@@ -184,18 +213,18 @@ class User < ApplicationRecord
   has_one :totp_credential, dependent: :destroy
   has_many :webauthn_credentials, dependent: :destroy
   has_many :utm_links, dependent: :destroy, foreign_key: :seller_id
-  # Persisted store Agent chats (the conversational assistant on the Agent tab).
-  has_many :ai_conversations, dependent: :destroy, foreign_key: :seller_id
   has_many :seller_communities, class_name: "Community", foreign_key: :seller_id, dependent: :destroy
   has_many :community_chat_messages, dependent: :destroy
   has_many :last_read_community_chat_messages, dependent: :destroy
   has_many :community_notification_settings, dependent: :destroy
   has_many :seller_community_chat_recaps, class_name: "CommunityChatRecap", foreign_key: :seller_id, dependent: :destroy
 
+  # Declared above has_one_attached: after_commit callbacks run in reverse order here,
+  # so the variant job it enqueues follows the avatar upload.
+  after_commit :reset_avatar_changed
   has_one_attached :avatar
   attr_accessor :avatar_changed
   before_save :set_avatar_changed
-  after_commit :reset_avatar_changed
 
   scope :by_email, ->(email) { where(email:) }
   scope :compliant, -> { where(user_risk_state: "compliant") }
@@ -221,15 +250,42 @@ class User < ApplicationRecord
   # support can put it back and so the payout code can still find the rejection that stands against
   # it. See Payment#invalidate_paypal_payout_address.
   attr_json_data_accessor :invalidated_paypal_payout_address
+  # Audience members whose search documents a GDPR erasure still has to queue a reindex or removal
+  # for. Ids only: the original address is already gone from the rows. See GdprDataErasureService.
+  attr_json_data_accessor :gdpr_audience_reindex_member_ids, default: -> { [] }
+  attr_json_data_accessor :gdpr_audience_unindex_member_ids, default: -> { [] }
+  # Browser GUIDs whose checkout page view documents a GDPR erasure has not yet deleted from search. The
+  # rows they came from are nulled by the erasure, so a rerun reads this list instead.
+  attr_json_data_accessor :gdpr_checkout_page_view_browser_guids, default: -> { [] }
+  # The generation token of the latest GDPR erasure run whose post-commit sent_post_emails pass has not
+  # succeeded. No rerun can redo that pass, so only someone who has deleted the rows by hand clears it.
+  attr_json_data_accessor :gdpr_sent_post_emails_recheck_pending
   attr_json_data_accessor :au_backtax_sales_cents, default: 0
   attr_json_data_accessor :au_backtax_owed_cents, default: 0
   attr_json_data_accessor :gumroad_day_timezone
+  # The admin account whose standing lets this brand account skip the email-sending bar. Set only
+  # through grant_email_sending_override!; see email_sending_override_active?.
+  attr_json_data_accessor :email_sending_override_parent_id
   attr_json_data_accessor :payout_threshold_cents, default: -> { minimum_payout_threshold_cents }
+  # Tells a $100 the seller picked from the $100 older saves stored for everyone. See
+  # `effective_payout_threshold_cents`.
+  attr_json_data_accessor :payout_threshold_chosen_by_seller, default: false
   attr_json_data_accessor :payout_frequency, default: User::PayoutSchedule::WEEKLY
   attr_json_data_accessor :custom_fee_per_thousand
   attr_json_data_accessor :payouts_paused_by
   attr_json_data_accessor :daily_product_creation_limit
+  # Per-seller override of CreatePublicMediaService::MAX_ALIVE_MEDIA_FILES_PER_SELLER; nil = the default.
+  attr_json_data_accessor :media_library_file_limit
   attr_json_data_accessor :tiktok_pixel_id
+  # Google Search Console's HTML-tag verification lives in json_data, not a `users` column:
+  # docs/migrations.md freezes `users` against ALTER.
+  attr_json_data_accessor :google_meta_tag
+  # Seller's own note, in plain text, shown in the review reminder email above the button.
+  attr_json_data_accessor :review_reminder_message
+
+  def review_reminder_message=(value)
+    set_json_data_for_attr("review_reminder_message", value.to_s.strip.presence)
+  end
 
   def disable_buyer_local_currency
     ActiveModel::Type::Boolean.new.cast(json_data_for_attr("disable_buyer_local_currency", default: false))
@@ -238,6 +294,15 @@ class User < ApplicationRecord
 
   def disable_buyer_local_currency=(value)
     set_json_data_for_attr("disable_buyer_local_currency", ActiveModel::Type::Boolean.new.cast(value))
+  end
+
+  def email_sending_override
+    ActiveModel::Type::Boolean.new.cast(json_data_for_attr("email_sending_override", default: false)) || false
+  end
+  alias_method :email_sending_override?, :email_sending_override
+
+  def email_sending_override=(value)
+    set_json_data_for_attr("email_sending_override", ActiveModel::Type::Boolean.new.cast(value) || false)
   end
 
   # Opt-out of mirroring the seller's USD price ending into the buyer's currency ($9.99 →
@@ -257,13 +322,29 @@ class User < ApplicationRecord
     json_data_for_attr("high_volume_fee_month")
   end
 
-  # Deletes the key when nil so the nightly LIKE scan set does not accumulate
-  # sellers who fell below the threshold months ago.
+  # Deletes the key when nil so json_data does not keep a marker for a seller
+  # who fell below the threshold.
   def high_volume_fee_month=(value)
     if value.nil?
       json_data.delete("high_volume_fee_month")
     else
       set_json_data_for_attr("high_volume_fee_month", value)
+    end
+    json_data_will_change!
+  end
+
+  # The month we last emailed the seller to say the lower high-volume fee is on for them.
+  # Month-keyed like high_volume_fee_month: the rate itself is monthly, so a new month is a new
+  # notice, and a seller who leaves and comes back in the same month is not emailed twice.
+  def high_volume_fee_notice_month
+    json_data_for_attr("high_volume_fee_notice_month")
+  end
+
+  def high_volume_fee_notice_month=(value)
+    if value.nil?
+      json_data.delete("high_volume_fee_notice_month")
+    else
+      set_json_data_for_attr("high_volume_fee_notice_month", value)
     end
     json_data_will_change!
   end
@@ -295,14 +376,49 @@ class User < ApplicationRecord
   # accessor on a NULL json_data row dirties it (concerns/json_data.rb).
   def refresh_high_volume_fee_eligibility!
     reload
-    with_lock do
+    became_eligible = false
+    eligible = with_lock do
       eligible = month_to_date_gross_sales_cents >= HIGH_VOLUME_FEE_THRESHOLD_CENTS
       new_month = eligible ? Time.current.strftime("%Y-%m") : nil
       if high_volume_fee_month != new_month
         self.high_volume_fee_month = new_month
         save!(validate: false)
+        became_eligible = new_month.present?
       end
       eligible
+    end
+    # Outside the lock, and after the marker is committed: the notice claims its own month marker on
+    # this row, and claiming it inside the lock the refresh already holds would have two writers
+    # racing on one row for no gain. The flag read keeps a nightly full refresh from queueing a
+    # no-op notice job for every seller who crosses the threshold while the rate is off for them.
+    HighVolumeFeeEnabledEmailJob.perform_async(id) if became_eligible && Feature.active?(:high_volume_seller_fee, self)
+    eligible
+  end
+
+  # Spends this month's notice, returning true only for the caller that spent it. with_lock so the
+  # two events that can fire it — support turning the flag on and the eligibility refresh — cannot
+  # both queue the same email. reload first for the reason above: lock! raises on a dirty record.
+  def claim_high_volume_fee_notice!
+    reload
+    with_lock do
+      month = Time.current.strftime("%Y-%m")
+      spent = high_volume_fee_notice_month == month
+      unless spent
+        self.high_volume_fee_notice_month = month
+        save!(validate: false)
+      end
+      !spent
+    end
+  end
+
+  # Gives the claim back when the email could not be queued, so a later event still tells the
+  # seller. Scoped to this month's marker, which is the key this attr alone writes.
+  def release_high_volume_fee_notice_claim!
+    reload
+    with_lock do
+      next if high_volume_fee_notice_month.blank?
+      self.high_volume_fee_notice_month = nil
+      save!(validate: false)
     end
   end
 
@@ -315,6 +431,7 @@ class User < ApplicationRecord
   validates :username, uniqueness: { case_sensitive: true },
                        length: { minimum: 3, maximum: 20 },
                        exclusion: { in: DENYLIST },
+                       blocked_username: true,
                        # Username format ensures -
                        # 1. Username contains only lower case letters and numbers.
                        # 2. Username contains at least one letter.
@@ -324,7 +441,10 @@ class User < ApplicationRecord
 
   validates :name, length: { maximum: MAX_LENGTH_NAME, too_long: "Your name is too long. Please try again with a shorter one." },
                    format: { without: INVALID_NAME_FOR_EMAIL_DELIVERY_REGEX, message: "cannot contain colons (:) as it causes email delivery problems. Please remove any colons from your name and try again.", if: :name_changed? }
+  validate :name_does_not_impersonate_gumroad, if: :name_changed?
   validates :facebook_meta_tag, length: { maximum: MAX_LENGTH_FACEBOOK_META_TAG }
+  validates :google_meta_tag, length: { maximum: MAX_LENGTH_GOOGLE_META_TAG }
+  validate :review_reminder_message_length
   validates :purchasing_power_parity_limit, allow_nil: true, numericality: { greater_than_or_equal_to: 1, less_than_or_equal_to: 100 }
 
   validates_presence_of :email, if: :email_required?
@@ -336,6 +456,7 @@ class User < ApplicationRecord
   validates :support_email, not_reserved_email_domain: true, allow_blank: true, if: :support_email_changed?, unless: :is_team_member?
   validate :google_analytics_id_valid
   validate :tiktok_pixel_id_valid
+  validate :facebook_pixel_id_valid, if: :will_save_change_to_facebook_pixel_id?
   validate :avatar_is_valid
   validate :payout_frequency_is_valid
 
@@ -354,9 +475,13 @@ class User < ApplicationRecord
   validate :account_created_ip_is_not_blocked, on: :create
   validate :email_not_from_suspended_gmail_variant, on: :create
   validate :facebook_meta_tag_is_valid
+  validate :google_meta_tag_is_valid
   validates :payment_address, email_format: true, allow_blank: true
 
+  before_validation { self.facebook_pixel_id = facebook_pixel_id.strip if will_save_change_to_facebook_pixel_id? && facebook_pixel_id.present? }
   before_validation { self.tiktok_pixel_id = tiktok_pixel_id.strip if tiktok_pixel_id.present? }
+  # google_meta_tag lives in json_data, so stripped_fields (read_attribute) cannot reach it.
+  before_validation { self.google_meta_tag = google_meta_tag.strip if google_meta_tag.present? }
 
   before_save :append_http
   before_save :save_external_id
@@ -419,7 +544,7 @@ class User < ApplicationRecord
             46 => :refund_policy_enabled, # DO NOT use directly, use User#account_level_refund_policy_enabled? instead
             47 => :can_connect_stripe,
             48 => :upcoming_refund_policy_change_email_sent,
-            49 => :can_create_physical_products,
+            49 => :DEPRECATED_can_create_physical_products,
             50 => :paypal_payout_fee_waived,
             51 => :dismissed_create_products_with_ai_promo_alert,
             52 => :disable_affiliate_requests,
@@ -429,9 +554,11 @@ class User < ApplicationRecord
             56 => :gifting_disabled, # Seller opt-out (checkout settings page): removes the "Give as a gift" option at checkout for all of this seller's products (gumroad-private#1191).
             57 => :content_moderation_disabled, # Admin-only: exempts every product this seller creates from automated content moderation, including ones that don't exist yet. Link#content_moderation_disabled only covers products that already exist when support grants it (gumroad-private#1742).
             58 => :product_page_storefront_enabled, # Product pages render inside the creator's storefront (profile header above, catalog below). Defaulted on for new accounts only, so lift can be measured against existing creators before enabling for all (gumroad-private#2196). Sellers can turn it off in profile settings.
-            59 => :has_dismissed_gumhead_promo,
+            59 => :DEPRECATED_has_dismissed_gumhead_promo,
             60 => :hide_follow_form, # Seller setting: hides the subscribe box in the public profile header. Custom HTML pages omit it by not including the form.
-            61 => :gumhead_enabled, # Gumhead beta membership; gates :gumhead via the :gumhead_beta group so the cohort can exceed Flipper's 100-actor cap.
+            61 => :DEPRECATED_gumhead_enabled,
+            62 => :link_disabled, # Seller opt-out (checkout settings page): checkout stops offering Stripe Link, which also removes the "save my information" block it renders under the card fields.
+            63 => :paypal_card_funding_disabled, # Seller opt-out (checkout settings page): hides PayPal's own debit-or-credit-card funding button, leaving only the PayPal sign-in button.
             :column => "flags",
             :flag_query_mode => :bit_operator,
             check_for_column: false
@@ -443,9 +570,12 @@ class User < ApplicationRecord
 
   after_save :create_updated_stripe_apple_pay_domain, if: ->(user) { user.saved_change_to_username? }
   after_save :delete_old_stripe_apple_pay_domain, if: ->(user) { user.saved_change_to_username? }
+  after_save :enqueue_stripe_business_profile_sync, if: ->(user) { user.saved_change_to_username? }
   after_update :update_audience_members_affiliates
   after_update :update_product_search_index!
   after_update :update_alive_cart_email, if: :saved_change_to_email?
+  # Inside the save, so an account change that moves a newsletter follow's outcome is ordered against retire!.
+  after_save :fence_newsletter_cutover, if: :newsletter_eligibility_changed?
   after_commit :move_purchases_to_new_email, on: :update, if: :email_previously_changed?
   after_commit :make_affiliate_of_the_matching_approved_affiliate_requests, on: [:create, :update], if: ->(user) { user.confirmed_at_previously_changed? && user.confirmed? }
   after_commit :generate_subscribe_preview, on: [:create, :update], if: :should_subscribe_preview_be_regenerated?
@@ -463,6 +593,7 @@ class User < ApplicationRecord
     # a stale in-memory `suspended?`; this guard re-checks the row at write time.
     before_transition any => %i[compliant on_probation not_reviewed],
                       :do => :refuse_unauthorized_suspension_clear
+    before_transition any => :compliant, :do => :rebase_flags_onto_locked_row
     after_transition any => %i[suspended_for_fraud suspended_for_tos_violation], :do => :invalidate_active_sessions!
     after_transition any => %i[suspended_for_fraud suspended_for_tos_violation], :do => :disable_links_and_tell_chat
     after_transition any => %i[on_probation compliant not_reviewed flagged_for_tos_violation flagged_for_fraud suspended_for_tos_violation suspended_for_fraud],
@@ -477,6 +608,8 @@ class User < ApplicationRecord
                      :do => :add_to_gmail_abuse_filter
 
     after_transition any => :compliant, :do => :enable_refunds!
+    after_transition any => :compliant, :do => :record_social_connect_hold_released
+    after_transition any => :compliant, :do => :enqueue_platform_stripe_pause_lift
 
     after_transition %i[suspended_for_fraud suspended_for_tos_violation] => %i[compliant on_probation],
                      :do => :enable_links_and_tell_chat
@@ -575,8 +708,8 @@ class User < ApplicationRecord
 
     variant_url = cached_avatar_variant_url
 
-    # Falling back to the original upload, which is the size the seller
-    # uploaded but is otherwise correct, beats showing no avatar at all.
+    # The original upload, while GenerateAvatarVariantJob resizes it: the size
+    # the seller uploaded but otherwise correct.
     return avatar.url if variant_url.blank?
 
     cdn_url_for(variant_url)
@@ -585,12 +718,10 @@ class User < ApplicationRecord
     avatar.url
   end
 
-  def avatar_variant(verify_storage: false)
+  def avatar_variant
     return unless avatar.attached?
 
-    # 400x400 so avatars stay sharp on Retina/high-DPI screens: the profile
-    # settings preview box is 200 CSS px, which is 400 device px at 2x.
-    stored_avatar_variant(verify_storage:, resize_to_limit: [400, 400])
+    stored_avatar_variant(**AVATAR_VARIANT_TRANSFORMATIONS)
   end
 
   def username
@@ -669,6 +800,27 @@ class User < ApplicationRecord
   def min_ppp_factor
     return 0 unless purchasing_power_parity_limit?
     1 - purchasing_power_parity_limit / 100.0
+  end
+
+  # The seller's shop-wide auto-applied code when it applies to `product` (alive, open now, currency
+  # match, not excluded), else nil. The code is preloaded or resolved once per request (Current memo)
+  # with its exclusions loaded, so pricing a page of products adds no per-product query.
+  def auto_apply_offer_code_for(product)
+    code = auto_apply_offer_code
+    # Checkout pins automatic codes where the buyer can't remove them, so a returning buyer could
+    # never pay. Validations refuse auto_apply on new-customer codes, but legacy rows hold both.
+    return if code.nil? || code.deleted? || code.code.blank? || !code.universal? || code.new_customers_only?
+
+    code if code.applicable?(product)
+  end
+
+  def auto_apply_offer_code
+    return super if association(:auto_apply_offer_code).loaded?
+
+    cache = (Current.auto_apply_offer_codes ||= {})
+    return cache[id] if cache.key?(id)
+
+    cache[id] = offer_codes.alive.universal.active.where(auto_apply: true, new_customers_only: false).includes(:excluded_products, :variants).first
   end
 
   def purchasing_power_parity_excluded_product_external_ids
@@ -816,36 +968,81 @@ class User < ApplicationRecord
   def deactivate!
     validate_account_closure_balances!
 
-    ActiveRecord::Base.transaction do
-      update!(
-        deleted_at: Time.current,
-        username: nil,
-        credit_card_id: nil,
-        payouts_paused_internally: true,
-      )
+    begin
+      ActiveRecord::Base.transaction(requires_new: true) do
+        update!(
+          deleted_at: Time.current,
+          username: nil,
+          credit_card_id: nil,
+          payouts_paused_internally: true,
+        )
 
-      links.each(&:delete!)
-      installments.alive.each(&:mark_deleted!)
-      user_compliance_infos.alive.each(&:mark_deleted!)
-      bank_accounts.alive.each(&:mark_deleted!)
-      # Account-level public media (see Api::V2::MediaController) is purged from storage, not
-      # just soft-deleted, so the CDN stops serving it. Rescue per file so one bad blob doesn't
-      # roll back the whole account closure.
-      PublicFile.alive.where(seller: self, resource: self).find_each do |file|
-        file.mark_deleted_and_purge_file!
-      rescue => e
-        Rails.logger.warn("deactivate!: Failed to purge media file #{file.id} for user #{id}: #{e.message}")
+        soft_delete_owned_records!
+        # Account-level public media (see Api::V2::MediaController) is purged from storage, not
+        # just soft-deleted, so the CDN stops serving it. Rescue per file so one bad blob doesn't
+        # roll back the whole account closure.
+        PublicFile.alive.where(seller: self, resource: self).find_each do |file|
+          file.mark_deleted_and_purge_file!
+        rescue => e
+          Rails.logger.warn("deactivate!: Failed to purge media file #{file.id} for user #{id}: #{e.message}")
+        end
+        cancel_active_subscriptions!
+        invalidate_active_sessions!
+        revoke_all_oauth_access!
+        AdminApiToken.where(actor_user_id: id, revoked_at: nil).update_all(revoked_at: Time.current)
+        clear_team_member_flags!
+
+        true
       end
-      cancel_active_subscriptions!
-      invalidate_active_sessions!
-
-      if custom_domain&.persisted? && !custom_domain.deleted?
-        custom_domain.mark_deleted!
-      end
-
-      true
     rescue
       false
+    end
+  end
+
+  # One list for both closure paths (self-serve and GDPR erasure), which had drifted. `visible`, not
+  # `alive`, so a purchase-disabled or banned product still gets its `Link#delete!` cleanup;
+  # validations are skipped because these rows are being deleted anyway.
+  def soft_delete_owned_records!
+    links.visible.each { |link| link.delete!(validate: false) }
+    installments.alive.each { |installment| installment.mark_deleted!(validate: false) }
+    user_compliance_infos.alive.each { |info| info.mark_deleted!(validate: false) }
+    bank_accounts.alive.each { |account| account.mark_deleted!(validate: false) }
+
+    # Piracy reports are kept: a sent notice's record must outlive the account. Only reports that
+    # never went out are cancelled, under a lock so a concurrent screening decision is not overwritten.
+    PiracyReport.cancellable.where(seller_id: id).find_each do |report|
+      report.with_lock { report.cancel! if report.can_cancel? }
+    end
+
+    if custom_domain&.persisted? && !custom_domain.deleted?
+      custom_domain.mark_deleted!(validate: false)
+    end
+  end
+
+  # The flag survives `reactivate!`, so closure must clear it or a reopened account regains staff
+  # access. Mirrors Settings::Team::MembersController#destroy, including clearing it for the
+  # members when the Gumroad account itself closes.
+  def clear_team_member_flags!
+    staff_users = gumroad_account? ? seller_memberships.not_deleted.includes(:user).map(&:user) : []
+    staff_users << self
+
+    transaction do
+      staff_users.compact.uniq.each do |staff_user|
+        # Reload under a lock so revocation preserves other concurrently changed flags.
+        staff_user.with_lock do
+          next unless staff_user.is_team_member?
+
+          flags = staff_user.flags & ~User.flag_mapping["flags"][:is_team_member]
+          # Member validations and cache/job callbacks must not block account closure.
+          version = staff_user.paper_trail.update_columns(flags:)
+          if PaperTrail.enabled? && PaperTrail.request.enabled? && PaperTrail.request.enabled_for_model?(User)
+            # PaperTrail can swallow audit failures under its default error policy.
+            unless version.respond_to?(:persisted?) && version.persisted?
+              raise ActiveRecord::RecordNotSaved, "Staff revocation audit could not be saved"
+            end
+          end
+        end
+      end
     end
   end
 
@@ -909,16 +1106,57 @@ class User < ApplicationRecord
     end
   end
 
-  # Serializes profile-section writes on the seller_profile row. Several paths read-modify-write a
-  # section's shown_products/shown_posts (the profile editor, product create/edit, post save), so
-  # they take this lock and re-read the sections inside it to avoid clobbering each other. The
-  # profile editor holds the same row via #with_locked_seller_profile, so all writers serialize on it.
-  # Looked up directly (not via #seller_profile, which builds a record) so callers like product
-  # creation don't leave an unsaved seller_profile behind to be autosaved later. A seller without a
-  # saved profile has nothing to serialize against, so it just runs the block.
-  def with_profile_sections_lock(&block)
+  # Raised only when the bounded wait for the seller_profiles row itself runs out, so a caller can
+  # tell a dropped acquisition from a write behind the lock that timed out and still raises.
+  ProfileSectionsLockTimeout = Class.new(StandardError)
+
+  # Serializes profile-section writes on the seller_profile row: the profile editor, product
+  # create/edit and post save all read-modify-write a section's shown_products/shown_posts and
+  # re-read inside this lock, and the editor holds the same row via #with_locked_seller_profile.
+  # A seller with no saved profile has nothing to serialize against, so it just runs the block, and
+  # the row is looked up directly so product creation leaves no unsaved seller_profile behind.
+  # `lock_wait_timeout_seconds` bounds only the wait for that row, for callers inside someone else's
+  # transaction; writes behind the lock keep the session's timeout, like `LinksController`'s bound.
+  def with_profile_sections_lock(lock_wait_timeout_seconds: nil, &block)
     profile = SellerProfile.find_by(seller_id: id)
-    profile ? profile.with_lock(&block) : yield
+    return yield if profile.nil?
+    return lock_profile_row(profile, &block) if lock_wait_timeout_seconds.nil?
+
+    SellerProfile.transaction do
+      acquire_profile_row_lock(profile, lock_wait_timeout_seconds)
+      block.call
+    end
+  end
+
+  # Locked by id rather than on the instance: `lock!`/`with_lock` refuse a record carrying
+  # unpersisted changes, and `after_initialize` applies the column defaults to every row where
+  # they are still NULL, so a loaded profile counts as changed and the lock never acquires.
+  private def lock_profile_row(profile, &block)
+    SellerProfile.transaction do
+      lock_profile_row!(profile)
+      block.call
+    end
+  end
+
+  private def acquire_profile_row_lock(profile, seconds)
+    with_bounded_lock_wait(seconds) { lock_profile_row!(profile) }
+  rescue ActiveRecord::LockWaitTimeout
+    raise ProfileSectionsLockTimeout
+  end
+
+  private def lock_profile_row!(profile)
+    SellerProfile.lock.find_by!(seller_id: profile.seller_id)
+  end
+
+  # `innodb_lock_wait_timeout` is a session setting on the connection the lock will run on,
+  # restored as soon as the lock resolves so no later write in the caller inherits the bound.
+  private def with_bounded_lock_wait(seconds)
+    connection = SellerProfile.connection
+    previous = connection.select_value("SELECT @@SESSION.innodb_lock_wait_timeout")
+    connection.execute("SET SESSION innodb_lock_wait_timeout = #{seconds.to_i}")
+    yield
+  ensure
+    connection.execute("SET SESSION innodb_lock_wait_timeout = #{previous.to_i}") if connection && previous.present?
   end
 
   def time_fields
@@ -932,14 +1170,20 @@ class User < ApplicationRecord
     (old_json || {})["tiktok_pixel_id"] != (new_json || {})["tiktok_pixel_id"]
   end
 
+  # Called from save callbacks and inside transactions, where a raise would roll back the
+  # seller's own save for the sake of a cache refresh.
   def clear_products_cache
     array_of_product_ids = links.ids.map { |product_id| [product_id] }
     InvalidateProductCacheWorker.perform_bulk(array_of_product_ids)
+  rescue *REDIS_TRANSPORT_ERRORS => e
+    ErrorNotifier.notify(e, user_id: id)
   end
 
   def generate_subscribe_preview
     raise "User must be persisted to generate a subscribe preview" unless persisted?
     GenerateSubscribePreviewJob.perform_async(id)
+  rescue *REDIS_TRANSPORT_ERRORS => e
+    Rails.logger.warn("Subscribe preview enqueue skipped for user #{id}: #{e.class}")
   end
 
   def minimum_payout_amount_cents
@@ -951,7 +1195,19 @@ class User < ApplicationRecord
     # account floor would be premature.
     return Payouts::REJECTED_ACCOUNT_MIN_AMOUNT_CENTS if stripe_rejected_payout_floor_applies?
 
-    [payout_threshold_cents, minimum_payout_threshold_cents].max
+    # json_data stores the writer's value uncast, so a threshold written through a
+    # string-typed client is a String and comparing it with the integer minimum raised.
+    [effective_payout_threshold_cents.to_i, minimum_payout_threshold_cents].max
+  end
+
+  # When the minimum rose to $100, every lower stored threshold was rewritten to $100, and each
+  # settings save stored the minimum too. So a stored $100 is not a choice unless it is marked as
+  # one, and must not hold a seller above their country's lower minimum.
+  def effective_payout_threshold_cents
+    return payout_threshold_cents if payout_threshold_chosen_by_seller
+    return payout_threshold_cents unless local_payout_minimum && payout_threshold_cents.to_i == Payouts::MIN_AMOUNT_CENTS
+
+    minimum_payout_threshold_cents
   end
 
   # Memoized because the weekly payout batch calls minimum_payout_amount_cents
@@ -966,10 +1222,40 @@ class User < ApplicationRecord
   end
 
   def minimum_payout_threshold_cents
-    country_code = alive_user_compliance_info&.legal_entity_country_code
-    country = Country.new(country_code) if country_code.present?
+    country = payout_minimum_country
+    return Payouts::MIN_AMOUNT_CENTS if country.nil?
 
-    [Payouts::MIN_AMOUNT_CENTS, country&.min_cross_border_payout_amount_usd_cents].compact.max
+    country.minimum_payout_usd_cents(local_payout_minimum(country))
+  end
+
+  # The country's minimum in the seller's payout currency. Nil while the flag is off or when we
+  # have no amount for the country, and the seller then has the standard USD minimum.
+  def local_payout_minimum(country = nil)
+    return unless Feature.active?(:local_payout_minimums, self)
+
+    country ||= payout_minimum_country
+    return if country.nil?
+
+    # Only looked up where the rail changes the amount; the payout batch asks for every seller.
+    rail_matters = Country::PayoutMinimum::BANK_ACCOUNT_AMOUNTS.key?(country.alpha2_code)
+    country.payout_minimum(bank_account: rail_matters && active_bank_account.present?)
+  end
+
+  # The payout run checks whole dollars after rounding down the local amount.
+  # At the cap the local amount can be worth more than the required balance.
+  def formatted_payout_minimum(minimum_cents = minimum_payout_amount_cents)
+    dollars = formatted_dollar_amount(minimum_cents)
+    local_minimum = local_payout_minimum
+    return dollars if local_minimum.nil? || local_minimum.usd? || minimum_cents != minimum_payout_threshold_cents
+
+    return dollars if minimum_cents >= Payouts::MIN_AMOUNT_CENTS
+
+    "#{dollars} (based on #{local_minimum.formatted})"
+  end
+
+  def payout_minimum_country
+    country_code = alive_user_compliance_info&.legal_entity_country_code
+    Country.new(country_code) if country_code.present?
   end
 
   def active_bank_account
@@ -1071,14 +1357,63 @@ class User < ApplicationRecord
   def invalidate_active_sessions!
     update!(last_active_sessions_invalidated_at: DateTime.current)
 
-    application = OauthApplication.find_by(uid: OauthApplication::MOBILE_API_OAUTH_APPLICATION_UID)
-    if application.present?
-      application.revoke_access_tokens_for(self)
-    end
+    OauthApplication.first_party_mobile.each { |application| application.revoke_access_tokens_for(self) }
   end
 
+  # `invalidate_active_sessions!` revokes only the mobile apps' tokens. Closure must also revoke
+  # third-party apps (MCP connectors, API clients), whose tokens never expire. Subscriptions go with
+  # the tokens, as in `OauthApplication#revoke_access_for`: an alive, token-less one emails the seller.
+  def revoke_all_oauth_access!
+    revoked_at = Time.current
+
+    OauthDeviceAuthorization
+      .where(resource_owner_id: id, status: OauthDeviceAuthorization::STATUS_APPROVED)
+      .update_all(status: OauthDeviceAuthorization::STATUS_DENIED, denied_at: revoked_at, updated_at: revoked_at)
+    Doorkeeper::AccessGrant.where(resource_owner_id: id, revoked_at: nil).update_all(revoked_at:)
+    Doorkeeper::AccessToken.where(resource_owner_id: id, revoked_at: nil).update_all(revoked_at:)
+    resource_subscriptions.alive.update_all(deleted_at: revoked_at)
+    McpEventSubscription.where(user_id: id).delete_all
+  end
+
+  # Confirmation can sign in a record that fails validation; that must not keep its old sessions alive.
   def invalidate_browser_sessions!
-    update!(last_active_sessions_invalidated_at: DateTime.current)
+    self.last_active_sessions_invalidated_at = DateTime.current
+    save!(validate: false)
+  end
+
+  # Google and Apple adoption already retire the password and sessions. Whoever created an
+  # unconfirmed account never proved the address, so their other ways in, payout destinations,
+  # team access and sale ping go too. Payout removal is local; balances are left untouched.
+  def revoke_unproven_access!
+    # Committed on its own, so a failure removing payout or team rows cannot keep the sign-in access alive.
+    transaction do
+      self.unconfirmed_email = nil
+      self.confirmation_token = nil
+      User::SocialTwitter::TWITTER_PROPERTIES.each { |property| self[property] = nil }
+      save!
+      revoke_all_oauth_access!
+      webauthn_credentials.destroy_all
+      totp_credential&.destroy!
+      devices.destroy_all
+    end
+
+    transaction do
+      self.notification_endpoint = nil
+      ping_signing_setting&.destroy
+      self.payment_address = ""
+      self.invalidated_paypal_payout_address = nil
+      self.check_merchant_account_is_linked = false
+      save!
+      merchant_accounts.alive.each { _1.delete_charge_processor_account!(validate: false) }
+      merchant_accounts.find_each(&:mark_retired_by_adoption!)
+      bank_accounts.alive.each { _1.mark_deleted!(validate: false) }
+      [seller_memberships.role_not_owner, user_memberships.role_not_owner, team_invitations.not_accepted].each do |records|
+        records.not_deleted.each do |record|
+          record.deleted_at = Time.current
+          record.save!(validate: false)
+        end
+      end
+    end
   end
 
   def subdomain
@@ -1149,6 +1484,10 @@ class User < ApplicationRecord
     update!(gumroad_day_timezone: timezone)
   end
 
+  def sells_physical_products?
+    links.where(deleted_at: nil, banned_at: nil).where("links.flags & ? > 0", Link.flag_mapping["flags"][:is_physical]).exists?
+  end
+
   def eligible_for_service_products?
     Time.current - created_at > MIN_AGE_FOR_SERVICE_PRODUCTS
   end
@@ -1185,22 +1524,42 @@ class User < ApplicationRecord
       alive_user_compliance_info&.legal_entity_country_code == "US"
   end
 
-  # Anchored on the payout account's age, not signup date — a seller can hold an
-  # account for years before connecting one. Every account a payout could land on
-  # must season, since destination is picked at payout time; seasoning only the
-  # managed account would leave a fresh connected account as a hole. An account
-  # inherits seasoning from any earlier account of the same kind (alive or retired),
-  # since a country/payout-method change retires one row and creates another —
-  # reading only the live row would restart the clock on a longtime seller.
+  # Anchored on the payout account's age, not signup date. An account inherits seasoning from
+  # any earlier account of the same kind (alive or retired): a country/payout-method change
+  # retires one row and creates another, so reading only the live row restarts the clock.
   def stripe_accounts_seasoned_for_instant_payouts?
-    managed_account = stripe_account
-    return false if managed_account.nil?
+    destinations = instant_payout_destination_accounts
+    return false if destinations.empty?
 
-    [managed_account, stripe_connect_account].compact.all? do |account|
-      seasoned_for_instant_payouts?(account)
+    destinations.all? do |account|
+      # A held-balance destination can be an account that was retired after the funds landed on it,
+      # and paying into it fails rather than seasoning into a working destination.
+      account.active? && seasoned_for_instant_payouts?(account)
     end
   end
   private :stripe_accounts_seasoned_for_instant_payouts?
+
+  # Every account StripePayoutProcessor.destination_merchant_account could resolve to: it branches on
+  # whether Stripe still holds any of the seller's payable balances, so both branches are candidates.
+  def instant_payout_destination_accounts
+    [
+      StripePayoutProcessor.destination_merchant_account(self, []),
+      StripePayoutProcessor.destination_merchant_account(self, stripe_held_unpaid_balances),
+    ].compact.uniq
+  end
+  private :instant_payout_destination_accounts
+
+  # Read through the processor's own filter, as a payout claim does: a balance the claim drops
+  # cannot name a destination, or destination_merchant_account would hand back the retired
+  # account the balance is stranded on while the payout is created elsewhere.
+  def stripe_held_unpaid_balances
+    unpaid_balances_up_to_date(Date.today).includes(:merchant_account).select do |balance|
+      balance.merchant_account.present? &&
+        balance.merchant_account.holder_of_funds == HolderOfFunds::STRIPE &&
+        StripePayoutProcessor.is_balance_payable(balance)
+    end
+  end
+  private :stripe_held_unpaid_balances
 
   def seasoned_for_instant_payouts?(account)
     cutoff = MIN_ACCOUNT_AGE_FOR_INSTANT_PAYOUTS.ago
@@ -1272,6 +1631,7 @@ class User < ApplicationRecord
   def eligible_to_send_emails?
     return true if is_team_member?
     return false if suspended?
+    return true if email_sending_override_active?
     return false if sales_cents_total < Installment::MINIMUM_SALES_CENTS_VALUE
 
     # Verified creators are trusted enough to email their audience even before
@@ -1281,6 +1641,60 @@ class User < ApplicationRecord
     # flagged for fraud or a terms-of-service violation — an unresolved risk
     # review must be cleared before verification unlocks early email access.
     (verified? && !flagged?) || has_completed_payouts?
+  end
+
+  # The parent is re-checked on every call rather than trusted from grant time, so the override
+  # lapses as soon as the parent loses its standing or its admin membership on this account.
+  def email_sending_override_active?
+    return false unless email_sending_override?
+    return false if suspended? || flagged?
+
+    parent = User.find_by(id: email_sending_override_parent_id)
+    parent.present? && administered_by?(parent) && parent.qualifies_as_email_sending_override_parent?
+  end
+
+  # A completed payout, not has_completed_payouts?: that also counts a Stripe or PayPal Connect sale.
+  def qualifies_as_email_sending_override_parent?
+    alive? && verified? && !flagged? && !suspended? && payments.completed.exists?
+  end
+
+  # Admin console only. Lets a brand account skip the email-sending sales/payout bar on the
+  # strength of a verified, paid-out account that administers it. with_lock reloads the row first:
+  # json_data saves only keys that differ from what was loaded, so a stale instance would audit a no-op.
+  def grant_email_sending_override!(parent:, author:)
+    ensure_email_sending_override_author!(author)
+    raise ArgumentError, "parent must be a User" unless parent.is_a?(User)
+
+    with_lock do
+      raise ArgumentError, "parent must be an admin of this account" unless administered_by?(parent)
+      raise ArgumentError, "parent must be verified, have a completed payout, and not be flagged or suspended" unless parent.qualifies_as_email_sending_override_parent?
+      raise ArgumentError, "account must not be flagged or suspended" if flagged? || suspended?
+
+      self.email_sending_override = true
+      self.email_sending_override_parent_id = parent.id
+      save!
+      comments.create!(
+        author_id: author.id,
+        comment_type: Comment::COMMENT_TYPE_NOTE,
+        content: "Email sending override granted by #{author.email} on the strength of parent account #{parent.id}."
+      )
+    end
+  end
+
+  def revoke_email_sending_override!(author:)
+    ensure_email_sending_override_author!(author)
+
+    with_lock do
+      parent_id = email_sending_override_parent_id
+      self.email_sending_override = false
+      self.email_sending_override_parent_id = nil
+      save!
+      comments.create!(
+        author_id: author.id,
+        comment_type: Comment::COMMENT_TYPE_NOTE,
+        content: "Email sending override revoked by #{author.email} (parent account #{parent_id || 'none'})."
+      )
+    end
   end
 
   LAST_ALLOWED_TIME_FOR_PRODUCT_LEVEL_REFUND_POLICY = Time.new(2025, 3, 31).end_of_day
@@ -1351,13 +1765,31 @@ class User < ApplicationRecord
       "INNER JOIN links ON communities.resource_type = 'Link' AND communities.resource_id = links.id"
     ).joins(
       "INNER JOIN purchases ON purchases.link_id = links.id"
-    ).where(
-      "purchases.purchase_state = 'successful' AND (purchases.purchaser_id = ? OR purchases.email = ?)", id, email
+    ).merge(Purchase.granting_access).where(
+      "purchases.purchaser_id = ? OR purchases.email = ?", id, email
     ).to_a
 
     (seller_communities + buyer_communities).map do
       _1.resource.alive? && _1.resource.community_chat_enabled? ? _1.id : nil
     end.compact.uniq
+  end
+
+  # Same answer as `accessible_communities_ids.any?`, as LIMIT 1 lookups. The OR on
+  # purchaser_id/email is split so each half can use its own purchases index.
+  def has_accessible_communities?
+    return true if seller_communities.with_chat_enabled_product.exists?
+
+    purchased = Community.with_chat_enabled_product
+      .joins("INNER JOIN purchases ON purchases.link_id = links.id")
+      .merge(Purchase.granting_access)
+    return true if purchased.where(purchases: { purchaser_id: id }).exists?
+    # A nil email never matched `purchases.email = ?`; a hash condition would turn it into IS NULL.
+    return false if email.nil?
+
+    # Skip the rows checked above; `!=` alone would also drop guest purchases (NULL purchaser_id).
+    purchased.where(purchases: { email: })
+      .where("purchases.purchaser_id IS NULL OR purchases.purchaser_id != ?", id)
+      .exists?
   end
 
   def paypal_payout_email
@@ -1410,6 +1842,21 @@ class User < ApplicationRecord
     sales_cents_total >= MIN_SALES_CENTS_VALUE_FOR_STORE_AGENT
   end
 
+  # Not memoized and checked cheapest-first: sales_cents_total is an Elasticsearch aggregation.
+  # Sellers a human approved under the old manual flag keep the ability explicitly (only three
+  # accounts ever held it, and none lists a physical product today), and so does any seller
+  # already listing live physical goods, so the new bar never strands an existing catalog.
+  def can_create_physical_products?
+    return true if Rails.env.development?
+    return false if !confirmed? || suspended?
+    return true if DEPRECATED_can_create_physical_products?
+    return true if sells_physical_products?
+    return false if created_at > MIN_ACCOUNT_AGE_FOR_PHYSICAL_PRODUCTS.ago
+    return false unless has_completed_payouts?
+
+    sales_cents_total >= MIN_SALES_CENTS_VALUE_FOR_PHYSICAL_PRODUCTS
+  end
+
   # All confirmation *resends* land here. Clear SendGrid bounce/block
   # suppressions first or a prior transient failure drops every later send
   # (ResendConfirmationEmailJob). Signup uses send_confirmation_instructions.
@@ -1420,24 +1867,73 @@ class User < ApplicationRecord
   # hits SendGrid's suppression API).
   RESEND_CONFIRMATION_ENQUEUE_FLOOR = 1.minute
 
+  def resend_confirmation_wait
+    return 0 if confirmation_sent_at.blank?
+
+    [(confirmation_sent_at + RESEND_CONFIRMATION_ENQUEUE_FLOOR - Time.current).ceil, 0].max
+  end
+
   def resend_confirmation_instructions
     pending_any_confirmation do
-      return if confirmation_sent_at.present? && confirmation_sent_at > RESEND_CONFIRMATION_ENQUEUE_FLOOR.ago
-      update_column(:confirmation_sent_at, Time.current)
+      sent_at = Time.current
+      claimed = User.where(id:).where("confirmation_sent_at IS NULL OR confirmation_sent_at <= ?", RESEND_CONFIRMATION_ENQUEUE_FLOOR.ago).update_all(confirmation_sent_at: sent_at)
+      return false if claimed.zero?
+
+      self.confirmation_sent_at = sent_at
+      clear_attribute_changes([:confirmation_sent_at])
       ResendConfirmationEmailJob.perform_async(id)
+      true
     end
   end
 
   protected
     def after_confirmation
-      # The password reset link sent to the old email should be invalidated
-      # so that if an attacker takes control of that old email they shouldn't
-      # be able to reset the password of the victim's account after a new email
-      # is confirmed.
-      update!(reset_password_token: nil, reset_password_sent_at: nil)
+      # Kills a reset link sent to the old address. Initial confirmation saves without
+      # validations, so an unrelated invalid attribute must not block this or the attach.
+      self.reset_password_token = nil
+      self.reset_password_sent_at = nil
+      save!(validate: false)
+
+      # Guest purchases follow the address only once its owner has proven it.
+      AttachPastPurchasesToUserWorker.perform_async(id, email)
     end
 
   private
+    def review_reminder_message_length
+      return if review_reminder_message.to_s.length <= MAX_LENGTH_REVIEW_REMINDER_MESSAGE
+
+      errors.add(:base, "Personal message is too long. Keep it to #{MAX_LENGTH_REVIEW_REMINDER_MESSAGE} characters or fewer.")
+    end
+
+    def name_does_not_impersonate_gumroad
+      return unless ContentModeration::GumroadImpersonation.impersonates?(name)
+      return unless ContentModeration::GumroadImpersonation.unproven_seller?(self)
+
+      errors.add(:name, ContentModeration::GumroadImpersonation::MESSAGE)
+    end
+
+    def administered_by?(parent)
+      seller_memberships.not_deleted.role_admin.exists?(user_id: parent.id)
+    end
+
+    def ensure_email_sending_override_author!(author)
+      raise ArgumentError, "author must be a Gumroad team member" unless author.is_a?(User) && author.is_team_member?
+    end
+
+    # What the newsletter migration reads from an account: its address, confirmation, status and the old
+    # announcement setting. A new account only counts there once confirmed.
+    def newsletter_eligibility_changed?
+      return confirmed_at.present? if previously_new_record?
+
+      announcement_bit = self.class.flag_mapping["flags"][:announcement_notification_enabled]
+      saved_change_to_email? || saved_change_to_confirmed_at? || saved_change_to_deleted_at? || saved_change_to_user_risk_state? ||
+        (saved_change_to_flags? && (flags_before_last_save.to_i ^ flags.to_i) & announcement_bit != 0)
+    end
+
+    def fence_newsletter_cutover
+      FeatureAnnouncementNewsletterCutover.fence_account_change([email_before_last_save, email])
+    end
+
     # Cache-key version suffix abandons old URLs without a backfill.
     # "_v3" dropped entries written before we checked the variant file still
     # exists — those 403'd forever.
@@ -1454,15 +1950,17 @@ class User < ApplicationRecord
         return cached[:url]
       end
 
-      # Ask storage directly rather than trusting the presence entry: this URL
-      # is about to be remembered for a day, so it has to be true at the moment
-      # we write it.
-      variant = avatar_variant(verify_storage: true)
-      url = variant&.url.presence
-      # Never cache a blank URL — that would hide the avatar until expiry.
-      if url && variant.key.present?
-        Rails.cache.write(cache_key, { url:, key: variant.key }, expires_in: AVATAR_VARIANT_URL_CACHE_TTL)
+      # A request never resizes: a missing or vanished variant is the job's to
+      # write. Storage is asked directly because this URL is about to be
+      # remembered for a day.
+      variant = avatar.variant(**AVATAR_VARIANT_TRANSFORMATIONS)
+      unless variant.key.present? && avatar_variant_file_present?(variant.key, verify_storage: true)
+        generate_avatar_variant_later
+        return
       end
+
+      url = variant.url
+      Rails.cache.write(cache_key, { url:, key: variant.key }, expires_in: AVATAR_VARIANT_URL_CACHE_TTL)
       url
     end
 
@@ -1470,9 +1968,10 @@ class User < ApplicationRecord
     # exists — it never checks storage. A missing file + surviving row therefore
     # yields a 403 URL with nothing raised. Destroy the stale row and resize
     # from the original.
-    def stored_avatar_variant(verify_storage: false, **transformations)
+    def stored_avatar_variant(**transformations)
       variant = avatar.variant(**transformations).processed
-      return variant if avatar_variant_file_present?(variant.key, verify_storage:)
+      # A record whose image is gone has no key, and would never be rebuilt.
+      return variant if variant.key.present? && avatar_variant_file_present?(variant.key)
 
       Rails.logger.warn("User#stored_avatar_variant (#{id}): variant file missing from storage, regenerating it")
       variant.destroy
@@ -1566,7 +2065,9 @@ class User < ApplicationRecord
                       .where(email:)
                       .each(&:make_requester_an_affiliate!)
 
-      update!(pre_signup_affiliate_request_processed: true)
+      # Confirmation can commit a record that fails validation, so don't re-validate here.
+      self.pre_signup_affiliate_request_processed = true
+      save!(validate: false)
     end
 
     FLAGS_TO_ENABLE_BY_DEFAULT = %w{
@@ -1622,6 +2123,11 @@ class User < ApplicationRecord
       CreateStripeApplePayDomainWorker.perform_async(id)
     end
 
+    def enqueue_stripe_business_profile_sync
+      return if saved_change_to_username[0].blank?
+      AfterCommitEverywhere.after_commit { SyncStripeBusinessProfileUrlJob.perform_async(id) }
+    end
+
     def delete_old_stripe_apple_pay_domain
       return if saved_change_to_username[0].blank?
       domain = Subdomain.from_username(saved_change_to_username[0])
@@ -1666,7 +2172,19 @@ class User < ApplicationRecord
     end
 
     def reset_avatar_changed
+      # Enqueued here rather than from its own after_commit, so it can't depend on
+      # callback order to still see the flag set.
+      generate_avatar_variant_later if avatar_changed
       self.avatar_changed = false
+    end
+
+    def generate_avatar_variant_later
+      return unless avatar.attached?
+
+      GenerateAvatarVariantJob.perform_async(id)
+    rescue *REDIS_TRANSPORT_ERRORS => e
+      # The save has already committed; a missed pre-resize must not fail the request.
+      Rails.logger.warn("Avatar variant enqueue skipped for user #{id}: #{e.class}")
     end
 
     def to_email_domain(value)

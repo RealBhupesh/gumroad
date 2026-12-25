@@ -65,6 +65,17 @@ describe Affiliate::AudienceMember do
     end
   end
 
+  describe "an audience member whose details were cleared by GDPR erasure" do
+    it "does not raise when a product is removed from the affiliate" do
+      direct_affiliate.update_audience_member_with_added_product(product.id)
+      member = AudienceMember.find_by!(seller:, email: affiliate_user.email)
+      member.update_columns(details: nil)
+
+      expect { direct_affiliate.update_audience_member_with_removed_product(product.id) }.not_to raise_error
+      expect(AudienceMember.find_by(id: member.id)).to be_nil
+    end
+  end
+
   describe "a LockWaitTimeout on an existing audience_members row", defer_audience_refresh: true do
     it "does not raise from update_audience_member_with_added_product and enqueues a refresh" do
       allow_any_instance_of(AudienceMember).to receive(:save!).and_raise(ActiveRecord::LockWaitTimeout, "Lock wait timeout exceeded")
@@ -72,6 +83,15 @@ describe Affiliate::AudienceMember do
 
       expect { direct_affiliate.update_audience_member_with_added_product(product.id) }.not_to raise_error
       expect(RefreshAudienceMemberJob).to have_enqueued_sidekiq_job(direct_affiliate.affiliate_user.email, direct_affiliate.seller_id)
+    end
+
+    it "does not raise when Redis is also down for the fallback refresh enqueue" do
+      allow_any_instance_of(AudienceMember).to receive(:save!).and_raise(ActiveRecord::LockWaitTimeout, "Lock wait timeout exceeded")
+      allow(ErrorNotifier).to receive(:notify)
+      allow(RefreshAudienceMemberJob).to receive(:perform_async)
+        .and_raise(RedisClient::CannotConnectError, "Waited 3 seconds (redis://production-redis-2)")
+
+      expect { direct_affiliate.update_audience_member_with_added_product(product.id) }.not_to raise_error
     end
   end
 end

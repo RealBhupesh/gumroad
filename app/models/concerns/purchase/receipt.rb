@@ -36,13 +36,16 @@ module Purchase::Receipt
     charge.split_receipt_sent?
   end
 
+  # The charge whose receipt page this purchase's buyer may see: only when every item on it went to this email.
+  # A two-item charge mails one receipt per item, but its receipt page still shows the whole order.
+  def whole_order_receipt_charge
+    charge if uses_charge_receipt? && charge.all_items_sent_to?(email)
+  end
+
   def send_receipt
     after_commit do
       next if destroyed?
-      unless uses_charge_receipt?
-        SendPurchaseReceiptJob.set(queue: link.has_stampable_pdfs? ? "default" : "critical").perform_async(id)
-        SendAutoInvoiceEmailJob.perform_async(id, nil) if AutoInvoiceEligibility.eligible?(self)
-      end
+      SendPurchaseReceiptJob.perform_async(id) unless uses_charge_receipt?
       enqueue_send_last_post_job
     end
   end
@@ -52,13 +55,20 @@ module Purchase::Receipt
     SendLastPostJob.perform_async(id)
   end
 
+  def receipt_resend_enqueued?
+    @receipt_resend_enqueued == true
+  end
+
   def resend_receipt
+    @receipt_resend_enqueued = false
     if is_preorder_authorization
       CustomerMailer.preorder_receipt(preorder.id).deliver_later(queue: "critical", wait: 3.seconds)
     else
-      queue = link.has_stampable_pdfs? ? "default" : "critical"
-      SendPurchaseReceiptJob.set(queue:).perform_async(id)
-      SendPurchaseReceiptJob.set(queue:).perform_async(gift.giftee_purchase.id) if is_gift_sender_purchase && gift.present?
+      SendPurchaseReceiptJob.perform_async(id, true)
+      @receipt_resend_enqueued = true
+      # A gift can lack a linked giftee purchase; then there is no recipient receipt to send.
+      giftee_purchase = gift&.giftee_purchase
+      SendPurchaseReceiptJob.perform_async(giftee_purchase.id, true) if is_gift_sender_purchase && giftee_purchase.present?
     end
   end
 
@@ -96,8 +106,30 @@ module Purchase::Receipt
     candidate
   end
 
+  # Every charge of this membership the current holder may invoice, newest first. Email is compared
+  # in Ruby, not SQL: the column collates utf8mb4_unicode_ci, so `where(email:)` also matches the
+  # case- and accent-variants the invoice endpoint's byte comparison rejects.
+  def invoiceable_charges
+    return [] unless subscription.present?
+
+    # Mirrors Subscription#successful_purchases (private): a test subscription's charges live in
+    # `test_successful` rather than `successful`.
+    charges = subscription.is_test_subscription? ? subscription.purchases.test_successful : subscription.purchases.successful
+
+    charges
+      .not_fully_refunded
+      .not_chargedback_or_chargedback_reversed
+      .order(succeeded_at: :desc, id: :desc)
+      .reject(&:is_gift_sender_purchase?)
+      .select { |charge| charge.email == email && charge.has_invoice? }
+  end
+
   def has_invoice?
-    subscription.present? ? !is_free_trial_purchase? : !free_purchase?
+    subscription.present? ? !is_free_trial_purchase? && !free_membership_purchase? : !free_purchase?
+  end
+
+  def free_membership_purchase?
+    subscription&.original_purchase.present? && free_purchase? && !is_free_trial_purchase? && subscription.renews_free?
   end
 
   def invoice_url

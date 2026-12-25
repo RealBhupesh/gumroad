@@ -110,6 +110,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
           is_processing: true,
           arrival_date: 3.days.from_now.strftime("%B #{3.days.from_now.day.ordinalize}, %Y"),
           status: "processing",
+          is_current_period: false,
           payment_external_id: "12345",
           sales_cents: 1000,
           refunds_cents: 0,
@@ -129,7 +130,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
           payout_method_type: "none",
           payout_note: nil,
           type: Payouts::PAYOUT_TYPE_STANDARD,
-          has_stripe_connect: false
+          stripe_connect_routing_active: false
         }
 
         allow_any_instance_of(UserBalanceStatsService).to receive(:payout_period_data).and_return(data)
@@ -155,6 +156,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
             is_processing: true,
             arrival_date: 3.days.from_now.strftime("%B #{3.days.from_now.day.ordinalize}, %Y"),
             status: "processing",
+            is_current_period: false,
             payment_external_id: "l5C1XQfr2TG3WXcGY7YrUg==",
             sales_cents: 10000,
             refunds_cents: 0,
@@ -178,7 +180,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
             payout_method_type: "bank",
             payout_note: "Payout on November 7, 2024 was skipped because a bank account wasn't added at the time.",
             type: Payouts::PAYOUT_TYPE_STANDARD,
-            has_stripe_connect: false
+            stripe_connect_routing_active: false
           }.merge(params[:permitted_params].index_with { |_p| "000" })
           allow_any_instance_of(UserBalanceStatsService).to receive(:payout_period_data).and_return(data)
           create(:payment, user: seller)
@@ -206,6 +208,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
           is_processing: true,
           arrival_date: nil,
           status: "processing",
+          is_current_period: false,
           payment_external_id: "l5C1XQfr2TG3WXcGY7YrUg==",
           sales_cents: 10000,
           refunds_cents: 0,
@@ -226,7 +229,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
           payout_method_type: "stripe_connect",
           payout_note: nil,
           type: Payouts::PAYOUT_TYPE_STANDARD,
-          has_stripe_connect: true
+          stripe_connect_routing_active: true
         }
         allow_any_instance_of(UserBalanceStatsService).to receive(:payout_period_data).and_return(data)
 
@@ -241,6 +244,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
 
         top_period_data = {
           status: "not_payable",
+          is_current_period: true,
           should_be_shown_currencies_always: true,
           minimum_payout_amount_cents: 10_000,
         }
@@ -254,6 +258,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
           payout_displayed_amount: "$90.70 USD",
           arrival_date: nil,
           status: "completed",
+          is_current_period: false,
           is_processing: false,
           payment_external_id: "l5C1XQfr2TG3WXcGY7YrUg==",
           sales_cents: 10000,
@@ -274,7 +279,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
           stripe_connect_account_id: merchant_account.charge_processor_merchant_id,
           payout_method_type: "stripe_connect",
           type: Payouts::PAYOUT_TYPE_STANDARD,
-          has_stripe_connect: true
+          stripe_connect_routing_active: true
         }
         allow_any_instance_of(UserBalanceStatsService).to receive(:payout_period_data).and_return(top_period_data)
         allow_any_instance_of(PayoutsPresenter).to receive(:payout_period_data).and_return(data)
@@ -359,6 +364,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
               payout_displayed_amount: "$90.70 USD",
               arrival_date: nil,
               status: "payable",
+              is_current_period: true,
               payment_external_id: "l5C1XQfr2TG3WXcGY7YrUg==",
               sales_cents: 10000,
               refunds_cents: 0,
@@ -379,12 +385,27 @@ describe "Balance Pages Scenario", js: true, type: :system do
               payout_method_type: "stripe_connect",
               payout_note: nil,
               type: Payouts::PAYOUT_TYPE_STANDARD,
-              has_stripe_connect: true
+              stripe_connect_routing_active: true
             }
             allow_any_instance_of(UserBalanceStatsService).to receive(:payout_period_data).and_return(data)
+            seller.update!(check_merchant_account_is_linked: true)
 
             visit balance_path
             expect(page).to have_content("For Stripe Connect users, all future payouts will be deposited directly to your Stripe account")
+          end
+
+          it "shows the next payout when a linked Stripe account is not receiving card sales" do
+            create(:user_compliance_info_business, user: seller, country: "Chile")
+            Feature.activate_user(:merchant_migration, seller)
+            merchant_account
+            expect(seller.has_stripe_account_connected?).to be false
+
+            travel_to(Date.parse("2013-08-14")) do
+              visit balance_path
+
+              expect(page).to have_section("Next payout: August 16th, 2013")
+              expect(page).not_to have_content("all future payouts will be deposited directly to your Stripe account")
+            end
           end
         end
 
@@ -435,6 +456,26 @@ describe "Balance Pages Scenario", js: true, type: :system do
           end
         end
 
+        context "when payouts are paused and the destination is a PayPal account" do
+          before do
+            seller.update!(
+              payouts_paused_internally: true,
+              payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM,
+              payment_address: "seller-paypal@example.com"
+            )
+          end
+
+          it "reads the current period's destination in the future tense" do
+            travel_to(Date.parse("2013-08-14")) do
+              visit balance_path
+
+              expect(page).to have_section("Next payout: paused")
+              expect(page).to have_css("h4", text: "Will be sent to PayPal account: seller-paypal@example.com")
+              expect(page).to have_no_css("h4", text: /\ASent to PayPal account:/)
+            end
+          end
+        end
+
         context "when the chargeback-rate reserve is active" do
           before do
             seller.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
@@ -445,7 +486,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
             )
           end
 
-          it "shows the reserve banner and a Held in reserve line with the withheld dollar amount" do
+          it "shows the reserve banner and a Held back line with the withheld dollar amount" do
             data = {
               should_be_shown_currencies_always: true,
               displayable_payout_period_range: "Activity up to May 6th, 2022",
@@ -455,6 +496,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
               payout_displayed_amount: "$300.00 USD",
               arrival_date: nil,
               status: "paused",
+              is_current_period: true,
               sales_cents: 400_00,
               refunds_cents: 0,
               chargebacks_cents: 0,
@@ -475,17 +517,65 @@ describe "Balance Pages Scenario", js: true, type: :system do
               payout_method_type: "none",
               payout_note: nil,
               type: Payouts::PAYOUT_TYPE_STANDARD,
-              has_stripe_connect: false
+              stripe_connect_routing_active: false
             }
             allow_any_instance_of(UserBalanceStatsService).to receive(:payout_period_data).and_return(data)
 
             visit balance_path
 
-            expect(page).to have_status(text: "We're holding 25% of your balance in reserve while your chargeback rate is above 1.5%. The rest pays out on the normal weekly schedule.")
-            expect(page).to have_content("Held in reserve (25%)")
-            expect(get_label_value.call("Held in reserve (25%)")).to eq("- $100.00 USD")
+            expect(page).to have_status(text: "We hold 25% in reserve for chargebacks.")
+            expect(page).to have_status(text: "Our daily check must show 1.5% or less before we lift the reserve.")
+            expect(page).to have_content("Held back by chargeback reserve")
+            expect(get_label_value.call("Held back by chargeback reserve")).to eq("- $100.00 USD")
             expect(page).to have_content("Sales")
             expect(page).to have_content("Fees")
+          end
+
+          it "shows only the 25% reserve on a cycle that pays nothing, with the rest waiting for a later payout" do
+            data = {
+              should_be_shown_currencies_always: true,
+              displayable_payout_period_range: "Activity up to May 6th, 2022",
+              payout_date_formatted: "May 14th, 2022",
+              payout_currency: "USD",
+              payout_cents: 0,
+              payout_displayed_amount: "$0.00 USD",
+              arrival_date: nil,
+              status: "paused",
+              is_current_period: true,
+              minimum_payout_amount_cents: 100_00,
+              sales_cents: 130_00,
+              refunds_cents: 0,
+              chargebacks_cents: 0,
+              credits_cents: 0,
+              loan_repayment_cents: 0,
+              fees_cents: 0,
+              taxes_cents: 0,
+              discover_fees_cents: 0,
+              direct_fees_cents: 0,
+              discover_sales_count: 0,
+              direct_sales_count: 0,
+              affiliate_credits_cents: 0,
+              affiliate_fees_cents: 0,
+              paypal_payout_cents: 0,
+              stripe_connect_payout_cents: 0,
+              payout_reserve_cents: 32_50,
+              payout_reserve_percent: 25,
+              payout_waiting_cents: 97_50,
+              payout_method_type: "none",
+              payout_note: nil,
+              type: Payouts::PAYOUT_TYPE_STANDARD,
+              stripe_connect_routing_active: false
+            }
+            allow_any_instance_of(UserBalanceStatsService).to receive(:payout_period_data).and_return(data)
+
+            visit balance_path
+
+            expect(get_label_value.call("Held back by chargeback reserve")).to eq("- $32.50 USD")
+            expect(page).to have_content("Waiting for a later payout")
+            expect(page).to have_content("- $97.50 USD")
+            expect(page).to have_content("You need at least $100.00 after the reserve.")
+            expect(page).to have_section("No payout this period")
+            expect(page).not_to have_content("Will be sent to")
           end
         end
 
@@ -613,59 +703,31 @@ describe "Balance Pages Scenario", js: true, type: :system do
             end
           end
 
-          context "when the payout was skipped because the payouts were paused by the admin" do
-            before do
-              seller.update!(payouts_paused_internally: true)
-              Payouts.is_user_payable(seller, Date.yesterday, add_comment: true, from_admin: false)
-              seller.update!(payouts_paused_internally: false)
-            end
+          {
+            "admin" => { payouts_paused_internally: true },
+            "system" => { payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM },
+            "payout processor" => { payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_STRIPE },
+            "user" => { payouts_paused_by_user: true },
+          }.each do |source, pause|
+            it "keeps the note in history but hides it after the #{source} pause ends" do
+              # Above the minimum the pause banner replaces the note.
+              seller.update!(**pause, payout_threshold_cents: 300_00)
+              expect(Payouts.is_user_payable(seller, Date.yesterday, add_comment: true)).to be(false)
+              note = "Payout on #{Time.current.to_fs(:formatted_date_full_month)} was skipped because payouts on the account were paused by the #{source}."
 
-            it "shows the payout-skipped notice" do
               visit balance_path
+              expect(page).to have_text(note)
 
-              expect(page).to have_text("Payout on #{Time.current.to_fs(:formatted_date_full_month)} was skipped because payouts on the account were paused by the admin.")
-            end
-          end
-
-          context "when the payout was skipped because the payouts were paused by the system" do
-            before do
-              seller.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
-              Payouts.is_user_payable(seller, Date.yesterday, add_comment: true, from_admin: false)
-              seller.update!(payouts_paused_internally: false, payouts_paused_by: nil)
-            end
-
-            it "shows the payout-skipped notice" do
+              seller.update!(payouts_paused_internally: false, payouts_paused_by: nil, payouts_paused_by_user: false)
               visit balance_path
+              expect(page).to have_text("below the $300 minimum")
+              expect(page).not_to have_text(note)
+              expect(seller.latest_seller_visible_payout_note.content).to eq(note)
 
-              expect(page).to have_text("Payout on #{Time.current.to_fs(:formatted_date_full_month)} was skipped because payouts on the account were paused by the system.")
-            end
-          end
-
-          context "when the payout was skipped because the payouts were paused by Stripe" do
-            before do
-              seller.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_STRIPE)
-              Payouts.is_user_payable(seller, Date.yesterday, add_comment: true, from_admin: false)
-              seller.update!(payouts_paused_internally: false, payouts_paused_by: nil)
-            end
-
-            it "shows the payout-skipped notice" do
+              seller.update!(payout_threshold_cents: 100_00)
               visit balance_path
-
-              expect(page).to have_text("Payout on #{Time.current.to_fs(:formatted_date_full_month)} was skipped because payouts on the account were paused by the payout processor.")
-            end
-          end
-
-          context "when the payout was skipped because the payouts were paused by the seller" do
-            before do
-              seller.update!(payouts_paused_by_user: true)
-              Payouts.is_user_payable(seller, Date.yesterday, add_comment: true, from_admin: false)
-              seller.update!(payouts_paused_by_user: false)
-            end
-
-            it "shows the payout-skipped notice" do
-              visit balance_path
-
-              expect(page).to have_text("Payout on #{Time.current.to_fs(:formatted_date_full_month)} was skipped because payouts on the account were paused by the user.")
+              expect(page).to have_text("Next payout:")
+              expect(page).not_to have_text(note)
             end
           end
 
@@ -753,6 +815,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
           is_processing: false,
           arrival_date: nil,
           status: "payable",
+          is_current_period: true,
           payment_external_id: "l5C1XQfr2TG3WXcGY7YrUg==",
           sales_cents: 11000,
           refunds_cents: 0,
@@ -776,7 +839,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
           payout_method_type: "bank",
           payout_note: nil,
           type: Payouts::PAYOUT_TYPE_STANDARD,
-          has_stripe_connect: false
+          stripe_connect_routing_active: false
         }
         allow_any_instance_of(UserBalanceStatsService).to receive(:payout_period_data).and_return(data)
 
@@ -799,6 +862,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
           is_processing: true,
           arrival_date: 3.days.from_now.strftime("%B #{3.days.from_now.day.ordinalize}, %Y"),
           status: "processing",
+          is_current_period: false,
           payment_external_id: "l5C1XQfr2TG3WXcGY7YrUg==",
           sales_cents: 11000,
           refunds_cents: 0,
@@ -822,7 +886,7 @@ describe "Balance Pages Scenario", js: true, type: :system do
           payout_method_type: "bank",
           payout_note: nil,
           type: "standard",
-          has_stripe_connect: false,
+          stripe_connect_routing_active: false,
           minimum_payout_amount_cents: 10_000,
           is_payable: true
         }
@@ -999,7 +1063,24 @@ describe "Balance Pages Scenario", js: true, type: :system do
           visit balance_path
 
           expect(page).to have_status(text: "You have $15,000.00 available for instant payout")
-          expect(page).to have_selector("a", text: "Contact us for an instant payout")
+          expect(page).to have_text("One day's earnings are over $9,999, the instant payout limit. We'll send them with your weekly payout.")
+          expect(page).not_to have_text("Daily instant payouts pause")
+          expect(page).not_to have_selector("a", text: "Contact us for an instant payout")
+        end
+
+        it "tells a daily seller the day goes out weekly and daily payouts pause over the cap" do
+          seller.update!(payout_frequency: User::PayoutSchedule::DAILY)
+          visit balance_path
+
+          expect(page).to have_text("We'll send them with your weekly payout. Daily instant payouts pause while your balance is over $9,999.")
+        end
+
+        it "names the monthly payout for a monthly seller" do
+          seller.update!(payout_frequency: User::PayoutSchedule::MONTHLY)
+          visit balance_path
+
+          expect(page).to have_text("We'll send them with your monthly payout.")
+          expect(page).not_to have_text("Daily instant payouts pause")
         end
       end
 
@@ -1174,12 +1255,16 @@ describe "Balance Pages Scenario", js: true, type: :system do
       let(:payout_processor_type) { PayoutProcessorType::STRIPE }
 
       before do
+        # These payout fixtures are not representative of the seller's chargeback rate.
+        allow_any_instance_of(Purchase).to receive(:pause_payouts_for_seller_based_on_chargeback_rate!)
         create(:merchant_account, user: seller, charge_processor_merchant_id: create_verified_stripe_account(country: "US").id)
 
         affiliate_product = create :product, price_cents: 1500
         creator_as_affiliate = create :direct_affiliate, affiliate_user: seller, seller: affiliate_product.user, affiliate_basis_points: 4000, products: [affiliate_product]
 
         base_past_date = 1.month.ago
+        # These payout fixtures are not representative of the seller's chargeback rate.
+        allow_any_instance_of(Purchase).to receive(:pause_payouts_for_seller_based_on_chargeback_rate!)
         travel_to(base_past_date) do
           @product = create :product, user: seller, name: "Hunting Capybaras For Fun And Profit"
         end
@@ -1277,7 +1362,6 @@ describe "Balance Pages Scenario", js: true, type: :system do
             create_payout(Time.current, PayoutProcessorType::PAYPAL, seller)
           end
         end
-        index_model_records(Balance)
         index_model_records(Purchase)
 
         visit balance_path

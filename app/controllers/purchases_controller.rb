@@ -3,7 +3,10 @@
 class PurchasesController < ApplicationController
   include CurrencyHelper, PreorderHelper, RecommendationType, ValidateRecaptcha, ProcessRefund
   include Order::ResponseHelpers
+  include OptOutRetry
   SEARCH_RESULTS_PER_PAGE = 100
+  # ES rejects from + size past index.max_result_window, and a negative from outright.
+  MAX_RESULT_WINDOW = 10_000
 
   PARAM_TO_ATTRIBUTE_MAPPINGS = {
     friend: :friend_actions,
@@ -32,12 +35,18 @@ class PurchasesController < ApplicationController
     update resend_receipt change_can_contact cancel_preorder_by_seller receipt
     revoke_access undo_revoke_access confirm_receipt_email
   ]
+  before_action :verify_receipt_resend_access!, only: :resend_receipt
+  around_action :limit_receipt_resends, only: :resend_receipt
   before_action :verify_current_seller_is_seller_for_purchase, only: %i[update change_can_contact cancel_preorder_by_seller revoke_access undo_revoke_access]
+  skip_before_action :set_analytics_meta_tags, only: %i[receipt confirm_receipt_email]
+  before_action :set_purchase_analytics_meta_tags, only: :confirm_receipt_email
   before_action :hide_layouts, only: %i[subscribe unsubscribe receipt confirm_receipt_email]
   before_action :set_noindex_header, only: [:receipt, :confirm_receipt_email]
 
+  # #confirm reads back the purchase the buyer's own checkout request just created.
+  around_action :use_primary_database, only: :confirm
+
   def confirm
-    ActiveRecord::Base.connection.stick_to_primary!
     @purchase = Purchase.find_by_secure_external_id(params[:id], scope: "confirm")
     e404 unless @purchase
 
@@ -68,7 +77,13 @@ class PurchasesController < ApplicationController
     end
 
     if @purchase.present?
-      @purchase.unsubscribe_buyer
+      begin
+        Follower.with_opt_out_lock_wait { @purchase.unsubscribe_buyer }
+      rescue ActiveRecord::LockWaitTimeout
+        # A post handoff is holding their follow, which is unchanged; the purchases may already be opted out, and a
+        # retry finishes the unsubscribe.
+        retry_opt_out_later(retry_page: true)
+      end
       return
     end
 
@@ -175,7 +190,8 @@ class PurchasesController < ApplicationController
                                        gumroad_guid: cookies[:_gumroad_guid],
                                        params: permitted_subscription_params,
                                        logged_in_user:,
-                                       remote_ip: request.remote_ip).perform
+                                       remote_ip: request.remote_ip,
+                                       manage_cookie_verified: true).perform
 
     render json: result
   end
@@ -184,7 +200,9 @@ class PurchasesController < ApplicationController
     authorize [:audience, Purchase], :index?
 
     per_page = SEARCH_RESULTS_PER_PAGE
-    page = (params[:page] || 1).to_i
+    # A malformed or zero page would send ES a negative offset (400) and a page past the last
+    # window an out-of-range one, so clamp into the legal window instead of failing the request.
+    page = scalar_page_param.to_i.clamp(1, MAX_RESULT_WINDOW / per_page)
     offset = (page - 1) * per_page
     query = params[:query].to_s.strip
 
@@ -194,7 +212,7 @@ class PurchasesController < ApplicationController
       state: Purchase::ALL_SUCCESS_STATES,
       exclude_non_original_subscription_purchases: true,
       exclude_commission_completion_purchases: true,
-      from: (page - 1) * per_page,
+      from: offset,
       size: per_page,
       sort: [:_score, { created_at: :desc }, { id: :desc }]
     }
@@ -221,31 +239,36 @@ class PurchasesController < ApplicationController
   def update
     authorize [:audience, @purchase]
 
-    @purchase.email = params[:email].strip if params[:email].present?
+    email = scalar_string_param(:email)
+    @purchase.email = email.strip if email.present?
     @purchase.full_name = params[:full_name] if params[:full_name].present?
     @purchase.street_address = params[:street_address] if params[:street_address].present?
     @purchase.city = params[:city] if params[:city].present?
     @purchase.state = params[:state] if params[:state].present?
     @purchase.zip_code = params[:zip_code] if params[:zip_code].present?
     @purchase.country = Compliance::Countries.find_by_name(params[:country])&.common_name if params[:country].present?
-    @purchase.quantity = params[:quantity] if @purchase.is_multiseat_license? && params[:quantity].to_i > 0
+    @purchase.quantity = scalar_param(:quantity) if @purchase.is_multiseat_license? && scalar_param(:quantity).to_i > 0
     @purchase.save
 
-    if params[:email].present? && @purchase.is_bundle_purchase?
-      @purchase.product_purchases.each { _1.update!(email: params[:email]) }
+    if email.present? && @purchase.is_bundle_purchase?
+      @purchase.product_purchases.each { _1.update!(email:) }
     end
 
-    if params[:giftee_email] && @purchase.gift
-      giftee_purchase = @purchase.gift.giftee_purchase
+    giftee_email = scalar_string_param(:giftee_email)
+    if giftee_email && @purchase.gift
       gift = @purchase.gift
+      giftee_purchase = gift.giftee_purchase
 
-      gift.giftee_email = params[:giftee_email]
+      gift.giftee_email = giftee_email
       gift.save!
 
-      giftee_purchase.email = params[:giftee_email]
-      giftee_purchase.save!
+      # A gift can lack a linked giftee purchase; then only gift.giftee_email changes and nothing is re-sent.
+      if giftee_purchase.present?
+        giftee_purchase.email = giftee_email
+        giftee_purchase.save!
 
-      giftee_purchase.resend_receipt
+        giftee_purchase.resend_receipt
+      end
     end
 
     if @purchase.errors.empty?
@@ -263,22 +286,33 @@ class PurchasesController < ApplicationController
   def revoke_access
     authorize [:audience, @purchase]
 
-    @purchase.update!(is_access_revoked: true)
+    @purchase.revoke_access!
     head :no_content
   end
 
   def undo_revoke_access
     authorize [:audience, @purchase]
 
-    @purchase.update!(is_access_revoked: false)
+    @purchase.restore_access!
     head :no_content
   end
 
   def resend_receipt
     return e404 if receipt_orderable_missing?(@purchase)
 
-    @purchase.resend_receipt
+    if logged_in_user&.member_of?(@purchase.seller)
+      ReceiptResendThrottle.with_slot(@purchase.seller_id) { @purchase.resend_receipt }
+    else
+      @purchase.resend_receipt
+    end
     head :no_content
+  rescue ReceiptResendThrottle::Exceeded => e
+    response.set_header("Retry-After", e.retry_after.to_s)
+    head :too_many_requests
+  rescue *REDIS_TRANSPORT_ERRORS => e
+    # The enqueue is the whole request: answer "try again" rather than claim the receipt was sent.
+    ErrorNotifier.notify(e, purchase_id: @purchase.id)
+    head :service_unavailable
   end
 
   def change_can_contact
@@ -311,7 +345,13 @@ class PurchasesController < ApplicationController
        (params[:email].present? && ActiveSupport::SecurityUtils.secure_compare(@purchase.email.downcase, params[:email].to_s.strip.downcase))
       return e404 if receipt_orderable_missing?(@purchase)
 
-      message = CustomerMailer.receipt(@purchase.id, for_email: false)
+      whole_order_charge = @purchase.whole_order_receipt_charge
+      message = if whole_order_charge
+        CustomerMailer.receipt(nil, whole_order_charge.id, for_email: false)
+      else
+        # Another email's items are on this charge, so show only what this email bought.
+        CustomerMailer.receipt(@purchase.id, for_email: false, single_purchase: true)
+      end
       # Generate the same markup used in the email
       Premailer::Rails::Hook.perform(message)
 
@@ -324,13 +364,22 @@ class PurchasesController < ApplicationController
     end
   end
 
+  # A malformed date filter used to reach the service unparsed and raise out of `Date.parse`, which
+  # answered a 500 page on the seller's own session. Reject it rather than dropping the filter: a
+  # silently dropped range would send a seller who asked for one week a CSV of every sale they have.
   def export
     authorize [:audience, Purchase], :index?
+
+    filters = params.slice(:start_time, :end_time, :product_ids, :variant_ids)
+    [:start_time, :end_time].each do |key|
+      next if filters[key].blank?
+      return render json: { success: false, error: "Invalid #{key}." }, status: :bad_request if DateParamParsing.parse(filters[key]).nil?
+    end
 
     tempfile = Exports::PurchaseExportService.export(
       seller: current_seller,
       recipient: impersonating_user || logged_in_user,
-      filters: params.slice(:start_time, :end_time, :product_ids, :variant_ids),
+      filters:,
       force_async: params[:force_async].present?,
       in_seller_time_zone: params[:in_seller_time_zone].present?,
     )
@@ -356,8 +405,8 @@ class PurchasesController < ApplicationController
       return if performed?
       return if current_api_user.blank?
 
-      sign_in current_api_user
-      @_current_seller = current_api_user
+      sign_in_current_api_user
+      @_current_seller ||= current_api_user
     end
 
     def mobile_export_token_matches?
@@ -366,6 +415,35 @@ class PurchasesController < ApplicationController
 
       mobile_token.bytesize == expected_token.bytesize &&
         ActiveSupport::SecurityUtils.secure_compare(mobile_token, expected_token)
+    end
+
+    def verify_receipt_resend_access!
+      user = logged_in_user
+      return if user.present? && (current_seller == @purchase.seller || @purchase.purchaser == user || user.is_team_member?)
+
+      # The download page works for guest buyers. Its token is separate from the purchase ID
+      # and may point to an earlier purchase in the same subscription or bundle.
+      token = params[:download_token]
+      return e404 unless token.is_a?(String) && token.present?
+
+      redirect = UrlRedirect.find_by(token:)
+      e404 unless redirect&.purchase&.receipt_purchase&.id == @purchase.id
+    end
+
+    def limit_receipt_resends
+      user = logged_in_user
+      actor = user&.member_of?(@purchase.seller) || user&.is_team_member? ? :seller : :buyer
+      PurchaseReceiptResendThrottle.with_slot(@purchase.id, actor:) do
+        yield
+        # A gift sender can receive a receipt even if the second enqueue fails.
+        response.status == 204 || @purchase.receipt_resend_enqueued?
+      end
+    rescue PurchaseReceiptResendThrottle::Exceeded => e
+      response.set_header("Retry-After", e.retry_after.to_s)
+      render json: { error: "You’ve reached the limit for this receipt.", retry_after: e.retry_after }, status: :too_many_requests
+    rescue *REDIS_TRANSPORT_ERRORS => e
+      ErrorNotifier.notify(e, purchase_id: @purchase.id)
+      head :service_unavailable
     end
 
     def verify_current_seller_is_seller_for_purchase
@@ -449,6 +527,24 @@ class PurchasesController < ApplicationController
       e404 if @preorder.blank?
     end
 
+    # A page, quantity or email can arrive as a nested query (`?page[a]=1`), which Rails
+    # parses to ActionController::Parameters or an Array; only a scalar carries a value, so
+    # anything else is treated as absent (first page, unchanged field).
+    def scalar_page_param
+      page = params[:page]
+      page if page.is_a?(String) || page.is_a?(Integer)
+    end
+
+    def scalar_string_param(key)
+      value = params[key]
+      value if value.is_a?(String)
+    end
+
+    def scalar_param(key)
+      value = params[key]
+      value if value.is_a?(String) || value.is_a?(Integer)
+    end
+
     def skip_recaptcha?
       site_key = GlobalConfig.get("RECAPTCHA_MONEY_SITE_KEY")
 
@@ -468,6 +564,10 @@ class PurchasesController < ApplicationController
       payment_method&.card&.wallet&.type == params[:wallet_type]
     rescue Stripe::StripeError
       render_error("Sorry, something went wrong.")
+    end
+
+    def set_purchase_analytics_meta_tags
+      set_analytics_meta_tags(seller: @purchase.seller)
     end
 
     # The receipt/resend paths resolve a Chargeable that can promote a charge-backed

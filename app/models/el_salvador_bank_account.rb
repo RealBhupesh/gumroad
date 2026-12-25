@@ -43,8 +43,8 @@ class ElSalvadorBankAccount < BankAccount
     }
   end
 
-  def stripe_account_number(passphrase)
-    raw = account_number.decrypt(passphrase).gsub(/[ -]/, "")
+  def stripe_account_number
+    raw = account_number.gsub(/[ -]/, "")
     return raw if IBAN_FORMAT_REGEX.match?(raw)
     self.class.build_iban(bank_code, raw)
   end

@@ -62,16 +62,26 @@ class PaypalRestApi
     execute_request
   end
 
-  def update_invoice_id(order_id:, invoice_id:)
+  def update_invoice_id(order_id:, invoice_id:, platform_fee: nil)
     @request = new_request(path: "/v2/checkout/orders/#{order_id}", verb: "PATCH")
     @request.headers["Prefer"] = "return=representation"
-    @request.body = [{ op: "add", path: "/purchase_units/@reference_id=='default'/invoice_id", value: invoice_id }]
+    unit_path = "/purchase_units/@reference_id=='default'"
+    @request.body = [{ op: "add", path: "#{unit_path}/invoice_id", value: invoice_id }]
+    if platform_fee
+      @request.body << { op: "add", path: "#{unit_path}/payment_instruction/platform_fees", value: platform_fees(platform_fee) }
+    end
     execute_request
   end
 
   def fetch_order(order_id:)
     @request = new_request(path: "/v2/checkout/orders/#{order_id}", verb: "GET")
-    execute_request
+    execute_with_token_check
+  end
+
+  def fetch_capture(capture_id:, merchant_account:)
+    @request = new_request(path: "/v2/payments/captures/#{capture_id}", verb: "GET")
+    @request.headers["Paypal-Auth-Assertion"] = paypal_auth_assertion_header(merchant_account.charge_processor_merchant_id)
+    execute_with_token_check
   end
 
   def capture(order_id:, billing_agreement_id:)
@@ -91,7 +101,7 @@ class PaypalRestApi
     execute_request
   end
 
-  def refund(capture_id:, merchant_account: nil, amount: nil)
+  def refund(capture_id:, merchant_account: nil, amount: nil, request_id: nil)
     paypal_account_id = merchant_account&.charge_processor_merchant_id
     currency = merchant_account&.currency
 
@@ -109,15 +119,42 @@ class PaypalRestApi
     end
 
     @request = new_request(path: "/v2/payments/captures/#{capture_id}/refund", verb: "POST")
-    @request.headers["PayPal-Request-Id"] = "refund-#{capture_id}-#{amount}-#{timestamp}"
+    @request.headers["PayPal-Request-Id"] = request_id || "refund-#{capture_id}-#{amount}-#{timestamp}"
     @request.headers["Prefer"] = "return=representation"
     @request.headers["Paypal-Auth-Assertion"] = paypal_auth_assertion_header(paypal_account_id)
     @request.body = refund_body(amount, currency)
-    execute_request
+    execute_with_token_check
   end
 
   def successful_response?(api_response)
     (200...300).include?(api_response.status_code)
+  end
+
+  # Reads a refund PayPal created for one of our captures. It belongs to the seller's
+  # merchant account, so the same auth assertion the refund call uses is required to see
+  # it.
+  def fetch_refund(refund_id:, merchant_account: nil)
+    @request = new_request(path: "/v2/payments/refunds/#{refund_id}", verb: "GET")
+    paypal_account_id = merchant_account&.charge_processor_merchant_id
+    @request.headers["Paypal-Auth-Assertion"] = paypal_auth_assertion_header(paypal_account_id) if paypal_account_id.present?
+    execute_request
+  end
+
+  # Reads a dispute on the seller's PayPal account. The response's `links` list the actions
+  # PayPal will accept from us on this case right now (e.g. `provide_supporting_info`).
+  def fetch_dispute(dispute_id:, merchant_account:)
+    @request = new_request(path: "/v1/customer/disputes/#{dispute_id}", verb: "GET")
+    @request.headers["Paypal-Auth-Assertion"] = paypal_auth_assertion_header(merchant_account.charge_processor_merchant_id)
+    execute_request
+  end
+
+  # Adds a written note to a dispute that is under review, on the seller's behalf.
+  def provide_dispute_supporting_info(dispute_id:, merchant_account:, notes:)
+    @request = new_request(path: "/v1/customer/disputes/#{dispute_id}/provide-supporting-info", verb: "POST")
+    @request.headers["Content-Type"] = "multipart/form-data"
+    @request.headers["Paypal-Auth-Assertion"] = paypal_auth_assertion_header(merchant_account.charge_processor_merchant_id)
+    @request.body = { "input" => PayPalHttp::FormPart.new({ notes: }, { "Content-Type": "application/json" }) }
+    execute_request
   end
 
   private
@@ -146,20 +183,16 @@ class PaypalRestApi
           }
         ],
         soft_descriptor: purchase_unit_info[:descriptor],
-        payment_instruction: {
-          platform_fees: [
-            {
-              amount: money_object(currency:, value: purchase_unit_info[:fee]),
-              payee: {
-                email_address: PAYPAL_PARTNER_EMAIL
-              }
-            }]
-        }
+        payment_instruction: { platform_fees: platform_fees(purchase_unit_info) }
       }
 
       info[:invoice_id] = purchase_unit_info[:invoice_id] if purchase_unit_info[:invoice_id]
 
       info
+    end
+
+    def platform_fees(info)
+      [{ amount: money_object(currency: info.fetch(:currency), value: info.fetch(:fee)), payee: { email_address: PAYPAL_PARTNER_EMAIL } }]
     end
 
     def refund_body(amount, currency)
@@ -192,6 +225,17 @@ class PaypalRestApi
 
     def money_object(currency:, value:)
       { currency_code: currency.upcase, value: }
+    end
+
+    def execute_with_token_check
+      response = execute_request
+      if response.status_code == 401
+        issue = PaypalChargeProcessor.paypal_rejection_issue(response)
+        if %w[AUTHENTICATION_FAILURE INVALID_TOKEN].include?(issue) || response.result.try(:error) == "invalid_token"
+          PaypalPartnerRestCredentials.invalidate_if_current(@request.headers.fetch("Authorization"))
+        end
+      end
+      response
     end
 
     def execute_request

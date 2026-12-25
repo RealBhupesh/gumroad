@@ -16,18 +16,23 @@ class Api::Internal::Installments::RecipientCountsController < Api::Internal::Ba
       :installment_type,
       :created_after,
       :created_before,
+      :not_purchased_since,
+      :not_clicked_post_id,
+      :opened_post_id,
       bought_products: [],
       bought_variants: [],
       not_bought_products: [],
       not_bought_variants: [],
-      affiliate_products: []
+      affiliate_products: [],
+      waitlisted_products: [],
     )
     installment = Installment.new(permitted_params)
     installment.seller = current_seller
 
     render json: {
       audience_count: AudienceMember.count_for_seller(current_seller),
-      recipient_count: installment.audience_members_count
+      recipient_count: installment.displayed_audience_members_count,
+      large_email_limit: SellerLargeBlastQuota.publish_warning(seller_id: current_seller.id)
     }
   end
 end

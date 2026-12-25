@@ -98,6 +98,32 @@ describe ReceiptPresenter::ItemInfo do
     end
 
     describe "custom_receipt_note" do
+      context "with seller text" do
+        before { purchase.link.update!(custom_receipt_text: text) }
+
+        context "when the text is clean" do
+          let(:text) { "Thanks for your order!" }
+
+          it "returns it" do
+            expect(props[:custom_receipt_note]).to eq(text)
+          end
+        end
+
+        context "when the text poses as a Gumroad notice" do
+          let(:text) { "Gumroad Security Alert: verify your account" }
+
+          it "drops only the note and leaves a seller note" do
+            expect(ContentModerationAdminCommentJob).to receive(:perform_async).with(purchase.link.user.id, /receipt custom text/)
+            expect(props[:custom_receipt_note]).to be_nil
+          end
+
+          it "keeps the text when screening is off (seller preview)" do
+            props = described_class.new(purchase, screen_seller_text: false).props
+            expect(props[:custom_receipt_note]).to eq(text)
+          end
+        end
+      end
+
       context "when the product does not have a custom receipt note" do
         it "returns nil" do
           expect(props[:custom_receipt_note]).to be_nil
@@ -157,6 +183,39 @@ describe ReceiptPresenter::ItemInfo do
 
             it "returns false" do
               expect(props[:show_download_button]).to eq(false)
+            end
+          end
+
+          context "when the purchase is an empty-member bundle" do
+            let(:product) { create(:product, :bundle, user: seller) }
+            let(:purchase) do
+              create(
+                :purchase,
+                link: product,
+                seller:,
+                merchant_account:,
+                price_cents: 1_499,
+                is_bundle_purchase: true
+              )
+            end
+
+            before do
+              product.bundle_products.each(&:mark_deleted!)
+              purchase.create_url_redirect!
+            end
+
+            it "returns false when the parent also has nothing to open" do
+              expect(purchase.product_purchases).to be_empty
+              expect(props[:show_download_button]).to eq(false)
+            end
+
+            context "when the parent still has its own files" do
+              before { create(:product_file, link: product) }
+
+              it "returns true" do
+                expect(purchase.product_purchases).to be_empty
+                expect(props[:show_download_button]).to eq(true)
+              end
             end
           end
         end
@@ -451,9 +510,6 @@ describe ReceiptPresenter::ItemInfo do
           )
         end
 
-        it "returns general attributes with variant" do
-        end
-
         context "when the purchase has quantity" do
           before do
             purchase.update!(quantity: 2)
@@ -580,6 +636,35 @@ describe ReceiptPresenter::ItemInfo do
               { label: "30-day money back guarantee", value: "This is the fine print of the refund policy." },
             ]
           )
+        end
+      end
+
+      context "when the buyer agreed to immediate delivery" do
+        let(:consent) do
+          {
+            withdrawal_consent_version: "2026-12-23",
+            withdrawal_consent_at: "2026-12-24T10:00:00Z",
+          }
+        end
+        let(:confirmation) do
+          "You confirmed these two statements at checkout on Dec 24, 2026: " \
+            "“I agree that delivery of this digital content starts immediately, before the 14-day cancellation period ends.” " \
+            "“I understand that once delivery starts, I lose my 14-day legal right to cancel (right of withdrawal).”"
+        end
+
+        it "repeats both statements and the date on the receipt" do
+          purchase.update!(consent)
+
+          expect(item_info.props[:notes]).to include(confirmation)
+        end
+
+        it "repeats them on the receipt of a bundle" do
+          bundle = create(:product, user: seller, is_bundle: true)
+          create(:bundle_product, bundle:, product:)
+          bundle_purchase = create(:purchase, link: bundle, seller:, **consent)
+          bundle_purchase.create_artifacts_and_send_receipt!
+
+          expect(described_class.new(bundle_purchase.product_purchases.last).props[:notes]).to include(confirmation)
         end
       end
 
@@ -749,7 +834,7 @@ describe ReceiptPresenter::ItemInfo do
 
       context "when the purchase is a membership" do
         let(:product) { create(:membership_product) }
-        let(:purchase) { create(:membership_purchase, link: product, total_transaction_cents: 1_499) }
+        let(:purchase) { create(:membership_purchase, link: product, price_cents: 1_499, total_transaction_cents: 1_499) }
 
         it "returns subscription note" do
           url = Rails.application.routes.url_helpers.manage_subscription_url(
@@ -760,6 +845,59 @@ describe ReceiptPresenter::ItemInfo do
             "You will be charged once a month. If you would like to manage your membership you can visit " \
             "<a target=\"_blank\" href=\"#{url}\">subscription settings</a>."
           )
+        end
+
+        context "when the membership is free" do
+          let(:purchase) { create(:membership_purchase, link: product, price_cents: 0, total_transaction_cents: 0) }
+
+          it "does not say the buyer will be charged" do
+            expect(props[:manage_subscription_note]).to start_with("Your free membership renews once a month.")
+          end
+        end
+
+        context "when a free first charge is followed by paid renewals" do
+          let(:purchase) { create(:membership_purchase, link: product, price_cents: 0, total_transaction_cents: 0) }
+
+          before { allow_any_instance_of(Subscription).to receive(:current_subscription_price_cents).and_return(1_499) }
+
+          it "still says the buyer will be charged" do
+            expect(props[:manage_subscription_note]).to start_with("You will be charged once a month.")
+          end
+        end
+
+        context "when a limited discount makes the next renewal free too" do
+          let(:purchase) { create(:membership_purchase, link: product, price_cents: 0, total_transaction_cents: 0) }
+
+          before do
+            purchase.create_purchase_offer_code_discount(
+              offer_code: create(:offer_code, user: purchase.seller, products: [purchase.link]),
+              offer_code_amount: 100,
+              offer_code_is_percent: true,
+              pre_discount_minimum_price_cents: 1_499,
+              duration_in_billing_cycles: 2,
+            )
+          end
+
+          it "still says the buyer will be charged" do
+            expect(props[:manage_subscription_note]).to start_with("You will be charged once a month.")
+          end
+        end
+
+        context "when a 100%-off discount makes every renewal free" do
+          let(:purchase) { create(:membership_purchase, link: product, price_cents: 0, total_transaction_cents: 0) }
+
+          before do
+            purchase.create_purchase_offer_code_discount(
+              offer_code: create(:offer_code, user: purchase.seller, products: [purchase.link]),
+              offer_code_amount: 100,
+              offer_code_is_percent: true,
+              pre_discount_minimum_price_cents: 1_499,
+            )
+          end
+
+          it "does not say the buyer will be charged" do
+            expect(props[:manage_subscription_note]).to start_with("Your free membership renews once a month.")
+          end
         end
 
         context "when not used in an email" do
@@ -835,55 +973,56 @@ describe ReceiptPresenter::ItemInfo do
       end
 
       context "when the purchase is an installment plan" do
-        it "returns the installment plan manage note with dates and link" do
-          travel_to(Time.zone.parse("2025-03-14"))
+        let(:product_installment_plan) { create(:product_installment_plan, number_of_installments: 3, recurrence: "monthly") }
+        let(:url) do
+          Rails.application.routes.url_helpers.manage_subscription_url(subscription.external_id, host: UrlService.domain_with_protocol)
+        end
+        let(:manage_link_sentence) { "You can manage your payment settings <a target=\"_blank\" href=\"#{url}\">here</a>." }
 
-          product_installment_plan = create(
-            :product_installment_plan,
-            number_of_installments: 5,
-            recurrence: "monthly",
-          )
-          purchase = create(:installment_plan_purchase, link: product_installment_plan.link)
-          subscription = purchase.subscription
+        before { travel_to(Time.utc(2025, 3, 14, 4, 25)) }
 
-          props = described_class.new(purchase).props
+        let!(:purchase) { create(:installment_plan_purchase, link: product_installment_plan.link) }
+        let(:subscription) { purchase.subscription }
 
-          url = Rails.application.routes.url_helpers.manage_subscription_url(
-            subscription.external_id,
-            host: UrlService.domain_with_protocol,
-          )
-          expect(props[:manage_subscription_note]).to eq(
+        it "dates the final charge on the last installment, not on the end of the plan" do
+          expect(described_class.new(purchase).props[:manage_subscription_note]).to eq(
             "Installment plan initiated on Mar 14, 2025. " \
-            "Your final charge will be on Aug 14, 2025. " \
-            "You can manage your payment settings <a target=\"_blank\" href=\"#{url}\">here</a>."
+            "Your final charge will be on May 14, 2025. " \
+            "#{manage_link_sentence}"
           )
         end
 
-        it "omits the final charge date when the expected completion time is unknown" do
-          travel_to(Time.zone.parse("2025-03-14"))
+        it "keeps the final charge date fixed as installments are paid" do
+          travel_to(Time.utc(2025, 4, 14, 4, 25))
+          create(:purchase, link: purchase.link, subscription:, purchaser: purchase.purchaser, email: purchase.email)
 
-          product_installment_plan = create(
-            :product_installment_plan,
-            number_of_installments: 5,
-            recurrence: "monthly",
+          expect(subscription.reload.remaining_charges_count).to eq(1)
+          expect(described_class.new(purchase).props[:manage_subscription_note]).to include("Your final charge will be on May 14, 2025.")
+        end
+
+        it "formats the dates in UTC like the rest of the receipt" do
+          subscription.update!(user: create(:user, timezone: "Pacific Time (US & Canada)"))
+
+          expect(described_class.new(purchase.reload).props[:manage_subscription_note]).to start_with(
+            "Installment plan initiated on Mar 14, 2025. Your final charge will be on May 14, 2025."
           )
-          purchase = create(:installment_plan_purchase, link: product_installment_plan.link)
-          subscription = purchase.subscription
+        end
 
-          # Fully refunding the only successful charge leaves the subscription
-          # without a paid period to project the final charge date from.
+        it "omits the final charge date once every installment is paid" do
+          2.times { create(:purchase, link: purchase.link, subscription:, purchaser: purchase.purchaser, email: purchase.email) }
+
+          expect(subscription.reload.charges_completed?).to eq(true)
+          expect(described_class.new(purchase).props[:manage_subscription_note]).to eq(
+            "Installment plan initiated on Mar 14, 2025. #{manage_link_sentence}"
+          )
+        end
+
+        it "omits the final charge date when no paid charge anchors the schedule" do
           purchase.update!(stripe_refunded: true)
-          expect(subscription.expected_completion_time).to be_nil
+          expect(subscription.expected_final_charge_time).to be_nil
 
-          props = described_class.new(purchase).props
-
-          url = Rails.application.routes.url_helpers.manage_subscription_url(
-            subscription.external_id,
-            host: UrlService.domain_with_protocol,
-          )
-          expect(props[:manage_subscription_note]).to eq(
-            "Installment plan initiated on Mar 14, 2025. " \
-            "You can manage your payment settings <a target=\"_blank\" href=\"#{url}\">here</a>."
+          expect(described_class.new(purchase).props[:manage_subscription_note]).to eq(
+            "Installment plan initiated on Mar 14, 2025. #{manage_link_sentence}"
           )
         end
       end
@@ -904,6 +1043,19 @@ describe ReceiptPresenter::ItemInfo do
         expect(props[:general_attributes]).to include(
           { label: "Product price", value: "$2" }
         )
+      end
+
+      context "when the listing is in EUR" do
+        before do
+          purchase.update_columns(displayed_price_currency_type: Currency::EUR, displayed_price_cents: 645, price_cents: 731, rate_converted_to_usd: "0.882")
+        end
+
+        it "returns the listing price in EUR regardless of the USD rate" do
+          expect(described_class.new(purchase.reload).props[:general_attributes]).to include({ label: "Product price", value: "€12.90" })
+
+          purchase.update_columns(price_cents: 748, rate_converted_to_usd: "0.862")
+          expect(described_class.new(purchase.reload).props[:general_attributes]).to include({ label: "Product price", value: "€12.90" })
+        end
       end
     end
   end

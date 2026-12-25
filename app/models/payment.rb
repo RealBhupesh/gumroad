@@ -33,7 +33,15 @@ class Payment < ApplicationRecord
   attr_json_data_accessor :arrival_date
   attr_json_data_accessor :payout_type
   attr_json_data_accessor :gumroad_fee_cents
+  attr_json_data_accessor :stripe_payout_destination_id
+  # The external account Stripe named when the payout request named none: recorded so a payout that
+  # moved money to a bank we have no row for still says where it went.
+  attr_json_data_accessor :stripe_payout_destination_last4
+  attr_json_data_accessor :stripe_payout_destination_fingerprint
+  attr_json_data_accessor :stripe_payout_destination_bank_name
   attr_json_data_accessor :error_message
+  # Set when the payout drains a retired managed account, so its outcome says nothing about the live bank.
+  attr_json_data_accessor :retired_account_drain
 
   # Payment state transitions:
   #
@@ -90,6 +98,7 @@ class Payment < ApplicationRecord
 
     after_transition %i[processing unclaimed] => :completed, do: :mark_balances_as_paid
     after_transition any => :completed, do: :generate_default_abandoned_cart_workflow
+    after_transition any => :completed, do: :generate_default_always_on_workflows
 
     after_transition unclaimed: %i[cancelled reversed returned failed], do: :mark_balances_as_unpaid
     after_transition processing: %i[reversed returned], do: :mark_balances_as_unpaid
@@ -109,7 +118,9 @@ class Payment < ApplicationRecord
     end
 
     state any - %i[creating processing] do
-      validates_presence_of :correlation_id, if: proc { |p| p.processor == PayoutProcessorType::PAYPAL }
+      validates_presence_of :correlation_id, if: ->(p) {
+        p.processor == PayoutProcessorType::PAYPAL && FailureReason::NEVER_DISPATCHED_REASONS.exclude?(p.failure_reason)
+      }
     end
 
     state any - %i[creating processing cancelled failed] do
@@ -148,7 +159,15 @@ class Payment < ApplicationRecord
   end
 
   def displayed_amount(no_cents_if_whole: true)
-    Money.new(amount_cents, currency).format(no_cents_if_whole:, symbol: true, with_currency: currency != Currency::USD)
+    amount_money.format(no_cents_if_whole:, symbol: true, with_currency: currency != Currency::USD)
+  end
+
+  # `amount_cents` is stored in the units Stripe pays out in: whole units for Stripe's zero-decimal
+  # currencies, except KRW, which Gumroad stores as 1/100 won (config/initializers/money.rb). The
+  # Money gem formats in ISO minor units, which differ from Stripe's for MGA (5 iraimbilanja to the
+  # ariary), so convert before formatting or an MGA payout reads as one fifth of what was paid.
+  def amount_money
+    Money.new(amount_cents_in_money_subunits, currency)
   end
 
   def credits
@@ -258,7 +277,10 @@ class Payment < ApplicationRecord
 
   def humanized_failure_reason
     if processor == PayoutProcessorType::PAYPAL
-      failure_reason.present? ? "#{failure_reason}: #{PAYPAL_MASS_PAY[failure_reason]}" : nil
+      return nil if failure_reason.blank?
+
+      description = PAYPAL_MASS_PAY[failure_reason]
+      description.present? ? "#{failure_reason}: #{description}" : failure_reason
     else
       failure_reason
     end
@@ -427,7 +449,64 @@ class Payment < ApplicationRecord
             .order(created_at: :desc, id: :desc)
   end
 
+  # The failed or returned payouts to this payment's destination that count toward the repeated-failure
+  # hold (Payment#pause_payouts_after_repeated_failures), as [destination label, relation]; nil when the
+  # destination cannot be identified. Drains of a retired account never count: their outcome says
+  # nothing about the live bank, even when they share its bank row.
+  def failed_payouts_counted_toward_hold
+    if bank_account_id.present?
+      destination = "bank account"
+      payouts_to_destination = user.payments.where(bank_account_id:)
+    elsif processor == PayoutProcessorType::STRIPE && stripe_payout_destination_id.present?
+      destination = "bank account"
+      payouts_to_destination = user.payments.where(processor:, stripe_connect_account_id:)
+        .where("json_data->>'$.stripe_payout_destination_id' = ?", stripe_payout_destination_id)
+    elsif processor == PayoutProcessorType::PAYPAL && payment_address.present?
+      destination = "PayPal account"
+      payouts_to_destination = user.payments.where(processor: PayoutProcessorType::PAYPAL, payment_address:)
+    else
+      return nil
+    end
+
+    payouts_to_destination = payouts_to_destination.where("COALESCE(payments.json_data->>'$.retired_account_drain', '') != 'true'")
+
+    last_completed_at = payouts_to_destination.completed.maximum(:created_at)
+    failed_payouts = payouts_to_destination.where(state: [FAILED, RETURNED])
+    # Exclude terminal-failure reasons so a later unrelated return can't still trip the hold.
+    # failure_reason is NULL on most non-PayPal rows; NOT IN never matches NULL, so spell
+    # the NULL case out or those rows stop counting.
+    failed_payouts = failed_payouts.where(
+      "failure_reason IS NULL OR failure_reason NOT IN (?)",
+      FailureReason::TERMINAL_PAYPAL_FAILURE_REASONS
+    )
+    failed_payouts = failed_payouts.where("created_at > ?", last_completed_at) if last_completed_at
+    # Internal/transient failures say nothing about the destination. IS NULL is load-bearing:
+    # NOT IN alone drops NULL rows (most failures) and disables this check.
+    failed_payouts = failed_payouts.where(
+      "failure_reason IS NULL OR failure_reason NOT IN (?)",
+      TRANSIENT_REASONS + INTERNAL_RECONCILIATION_REASONS
+    )
+
+    [destination, failed_payouts]
+  end
+
   private
+    def amount_cents_in_money_subunits
+      return amount_cents if currency.blank?
+
+      normalized_currency = currency.to_s.downcase
+      money_subunit_to_unit = Money::Currency.new(normalized_currency).subunit_to_unit
+      stored_subunit_to_unit =
+        if normalized_currency != Currency::KRW && StripeChargeProcessor::ZERO_DECIMAL_CURRENCIES.include?(normalized_currency)
+          1
+        else
+          money_subunit_to_unit
+        end
+      return amount_cents if stored_subunit_to_unit == money_subunit_to_unit
+
+      amount_cents * money_subunit_to_unit / stored_subunit_to_unit
+    end
+
     def balance_ids
       @balance_ids ||= balances.pluck(:id)
     end
@@ -456,32 +535,12 @@ class Payment < ApplicationRecord
       # covered).
       return if terminal_paypal_failure?
 
-      if bank_account_id.present?
-        destination = "bank account"
-        payouts_to_destination = user.payments.where(bank_account_id:)
-      elsif processor == PayoutProcessorType::PAYPAL && payment_address.present?
-        destination = "PayPal account"
-        payouts_to_destination = user.payments.where(processor: PayoutProcessorType::PAYPAL, payment_address:)
-      else
-        return
-      end
+      # A failed drain says nothing about the live bank, so it cannot be the payout that trips the hold.
+      return if retired_account_drain
 
-      last_completed_at = payouts_to_destination.completed.maximum(:created_at)
-      failed_payouts = payouts_to_destination.where(state: [FAILED, RETURNED])
-      # Exclude terminal-failure reasons so a later unrelated return can't still trip the hold.
-      # failure_reason is NULL on most non-PayPal rows; NOT IN never matches NULL, so spell
-      # the NULL case out or those rows stop counting.
-      failed_payouts = failed_payouts.where(
-        "failure_reason IS NULL OR failure_reason NOT IN (?)",
-        FailureReason::TERMINAL_PAYPAL_FAILURE_REASONS
-      )
-      failed_payouts = failed_payouts.where("created_at > ?", last_completed_at) if last_completed_at
-      # Internal/transient failures say nothing about the destination. IS NULL is load-bearing:
-      # NOT IN alone drops NULL rows (most failures) and disables this check.
-      failed_payouts = failed_payouts.where(
-        "failure_reason IS NULL OR failure_reason NOT IN (?)",
-        TRANSIENT_REASONS + INTERNAL_RECONCILIATION_REASONS
-      )
+      destination, failed_payouts = failed_payouts_counted_toward_hold
+      return if destination.nil?
+
       failed_count = failed_payouts.count
       return if failed_count < MAX_CONSECUTIVE_FAILED_PAYOUTS
 
@@ -610,10 +669,17 @@ class Payment < ApplicationRecord
       mark!(PROCESSING) if state?(CREATING)
 
       if new_state == FAILED && transaction_id.blank?
-        mark_failed!("Transaction not found")
+        mark_failed!(FailureReason::TRANSACTION_NOT_FOUND)
       else
         mark!(new_state)
       end
+    end
+
+    def generate_default_always_on_workflows
+      DefaultAlwaysOnWorkflowsGeneratorService.new(seller: user).generate if user.present?
+    rescue => e
+      Rails.logger.error("Failed to generate always-on workflows for user #{user.id}: #{e.message}")
+      ErrorNotifier.notify(e)
     end
 
     def generate_default_abandoned_cart_workflow

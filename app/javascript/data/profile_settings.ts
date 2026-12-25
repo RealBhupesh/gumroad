@@ -1,6 +1,5 @@
-import typia from "typia";
-
 import { ProfileSettings, Tab } from "$app/parsers/profile";
+import { cast } from "$app/utils/cast";
 import { request, ResponseError } from "$app/utils/request";
 
 import { Props as ProductProps } from "$app/components/Product";
@@ -13,17 +12,28 @@ export type Section = {
 
 export type ProfileSortKey = "page_layout" | "newest" | "highest_rated" | "most_reviewed" | "price_asc" | "price_desc";
 
+export type SectionPagination = "button" | "scroll";
+
 export type ProductsSection = Section & {
   type: "SellerProfileProductsSection";
   shown_products: string[];
   default_product_sort: ProfileSortKey;
   show_filters: boolean;
   add_new_products: boolean;
+  // How the section pages its grid. Both modes exist on CardGrid; the button is the default so a
+  // section saved before this setting existed keeps today's behaviour.
+  pagination?: SectionPagination;
+  // Fingerprint of shown_products as loaded. Echoed back on save so the server can tell a product
+  // list another tab changed from one a partner import appended to. Absent on a new section.
+  shown_products_version?: string;
 };
 
 export type PostsSection = Section & {
   type: "SellerProfilePostsSection";
   shown_posts: string[];
+  add_new_posts: boolean;
+  // Absent on sections saved before the grid existed; they render as the list.
+  layout?: "list" | "grid";
 };
 
 export type RichTextSection = Section & {
@@ -63,15 +73,30 @@ export const updateProfileSettings = async (
     custom_html?: string | null;
     tabs?: Tab[];
     sections?: ProfileSection[];
+    // Ids of the posts the editor listed, so the server leaves other posts in a posts section alone.
+    displayedPostIds?: string[];
     profileVersion?: string | null;
+    knownProductIdLimit?: number;
   },
 ) => {
-  const { profile_picture_blob_id, tabs, sections, profileVersion, font, background_color, highlight_color, ...user } =
-    profileSettings;
-  // font/background_color/highlight_color live on seller_profile, not user, and must be pulled out
-  // of the rest-spread above — anything left in `user` is sent as a User attribute and the profile
-  // policy would reject these three there.
-  const sellerProfile = { font, background_color, highlight_color };
+  const {
+    profile_picture_blob_id,
+    tabs,
+    sections,
+    displayedPostIds,
+    profileVersion,
+    knownProductIdLimit,
+    font,
+    background_color,
+    highlight_color,
+    border_radius,
+    button_hover,
+    ...user
+  } = profileSettings;
+  // The theme fields live on seller_profile, not user, and must be pulled out of the rest-spread
+  // above — anything left in `user` is sent as a User attribute and the profile policy would
+  // reject them there.
+  const sellerProfile = { font, background_color, highlight_color, border_radius, button_hover };
   const hasSellerProfileChanges = Object.values(sellerProfile).some((value) => value !== undefined);
   const response = await request({
     method: "PUT",
@@ -85,11 +110,20 @@ export const updateProfileSettings = async (
       // doesn't replace (and prune) the server's section list. When they are sent, profile_version
       // lets the server reject the write if the layout changed elsewhere since this editor loaded.
       ...(tabs !== undefined ? { tabs } : {}),
-      ...(sections !== undefined ? { sections } : {}),
+      ...(sections !== undefined
+        ? {
+            sections: sections.map((section) =>
+              section.type === "SellerProfilePostsSection"
+                ? { ...section, displayed_posts: displayedPostIds }
+                : section,
+            ),
+          }
+        : {}),
       ...(profileVersion !== undefined ? { profile_version: profileVersion } : {}),
+      ...(knownProductIdLimit !== undefined ? { known_product_id_limit: knownProductIdLimit } : {}),
     },
   });
-  const json = typia.assert<{ success: false; error_message: string } | { success: true }>(await response.json());
+  const json = cast<{ success: false; error_message: string } | { success: true }>(await response.json());
   if (!json.success) throw new ResponseError(json.error_message);
 };
 
@@ -100,7 +134,7 @@ export const getProduct = async (id: string) => {
     accept: "json",
   });
   if (!response.ok) throw new ResponseError();
-  return typia.assert<ProductProps>(await response.json());
+  return cast<ProductProps>(await response.json());
 };
 
 export const unlinkTwitter = async () => {
@@ -109,7 +143,7 @@ export const unlinkTwitter = async () => {
     url: Routes.unlink_twitter_settings_connections_path(),
     accept: "json",
   });
-  const json = typia.assert<{ success: false; error_message: string } | { success: true }>(await response.json());
+  const json = cast<{ success: false; error_message: string } | { success: true }>(await response.json());
   if (!json.success) throw new ResponseError(json.error_message);
 };
 
@@ -119,7 +153,7 @@ export const unlinkYoutube = async () => {
     url: "/settings/connections/unlink_youtube",
     accept: "json",
   });
-  const json = typia.assert<{ success: false; error_message: string } | { success: true }>(await response.json());
+  const json = cast<{ success: false; error_message: string } | { success: true }>(await response.json());
   if (!json.success) throw new ResponseError(json.error_message);
 };
 
@@ -129,6 +163,16 @@ export const unlinkInstagram = async () => {
     url: "/settings/connections/unlink_instagram",
     accept: "json",
   });
-  const json = typia.assert<{ success: false; error_message: string } | { success: true }>(await response.json());
+  const json = cast<{ success: false; error_message: string } | { success: true }>(await response.json());
+  if (!json.success) throw new ResponseError(json.error_message);
+};
+
+export const unlinkTiktok = async () => {
+  const response = await request({
+    method: "POST",
+    url: "/settings/connections/unlink_tiktok",
+    accept: "json",
+  });
+  const json = cast<{ success: false; error_message: string } | { success: true }>(await response.json());
   if (!json.success) throw new ResponseError(json.error_message);
 };

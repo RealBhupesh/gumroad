@@ -1,23 +1,25 @@
 # frozen_string_literal: true
 
 class Subscription::RestartAtCheckoutService
-  attr_reader :subscription, :product, :params, :buyer
+  attr_reader :subscription, :product, :params, :buyer, :manage_cookie_verified
 
-  def initialize(subscription:, product:, params:, buyer: nil)
+  def initialize(subscription:, product:, params:, buyer: nil, manage_cookie_verified: false)
     @subscription = subscription
     @product = product
     @params = normalize_params(params)
     @buyer = buyer
+    @manage_cookie_verified = manage_cookie_verified
   end
 
-  def perform
+  def perform(inventory_locked: false)
     result = Subscription::UpdaterService.new(
       subscription: subscription,
       params: updater_service_params,
       logged_in_user: buyer,
       gumroad_guid: params.dig(:purchase, :browser_guid),
-      remote_ip: params[:remote_ip]
-    ).perform
+      remote_ip: params[:remote_ip],
+      manage_cookie_verified:
+    ).perform(inventory_locked:)
 
     adapt_result(result)
   end
@@ -48,7 +50,7 @@ class Subscription::RestartAtCheckoutService
         price_range: perceived_price_cents,
         perceived_price_cents: perceived_price_cents,
         perceived_upgrade_price_cents: perceived_price_cents,
-        quantity: params[:quantity]&.to_i.presence || subscription.original_purchase.quantity,
+        quantity: requested_quantity || subscription.original_purchase.quantity,
         use_existing_card: use_existing_card?,
         card_data_handling_mode: params[:card_data_handling_mode],
         stripe_payment_method_id: params[:stripe_payment_method_id],
@@ -63,9 +65,18 @@ class Subscription::RestartAtCheckoutService
       }.compact
     end
 
+    # Checkout (Order::CreateService#build_purchase_params) sends the chosen quantity inside
+    # `params[:purchase]`, next to the perceived price it was priced at. Falling back to the original
+    # purchase's quantity there would check a one-seat price against a multi-seat floor.
+    def requested_quantity
+      quantity = params[:quantity].presence || params.dig(:purchase, :quantity).presence
+      quantity = Integer(quantity.to_s, 10, exception: false)
+      quantity if quantity&.positive?
+    end
+
     def contact_info
       purchase_params = params[:purchase] || {}
-      {
+      info = {
         email: purchase_params[:email],
         full_name: purchase_params[:full_name],
         street_address: purchase_params[:street_address],
@@ -73,7 +84,20 @@ class Subscription::RestartAtCheckoutService
         state: purchase_params[:state],
         zip_code: purchase_params[:zip_code],
         city: purchase_params[:city],
-      }.compact.presence
+      }
+      if purchase_params[:country].blank?
+        # A digital checkout sends the country only as a tax election, which is not saved: renewals reuse
+        # the original purchase's IP country, and a new country that disagrees with it fails tax validation.
+        # The election's state and ZIP are kept only when it matches the country renewals are taxed for.
+        info.except!(:state, :zip_code) unless saved_country?(purchase_params[:sales_tax_country_code_election])
+        info.compact_blank!
+      end
+      info.compact.presence
+    end
+
+    def saved_country?(country_code)
+      saved_code = Compliance::Countries.find_by_name(subscription.original_purchase.country_or_ip_country)&.alpha2
+      saved_code.present? && ISO3166::Country[country_code.to_s]&.alpha2 == saved_code
     end
 
     def default_variant_ids

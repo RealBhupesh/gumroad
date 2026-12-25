@@ -31,6 +31,17 @@ class Credit < ApplicationRecord
   validate :validate_associated_entity
 
   attr_json_data_accessor :stripe_loan_paydown_id
+  # Written once when an automatic Capital deduction is created, so retries book the same money.
+  attr_json_data_accessor :stripe_loan_paydown_reason
+  attr_json_data_accessor :stripe_loan_paydown_deducted_at
+  attr_json_data_accessor :stripe_loan_paydown_currency
+  attr_json_data_accessor :stripe_loan_paydown_usd_rate
+  attr_json_data_accessor :stripe_loan_paydown_usd_cents
+  # Where Stripe took the money from; not a claim about which sale it repays.
+  attr_json_data_accessor :stripe_loan_paydown_linked_payment_id
+  attr_json_data_accessor :stripe_loan_paydown_linked_transfer_id
+
+  AUTOMATIC_CAPITAL_WITHHOLDING = "automatic_withholding"
 
   scope :failed_refund_fee_reversals, -> { where.not(failed_refund_id: nil) }
 
@@ -58,6 +69,8 @@ class Credit < ApplicationRecord
 
     credit.balance = balance_transaction.balance
     credit.save!
+    # Notify here so console callers do not need a separate mailer call.
+    credit.notify_user if credit.amount_cents.positive?
     credit
   end
 
@@ -208,53 +221,135 @@ class Credit < ApplicationRecord
     credit
   end
 
-  def self.create_for_financing_paydown!(purchase:, amount_cents:, merchant_account:, stripe_loan_paydown_id:)
+  def self.create_for_financing_paydown!(purchase:, **deduction)
+    raise ArgumentError, "A sale-linked Capital deduction needs its purchase" if purchase.nil?
+
+    create_for_automatic_capital_deduction!(purchase:, **deduction)
+  end
+
+  # A withholding with no provable sale is an account-level debit: earliest unpaid balance,
+  # else a new one dated to the deduction (BalanceTransaction#find_or_create_balance).
+  def self.create_for_account_capital_withholding!(**deduction)
+    create_for_automatic_capital_deduction!(purchase: nil, **deduction)
+  end
+
+  def self.create_for_automatic_capital_deduction!(purchase:, amount_cents:, merchant_account:, stripe_loan_paydown_id:,
+                                                   deducted_at: nil, linked_payment_id: nil, linked_transfer_id: nil)
     return unless stripe_loan_paydown_id.present?
+    raise ArgumentError, "A Capital withholding must be a negative integer amount" unless amount_cents.is_a?(Integer) && amount_cents.negative?
 
-    user = merchant_account.user
-    return if user.credits.where("json_data->'$.stripe_loan_paydown_id' = ?", stripe_loan_paydown_id).exists?
+    currency = merchant_account.currency
+    credit = new(user: merchant_account.user, amount_cents:, merchant_account:, financing_paydown_purchase: purchase,
+                 stripe_loan_paydown_id:, stripe_loan_paydown_reason: AUTOMATIC_CAPITAL_WITHHOLDING,
+                 stripe_loan_paydown_deducted_at: deducted_at, stripe_loan_paydown_currency: currency,
+                 stripe_loan_paydown_linked_payment_id: linked_payment_id, stripe_loan_paydown_linked_transfer_id: linked_transfer_id)
+    # Rated before the lock and stored, so a retry never re-rates the deduction.
+    credit.stripe_loan_paydown_usd_rate = credit.get_rate(currency)
+    credit.stripe_loan_paydown_usd_cents = credit.get_usd_cents(currency, amount_cents, rate: credit.stripe_loan_paydown_usd_rate)
 
-    credit = new
-    credit.user = user
-    credit.amount_cents = amount_cents
-    credit.merchant_account = merchant_account
-    credit.financing_paydown_purchase = purchase
-    credit.stripe_loan_paydown_id = stripe_loan_paydown_id
-    credit.save!
+    ApplicationRecord.connected_to(role: :writing) do
+      credit = merchant_account.with_lock do
+        merchant_account.user.credits.find_by("json_data->'$.stripe_loan_paydown_id' = ?", stripe_loan_paydown_id) || credit.tap(&:save!)
+      end
 
-    balance_transaction_amount = BalanceTransaction::Amount.new(
-      currency: Currency::USD,
-      gross_cents: credit.get_usd_cents(credit.merchant_account.currency, credit.amount_cents),
-      net_cents: credit.get_usd_cents(credit.merchant_account.currency, credit.amount_cents)
-    )
+      credit.apply_financing_paydown!(merchant_account:, amount_cents:, currency:, reason: AUTOMATIC_CAPITAL_WITHHOLDING,
+                                      financing_paydown_purchase_id: purchase&.id)
+    end
+  end
+  private_class_method :create_for_automatic_capital_deduction!
 
-    balance_transaction_holding_amount = BalanceTransaction::Amount.new(
-      currency: credit.merchant_account.currency,
-      gross_cents: credit.amount_cents,
-      net_cents: credit.amount_cents
-    )
+  # Legacy automatic deductions are identified by their sale link, which only the automatic path
+  # ever set. A bare paydown id is not enough: manual repayments carry one too.
+  def automatic_capital_deduction?
+    stripe_loan_paydown_id.present? &&
+      (financing_paydown_purchase_id.present? || stripe_loan_paydown_reason == AUTOMATIC_CAPITAL_WITHHOLDING)
+  end
 
-    balance_transaction = BalanceTransaction.create!(
-      user: credit.user,
-      merchant_account: credit.merchant_account,
-      credit:,
-      issued_amount: balance_transaction_amount,
-      holding_amount: balance_transaction_holding_amount
-    )
+  def capital_deduction_date
+    Time.zone.at(stripe_loan_paydown_deducted_at).to_date if stripe_loan_paydown_deducted_at.present?
+  end
 
-    credit.balance = balance_transaction.balance
-    credit.save!
-    credit
+  # `expected` is the event's view of the deduction (see capital_deduction_matches?).
+  def apply_financing_paydown!(**expected)
+    ApplicationRecord.connected_to(role: :writing) do
+      transaction = with_lock do
+        raise ArgumentError, "Credit is not an automatic Capital deduction" unless automatic_capital_deduction?
+        raise ArgumentError, "Capital deduction does not match the existing credit" unless capital_deduction_matches?(**expected)
+        return self if balance_id.present?
+        raise ArgumentError, "Capital deduction must be negative" unless amount_cents.negative?
+
+        # Stripe can deliver the withholding before the purchase finishes. Let the event retry.
+        if financing_paydown_purchase_id.present?
+          raise "Capital purchase has not succeeded yet" unless financing_paydown_purchase.reload.succeeded_at.present?
+        end
+
+        if balance_transaction
+          verify_capital_balance_transaction!(balance_transaction)
+        else
+          # Legacy deductions have no stored rate and keep today's behaviour.
+          issued_cents = stripe_loan_paydown_usd_cents.nil? ? get_usd_cents(capital_holding_currency, amount_cents) : stripe_loan_paydown_usd_cents
+          BalanceTransaction.create!(
+            user:,
+            merchant_account:,
+            credit: self,
+            issued_amount: BalanceTransaction::Amount.new(currency: Currency::USD, gross_cents: issued_cents, net_cents: issued_cents),
+            holding_amount: BalanceTransaction::Amount.new(currency: capital_holding_currency, gross_cents: amount_cents, net_cents: amount_cents),
+            update_user_balance: false
+          )
+        end
+      end
+
+      # Release the Credit lock before selecting and locking a Balance.
+      transaction.update_balance!
+      update!(balance: transaction.balance)
+      self
+    end
   end
 
   def self.create_for_bank_debit_on_stripe_account!(amount_cents:, merchant_account:)
     create_for_balance_change_on_stripe_account!(amount_cents_holding_currency: amount_cents, merchant_account:)
   end
 
-  def self.create_for_manual_paydown_on_stripe_loan!(amount_cents:, merchant_account:, stripe_loan_paydown_id:)
-    credit = create_for_balance_change_on_stripe_account!(amount_cents_holding_currency: amount_cents, merchant_account:)
-    credit.update!(stripe_loan_paydown_id:)
-    credit
+  # Stripe redelivers events, so the paydown id is saved with the credit and its transaction, under a lock.
+  def self.create_for_manual_paydown_on_stripe_loan!(amount_cents:, merchant_account:, stripe_loan_paydown_id:, deducted_at: nil)
+    raise ArgumentError, "A Capital repayment needs its Stripe id" if stripe_loan_paydown_id.blank?
+
+    credit = new(user: merchant_account.user, merchant_account:, crediting_user: User.find(GUMROAD_ADMIN_ID),
+                 stripe_loan_paydown_id:, stripe_loan_paydown_deducted_at: deducted_at)
+    credit.amount_cents = credit.get_usd_cents(merchant_account.currency, amount_cents)
+
+    ApplicationRecord.connected_to(role: :writing) do
+      credit = merchant_account.with_lock do
+        existing_credit = merchant_account.user.credits.find_by("json_data->'$.stripe_loan_paydown_id' = ?", stripe_loan_paydown_id)
+        next existing_credit if existing_credit
+
+        credit.save!
+        BalanceTransaction.create!(
+          user: credit.user,
+          merchant_account:,
+          credit:,
+          issued_amount: BalanceTransaction::Amount.new(currency: Currency::USD, gross_cents: credit.amount_cents, net_cents: credit.amount_cents),
+          holding_amount: BalanceTransaction::Amount.new(currency: merchant_account.currency, gross_cents: amount_cents, net_cents: amount_cents),
+          update_user_balance: false
+        )
+        credit
+      end
+
+      credit.finish_manual_capital_paydown!
+    end
+  end
+
+  # Applies a saved repayment whose first delivery stopped before the balance changed. No-op once applied.
+  def finish_manual_capital_paydown!
+    ApplicationRecord.connected_to(role: :writing) do
+      reload
+      return self if automatic_capital_deduction? || balance_id.present? || balance_transaction.nil?
+
+      # Runs outside any other lock: it selects and locks a Balance.
+      balance_transaction.update_balance!
+      update!(balance: balance_transaction.balance)
+      self
+    end
   end
 
   def self.create_for_balance_change_on_stripe_account!(amount_cents_holding_currency:, merchant_account:, amount_cents_usd: nil)
@@ -352,17 +447,12 @@ class Credit < ApplicationRecord
     reversed_amount_cents_in_usd = credit.amount_cents
     reversed_amount_cents_in_holding_currency = credit.usd_cents_to_currency(credit.merchant_account.currency, credit.amount_cents)
 
-    # For Stripe sales that use a gumroad-managed custom connect account, we debit the Stripe account for the fee amount.
-    if credit.merchant_account.holder_of_funds == HolderOfFunds::STRIPE && credit.merchant_account.country == Compliance::Countries::USA.alpha2
-      # For gumroad-controlled Stripe accounts from the US, we can make new debit transfers.
-      # So we transfer the retained fee back to Gumroad's Stripe platform account.
-      Stripe::Transfer.create({ amount: credit.amount_cents.abs, currency: "usd", destination: Stripe::Account.retrieve.id, },
-                              { stripe_account: credit.merchant_account.charge_processor_merchant_id })
-    elsif credit.merchant_account.holder_of_funds == HolderOfFunds::STRIPE
-      # For non-US gumroad-controlled Stripe accounts, we cannot make debit transfers.
-      # So we try and reverse the retained fee amount from one of the old transfers made to that Stripe account.
-      net_amount_on_stripe_in_holding_currency = StripeChargeProcessor.debit_stripe_account_for_refund_fee(credit:)
-      reversed_amount_cents_in_holding_currency = -net_amount_on_stripe_in_holding_currency if net_amount_on_stripe_in_holding_currency.present?
+    if credit.merchant_account.holder_of_funds == HolderOfFunds::STRIPE
+      # No Stripe call here: the caller's transaction commits first. The holding amount below
+      # is the FX estimate; Refund#recover_pending_fee_retention! books the delta to what
+      # Stripe collected.
+      refund.fee_retention_pending = credit.amount_cents != 0
+      refund.save!
     end
 
     balance_transaction_amount = BalanceTransaction::Amount.new(
@@ -486,8 +576,39 @@ class Credit < ApplicationRecord
   end
 
   private
+    def capital_holding_currency
+      stripe_loan_paydown_currency.presence || merchant_account.currency
+    end
+
+    # Only omitted keys go unchecked, so a nil from the event fails rather than matching anything.
+    # A redelivery doesn't re-resolve the sale, so the handler leaves the purchase unchecked.
+    def capital_deduction_matches?(merchant_account: :unchecked, amount_cents: :unchecked, currency: :unchecked, reason: :unchecked,
+                                   financing_paydown_purchase_id: :unchecked)
+      (merchant_account == :unchecked || [merchant_account_id, user_id] == [merchant_account&.id, merchant_account&.user_id]) &&
+        (amount_cents == :unchecked || self.amount_cents == amount_cents) &&
+        (currency == :unchecked || capital_holding_currency == currency) &&
+        (reason == :unchecked || reason == AUTOMATIC_CAPITAL_WITHHOLDING) &&
+        (financing_paydown_purchase_id == :unchecked || self.financing_paydown_purchase_id == financing_paydown_purchase_id)
+    end
+
+    def verify_capital_balance_transaction!(transaction)
+      issued_cents = transaction.issued_amount_net_cents
+      matches = [transaction.user_id, transaction.merchant_account_id] == [user_id, merchant_account_id] &&
+        [transaction.purchase_id, transaction.refund_id, transaction.dispute_id].all?(&:nil?) &&
+        transaction.holding_amount_currency == capital_holding_currency &&
+        [transaction.holding_amount_gross_cents, transaction.holding_amount_net_cents].all?(amount_cents) &&
+        transaction.issued_amount_currency == Currency::USD &&
+        transaction.issued_amount_gross_cents == issued_cents &&
+        # Legacy deductions were rated when their transaction was written; only the sign is checkable.
+        (stripe_loan_paydown_usd_cents.nil? ? issued_cents * amount_cents >= 0 : issued_cents == stripe_loan_paydown_usd_cents)
+      raise ArgumentError, "Capital deduction balance transaction does not match its credit" unless matches
+
+      transaction
+    end
+
     def validate_associated_entity
       return if crediting_user || chargebacked_purchase || returned_payment || refund || financing_paydown_purchase || fee_retention_refund || backtax_agreement
+      return if automatic_capital_deduction?
 
       errors.add(:base, "A crediting user, chargebacked purchase, returned payment, refund, financing_paydown_purchase, fee_retention_refund or backtax_agreement must be provided.")
     end

@@ -51,6 +51,7 @@ class Commission < ApplicationRecord
 
     completion_purchase = build_completion_purchase(completion_purchase_attributes)
     completion_purchase.inherit_offer_code_from(deposit_purchase)
+    completion_purchase.inherit_direct_affiliate_from(deposit_purchase, eligible: ->(direct_affiliate) { direct_affiliate.alive? })
 
     if completion_tip_value_cents.positive?
       # Presentment accounting reads value_usd_cents; schema default is 0 if omitted.
@@ -71,7 +72,10 @@ class Commission < ApplicationRecord
       completion_purchase.process!
 
       if completion_purchase.errors.present?
-        raise ActiveRecord::RecordInvalid.new(completion_purchase)
+        # mark_failed! in the ensure below re-saves the purchase, and that save clears the
+        # errors its validators added — so carry them here or the seller only sees a generic toast.
+        completion_purchase.errors.full_messages.each { |message| errors.add(:base, message) }
+        raise ActiveRecord::RecordInvalid.new(self)
       end
 
       self.completion_purchase = completion_purchase

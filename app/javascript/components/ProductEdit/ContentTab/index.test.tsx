@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
-import { cleanup, render, act, fireEvent } from "@testing-library/react";
+import { cleanup, render, act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
 import * as React from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, assert, describe, expect, it, vi } from "vitest";
 
+import { buildDeletionOperations } from "$app/data/product_save_contract";
+import { cast } from "$app/utils/cast";
 import { PICKED_FILE_SNAPSHOT_LIMIT_BYTES } from "$app/utils/snapshotPickedFile";
 
 import { ContentTabContent, rawDocContainsNode } from "$app/components/ProductEdit/ContentTab";
@@ -17,6 +19,13 @@ let mountedEditor: Editor | null = null;
 // vite.config.ts replaces the bare `SSR` identifier at build time.
 Object.assign(globalThis, { SSR: false });
 
+// The toolbar's `custom` slot holds the real entry points (link, upload, disable-downloads);
+// it stays unrendered everywhere else so a toolbar item can't affect an unrelated assertion.
+const toolbarCustom = vi.hoisted((): { render: boolean; openPopover: string | null } => ({
+  render: false,
+  openPopover: null,
+}));
+
 const context = vi.hoisted(() => ({
   id: "product-id",
   product: {},
@@ -29,6 +38,7 @@ const context = vi.hoisted(() => ({
   richContentIdMappings: {},
   fileIdMappings: {},
   richContentRemovedFileEmbedIds: {},
+  deletedFileIds: new Set<string>(),
 }));
 
 vi.mock("$app/components/ProductEdit/state", async (importOriginal) => {
@@ -41,6 +51,7 @@ vi.mock("$app/components/ProductEdit/state", async (importOriginal) => {
 
 vi.mock("$app/components/RichTextEditor", async (importOriginal) => {
   const mod = await importOriginal<typeof import("$app/components/RichTextEditor")>();
+  const { Popover } = await import("$app/components/Popover");
   return {
     ...mod,
     useRichTextEditor: (options: Parameters<typeof mod.useRichTextEditor>[0]) => {
@@ -48,7 +59,11 @@ vi.mock("$app/components/RichTextEditor", async (importOriginal) => {
       mountedEditor = editor;
       return editor;
     },
-    RichTextEditorToolbar: () => null,
+    RichTextEditorToolbar: ({ custom }: { custom?: React.ReactNode }) => (toolbarCustom.render ? custom : null),
+    // The sibling toolbar items need the toolbar's own tooltip context, which the mock drops, so
+    // only the popover named in `openPopover` renders: its real menu, already open.
+    PopoverMenuItem: ({ name, children }: { name: string; children: React.ReactNode }) =>
+      toolbarCustom.openPopover === name ? <Popover open>{children}</Popover> : null,
     useImageUploadSettings: () => ({ isUploading: false, onUpload: () => {}, allowedExtensions: [] }),
   };
 });
@@ -57,17 +72,32 @@ vi.mock("$app/components/ProductEdit/Layout", async (importOriginal) => {
   const mod = await importOriginal<typeof import("$app/components/ProductEdit/Layout")>();
   return { ...mod, useProductUrl: () => "#" };
 });
-const scheduledUploads = vi.hoisted((): { file: File; onComplete: () => void }[] => []);
+const scheduledUploads = vi.hoisted(
+  (): { file: File; cancellationKey: string; onComplete: () => void; onError: () => void }[] => [],
+);
+const cancelUpload = vi.hoisted(() => vi.fn());
+// Evaporate returns an error string instead of an index when it rejects a file up front.
+const scheduleResult = vi.hoisted((): { value: string | number } => ({ value: 0 }));
 vi.mock("$app/components/EvaporateUploader", async (importOriginal) => {
   const mod = await importOriginal<typeof import("$app/components/EvaporateUploader")>();
   return {
     ...mod,
     useEvaporateUploader: () => ({
-      scheduleUpload: ({ file, onComplete }: { file: File; onComplete: () => void }) => {
-        scheduledUploads.push({ file, onComplete });
-        return 0;
+      scheduleUpload: ({
+        file,
+        cancellationKey,
+        onComplete,
+        onError,
+      }: {
+        file: File;
+        cancellationKey: string;
+        onComplete: () => void;
+        onError: () => void;
+      }) => {
+        scheduledUploads.push({ file, cancellationKey, onComplete, onError });
+        return scheduleResult.value;
       },
-      cancelUpload: () => {},
+      cancelUpload,
     }),
   };
 });
@@ -78,7 +108,8 @@ vi.mock("$app/components/S3UploadConfig", async (importOriginal) => {
     useS3UploadConfig: () => ({ generateS3KeyForUpload: () => ({ s3key: "key", fileUrl: "url" }) }),
   };
 });
-vi.mock("$app/components/useIsAboveBreakpoint", () => ({ useIsAboveBreakpoint: () => true }));
+const viewport = vi.hoisted(() => ({ isDesktop: true }));
+vi.mock("$app/components/useIsAboveBreakpoint", () => ({ useIsAboveBreakpoint: () => viewport.isDesktop }));
 vi.mock("$app/components/ReviewForm", () => ({ ReviewForm: () => null }));
 vi.mock("$app/components/UpsellSelectModal", () => ({ UpsellSelectModal: () => null }));
 vi.mock("$app/components/TestimonialSelectModal", () => ({ TestimonialSelectModal: () => null }));
@@ -86,22 +117,23 @@ vi.mock("$app/components/ProductEdit/ContentTab/EpubNudge", () => ({ EpubNudge: 
 const sortable = vi.hoisted(() => ({ echoList: false }));
 vi.mock("react-sortablejs", () => ({
   default: ({ children }: { children: React.ReactNode }) => children,
-  // Production Sortable writes `list` back through setList during layout.
-  // Off by default so other tests keep a silent stub; the switch-overwrite
-  // case turns it on to reproduce that write.
+  // Echo layout writes only in the switch-overwrite regression.
+  // Preserve the container because Sortable uses raw child indices.
   ReactSortable: ({
     children,
     list,
     setList,
+    tag: Tag = "div",
   }: {
     children: React.ReactNode;
     list: unknown[];
     setList: (next: unknown[]) => void;
+    tag?: React.ElementType;
   }) => {
     React.useLayoutEffect(() => {
       if (sortable.echoList) setList(list);
     }, [list, setList]);
-    return children;
+    return <Tag data-testid="sortable">{children}</Tag>;
   },
 }));
 const alerts = vi.hoisted((): { message: string; level: string }[] => []);
@@ -114,7 +146,10 @@ afterEach(() => {
   mountedEditor = null;
   alerts.length = 0;
   scheduledUploads.length = 0;
+  cancelUpload.mockReset();
+  scheduleResult.value = 0;
   sortable.echoList = false;
+  viewport.isDesktop = true;
 });
 
 const getMountedEditor = () => {
@@ -623,6 +658,7 @@ const attachToolbarFiles = (input: HTMLInputElement, picked: File[]) => {
     configurable: true,
     // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- minimal FileList for the handler
     value: {
+      ...picked,
       length: picked.length,
       item: (index: number) => picked[index] ?? null,
       [Symbol.iterator]: () => picked[Symbol.iterator](),
@@ -672,6 +708,113 @@ it("uploads a snapshot copy of a small picked file and resets the toolbar input"
   expect(valueWrites).toEqual([""]);
 });
 
+const pickedVideos = (names: string[]) => names.map((name) => new File(["x"], name, { type: "video/mp4" }));
+
+const fileEmbedGroupOrder = () => {
+  const groups: string[][] = [];
+  getMountedEditor().state.doc.forEach((node) => {
+    if (node.type.name !== "fileEmbedGroup") return;
+    const ids: string[] = [];
+    node.forEach((child) => ids.push(String(child.attrs.id)));
+    groups.push(ids);
+  });
+  return groups;
+};
+
+it("keeps the page order when the seller uploads files in several batches", async () => {
+  const { product, input } = await renderToolbarPicker();
+
+  for (const batch of [
+    ["a1.mp4", "a2.mp4", "a3.mp4"],
+    ["b1.mp4", "b2.mp4", "b3.mp4"],
+  ]) {
+    attachToolbarFiles(input, pickedVideos(batch));
+    await act(async () => {
+      fireEvent.change(input);
+    });
+  }
+
+  // product.files is appended in pick order, so the page must list the batches in that order.
+  expect(fileEmbedGroupOrder().flat()).toEqual(product.files.map((file) => file.id));
+});
+
+const docShape = () => {
+  const parts: string[] = [];
+  getMountedEditor().state.doc.forEach((node) => {
+    if (node.type.name === "fileEmbedGroup") {
+      const ids: string[] = [];
+      node.forEach((child) => ids.push(String(child.attrs.id)));
+      parts.push(`group(${ids.length})`);
+    } else if (node.type.name === "fileEmbed") parts.push("file");
+    else parts.push(node.type.name);
+  });
+  return parts;
+};
+
+const pickedEmbedIds = () => {
+  const ids: string[] = [];
+  getMountedEditor().state.doc.forEach((node) => {
+    if (node.type.name === "fileEmbedGroup") node.forEach((child) => ids.push(String(child.attrs.id)));
+    else if (node.type.name === "fileEmbed") ids.push(String(node.attrs.id));
+  });
+  return ids;
+};
+
+it("keeps the page order when the batches are picked with the caret inside the text", async () => {
+  const { product, input } = await renderToolbarPicker();
+  // A block inserted inside a paragraph splits it, so the group does not land at the caret position.
+  getMountedEditor().commands.setTextSelection(2);
+
+  for (const batch of [
+    ["a1.mp4", "a2.mp4", "a3.mp4"],
+    ["b1.mp4", "b2.mp4", "b3.mp4"],
+  ]) {
+    attachToolbarFiles(input, pickedVideos(batch));
+    await act(async () => {
+      fireEvent.change(input);
+    });
+  }
+
+  expect(fileEmbedGroupOrder()).toEqual([
+    product.files.slice(0, 3).map((file) => file.id),
+    product.files.slice(3).map((file) => file.id),
+  ]);
+});
+
+it("keeps a file picked after a batch below that batch when the caret is inside the text", async () => {
+  const { product, input } = await renderToolbarPicker();
+  getMountedEditor().commands.setTextSelection(2);
+
+  attachToolbarFiles(input, pickedVideos(["a1.mp4", "a2.mp4", "a3.mp4"]));
+  await act(async () => {
+    fireEvent.change(input);
+  });
+  attachToolbarFile(input, new File(["x"], "b.mp4", { type: "video/mp4" }));
+  await act(async () => {
+    fireEvent.change(input);
+  });
+
+  expect(docShape()).toEqual(["paragraph", "group(3)", "file", "paragraph"]);
+  expect(pickedEmbedIds()).toEqual(product.files.map((file) => file.id));
+});
+
+it("keeps the page order when the seller uploads one file at a time", async () => {
+  const { product, input } = await renderToolbarPicker();
+
+  for (const name of ["a.mp4", "b.mp4", "c.mp4"]) {
+    attachToolbarFile(input, new File(["x"], name, { type: "video/mp4" }));
+    await act(async () => {
+      fireEvent.change(input);
+    });
+  }
+
+  const embedded: string[] = [];
+  getMountedEditor().state.doc.forEach((node) => {
+    if (node.type.name === "fileEmbed") embedded.push(String(node.attrs.id));
+  });
+  expect(embedded).toEqual(product.files.map((file) => file.id));
+});
+
 it("does not reset an over-budget pick until Evaporate completes", async () => {
   const { input } = await renderToolbarPicker();
   const picked = new File(["x"], "huge.mp4", { type: "video/mp4" });
@@ -691,6 +834,93 @@ it("does not reset an over-budget pick until Evaporate completes", async () => {
     uploaded.onComplete();
   });
   expect(valueWrites).toEqual([""]);
+});
+
+it("marks the row failed and tells the seller when an upload errors out", async () => {
+  const { product, input } = await renderToolbarPicker();
+  attachToolbarFile(input, new File(["x"], "huge.zip", { type: "application/zip" }));
+
+  await act(async () => {
+    fireEvent.change(input);
+  });
+
+  const upload = scheduledUploads[0];
+  const scheduled = product.files.at(-1);
+  if (!upload) throw new Error("No upload was scheduled");
+  if (!scheduled) throw new Error("Picked file was not added");
+  expect(upload.cancellationKey).toBe(`file_${scheduled.id}`);
+
+  await act(async () => {
+    upload.onError();
+  });
+
+  // A failed upload has to stop counting as in-flight, or Save changes stays
+  // disabled for the rest of the session.
+  expect(scheduled.status.type === "unsaved" && scheduled.status.uploadStatus.type).toBe("failed");
+  expect(alerts).toEqual([
+    { message: 'Could not upload huge.zip. Select "Upload again" on the file to retry.', level: "error" },
+  ]);
+  expect(cancelUpload).toHaveBeenCalledWith(`file_${scheduled.id}`);
+});
+
+it("restarts a failed upload in place with the file the seller picks again", async () => {
+  const { product, input } = await renderToolbarPicker();
+  attachToolbarFile(input, new File(["x"], "huge.zip", { type: "application/zip" }));
+  await act(async () => {
+    fireEvent.change(input);
+  });
+  const failed = product.files.at(-1);
+  if (!failed) throw new Error("Picked file was not added");
+  await act(async () => {
+    scheduledUploads[0]?.onError();
+  });
+
+  // Set while it was uploading: the retry keeps the description but drops what fit the old file type.
+  Object.assign(failed, { description: "Field notes", isbn: "978-3-16-148410-0", pdf_stamp_enabled: true });
+
+  const fileEmbed = getMountedEditor().extensionManager.extensions.find((ext) => ext.name === FileEmbed.name);
+  const onRetryUpload = fileEmbed?.options.getConfig?.()?.onRetryUpload;
+  if (!onRetryUpload) throw new Error("FileEmbed retry hook was not wired");
+  const repicked = new File(["xy"], "huge-v2.zip", { type: "application/zip" });
+  const retryInput = document.createElement("input");
+  retryInput.type = "file";
+  attachToolbarFile(retryInput, repicked);
+  await act(async () => {
+    onRetryUpload(failed.id, retryInput);
+  });
+
+  // Same id, so every embed of the file keeps its place in the content.
+  const retried = product.files.find((file) => file.id === failed.id);
+  expect(product.files).toHaveLength(1);
+  expect(scheduledUploads[1]?.cancellationKey).toBe(`file_${failed.id}`);
+  // A small pick is copied first, like the toolbar's, so the handle can be released.
+  expect(scheduledUploads[1]?.file).not.toBe(repicked);
+  expect(scheduledUploads[1]?.file.name).toBe("huge-v2.zip");
+  expect(retried).toMatchObject({ display_name: "huge-v2", file_size: 2, description: "Field notes" });
+  expect(retried?.isbn).toBeUndefined();
+  expect(retried?.pdf_stamp_enabled).toBe(false);
+  expect(retried?.status.type === "unsaved" && retried.status.uploadStatus.type).toBe("uploading");
+
+  await act(async () => {
+    scheduledUploads[1]?.onComplete();
+  });
+  const completed = product.files.find((file) => file.id === failed.id);
+  expect(completed?.status.type === "unsaved" && completed.status.uploadStatus.type).toBe("uploaded");
+});
+
+it("marks the row failed when Evaporate rejects the file up front", async () => {
+  const { product, input } = await renderToolbarPicker();
+  scheduleResult.value = "The file is too large.";
+  attachToolbarFile(input, new File(["x"], "huge.zip", { type: "application/zip" }));
+
+  await act(async () => {
+    fireEvent.change(input);
+  });
+
+  // Nothing will ever report progress for it, so leaving it "uploading" would block Save for good.
+  const rejected = product.files.at(-1);
+  expect(rejected?.status.type === "unsaved" && rejected.status.uploadStatus.type).toBe("failed");
+  expect(alerts).toEqual([{ message: "The file is too large.", level: "error" }]);
 });
 
 it("resets an over-budget pick when the seller cancels the upload", async () => {
@@ -735,6 +965,13 @@ it("ignores a second toolbar pick while an over-budget upload still needs the in
   });
   expect(scheduledUploads).toHaveLength(1);
   expect(scheduledUploads[0]?.file).toBe(first);
+  // A dropped pick has to say so: silence is what made the seller report a broken editor (gp#5601).
+  expect(alerts).toEqual([
+    {
+      message: "Wait for the files from your last pick to finish uploading, then pick this file again.",
+      level: "warning",
+    },
+  ]);
 
   await act(async () => {
     scheduledUploads[0]?.onComplete();
@@ -742,6 +979,36 @@ it("ignores a second toolbar pick while an over-budget upload still needs the in
   expect(valueWrites).toEqual([""]);
   expect(input.disabled).toBe(false);
 });
+
+it("tells the seller the toolbar picker is busy instead of doing nothing", async () => {
+  toolbarCustom.render = true;
+  toolbarCustom.openPopover = "Upload files";
+  try {
+    const { input } = await renderToolbarPicker();
+    const first = new File(["x"], "huge.mp4", { type: "video/mp4" });
+    Object.defineProperty(first, "size", { value: PICKED_FILE_SNAPSHOT_LIMIT_BYTES + 1 });
+    attachToolbarFile(input, first);
+
+    await act(async () => {
+      fireEvent.change(input);
+    });
+    expect(input.disabled).toBe(true);
+    expect(alerts).toEqual([]);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Computer files" }));
+    // Nothing opens and the seller is told why, instead of a dead menu item (gp#5601).
+    expect(alerts).toEqual([
+      {
+        message: "Wait for the files from your last pick to finish uploading, then pick this file again.",
+        level: "warning",
+      },
+    ]);
+  } finally {
+    toolbarCustom.render = false;
+    toolbarCustom.openPopover = null;
+  }
+});
+
 it("ignores a second toolbar pick while a mixed pick is still snapshotting", async () => {
   const waiters: { file: File; resolve: (buffer: ArrayBuffer) => void }[] = [];
   const originalArrayBuffer = File.prototype.arrayBuffer;
@@ -788,4 +1055,433 @@ it("ignores a second toolbar pick while a mixed pick is still snapshotting", asy
   } finally {
     File.prototype.arrayBuffer = originalArrayBuffer;
   }
+});
+
+it("keeps the mobile page-list summary row out of the Sortable's container", async () => {
+  viewport.isDesktop = false;
+  const product = buildProduct([
+    { id: "variant-paid", name: "Paid", rich_content: [makePage("page-a", "PAGE A"), makePage("page-b", "PAGE B")] },
+  ]);
+  context.product = product;
+
+  render(<ContentTabContent selectedVariantId="variant-paid" />);
+  await act(async () => {});
+
+  const summaryButton = [...document.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Table of contents:"),
+  );
+  assert(summaryButton, "The mobile page-list summary is rendered");
+  expect(document.querySelector('[data-testid="sortable"]')).toBeNull();
+
+  await act(async () => {
+    fireEvent.click(summaryButton);
+  });
+
+  const list = document.querySelector('[data-testid="sortable"]');
+  expect(list).not.toBeNull();
+  expect(document.body.textContent).toContain("Table of contents:");
+  expect(list?.textContent).not.toContain("Table of contents:");
+  expect(list?.querySelectorAll('[role="tab"]')).toHaveLength(2);
+});
+
+// The result of the bulk disable-downloads action belongs to the content tab, so it is asserted
+// through the real toolbar entry point — a broken callback wiring or Dismiss would fail here.
+const requestResponses = vi.hoisted((): unknown[] => []);
+vi.mock("$app/utils/request", () => ({
+  request: () => Promise.resolve({ ok: true, json: () => Promise.resolve(requestResponses.shift()) }),
+  ResponseError: class ResponseError extends Error {},
+}));
+// The toolbar's link item renders only inside the custom slot, where it has no toolbar context.
+vi.mock("$app/components/TiptapExtensions/Link", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("$app/components/TiptapExtensions/Link")>()),
+  LinkMenuItem: () => null,
+}));
+
+it("shows the bulk disable-downloads result in flow and lets the seller dismiss it", async () => {
+  Object.assign(globalThis, {
+    Routes: {
+      disable_downloads_for_all_files_link_path: (permalink: string) =>
+        `/links/${permalink}/disable_downloads_for_all_files`,
+    },
+  });
+  toolbarCustom.render = true;
+  context.product = buildProduct([{ id: "variant-paid", name: "Paid", rich_content: [] }]);
+  requestResponses.push({ disabled_count: 2, disabled_file_ids: [], ineligible_count: 1 });
+
+  try {
+    render(<ContentTabContent selectedVariantId="variant-paid" />);
+    await act(async () => {});
+
+    fireEvent.click(await screen.findByRole("button", { name: "Disable all downloads" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Yes, disable downloads" }));
+
+    const result = await screen.findByRole("status");
+    expect(result.textContent).toContain("Downloads are now off for 2 files.");
+    expect(result.textContent).toContain("1 file stays downloadable");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  } finally {
+    toolbarCustom.render = false;
+  }
+});
+
+describe("removing a file from the product", () => {
+  const file = (id: string, display_name: string, url: string) => ({
+    id,
+    display_name,
+    description: null,
+    extension: "PDF",
+    file_size: 1024,
+    is_pdf: true,
+    pdf_stamp_enabled: false,
+    hide_kindle_and_read_buttons: false,
+    is_streamable: false,
+    stream_only: false,
+    is_transcoding_in_progress: false,
+    url,
+    subtitle_files: [],
+    status: { type: "saved" as const },
+    thumbnail: null,
+  });
+  const embedPage = (id: string, fileId: string) =>
+    cast<ReturnType<typeof makePage>>({
+      id,
+      title: null,
+      description: {
+        type: "doc",
+        content: [
+          { type: "fileEmbed", attrs: { id: fileId, uid: `${fileId}-uid` } },
+          { type: "paragraph", content: [{ type: "text", text: `Page ${id}` }] },
+        ],
+      },
+      updated_at: "2026-01-01T00:00:00.000Z",
+    });
+  const embeddedFileIds = (node: unknown): unknown[] => {
+    if (typeof node !== "object" || node === null) return [];
+    const { type, attrs, content } = cast<{ type?: string; attrs?: { id?: unknown }; content?: unknown[] }>(node);
+    return [...(type === "fileEmbed" ? [attrs?.id] : []), ...(content ?? []).flatMap(embeddedFileIds)];
+  };
+
+  const workbook = file("file-workbook", "Workbook", "https://example.com/workbook.pdf");
+  const workbookCopy = file("file-workbook-copy", "Workbook", "https://example.com/workbook.pdf");
+  const orphan = file("file-orphan", "Orphan", "https://example.com/orphan.pdf");
+
+  const mount = async () => {
+    const product = buildProduct([
+      { id: "version-a", name: "A", rich_content: [embedPage("page-a", workbook.id)] },
+      { id: "version-b", name: "B", rich_content: [embedPage("page-b", workbookCopy.id)] },
+    ]);
+    product.files = [workbook, workbookCopy, orphan];
+    context.product = product;
+    // A fresh product per write, as the page's state does, so memoized reads see the change.
+    context.updateProduct = (update: unknown) => {
+      const next = { ...cast<Product>(context.product) };
+      // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- narrowing the update union for the fixture
+      if (typeof update === "function") (update as (p: Product) => void)(next);
+      else Object.assign(next, update);
+      context.product = next;
+    };
+    context.filesById = new Map(product.files.map((entry) => [entry.id, entry]));
+    Object.assign(globalThis, {
+      Routes: {
+        internal_product_existing_product_files_path: () => "/existing_product_files",
+        download_product_files_path: () => "/download",
+        read_product_file_path: (productId: string, fileId: string) => `/products/${productId}/read/${fileId}`,
+      },
+    });
+    const library = [
+      { ...workbook, attached_product_name: "Product" },
+      { ...orphan, attached_product_name: "Product" },
+      { ...file("file-elsewhere", "Elsewhere", "https://example.com/elsewhere.pdf"), attached_product_name: "Other" },
+    ];
+    Object.assign(context, { existingFiles: library });
+    requestResponses.push({ existing_files: library });
+    toolbarCustom.render = true;
+    toolbarCustom.openPopover = "Upload files";
+
+    const view = render(<ContentTabContent selectedVariantId="version-b" />);
+    await act(async () => {});
+    return {
+      current: () => cast<Product>(context.product),
+      rerender: () => view.rerender(<ContentTabContent selectedVariantId="version-b" />),
+    };
+  };
+  const openPicker = async () => {
+    fireEvent.click(screen.getByRole("menuitem", { name: "Existing product files" }));
+    await screen.findByRole("option", { name: /Orphan/u });
+  };
+  const status = (product: Product, id: string) => product.files.find((entry) => entry.id === id)?.status;
+
+  afterEach(() => {
+    toolbarCustom.render = false;
+    toolbarCustom.openPopover = null;
+    context.filesById = new Map();
+    context.deletedFileIds = new Set();
+    Object.assign(context, { existingFiles: [], fileIdMappings: {} });
+  });
+
+  it("takes back a block that undo restores for a file a save already deleted", async () => {
+    const { current, rerender } = await mount();
+    act(() => {
+      getMountedEditor().chain().setNodeSelection(0).deleteSelection().run();
+    });
+    // What a save that spent the removal leaves behind.
+    context.updateProduct((product: Product) => {
+      product.files = product.files.filter((entry) => entry.id !== workbookCopy.id);
+    });
+    context.deletedFileIds = new Set([workbookCopy.id]);
+    rerender();
+
+    await act(async () => {
+      getMountedEditor().commands.undo();
+      await Promise.resolve();
+    });
+
+    expect(embeddedFileIds(getMountedEditor().getJSON())).toEqual([]);
+    expect(embeddedFileIds(current().variants[1]?.rich_content[0]?.description ?? {})).toEqual([]);
+    expect(alerts).toContainEqual({
+      message: "This file was deleted from the product when you saved. Upload it again to add it back.",
+      level: "warning",
+    });
+  });
+
+  const deleteWorkbookCopyAndSave = (current: () => Product, rerender: () => void) => {
+    act(() => {
+      getMountedEditor().chain().setNodeSelection(0).deleteSelection().run();
+    });
+    // What a save that spent the removal leaves behind.
+    context.updateProduct((product: Product) => {
+      product.files = product.files.filter((entry) => entry.id !== workbookCopy.id);
+    });
+    context.filesById = new Map(current().files.map((entry) => [entry.id, entry]));
+    context.deletedFileIds = new Set([workbookCopy.id]);
+    rerender();
+  };
+
+  it.each([
+    ["a file of this product", "https://example.com/workbook.pdf"],
+    ["another product's file", "https://example.com/elsewhere.pdf"],
+  ])(
+    "takes back a pasted block for a file a save deleted, rather than resolving it to %s with the same url",
+    async (_case, url) => {
+      const { current, rerender } = await mount();
+      deleteWorkbookCopyAndSave(current, rerender);
+
+      await act(async () => {
+        getMountedEditor().view.pasteHTML(`<file-embed id="${workbookCopy.id}" url="${url}"></file-embed>`);
+        await Promise.resolve();
+      });
+
+      expect(embeddedFileIds(getMountedEditor().getJSON())).toEqual([]);
+      expect(embeddedFileIds(current().variants[1]?.rich_content[0]?.description ?? {})).toEqual([]);
+      expect(current().files.map((entry) => entry.id)).toEqual([workbook.id, orphan.id]);
+      expect(alerts).toContainEqual({
+        message: "This file was deleted from the product when you saved. Upload it again to add it back.",
+        level: "warning",
+      });
+    },
+  );
+
+  it("places a library file whose copy on this product a save deleted", async () => {
+    // A save that attaches another product's file maps that file's id to the copy it makes here.
+    Object.assign(context, { fileIdMappings: { "file-elsewhere": "file-elsewhere-copy" } });
+    context.deletedFileIds = new Set(["file-elsewhere-copy"]);
+    const { current } = await mount();
+    await openPicker();
+
+    fireEvent.click(screen.getByRole("heading", { name: "Elsewhere" }));
+    fireEvent.click(screen.getByRole("button", { name: "Select" }));
+    await act(async () => {});
+
+    // Placed under a fresh id, so the mapping to the deleted copy cannot claim it.
+    const placed = current().files.find((entry) => entry.display_name === "Elsewhere");
+    expect(placed?.id).not.toBe("file-elsewhere");
+    expect(placed?.url).toBe("https://example.com/elsewhere.pdf");
+    expect(embeddedFileIds(getMountedEditor().getJSON())).toContain(placed?.id);
+    expect(alerts).toEqual([]);
+  });
+
+  it("places a block pasted from a library file's product after a save deleted its copy here", async () => {
+    Object.assign(context, { fileIdMappings: { "file-elsewhere": "file-elsewhere-copy" } });
+    context.deletedFileIds = new Set(["file-elsewhere-copy"]);
+    const { current } = await mount();
+
+    await act(async () => {
+      getMountedEditor().view.pasteHTML(
+        '<file-embed id="file-elsewhere" url="https://example.com/elsewhere.pdf"></file-embed>',
+      );
+      await Promise.resolve();
+    });
+
+    expect(embeddedFileIds(current().variants[1]?.rich_content[0]?.description ?? {})).toContain("file-elsewhere");
+    expect(current().files.map((entry) => entry.id)).toContain("file-elsewhere");
+    expect(alerts).toEqual([]);
+  });
+
+  it("keeps a pasted library file's block when the tab mounts after a save deleted its copy", async () => {
+    // A block pasted from the library file's product attaches it again under its own id; only its first
+    // copy was mapped and deleted.
+    Object.assign(context, { fileIdMappings: { [workbookCopy.id]: "file-workbook-copy-copy" } });
+    context.deletedFileIds = new Set(["file-workbook-copy-copy"]);
+    const { current } = await mount();
+
+    act(() => {
+      getMountedEditor().chain().focus("end").insertContent("More").run();
+    });
+
+    expect(embeddedFileIds(getMountedEditor().getJSON())).toEqual([workbookCopy.id]);
+    expect(embeddedFileIds(current().variants[1]?.rich_content[0]?.description ?? {})).toEqual([workbookCopy.id]);
+  });
+
+  it("takes back a block undo restores under a library file's id after a save deleted its copy here", async () => {
+    // The block left the page while the save that copied the library file ran, and a later save deleted the copy.
+    Object.assign(context, { fileIdMappings: { "file-elsewhere": "file-elsewhere-copy" } });
+    context.deletedFileIds = new Set(["file-elsewhere-copy"]);
+    const { current } = await mount();
+
+    await act(async () => {
+      getMountedEditor().commands.insertContentAt(0, { type: "fileEmbed", attrs: { id: "file-elsewhere" } });
+      await Promise.resolve();
+    });
+
+    expect(embeddedFileIds(getMountedEditor().getJSON())).toEqual([workbookCopy.id]);
+    expect(embeddedFileIds(current().variants[1]?.rich_content[0]?.description ?? {})).toEqual([workbookCopy.id]);
+    expect(alerts).toContainEqual({
+      message: "This file was deleted from the product when you saved. Upload it again to add it back.",
+      level: "warning",
+    });
+  });
+
+  it("takes back a restored block that still carries the id the file had before a save mapped it", async () => {
+    Object.assign(context, { fileIdMappings: { "client-workbook": workbookCopy.id } });
+    const { current, rerender } = await mount();
+    deleteWorkbookCopyAndSave(current, rerender);
+
+    // History can hold the block under its upload id when it left the page while the mapping save ran.
+    await act(async () => {
+      getMountedEditor().commands.insertContentAt(0, { type: "fileEmbed", attrs: { id: "client-workbook" } });
+      await Promise.resolve();
+    });
+
+    expect(embeddedFileIds(getMountedEditor().getJSON())).toEqual([]);
+    expect(embeddedFileIds(current().variants[1]?.rich_content[0]?.description ?? {})).toEqual([]);
+    expect(alerts).toContainEqual({
+      message: "This file was deleted from the product when you saved. Upload it again to add it back.",
+      level: "warning",
+    });
+  });
+
+  it("takes back a restored block whose upload id maps through a copy a later save stored anew", async () => {
+    // The first copy was restored while its deleting save ran, so the next save stored it again as the
+    // copy that was then deleted.
+    Object.assign(context, {
+      fileIdMappings: { "client-workbook": "file-workbook-first-copy", "file-workbook-first-copy": workbookCopy.id },
+    });
+    const { current, rerender } = await mount();
+    deleteWorkbookCopyAndSave(current, rerender);
+
+    await act(async () => {
+      getMountedEditor().commands.insertContentAt(0, { type: "fileEmbed", attrs: { id: "client-workbook" } });
+      await Promise.resolve();
+    });
+
+    expect(embeddedFileIds(getMountedEditor().getJSON())).toEqual([]);
+    expect(embeddedFileIds(current().variants[1]?.rich_content[0]?.description ?? {})).toEqual([]);
+    expect(alerts).toContainEqual({
+      message: "This file was deleted from the product when you saved. Upload it again to add it back.",
+      level: "warning",
+    });
+  });
+
+  it.each([
+    ["an upload", "blob:https://example.com/workbook"],
+    ["a Dropbox file", "/products/product-id/files/download?product_file_ids%5B%5D=client-workbook"],
+  ])("takes back a restored block of %s that was dragged before a save mapped its id", async (_case, url) => {
+    Object.assign(context, { fileIdMappings: { "client-workbook": workbookCopy.id } });
+    const { current, rerender } = await mount();
+    deleteWorkbookCopyAndSave(current, rerender);
+
+    // A drag leaves the file's url on the block, the same marker a paste from another product carries.
+    await act(async () => {
+      getMountedEditor().commands.insertContentAt(0, { type: "fileEmbed", attrs: { id: "client-workbook", url } });
+      await Promise.resolve();
+    });
+
+    expect(embeddedFileIds(getMountedEditor().getJSON())).toEqual([]);
+    expect(alerts).toContainEqual({
+      message: "This file was deleted from the product when you saved. Upload it again to add it back.",
+      level: "warning",
+    });
+  });
+
+  it("removes a file when the seller deletes its last block, and keeps it when the block comes back", async () => {
+    const { current } = await mount();
+
+    act(() => {
+      getMountedEditor().chain().setNodeSelection(0).deleteSelection().run();
+    });
+    expect(buildDeletionOperations(current()).deleted_ids.files).toEqual([workbookCopy.id]);
+    expect(status(current(), workbook.id)).toEqual({ type: "saved" });
+
+    act(() => {
+      getMountedEditor().commands.undo();
+    });
+    expect(status(current(), workbookCopy.id)).toEqual({ type: "saved" });
+    expect(buildDeletionOperations(current()).deleted_ids.files).toBeUndefined();
+  });
+
+  it("lists a file no page embeds, and removes it", async () => {
+    const { current, rerender } = await mount();
+
+    const notice = screen.getByRole("status");
+    expect(notice.textContent).toContain("This file is attached to this product but not on any page.");
+    expect(within(notice).queryByRole("button", { name: /Workbook/u })).toBeNull();
+
+    fireEvent.click(within(notice).getByRole("button", { name: "Remove Orphan from this product" }));
+    expect(buildDeletionOperations(current()).deleted_ids.files).toEqual([orphan.id]);
+    rerender();
+    expect(screen.queryByText(/not on any page/u)).toBeNull();
+  });
+
+  it("puts a file no page embeds on the open page", async () => {
+    const { current, rerender } = await mount();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add Orphan to this page" }));
+
+    expect(embeddedFileIds(getMountedEditor().getJSON())).toContain(orphan.id);
+    expect(current().files.filter((entry) => entry.id === orphan.id)).toHaveLength(1);
+    rerender();
+    expect(screen.queryByText(/not on any page/u)).toBeNull();
+  });
+
+  it("offers no removal in the picker, and picks a file when the seller clicks its name", async () => {
+    await mount();
+    await openPicker();
+
+    expect(within(screen.getByRole("listbox")).queryAllByRole("button")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("heading", { name: "Orphan" }));
+    expect(screen.getByRole("option", { name: /Orphan/u }).querySelector("input[type=checkbox]")).toHaveProperty(
+      "checked",
+      true,
+    );
+  });
+
+  it("places a picked file no page shows as itself, and re-attaches one a page already shows", async () => {
+    const { current } = await mount();
+    await openPicker();
+
+    fireEvent.click(screen.getByRole("heading", { name: "Orphan" }));
+    fireEvent.click(screen.getByRole("heading", { name: "Workbook" }));
+    fireEvent.click(screen.getByRole("button", { name: "Select" }));
+
+    const files = current().files;
+    expect(files.filter((entry) => entry.id === orphan.id)).toHaveLength(1);
+    const workbooks = files.filter((entry) => entry.display_name === "Workbook").map((entry) => entry.id);
+    expect(workbooks).toHaveLength(3);
+    const reattached = workbooks.find((id) => id !== workbook.id && id !== workbookCopy.id);
+    expect(embeddedFileIds(getMountedEditor().getJSON())).toEqual(
+      expect.arrayContaining([workbookCopy.id, orphan.id, reattached]),
+    );
+  });
 });

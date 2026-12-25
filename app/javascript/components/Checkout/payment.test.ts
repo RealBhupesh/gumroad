@@ -1,4 +1,3 @@
-import typia from "typia";
 import { describe, expect, it, vi } from "vitest";
 
 import type { SurchargesResponse } from "$app/data/customer_surcharge";
@@ -6,6 +5,7 @@ import type { CurrencyCode } from "$app/utils/currency";
 
 import {
   canDisplayBuyerCurrencyQuote,
+  canUsePaypalOneTimeOrder,
   canUseStripePaymentElement,
   canUseStripePaymentElementClientConfirm,
   computeTip,
@@ -14,19 +14,26 @@ import {
   getChargeTodayPrice,
   getConfiguredDirectListedCurrency,
   getFutureInstallmentsTotal,
+  getPaymentSplit,
   getLoadedDirectListedAmountToken,
+  getPayLabel,
   getSelectableDirectListedCurrency,
   getStripePaymentElementAmount,
   getStripePaymentElementMountCurrency,
+  getServerConfirmDirectListedCurrency,
+  getDirectListedAllocationCurrency,
   getStripePaymentElementPresentment,
   isCardReadyToPay,
   isSubmitDisabled,
   paymentMethodTypesForMountCurrency,
+  quoteWillBeFree,
+  normalizePayPalCountryCode,
   reduceCheckoutState,
   requiresPaymentElementReusablePaymentMethod,
   requiresReusablePaymentMethodForCardCollection,
   requiresReusablePaymentMethod,
   shouldSuppressClientConfirmWallets,
+  saveCardSuppressesBuyerCurrencyQuote,
   STRIPE_ELEMENTS_MODE_FOR_PAYMENT_INTENT,
   STRIPE_ELEMENTS_MODE_FOR_SETUP_INTENT,
   type CheckoutPaymentConfig,
@@ -89,6 +96,7 @@ const futureChargePaymentElementConfig: CheckoutPaymentConfig = {
 
 const cardElementConfig: CheckoutPaymentConfig = {
   integration: "card_element",
+  stripe_link_enabled: true,
   fallback_reason: "stripe_payment_element_flag_disabled",
   disable_wallets: false,
   request_apple_pay_merchant_tokens: false,
@@ -182,6 +190,8 @@ const product = (overrides: Partial<Product> = {}): Product => ({
   customFields: [],
   bundleProductCustomFields: [],
   supportsPaypal: null,
+  paypalCardFundingDisabled: false,
+  listedCurrency: "usd",
   testPurchase: false,
   requirePayment: true,
   hasFreeTrial: false,
@@ -236,6 +246,7 @@ const state = (overrides: Partial<State> = {}): State => ({
   checkoutPaymentStale: false,
   resumeSubmitAfterCheckoutPayment: false,
   validationFailedCount: 0,
+  awaitingBuyerConfirmation: false,
   status: { type: "input", errors: new Set() },
   recaptchaKey: null,
   recaptchaScoreBased: false,
@@ -246,6 +257,509 @@ const state = (overrides: Partial<State> = {}): State => ({
   acknowledgedEmails: new Set(),
   requireEmailTypoAcknowledgment: false,
   ...overrides,
+});
+
+describe("a shipping country the physical cart doesn't cover", () => {
+  const physical = (shippableCountryCodes: string[]) =>
+    product({ permalink: "lamp", name: "Lamp", requireShipping: true, nativeType: "physical", shippableCountryCodes });
+  const digitalWithAddress = product({
+    permalink: "zine",
+    name: "Zine",
+    requireShipping: true,
+    shippableCountryCodes: [],
+  });
+  const arrive = (products: Product[], country = "US") =>
+    reduceCheckoutState(state({ country, products: [] }), { type: "update-products", products });
+
+  it("leaves the country unchosen, remembering the one it can't ship to, until the buyer picks one", () => {
+    const checkout = arrive([physical(["CA", "DE"])]);
+
+    expect(checkout.country).toBe("");
+    expect(checkout.unshippableCountry).toBe("US");
+    expect(isSubmitDisabled(checkout)).toBe(true);
+    for (const type of ["offer", "validate"] as const) {
+      expect(reduceCheckoutState(checkout, { type }).status.type).toBe("input");
+    }
+    expect(reduceCheckoutState({ ...checkout, surcharges: state().surcharges }, { type: "validate" }).status).toEqual({
+      type: "input",
+      errors: new Set(["country"]),
+    });
+
+    const chosen = reduceCheckoutState(checkout, { type: "set-value", country: "CA" });
+    expect(chosen.country).toBe("CA");
+    expect(chosen.unshippableCountry).toBeNull();
+    expect(chosen.surcharges.type).toBe("pending");
+
+    // Only a country the physical items can't reach is cleared.
+    expect(arrive([physical(["US", "CA"])]).country).toBe("US");
+    expect(arrive([digitalWithAddress]).country).toBe("US");
+    expect(arrive([product({ ...physical([]), shipsNowhere: true })]).country).toBe("US");
+  });
+
+  it("brings back the buyer's own country once the cart can ship there, and never picks another", () => {
+    const unchosen = arrive([physical(["CA", "DE"])]);
+
+    expect(reduceCheckoutState(unchosen, { type: "update-products", products: [physical(["CA", "FR"])] }).country).toBe(
+      "",
+    );
+    expect(reduceCheckoutState(unchosen, { type: "update-products", products: [physical(["US"])] }).country).toBe("US");
+    expect(reduceCheckoutState(unchosen, { type: "update-products", products: [digitalWithAddress] }).country).toBe(
+      "US",
+    );
+  });
+});
+
+describe("a physical product that ships nowhere", () => {
+  const unshippable = product({
+    permalink: "poster",
+    name: "Poster",
+    requireShipping: true,
+    nativeType: "physical",
+    shippableCountryCodes: [],
+    shipsNowhere: true,
+  });
+  const shippable = product({
+    permalink: "shirt",
+    name: "Shirt",
+    requireShipping: true,
+    nativeType: "physical",
+    shippableCountryCodes: ["US", "CA"],
+  });
+  const digital = product({ permalink: "ebook", name: "Ebook", shippableCountryCodes: [] });
+  // Digital products that collect a shipping address send the same empty list, meaning any country.
+  const digitalWithAddress = product({
+    permalink: "zine",
+    name: "Zine",
+    requireShipping: true,
+    shippableCountryCodes: [],
+  });
+
+  it.each([
+    ["on its own", [unshippable]],
+    ["next to a shippable physical product", [shippable, unshippable]],
+    ["next to a digital product", [digital, unshippable]],
+  ])("refuses every submit path %s", (_, products) => {
+    const checkout = state({ products });
+
+    expect(isSubmitDisabled(checkout)).toBe(true);
+    for (const type of ["offer", "validate"] as const) {
+      expect(reduceCheckoutState(checkout, { type }).status).toEqual({
+        type: "input",
+        errors: new Set(["shippingUnavailable"]),
+      });
+    }
+  });
+
+  it.each([
+    ["a physical product with coverage", [shippable]],
+    ["a digital product", [digital]],
+    ["a digital product that collects a shipping address", [digitalWithAddress]],
+    ["a mixed cart whose physical product ships somewhere", [shippable, digital]],
+  ])("leaves %s purchasable", (_, products) => {
+    const checkout = state({ products });
+
+    expect(isSubmitDisabled(checkout)).toBe(false);
+    expect(reduceCheckoutState(checkout, { type: "validate" }).status.type).toBe("validating");
+  });
+});
+
+describe("pay label while a confirmation holds the submit open", () => {
+  const charging = state({ status: { type: "finished", paymentMethod: { type: "saved" } } as const });
+
+  it("reads as a charge in progress while the request is in flight", () => {
+    expect(getPayLabel(charging)).toBe("Processing...");
+  });
+
+  it("reads as Pay again while the checkout waits on the buyer's own confirmation", () => {
+    expect(
+      getPayLabel(reduceCheckoutState(charging, { type: "set-awaiting-buyer-confirmation", awaiting: true })),
+    ).toBe("Pay");
+  });
+
+  it("puts the amount on the label when a recap is known", () => {
+    const recap = { amount: "$49", paidLines: [] };
+    expect(getPayLabel(state({}), recap)).toBe("Pay $49");
+    expect(getPayLabel(state({}), null)).toBe("Pay");
+    expect(getPayLabel(state({ payLabel: "Pre-order" }), recap)).toBe("Pre-order");
+  });
+
+  it("keeps the caller's label override", () => {
+    expect(getPayLabel(state({ payLabel: "Pre-order" }))).toBe("Pre-order");
+  });
+
+  it("is cleared by cancel, so a later charge cannot inherit the label", () => {
+    const waiting = reduceCheckoutState(charging, { type: "set-awaiting-buyer-confirmation", awaiting: true });
+    expect(reduceCheckoutState(waiting, { type: "cancel" }).awaitingBuyerConfirmation).toBe(false);
+  });
+});
+
+describe("expired buyer-currency quote submission", () => {
+  const quotedState = (checkoutPayment: CheckoutPaymentConfig, expiresAt = "2000-01-01T00:00:00Z") => {
+    const s = state({ checkoutPayment });
+    if (s.surcharges.type !== "loaded") throw new Error("Expected loaded surcharges");
+    s.surcharges.result.buyer_currency_quote = {
+      token: "expired-token",
+      currency: "cad",
+      canonical_total_cents: 1000,
+      presentment_total_cents: 1400,
+      rate: 1.4,
+      subunit_to_unit: 100,
+      expires_at: expiresAt,
+      line_allocations: [
+        { permalink: "product-a", price_cents: 1400, tip_cents: 0, tax_cents: 0, shipping_cents: 0, total_cents: 1400 },
+      ],
+    };
+    return s;
+  };
+
+  it.each([buyerCurrencyPresentmentPaymentElementConfig, buyerCurrencyClientConfirmConfig])(
+    "requires a new submit after refreshing an expired quote on $integration",
+    (config) => {
+      for (const type of ["offer", "validate", "start-payment"] as const) {
+        const expired = quotedState(config);
+        const refused = reduceCheckoutState(expired, { type });
+        expect(refused.status.type).toBe("input");
+        expect(refused.surcharges.type).toBe("pending");
+        expect(refused.resumeSubmitAfterCheckoutPayment).toBe(false);
+        expect(refused.warning).toContain("review the updated total");
+        expect(refused.buyerCurrencyRemint?.surcharges).toEqual(
+          expired.surcharges.type === "loaded" ? expired.surcharges.result : null,
+        );
+        const loading = reduceCheckoutState(refused, {
+          type: "set-value",
+          surcharges: { type: "loading", requestId: 1, abort: vi.fn() },
+        });
+        const fresh = quotedState(config, "2999-01-01T00:00:00Z");
+        if (fresh.surcharges.type !== "loaded" || !fresh.surcharges.result.buyer_currency_quote)
+          throw new Error("Expected loaded quote");
+        const result = {
+          ...fresh.surcharges.result,
+          buyer_currency_quote: {
+            ...fresh.surcharges.result.buyer_currency_quote,
+            token: "fresh-token",
+            presentment_total_cents: 1500,
+            line_allocations: [
+              {
+                permalink: "product-a",
+                price_cents: 1500,
+                tip_cents: 0,
+                tax_cents: 0,
+                shipping_cents: 0,
+                total_cents: 1500,
+              },
+            ],
+          },
+        };
+        const refreshed = reduceCheckoutState(loading, { type: "surcharges-fetch-succeeded", requestId: 1, result });
+        expect(refreshed.status.type).toBe("input");
+        expect(getStripePaymentElementAmount(refreshed)).toBe(1500);
+        expect(reduceCheckoutState(refreshed, { type: "validate" }).status.type).toBe("validating");
+      }
+    },
+  );
+
+  it("keeps fresh, absent-quote, PayPal, server-confirm saved-card and direct-listed controls unchanged", () => {
+    const fresh = quotedState(buyerCurrencyClientConfirmConfig, "2999-01-01T00:00:00Z");
+    for (const s of [
+      fresh,
+      state(),
+      { ...quotedState(buyerCurrencyClientConfirmConfig), paymentMethod: "paypal" as const },
+      // The save-card box suppresses the quote on the server-confirm lane, where a kept card
+      // moves the charge to canonical USD, so an expired quote there is not submitted. On the
+      // client-confirm lane the box changes nothing and the quote still expires into a refresh.
+      { ...quotedState(buyerCurrencyPresentmentPaymentElementConfig), willSaveCard: true },
+      quotedState(directListedCardConfig),
+    ]) {
+      expect(reduceCheckoutState(s, { type: "offer" }).status.type).toBe("offering");
+      expect(reduceCheckoutState(s, { type: "offer" }).surcharges.type).toBe("loaded");
+    }
+  });
+
+  it("drops late credentials and CAPTCHA after expiry refresh without reusing their authorization", () => {
+    const expired = quotedState(buyerCurrencyClientConfirmConfig);
+    const paymentMethod = { type: "saved" } as const;
+    for (const s of [
+      { ...expired, status: { type: "starting" } as const },
+      { ...expired, status: { type: "captcha", paymentMethod } as const },
+    ]) {
+      const action =
+        s.status.type === "starting"
+          ? ({ type: "set-payment-method", paymentMethod } as const)
+          : ({ type: "set-recaptcha-response", recaptchaResponse: "late" } as const);
+      const refreshed = reduceCheckoutState(s, action);
+      expect(refreshed.status.type).toBe("input");
+      expect(refreshed.surcharges.type).toBe("pending");
+      expect(reduceCheckoutState(refreshed, action).status.type).toBe("input");
+    }
+  });
+
+  it("does not release an in-flight order on a queued tab-focus action", () => {
+    const s = {
+      ...quotedState(buyerCurrencyClientConfirmConfig),
+      status: { type: "finished", paymentMethod: { type: "saved" } } as const,
+    };
+    expect(reduceCheckoutState(s, { type: "refresh-expired-buyer-currency-quote" })).toBe(s);
+    expect(reduceCheckoutState(s, { type: "set-payment-method", paymentMethod: { type: "saved" } })).toBe(s);
+    expect(reduceCheckoutState(s, { type: "set-recaptcha-response", recaptchaResponse: "late" })).toBe(s);
+  });
+
+  it("preserves status.errors when refreshing an expired quote", () => {
+    const expired = {
+      ...quotedState(buyerCurrencyClientConfirmConfig),
+      status: { type: "input" as const, errors: new Set(["zipCode", "email"]) },
+    };
+    const refreshed = reduceCheckoutState(expired, { type: "validate" });
+    expect(refreshed.status.type).toBe("input");
+    if (refreshed.status.type === "input") {
+      expect(refreshed.status.errors).toEqual(new Set(["zipCode", "email"]));
+    }
+  });
+
+  it("forces status back to input on every beforeSubmit abort path", () => {
+    const base = quotedState(buyerCurrencyClientConfirmConfig);
+    if (base.surcharges.type !== "loaded") throw new Error("expected loaded");
+
+    const refreshed = reduceCheckoutState(
+      { ...base, status: { type: "finished", paymentMethod: { type: "saved" } } },
+      { type: "refresh-expired-buyer-currency-quote", beforeSubmit: true },
+    );
+    expect(refreshed.status.type).toBe("input");
+    expect(refreshed.surcharges.type).toBe("pending");
+
+    const aborted = reduceCheckoutState(
+      {
+        ...base,
+        status: { type: "finished", paymentMethod: { type: "saved" } },
+        surcharges: { type: "pending" },
+        buyerCurrencyRemint: { surcharges: base.surcharges.result, previousCurrency: "cad" },
+      },
+      { type: "refresh-expired-buyer-currency-quote", beforeSubmit: true },
+    );
+    expect(aborted.status.type).toBe("input");
+
+    const retried = reduceCheckoutState(
+      {
+        ...base,
+        status: { type: "finished", paymentMethod: { type: "saved" } },
+        surcharges: { type: "error" },
+        buyerCurrencyRemint: { surcharges: base.surcharges.result, previousCurrency: "cad" },
+        warning: "The local-currency price changed or expired. Please review the updated total and try again.",
+      },
+      { type: "refresh-expired-buyer-currency-quote", beforeSubmit: true },
+    );
+    expect(retried.status.type).toBe("input");
+    expect(retried.surcharges.type).toBe("pending");
+  });
+
+  it("does not intercept expired quotes on Subscriptions/Manage (not_checkout CardElement)", () => {
+    const manage = quotedState({
+      ...cardElementConfig,
+      fallback_reason: "not_checkout",
+    });
+    const next = reduceCheckoutState(manage, { type: "offer" });
+    expect(next.status.type).toBe("offering");
+    expect(next.surcharges.type).toBe("loaded");
+    expect(next.warning ?? null).toBeNull();
+  });
+
+  it("still refreshes expired quotes on ordinary CardElement checkout", () => {
+    const checkout = quotedState(cardElementConfig);
+    const next = reduceCheckoutState(checkout, { type: "offer" });
+    expect(next.status.type).toBe("input");
+    expect(next.surcharges.type).toBe("pending");
+    expect(next.warning).toContain("review the updated total");
+  });
+
+  it("clears the FX review warning after the buyer pays again or edits the cart", () => {
+    const expired = quotedState(buyerCurrencyClientConfirmConfig);
+    const reviewing = reduceCheckoutState(expired, { type: "validate" });
+    expect(reviewing.warning).toContain("review the updated total");
+    const loading = reduceCheckoutState(reviewing, {
+      type: "set-value",
+      surcharges: { type: "loading", requestId: 1, abort: vi.fn() },
+    });
+    const fresh = quotedState(buyerCurrencyClientConfirmConfig, "2999-01-01T00:00:00Z");
+    if (fresh.surcharges.type !== "loaded") throw new Error("expected loaded");
+    const ready = reduceCheckoutState(loading, {
+      type: "surcharges-fetch-succeeded",
+      requestId: 1,
+      result: fresh.surcharges.result,
+    });
+    expect(ready.warning).toContain("review the updated total");
+    const paying = reduceCheckoutState(ready, { type: "offer" });
+    expect(paying.status.type).toBe("offering");
+    expect(paying.warning).toBeNull();
+
+    const reviewingAgain = reduceCheckoutState(expired, { type: "validate" });
+    const edited = reduceCheckoutState(reviewingAgain, {
+      type: "set-value",
+      country: "CA",
+      state: "ON",
+    });
+    expect(edited.warning).toBeNull();
+    expect(edited.buyerCurrencyRemint).toBeNull();
+  });
+
+  it("keeps Retry reachable if a tip edit during review then fails to refresh", () => {
+    const expired = quotedState(buyerCurrencyClientConfirmConfig);
+    const reviewing = reduceCheckoutState(expired, { type: "validate" });
+    const tipped = reduceCheckoutState(reviewing, {
+      type: "set-value",
+      tip: { type: "fixed", amount: 100 },
+    });
+    expect(tipped.warning).toContain("review the updated total");
+    expect(tipped.buyerCurrencyRemint).not.toBeNull();
+    const loading = reduceCheckoutState(tipped, {
+      type: "set-value",
+      surcharges: { type: "loading", requestId: 7, abort: vi.fn() },
+    });
+    const failed = reduceCheckoutState(loading, { type: "surcharges-fetch-failed", requestId: 7 });
+    expect(failed.surcharges.type).toBe("error");
+    expect(failed.buyerCurrencyRemint).not.toBeNull();
+    expect(failed.warning).toContain("review the updated total");
+  });
+
+  it("refreshes at the expiry boundary and refuses malformed expiry", () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-09-08T12:00:00Z"));
+    try {
+      for (const expiry of ["2026-09-08T12:00:00Z", "invalid"]) {
+        expect(
+          reduceCheckoutState(quotedState(buyerCurrencyClientConfirmConfig, expiry), { type: "validate" }).surcharges
+            .type,
+        ).toBe("pending");
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+});
+
+describe("expired direct-listed amount token submission", () => {
+  const listedState = (checkoutPayment: CheckoutPaymentConfig, expiresAt = "2000-01-01T00:00:00Z") => {
+    const s = state({ checkoutPayment });
+    if (s.surcharges.type !== "loaded") throw new Error("Expected loaded surcharges");
+    s.surcharges.result.direct_listed_amount_token = "expired-listed-token";
+    s.surcharges.result.direct_listed_amount_token_expires_at = expiresAt;
+    s.surcharges.result.direct_listed_line_allocations = [
+      { permalink: "product-a", price_cents: 1500, tip_cents: 0, tax_cents: 0, shipping_cents: 0, total_cents: 1500 },
+    ];
+    return s;
+  };
+
+  it.each([directListedCardConfig, methodForcedEurConfig])(
+    "requires a new submit after refreshing an expired listed token on $elements_options.currency",
+    (config) => {
+      for (const type of ["offer", "validate", "start-payment"] as const) {
+        const expired = listedState(config);
+        const refused = reduceCheckoutState(expired, { type });
+        expect(refused.status.type).toBe("input");
+        expect(refused.surcharges.type).toBe("pending");
+        expect(refused.resumeSubmitAfterCheckoutPayment).toBe(false);
+        expect(refused.warning).toContain("review the updated total");
+        const loading = reduceCheckoutState(refused, {
+          type: "set-value",
+          surcharges: { type: "loading", requestId: 1, abort: vi.fn() },
+        });
+        const fresh = listedState(config, "2999-01-01T00:00:00Z");
+        if (fresh.surcharges.type !== "loaded") throw new Error("Expected loaded");
+        const result = {
+          ...fresh.surcharges.result,
+          direct_listed_amount_token: "fresh-listed-token",
+          direct_listed_line_allocations: [
+            {
+              permalink: "product-a",
+              price_cents: 1600,
+              tip_cents: 0,
+              tax_cents: 0,
+              shipping_cents: 0,
+              total_cents: 1600,
+            },
+          ],
+        };
+        const refreshed = reduceCheckoutState(loading, { type: "surcharges-fetch-succeeded", requestId: 1, result });
+        expect(refreshed.status.type).toBe("input");
+        expect(getLoadedDirectListedAmountToken(refreshed)).toBe("fresh-listed-token");
+        expect(reduceCheckoutState(refreshed, { type: "validate" }).status.type).toBe("validating");
+      }
+    },
+  );
+
+  it("does not silently confirm an unchanged total after refresh", () => {
+    const expired = listedState(directListedCardConfig);
+    const refused = reduceCheckoutState(expired, { type: "validate" });
+    const loading = reduceCheckoutState(refused, {
+      type: "set-value",
+      surcharges: { type: "loading", requestId: 1, abort: vi.fn() },
+    });
+    const sameTotal = listedState(directListedCardConfig, "2999-01-01T00:00:00Z");
+    if (sameTotal.surcharges.type !== "loaded") throw new Error("Expected loaded");
+    const refreshed = reduceCheckoutState(loading, {
+      type: "surcharges-fetch-succeeded",
+      requestId: 1,
+      result: { ...sameTotal.surcharges.result, direct_listed_amount_token: "fresh-same-total" },
+    });
+    expect(refreshed.status.type).toBe("input");
+    expect(refreshed.resumeSubmitAfterCheckoutPayment).toBe(false);
+    expect(refreshed.warning).toContain("review the updated total");
+    expect(reduceCheckoutState(refreshed, { type: "validate" }).status.type).toBe("validating");
+  });
+
+  it("does not intercept a still-fresh listed token", () => {
+    const fresh = listedState(directListedCardConfig, "2999-01-01T00:00:00Z");
+    expect(reduceCheckoutState(fresh, { type: "offer" }).status.type).toBe("offering");
+    expect(reduceCheckoutState(fresh, { type: "offer" }).surcharges.type).toBe("loaded");
+  });
+
+  it("does not intercept a listed token on server-confirm Payment Element", () => {
+    const serverConfirm = listedState(paymentElementConfig);
+    expect(getLoadedDirectListedAmountToken(serverConfirm)).toBeNull();
+    expect(reduceCheckoutState(serverConfirm, { type: "validate" }).status.type).toBe("validating");
+  });
+
+  it("keeps a method-forced listed currency when a matching preference is persisted", () => {
+    const expired = listedState(methodForcedEurConfig);
+    expired.buyerCurrency = "eur";
+    const refused = reduceCheckoutState(expired, { type: "validate" });
+    const loading = reduceCheckoutState(refused, {
+      type: "set-value",
+      surcharges: { type: "loading", requestId: 1, abort: vi.fn() },
+    });
+    const fresh = listedState(methodForcedEurConfig, "2999-01-01T00:00:00Z");
+    if (fresh.surcharges.type !== "loaded") throw new Error("Expected loaded");
+    const refreshed = reduceCheckoutState(loading, {
+      type: "surcharges-fetch-succeeded",
+      requestId: 1,
+      result: {
+        ...fresh.surcharges.result,
+        buyer_currency_quote: null,
+        direct_listed_amount_token: "fresh-listed-token",
+        available_buyer_currencies: [
+          { code: "usd", label: "$ (US Dollars)" },
+          { code: "eur", label: "€ (Euros)" },
+        ],
+      },
+    });
+    expect(refreshed.buyerCurrency).toBe("eur");
+    expect(refreshed.unavailableBuyerCurrency).toBeNull();
+    expect(refreshed.surcharges.type).toBe("loaded");
+    expect(getLoadedDirectListedAmountToken(refreshed)).toBe("fresh-listed-token");
+    expect(refreshed.status.type).toBe("input");
+    expect(refreshed.resumeSubmitAfterCheckoutPayment).toBe(false);
+    expect(reduceCheckoutState(refreshed, { type: "validate" }).status.type).toBe("validating");
+  });
+
+  it("refreshes at the listed-token expiry boundary and refuses malformed expiry", () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-09-08T12:00:00Z"));
+    try {
+      for (const expiry of ["2026-09-08T12:00:00Z", "invalid"]) {
+        expect(
+          reduceCheckoutState(listedState(directListedCardConfig, expiry), { type: "validate" }).surcharges.type,
+        ).toBe("pending");
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 describe("canUseStripePaymentElement", () => {
@@ -693,6 +1207,32 @@ describe("requiresReusablePaymentMethod", () => {
     expect(requiresReusablePaymentMethod(state({ products: [product({ subscription_id: "sub_123" })] }))).toBe(true);
     expect(requiresReusablePaymentMethod(state({ products: [product({ recurrence: "monthly" })] }))).toBe(false);
     expect(requiresReusablePaymentMethod(state({ products: [product({ nativeType: "commission" })] }))).toBe(true);
+  });
+});
+
+describe("quoteWillBeFree", () => {
+  it("is true for a cart with nothing priced or shipped", () => {
+    expect(quoteWillBeFree(state({ products: [product({ price: 0, requirePayment: false })] }))).toBe(true);
+  });
+
+  it("is false when any line is priced", () => {
+    expect(
+      quoteWillBeFree(
+        state({ products: [product({ price: 0, requirePayment: false }), product({ permalink: "b", price: 500 })] }),
+      ),
+    ).toBe(false);
+  });
+
+  it("is false when a free line ships, since shipping can be charged", () => {
+    expect(
+      quoteWillBeFree(state({ products: [product({ price: 0, requirePayment: false, requireShipping: true })] })),
+    ).toBe(false);
+  });
+
+  it("is false for a free trial that collects a card", () => {
+    expect(
+      quoteWillBeFree(state({ products: [product({ price: 0, hasFreeTrial: true, requirePayment: true })] })),
+    ).toBe(false);
   });
 });
 
@@ -1306,6 +1846,68 @@ describe("direct-listed card element", () => {
   });
 });
 
+describe("server-confirm same-currency membership element", () => {
+  const membershipConfig: CheckoutPaymentConfig = {
+    integration: "payment_element",
+    fallback_reason: null,
+    disable_wallets: true,
+    request_apple_pay_merchant_tokens: false,
+    payment_element_wallets: false,
+    flat_payment_methods: true,
+    elements_options: {
+      stripe_elements_mode: STRIPE_ELEMENTS_MODE_FOR_PAYMENT_INTENT,
+      currency: "gbp",
+      buyer_currency_presentment: false,
+      payment_method_types: ["card"],
+      payment_method_creation: "manual",
+      stripe_link_enabled: false,
+      direct_listed_membership: true,
+      presentment_amount_cents: 3_500,
+      listed_currency_display: { currency: "gbp", subunit_to_unit: 100 },
+      direct_listed_currency_rate: 0.8,
+      payment_method_list_token: "signed-token",
+    },
+  };
+  const membership = (overrides: Partial<State> = {}) =>
+    state({
+      checkoutPayment: membershipConfig,
+      products: [product({ recurrence: "monthly", listedCurrency: "gbp" })],
+      ...overrides,
+    });
+
+  it("mounts in the listed currency with the listed amount and reports the signed token", () => {
+    const s = membership();
+
+    expect(getConfiguredDirectListedCurrency(s)).toBe("gbp");
+    expect(getServerConfirmDirectListedCurrency(s)).toBe("gbp");
+    expect(getStripePaymentElementMountCurrency(s)).toBe("gbp");
+    expect(getStripePaymentElementAmount(s)).toBe(3_500);
+    expect(getDirectListedAllocationCurrency(s)).toBe("gbp");
+  });
+
+  it("falls back to the USD element when the buyer picks USD, so the display matches the charge", () => {
+    const s = membership({ buyerCurrency: "usd" });
+
+    expect(getServerConfirmDirectListedCurrency(s)).toBeNull();
+    expect(getStripePaymentElementMountCurrency(s)).toBe("usd");
+    expect(getStripePaymentElementAmount(s)).toBe(1_000);
+  });
+
+  it("falls back to USD with a saved card", () => {
+    const s = membership({ usingSavedCard: true });
+
+    expect(getServerConfirmDirectListedCurrency(s)).toBeNull();
+    expect(getStripePaymentElementMountCurrency(s)).toBe("usd");
+  });
+
+  it("is off for a USD membership", () => {
+    const s = state({ products: [product({ recurrence: "monthly" })] });
+
+    expect(getServerConfirmDirectListedCurrency(s)).toBeNull();
+    expect(getStripePaymentElementMountCurrency(s)).toBe("usd");
+  });
+});
+
 describe("client-confirm buyer-currency quote", () => {
   const quotedSurcharges = {
     type: "loaded" as const,
@@ -1352,6 +1954,33 @@ describe("client-confirm buyer-currency quote", () => {
     expect(getStripePaymentElementPresentment(s)).toEqual({ currency: "cad", amountCents: 2_813 });
     expect(getStripePaymentElementAmount(s)).toBe(2_813);
     expect(getStripePaymentElementMountCurrency(s)).toBe("cad");
+  });
+
+  it("keeps the quote mount while the save-card box is checked, because the box does not change the charge", () => {
+    // This lane's purchase payload never carries save_card and prepare builds the buyer-currency
+    // decision with setup_future_charges: false, so the box saves nothing and the charge stays
+    // the quoted one. Mounting canonical USD here would drop every forced-currency method from
+    // the element, UPI included, for logged-in buyers whose box starts checked.
+    const s = state({
+      checkoutPayment: buyerCurrencyClientConfirmConfig,
+      buyerCurrency: "cad",
+      willSaveCard: true,
+      products: [product({ hasTippingEnabled: true })],
+      tip: { type: "percentage", percentage: 15 },
+      surcharges: quotedSurcharges,
+    });
+
+    expect(saveCardSuppressesBuyerCurrencyQuote(s)).toBe(false);
+    expect(getStripePaymentElementPresentment(s)).toEqual({ currency: "cad", amountCents: 2_813 });
+    expect(getStripePaymentElementAmount(s)).toBe(2_813);
+    expect(getStripePaymentElementMountCurrency(s)).toBe("cad");
+  });
+
+  it("still lets the save-card box suppress the quote on the server-confirm lane", () => {
+    for (const checkoutPayment of [paymentElementConfig, cardElementConfig]) {
+      const s = state({ checkoutPayment, willSaveCard: true, surcharges: quotedSurcharges });
+      expect(saveCardSuppressesBuyerCurrencyQuote(s)).toBe(true);
+    }
   });
 
   it("suppresses wallets as soon as a client-confirm checkout selects or loads a buyer currency", () => {
@@ -1921,6 +2550,32 @@ describe("reduceCheckoutState", () => {
         expect(quoted.resumeSubmitAfterCheckoutPayment).toBe(false);
       });
 
+      it("waits for a new press on Pay after the quote fails, and that press only requests a quote", () => {
+        const stale = reduceCheckoutState(state({ status: { type: "offering" }, surcharges: { type: "pending" } }), {
+          type: "invalidate-checkout-payment",
+        });
+        const refused = reduceCheckoutState(stale, { type: "validate" });
+        const refreshed = reduceCheckoutState(refused, {
+          type: "update-checkout-payment",
+          checkoutPayment: paymentElementConfig,
+        });
+        const loading = (current: State, requestId: number): State => ({
+          ...current,
+          surcharges: { type: "loading", requestId, abort: vi.fn() },
+        });
+        const failed = reduceCheckoutState(loading(refreshed, 1), { type: "surcharges-fetch-failed", requestId: 1 });
+
+        const retried = reduceCheckoutState(failed, { type: "offer" });
+        expect(retried.surcharges.type).toBe("pending");
+        const quoted = reduceCheckoutState(loading(retried, 2), {
+          type: "surcharges-fetch-succeeded",
+          requestId: 2,
+          result: loadedSurcharges().result,
+        });
+
+        expect(quoted.status).toEqual({ type: "input", errors: new Set() });
+      });
+
       it("resumes on the configuration when the quote landed first", () => {
         // The other arrival order. Whichever of the two completes the pair performs the resume.
         const stale = reduceCheckoutState(state({ status: { type: "offering" }, surcharges: { type: "pending" } }), {
@@ -2354,6 +3009,23 @@ describe("reduceCheckoutState", () => {
 
         expect(next.surcharges).toEqual({ type: "pending" });
         expect(next.state).toBe("QC");
+      });
+
+      it("reads PayPal's C2 code for mainland China as CN, so the tax location does not change", () => {
+        const next = reduceCheckoutState(
+          state({ status: { type: "starting" }, paymentMethod: "paypal", country: "CN", zipCode: "" }),
+          {
+            type: "set-paypal-billing-address",
+            country: normalizePayPalCountryCode("C2"),
+            zipCode: "",
+            fullName: "PayPal Buyer",
+          },
+        );
+
+        expect(next.country).toBe("CN");
+        expect(next.warning).toBeNull();
+        expect(next.surcharges.type).not.toBe("pending");
+        expect(next.status).toEqual({ type: "starting" });
       });
 
       it("does not interrupt a same-location PayPal approval", () => {
@@ -3435,14 +4107,58 @@ describe("counting submits refused by client-side validation", () => {
 });
 
 describe("paymentMethodTypesForMountCurrency", () => {
+  it("keeps MB WAY only on a EUR mount within Stripe's transaction window", () => {
+    const methods = {
+      payment_method_types: ["card", "link", "mb_way"],
+      payment_method_max_amount_cents: { mb_way: 5_000_00 },
+      payment_method_min_amount_cents: { mb_way: 50 },
+    };
+
+    expect(paymentMethodTypesForMountCurrency(methods, "eur", 49)).toEqual(["card", "link"]);
+    expect(paymentMethodTypesForMountCurrency(methods, "eur", 50)).toEqual(["card", "link", "mb_way"]);
+    expect(paymentMethodTypesForMountCurrency(methods, "eur", 5_000_00)).toEqual(["card", "link", "mb_way"]);
+    expect(paymentMethodTypesForMountCurrency(methods, "eur", 5_000_01)).toEqual(["card", "link"]);
+    expect(paymentMethodTypesForMountCurrency(methods, "usd", 50)).toEqual(["card", "link"]);
+  });
+
+  describe("with Klarna's amount window", () => {
+    const klarna = {
+      payment_method_types: ["card", "link", "klarna"],
+      payment_method_max_amount_cents: { klarna: 4_000_00 },
+      payment_method_min_amount_cents: { klarna: 1_00 },
+    };
+
+    it("drops Klarna outside the window and keeps it inside or while the amount is unknown", () => {
+      expect(paymentMethodTypesForMountCurrency(klarna, "usd", 99)).toEqual(["card", "link"]);
+      expect(paymentMethodTypesForMountCurrency(klarna, "usd", 4_000_01)).toEqual(["card", "link"]);
+      expect(paymentMethodTypesForMountCurrency(klarna, "usd", 1_00)).toEqual(["card", "link", "klarna"]);
+      expect(paymentMethodTypesForMountCurrency(klarna, "usd", 4_000_00)).toEqual(["card", "link", "klarna"]);
+      expect(paymentMethodTypesForMountCurrency(klarna, "usd", null)).toEqual(["card", "link", "klarna"]);
+    });
+  });
+
   const listedEur = {
     payment_method_types: ["card", "link", "ideal", "bancontact"],
     inr_local_methods: ["upi"],
   };
 
   it("keeps iDEAL on an EUR mount and drops it on a CAD remount", () => {
-    expect(paymentMethodTypesForMountCurrency(listedEur, "eur")).toEqual(["card", "link", "ideal", "bancontact"]);
-    expect(paymentMethodTypesForMountCurrency(listedEur, "cad")).toEqual(["card", "link"]);
+    expect(paymentMethodTypesForMountCurrency(listedEur, "eur", null)).toEqual(["card", "link", "ideal", "bancontact"]);
+    expect(paymentMethodTypesForMountCurrency(listedEur, "cad", null)).toEqual(["card", "link"]);
+  });
+
+  it("keeps Multibanco only on EUR and inside its voucher amount window", () => {
+    const multibanco = {
+      payment_method_types: ["card", "link", "multibanco"],
+      payment_method_min_amount_cents: { multibanco: 50 },
+      payment_method_max_amount_cents: { multibanco: 99_999_00 },
+    };
+
+    expect(paymentMethodTypesForMountCurrency(multibanco, "eur", 49)).toEqual(["card", "link"]);
+    expect(paymentMethodTypesForMountCurrency(multibanco, "eur", 50)).toEqual(["card", "link", "multibanco"]);
+    expect(paymentMethodTypesForMountCurrency(multibanco, "eur", 99_999_00)).toEqual(["card", "link", "multibanco"]);
+    expect(paymentMethodTypesForMountCurrency(multibanco, "eur", 99_999_01)).toEqual(["card", "link"]);
+    expect(paymentMethodTypesForMountCurrency(multibanco, "usd", null)).toEqual(["card", "link"]);
   });
 
   it("adds UPI only after an INR remount and drops Cash App", () => {
@@ -3451,20 +4167,145 @@ describe("paymentMethodTypesForMountCurrency", () => {
       inr_local_methods: ["upi"],
     };
 
-    expect(paymentMethodTypesForMountCurrency(usdMount, "usd")).toEqual(["card", "link", "cashapp"]);
-    expect(paymentMethodTypesForMountCurrency(usdMount, "inr")).toEqual(["card", "link", "upi"]);
+    expect(paymentMethodTypesForMountCurrency(usdMount, "usd", null)).toEqual(["card", "link", "cashapp"]);
+    expect(paymentMethodTypesForMountCurrency(usdMount, "inr", null)).toEqual(["card", "link", "upi"]);
+  });
+
+  describe("with a server-provided UPI amount cap", () => {
+    const payment_method_max_amount_cents = { upi: 100_000_00 };
+    const usdRemount = {
+      payment_method_types: ["card", "link"],
+      inr_local_methods: ["upi"],
+      payment_method_max_amount_cents,
+    };
+    const inrListed = { payment_method_types: ["card", "link", "upi"], payment_method_max_amount_cents };
+
+    it("keeps UPI up to the cap and drops it above, whether listed directly or added on the INR remount", () => {
+      expect(paymentMethodTypesForMountCurrency(usdRemount, "inr", 100_000_00)).toEqual(["card", "link", "upi"]);
+      expect(paymentMethodTypesForMountCurrency(usdRemount, "inr", 100_000_01)).toEqual(["card", "link"]);
+      expect(paymentMethodTypesForMountCurrency(inrListed, "inr", 100_000_00)).toEqual(["card", "link", "upi"]);
+      expect(paymentMethodTypesForMountCurrency(inrListed, "inr", 191_948_00)).toEqual(["card", "link"]);
+    });
+
+    it("keeps UPI while the amount is not yet known", () => {
+      expect(paymentMethodTypesForMountCurrency(inrListed, "inr", null)).toEqual(["card", "link", "upi"]);
+    });
   });
 });
 
-describe("CheckoutPaymentConfig wire compatibility", () => {
-  it("accepts a client-confirm cart-save response from a server that predates buyer_currency_presentment", () => {
-    // Show.tsx re-validates the cart PATCH response with typia.assert. During a rolling deploy
-    // that response can come from a server that does not emit the field yet; requiring it would
-    // strand the checkout on a stale configuration with Pay disabled.
-    const { buyer_currency_presentment: _omitted, ...legacyElementsOptions } =
-      paymentElementClientConfirmConfig.elements_options;
-    const legacy = { ...paymentElementClientConfirmConfig, elements_options: legacyElementsOptions };
+describe("getPaymentSplit", () => {
+  it("renders the server's charge-today and commission balance", () => {
+    expect(
+      getPaymentSplit({
+        total: 19_200,
+        serverChargeTotal: 9_600,
+        serverCommissionCompletionTotal: 9_600,
+        commissionCompletionTotal: 8_000,
+        futureInstallmentsTotal: 0,
+        hasPreorder: false,
+      }),
+    ).toEqual({ today: 9_600, completion: 9_600 });
+  });
 
-    expect(typia.assert<CheckoutPaymentConfig>(legacy)).toEqual(legacy);
+  it("falls back to the untaxed split without the server amounts", () => {
+    expect(
+      getPaymentSplit({
+        total: 19_200,
+        serverChargeTotal: null,
+        serverCommissionCompletionTotal: null,
+        commissionCompletionTotal: 8_000,
+        futureInstallmentsTotal: 0,
+        hasPreorder: false,
+      }),
+    ).toEqual({ today: 11_200, completion: 8_000 });
+  });
+
+  it("keeps the untaxed split when the cart also holds a preorder", () => {
+    expect(
+      getPaymentSplit({
+        total: 20_000,
+        serverChargeTotal: 8_000,
+        serverCommissionCompletionTotal: 8_000,
+        commissionCompletionTotal: 8_000,
+        futureInstallmentsTotal: 0,
+        hasPreorder: true,
+      }),
+    ).toEqual({ today: 12_000, completion: 8_000 });
+  });
+});
+
+describe("canUsePaypalOneTimeOrder", () => {
+  const nativeProduct = (overrides: Partial<Product> = {}) =>
+    product({ supportsPaypal: "native", paypalOrderMerchantId: "SELLER", ...overrides });
+  const nativeCart = (overrides: Partial<State> = {}) => state({ products: [nativeProduct()], ...overrides });
+
+  it("allows a single native PayPal product paid in full at its listed price", () => {
+    expect(canUsePaypalOneTimeOrder(nativeCart())).toBe(true);
+  });
+
+  it("keeps the saved-agreement flow for carts needing a saved instrument or a later charge", () => {
+    const ineligible: Partial<Product>[] = [
+      { quantity: 2 },
+      // PayPal orders settle in USD; a listing in another currency keeps the agreement flow.
+      { listedCurrency: "eur" },
+      { paypalOrderMerchantId: null },
+      { requireShipping: true },
+      { recurrence: "monthly" },
+      { subscription_id: "sub_123" },
+      { payInInstallments: true },
+      { isPreorder: true },
+      { hasFreeTrial: true },
+      { nativeType: "commission" },
+    ];
+    for (const overrides of ineligible) {
+      expect(canUsePaypalOneTimeOrder(state({ products: [nativeProduct(overrides)] }))).toBe(false);
+    }
+  });
+
+  it("keeps the saved-agreement flow when checkout adds something the order cannot see", () => {
+    expect(canUsePaypalOneTimeOrder(nativeCart({ vatId: "DE123456789" }))).toBe(false);
+    expect(
+      canUsePaypalOneTimeOrder(
+        state({ products: [nativeProduct({ hasTippingEnabled: true })], tip: { type: "percentage", percentage: 10 } }),
+      ),
+    ).toBe(false);
+    expect(canUsePaypalOneTimeOrder(nativeCart({ products: [nativeProduct({ discountCode: "SAVE10" })] }))).toBe(false);
+    expect(canUsePaypalOneTimeOrder(nativeCart({ products: [nativeProduct({ affiliateId: "aff_1" })] }))).toBe(false);
+    expect(canUsePaypalOneTimeOrder(nativeCart({ products: [nativeProduct({ recommended_by: "discover" })] }))).toBe(
+      false,
+    );
+    expect(canUsePaypalOneTimeOrder(nativeCart({ surcharges: { type: "pending" } }))).toBe(false);
+  });
+
+  it("keeps the saved-agreement flow for a taxed sale", () => {
+    const base = state();
+    if (base.surcharges.type !== "loaded") throw new Error("expected loaded surcharges");
+    const taxed = state({
+      products: [nativeProduct()],
+      surcharges: { type: "loaded", result: { ...base.surcharges.result, tax_cents: 190 } },
+    });
+
+    expect(canUsePaypalOneTimeOrder(taxed)).toBe(false);
+  });
+
+  it("keeps the saved-agreement flow when the quoted charge includes more than price and tax", () => {
+    const base = state();
+    if (base.surcharges.type !== "loaded") throw new Error("expected loaded surcharges");
+    const surcharged = state({
+      products: [nativeProduct()],
+      surcharges: { type: "loaded", result: { ...base.surcharges.result, charge_canonical_total_cents: 1_050 } },
+    });
+
+    expect(canUsePaypalOneTimeOrder(surcharged)).toBe(false);
+  });
+
+  it("keeps the saved-agreement flow for a free cart", () => {
+    expect(canUsePaypalOneTimeOrder(state({ products: [nativeProduct({ price: 0 })] }))).toBe(false);
+  });
+
+  it("keeps the saved-agreement flow for a cart that is not native PayPal or not a single product", () => {
+    expect(canUsePaypalOneTimeOrder(state({ products: [product({ supportsPaypal: "braintree" })] }))).toBe(false);
+    expect(canUsePaypalOneTimeOrder(state({ products: [nativeProduct(), nativeProduct()] }))).toBe(false);
+    expect(canUsePaypalOneTimeOrder(state({ products: [] }))).toBe(false);
   });
 });

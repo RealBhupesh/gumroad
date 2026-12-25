@@ -31,6 +31,21 @@ class HomeController < ApplicationController
   # production.
   EDGE_CACHEABLE_ACTIONS = %w[about features features_md pricing terms privacy prohibited dpa hackathon saas small_bets].freeze
 
+  PREV_WEEK_PAYOUT_DEFAULT = "3129297"
+
+  # What creators earned in the 3D category in the 30 days ending on period_end.
+  # A dated snapshot: update both values together.
+  SELL_3D_EARNINGS = { amount_usd: 692_318, period_end: Date.new(2026, 12, 6) }.freeze
+
+  # The profiles the marketing footer and nav already link to (home/shared/_footer, _nav).
+  ORGANIZATION_SAME_AS = [
+    "https://x.com/gumroad",
+    "https://www.youtube.com/channel/UC6o7H5wr2Cf4ibntYEs4Mcg",
+    "https://www.instagram.com/gumroad/",
+    "https://www.facebook.com/gumroad",
+    "https://github.com/antiwork/gumroad",
+  ].freeze
+
   prepend_before_action :prepare_edge_cacheable_response, if: :edge_cacheable_request?
   after_action :set_edge_cache_headers, if: -> { @edge_cacheable_response }
 
@@ -44,14 +59,16 @@ class HomeController < ApplicationController
     set_meta_tag(property: "og:description", content: "Start selling what you know, see what sticks, and get paid. Simple and effective.")
     set_meta_tag(property: "og:type", content: "website")
     set_meta_tag(property: "og:url", content: about_url)
+    set_organization_structured_data
+    @prev_week_payout_usd = prev_week_payout_usd
   end
 
   def features
     set_meta_tag(title: "Gumroad features: Sell digital products, memberships & courses")
-    set_meta_tag(name: "description", content: "Everything you need to sell online: instant digital delivery, memberships, courses, pay-what-you-want pricing, affiliates, email marketing, and worldwide tax handling. Start selling in minutes — no monthly fees.")
+    set_meta_tag(name: "description", content: "Instant digital delivery, memberships and courses, pay-what-you-want pricing, affiliates, email marketing, and worldwide tax handling. No monthly fees.")
     set_meta_tag(tag_name: "link", rel: "canonical", href: features_url, head_key: "canonical")
     set_meta_tag(property: "og:title", content: "Gumroad features: Sell digital products, memberships & courses")
-    set_meta_tag(property: "og:description", content: "Everything you need to sell online: instant digital delivery, memberships, courses, pay-what-you-want pricing, affiliates, email marketing, and worldwide tax handling. Start selling in minutes — no monthly fees.")
+    set_meta_tag(property: "og:description", content: "Instant digital delivery, memberships and courses, pay-what-you-want pricing, affiliates, email marketing, and worldwide tax handling. No monthly fees.")
     set_meta_tag(property: "og:type", content: "website")
     set_meta_tag(property: "og:url", content: features_url)
   end
@@ -130,6 +147,71 @@ class HomeController < ApplicationController
     set_meta_tag(property: "og:url", content: saas_url)
   end
 
+  # Off for everyone until the sell_3d_page flag is on. Not in EDGE_CACHEABLE_ACTIONS:
+  # the flag can be on for one signed-in account, so a shared cache must not hold the page.
+  def sell_3d
+    e404 unless Feature.active?(:sell_3d_page, logged_in_user)
+
+    title = "Sell 3D models and assets on Gumroad"
+    description = "Sell your 3D models, assets, and tools to buyers who already shop for 3D work on Gumroad. No monthly charges."
+    set_meta_tag(title:)
+    set_meta_tag(name: "description", content: description)
+    set_meta_tag(tag_name: "link", rel: "canonical", href: sell_3d_url, head_key: "canonical")
+    set_meta_tag(property: "og:title", content: title)
+    set_meta_tag(property: "og:description", content: description)
+    set_meta_tag(property: "og:type", content: "website")
+    set_meta_tag(property: "og:url", content: sell_3d_url)
+
+    @earnings = SELL_3D_EARNINGS
+    @category_url = UrlService.discover_full_path("/3d")
+    @subcategories = sell_3d_subcategories
+  end
+
+  # Pages for creators who compare Gumroad with another platform, one per competitor.
+  # Off for everyone until the alternative_pages flag is on. Not in EDGE_CACHEABLE_ACTIONS:
+  # the flag can be on for one signed-in account, so a shared cache must not hold the page.
+  ALTERNATIVES = {
+    "lemon-squeezy" => {
+      title: "Lemon Squeezy is shutting down: move to Gumroad",
+      description: "Lemon Squeezy stops payments on March 31, 2027. See how to move your products to Gumroad, what it costs, and what you cannot bring.",
+    },
+    "patreon" => {
+      title: "Patreon alternative for memberships and products: Gumroad",
+      description: "Compare Gumroad and Patreon: fees, membership tiers, one-time sales, and how people find you. See when each one costs less.",
+    },
+  }.freeze
+
+  LEMON_SQUEEZY_PAYMENTS_END_ON = Date.new(2027, 3, 31)
+  LEMON_SQUEEZY_START_MOVE_BY = Date.new(2027, 1, 15)
+  LEMON_SQUEEZY_AFTER_DEADLINE = {
+    title: "Move from Lemon Squeezy to Gumroad",
+    description: "Set up your products on Gumroad. Replace your old sales links and show subscribers how to sign up again.",
+  }.freeze
+
+  def alternative
+    e404 unless Feature.active?(:alternative_pages, logged_in_user)
+
+    slug = params[:competitor]
+    alternative = ALTERNATIVES.fetch(slug)
+    if slug == "lemon-squeezy"
+      @days_until_payments_end = (LEMON_SQUEEZY_PAYMENTS_END_ON - Date.current).to_i
+      alternative = LEMON_SQUEEZY_AFTER_DEADLINE if @days_until_payments_end.negative?
+    end
+    url = alternative_url(competitor: slug)
+    set_meta_tag(title: alternative[:title])
+    set_meta_tag(name: "description", content: alternative[:description])
+    set_meta_tag(tag_name: "link", rel: "canonical", href: url, head_key: "canonical")
+    set_meta_tag(property: "og:title", content: alternative[:title])
+    set_meta_tag(property: "og:description", content: alternative[:description])
+    set_meta_tag(property: "og:type", content: "website")
+    set_meta_tag(property: "og:url", content: url)
+    @prev_week_payout_usd = prev_week_payout_usd
+    # The page describes the importer only to visitors who can open it, so this uses current_user, as the importer does.
+    @lemon_squeezy_import_available = Feature.active?(:lemon_squeezy_import, current_user)
+
+    render "home/alternatives/#{slug.underscore}"
+  end
+
   def small_bets
     set_meta_tag(title: "Small Bets by Gumroad")
     set_meta_tag(name: "description", content: "Explore the Small Bets initiative by Gumroad. Learn, experiment, and grow with small, actionable projects.")
@@ -143,6 +225,62 @@ class HomeController < ApplicationController
   private
     def hide_layouts
       @hide_layouts = true
+    end
+
+    # Entity markup for the homepage only: this page is the canonical address of the site
+    # (/) and neither block varies by visitor, so the response stays edge-cacheable. Every
+    # sameAs value is already linked from home/shared/_footer and _nav.
+    def set_organization_structured_data
+      organization_id = "#{root_url}#organization"
+
+      set_meta_tag(tag_name: "script", type: "application/ld+json", head_key: "organization-json-ld", inner_content: {
+                     "@context" => "https://schema.org",
+                     "@type" => "Organization",
+                     "@id" => organization_id,
+                     "name" => "Gumroad",
+                     "url" => root_url,
+                     "logo" => helpers.image_url("pink-icon.png"),
+                     "sameAs" => ORGANIZATION_SAME_AS,
+                   })
+      set_meta_tag(tag_name: "script", type: "application/ld+json", head_key: "website-json-ld", inner_content: {
+                     "@context" => "https://schema.org",
+                     "@type" => "WebSite",
+                     "@id" => "#{root_url}#website",
+                     "name" => "Gumroad",
+                     "url" => root_url,
+                     "publisher" => { "@id" => organization_id },
+                   })
+    end
+
+    # The 3D category's Discover subcategories, each with the ones below it, so the page
+    # only names categories buyers can browse.
+    def sell_3d_subcategories
+      category = Taxonomy.find_by(slug: "3d", parent_id: nil)
+      return [] if category.nil?
+
+      children_by_parent_id = Taxonomy.where(parent_id: category.children.select(:id)).order(:slug).group_by(&:parent_id)
+      category.children.order(:slug).map do |child|
+        path = "/3d/#{child.slug}"
+        {
+          label: sell_3d_label(child),
+          url: UrlService.discover_full_path(path),
+          children: children_by_parent_id.fetch(child.id, []).map do |grandchild|
+            { label: sell_3d_label(grandchild), url: UrlService.discover_full_path("#{path}/#{grandchild.slug}") }
+          end,
+        }
+      end
+    end
+
+    def sell_3d_label(taxonomy)
+      Discover::TaxonomyPresenter::TAXONOMY_LABELS.fetch(taxonomy.slug, taxonomy.slug.titleize)
+    end
+
+    def prev_week_payout_usd
+      @payout_read_stalled = false
+      $redis.get(RedisKey.prev_week_payout_usd).presence || PREV_WEEK_PAYOUT_DEFAULT
+    rescue *REDIS_TRANSPORT_ERRORS
+      @payout_read_stalled = true
+      PREV_WEEK_PAYOUT_DEFAULT
     end
 
     def edge_cacheable_request?
@@ -187,6 +325,8 @@ class HomeController < ApplicationController
 
     def set_edge_cache_headers
       return unless response.status == 200
+      # A figure degraded from a stalled read must not be published by the shared cache.
+      return if @payout_read_stalled
       # Belt and braces: if anything still wrote a cookie, keep the default
       # private cache behavior rather than letting a shared cache store it.
       return if response.headers["Set-Cookie"].present?

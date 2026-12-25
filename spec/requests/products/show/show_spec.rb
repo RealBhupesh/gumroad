@@ -68,6 +68,7 @@ describe("ProductShowScenario", type: :system, js: true) do
     product = create(:membership_product_with_preset_tiered_pwyw_pricing, price_cents: 0)
 
     visit short_link_path(product)
+    choose "First Tier"
     fill_in "Name a fair price", with: "1"
     click_on "Subscribe"
 
@@ -274,6 +275,31 @@ describe("ProductShowScenario", type: :system, js: true) do
     expect(find(:radio_button, @variant.name)[:innerHTML]).to include("Description<br>with<br>newlines")
   end
 
+  it "makes the version picker a named, single tab stop that arrow keys move through" do
+    product = create(:product)
+    variant_category = create(:variant_category, link: product)
+    %w[Red Blue Green].each { |name| create(:variant, name:, variant_category:) }
+
+    visit product.long_url
+
+    within(find("[role=radiogroup][aria-label='Version']")) do
+      find(:radio_button, "Red").click
+      expect(page).to have_css("[role=radio][tabindex='0']", count: 1)
+      expect(page).to have_css("[role=radio][aria-label='Red'][tabindex='0']")
+
+      find(:radio_button, "Red").native.send_keys(:arrow_down)
+      expect(page).to have_radio_button("Blue", checked: true)
+      expect(page).to have_css("[role=radio][aria-label='Blue']:focus")
+
+      find(:radio_button, "Blue").native.send_keys(:end)
+      expect(page).to have_radio_button("Green", checked: true)
+
+      find(:radio_button, "Green").native.send_keys(:arrow_right)
+      expect(page).to have_radio_button("Red", checked: true)
+      expect(page).to have_css("[role=radio][aria-label='Red']:focus")
+    end
+  end
+
   describe "Twitter meta tags" do
     before do
       @product = create(:product_with_pdf_file, preview_url: "https://staging-public-files.gumroad.com/happy_face.jpeg")
@@ -455,7 +481,7 @@ describe("ProductShowScenario", type: :system, js: true) do
     it "renders the minimum quantity discount notice and displays the discounted price when the minimum quantity is met" do
       visit "#{product.long_url}/#{offer_code.code}"
 
-      expect(page).to have_selector("[role='status']", text: "Get $1 off when you buy 2 or more (Code SXSW)")
+      expect(page).to have_selector("[role='status']", text: "Get $1 off when you buy 2 or more")
       expect(page).to have_selector("[itemprop='price']", exact_text: "$1")
 
       fill_in "Quantity", with: 2
@@ -543,7 +569,7 @@ describe("ProductShowScenario", type: :system, js: true) do
           pwyw_field.fill_in with: "0.1"
           find(:label, "Name a fair price:").click
           expect(pwyw_field["aria-invalid"]).to eq("true")
-          expect(pwyw_field.value).to eq("0.99")
+          expect(page).to have_field("Name a fair price", with: "0.99")
         end
 
         context "product is free" do
@@ -555,7 +581,7 @@ describe("ProductShowScenario", type: :system, js: true) do
             pwyw_field.fill_in with: "0.1"
             find(:label, "Name a fair price:").click
             expect(pwyw_field["aria-invalid"]).to eq("false")
-            expect(pwyw_field.value).to eq("0.99")
+            expect(page).to have_field("Name a fair price", with: "0.99")
 
             add_to_cart(product, pwyw_price: 0.99)
 
@@ -582,11 +608,25 @@ describe("ProductShowScenario", type: :system, js: true) do
           product.alive_variants.each_with_index { _1.update(price_difference_cents: (_2 + 1) * 100) }
         end
 
-        it "does not show the PWYW input" do
+        it "shows the PWYW input, floored at the selected version's total" do
           visit product.long_url
-          expect(page).not_to have_field("Name a fair price:")
+          # The seller turned PWYW on and kept it on: a $0 base beside a priced version offers
+          # both a name-your-price entry and the priced version (gumroad-private#2573).
+          expect(page).to have_field("Name a fair price:")
+
           choose "Untitled 2"
-          expect(page).not_to have_field("Name a fair price:")
+
+          # Untitled 2 carries a $2 price difference, so $2 is the floor the buyer is held to;
+          # naming less than the selected version's total can't buy it (gp#1660 stays closed).
+          expect(page).to have_field("Name a fair price:", with: "", placeholder: "2+")
+          pwyw_field = find_field("Name a fair price")
+          pwyw_field.fill_in with: "1.5"
+          find(:label, "Name a fair price:").click
+          expect(pwyw_field["aria-invalid"]).to eq("true")
+
+          pwyw_field.fill_in with: "2"
+          find(:label, "Name a fair price:").click
+          expect(pwyw_field["aria-invalid"]).to eq("false")
         end
       end
 
@@ -595,6 +635,7 @@ describe("ProductShowScenario", type: :system, js: true) do
 
         it "sets the PWYW input placeholder value correctly" do
           visit product.long_url
+          choose "First Tier"
           expect(page).to have_field("Name a fair price:", with: "", placeholder: "600+")
         end
       end
@@ -635,6 +676,7 @@ describe("ProductShowScenario", type: :system, js: true) do
 
         it "sets the PWYW input placeholder value correctly" do
           visit "#{product.long_url}/#{offer_code.code}"
+          choose "First Tier"
           expect(page).to have_field("Name a fair price:", with: "", placeholder: "499+")
         end
       end
@@ -660,6 +702,17 @@ describe("ProductShowScenario", type: :system, js: true) do
     let(:non_discover_url) { product.long_url }
 
     it_behaves_like "discover navigation when layout is discover", selected_taxonomy: "Design"
+
+    it "draws the More menu on the seller's background so its text stays readable" do
+      product.user.seller_profile.update!(background_color: "#000000")
+      visit discover_url
+
+      find("[role=menuitem]", text: "More").hover
+      menu = find("[role=menu][aria-label='More']")
+
+      expect(menu.evaluate_script("getComputedStyle(this).backgroundColor")).to eq("rgb(0, 0, 0)")
+      expect(menu.evaluate_script("getComputedStyle(this).color")).to eq("rgb(255, 255, 255)")
+    end
   end
 
   context "sold out variants" do

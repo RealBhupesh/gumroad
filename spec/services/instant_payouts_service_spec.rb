@@ -15,7 +15,7 @@ describe InstantPayoutsService, :vcr do
     context "with stripe account" do
       before do
         create(:ach_account_stripe_succeed, user: seller)
-        merchant_account = StripeMerchantAccountManager.create_account(seller.reload, passphrase: "1234")
+        merchant_account = StripeMerchantAccountManager.create_account(seller.reload)
         # Created here, so season it past MIN_ACCOUNT_AGE_FOR_INSTANT_PAYOUTS.
         merchant_account.update!(created_at: 90.days.ago)
         @merchant_account = merchant_account
@@ -128,9 +128,30 @@ describe InstantPayoutsService, :vcr do
             result = described_class.new(seller).perform
             expect(result).to eq(
               success: false,
-              error: "Your balance exceeds the maximum instant payout amount. Please contact support for assistance."
+              error: "One day's earnings are over $9,999, the instant payout limit. We'll send them with your weekly payout."
             )
           end.not_to change { Payment.count }
+        end
+      end
+    end
+
+    context "when one day's balance is over the instant payout maximum" do
+      before do
+        allow(seller).to receive(:instant_payouts_supported?).and_return(true)
+        allow(seller).to receive(:instantly_payable_unpaid_balances).and_return(
+          [build(:balance, user: seller, date: Date.yesterday, amount_cents: 11_000_00, holding_amount_cents: 11_000_00)]
+        )
+      end
+
+      it "names the standard payout that pays that day" do
+        {
+          User::PayoutSchedule::DAILY => "weekly",
+          User::PayoutSchedule::WEEKLY => "weekly",
+          User::PayoutSchedule::MONTHLY => "monthly",
+          User::PayoutSchedule::QUARTERLY => "quarterly",
+        }.each do |payout_frequency, standard_payout|
+          seller.update!(payout_frequency:)
+          expect(described_class.new(seller).perform[:error]).to end_with("We'll send them with your #{standard_payout} payout.")
         end
       end
     end
@@ -188,7 +209,7 @@ describe InstantPayoutsService, :vcr do
         allow(StripePayoutProcessor).to receive(:instantly_payable_amount_cents_on_stripe).and_return(1000_00)
         allow_any_instance_of(User).to receive(:instant_payouts_supported?).and_return(true)
         create(:balance, holding_amount_cents: 1000_00, user: seller, date: Date.yesterday)
-        allow(Payouts).to receive(:create_payment).and_return([payment, []])
+        allow(Payouts).to receive(:create_payments).and_return([[payment, []]])
         allow(StripePayoutProcessor).to receive(:process_payments)
       end
 

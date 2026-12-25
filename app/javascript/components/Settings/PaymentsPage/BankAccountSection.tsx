@@ -2,7 +2,7 @@ import * as React from "react";
 
 import { SavedCreditCard } from "$app/parsers/card";
 import type { FormFieldName, User } from "$app/types/payments";
-import { COUNTRY_ACCOUNT_NUMBER_HINTS } from "$app/utils/payoutAccountNumbers";
+import { COUNTRY_ACCOUNT_NUMBER_HINTS, COUNTRY_IBAN_PLACEHOLDERS } from "$app/utils/payoutAccountNumbers";
 
 import { Button } from "$app/components/Button";
 import { Alert } from "$app/components/ui/Alert";
@@ -10,6 +10,56 @@ import { Fieldset, FieldsetDescription, FieldsetTitle } from "$app/components/ui
 import { Input } from "$app/components/ui/Input";
 import { Label } from "$app/components/ui/Label";
 import { Select } from "$app/components/ui/Select";
+
+const BOLIVIA_BANKS: [string, string][] = [
+  ["001", "Banco Mercantil"],
+  ["002", "Banco Nacional de Bolivia"],
+  ["003", "Banco de Crédito de Bolivia"],
+  ["004", "Banco Do Brasil"],
+  ["005", "Banco BISA"],
+  ["006", "Banco Unión"],
+  ["007", "Banco Económico"],
+  ["008", "Banco Solidario"],
+  ["009", "Banco Ganadero"],
+  ["010", "Banco Los Andes Pro Credit"],
+  ["011", "Mutual la Primera"],
+  ["012", "Mutual Guapay"],
+  ["013", "Mutual la Promotora"],
+  ["014", "Mutual el Progreso"],
+  ["015", "Mutual La Plata"],
+  ["016", "Mutual Potosí"],
+  ["017", "Mutual la Tarija"],
+  ["018", "Mutual Paititi"],
+  ["019", "Mutual del Pueblo"],
+  ["021", "Mutual Manutata"],
+  ["022", "Cooperativa Jesús Nazareno"],
+  ["023", "Cooperativa San Martin"],
+  ["024", "Cooperativa Fátima"],
+  ["025", "Cooperativa San Pedro"],
+  ["026", "Cooperativa Loyola"],
+  ["027", "Cooperativa Hospicio"],
+  ["028", "Cooperativa San Antonio"],
+  ["029", "Cooperativa PIO X"],
+  ["030", "Cooperativa Incahuassi"],
+  ["031", "Cooperativa Quillacollo"],
+  ["032", "Cooperativa San Jose de Punata"],
+  ["033", "Cooperativa Trinidad"],
+  ["034", "Cooperativa Comarapa"],
+  ["035", "Cooperativa San Mateo"],
+  ["036", "Cooperativa El Chorolque"],
+  ["037", "Cooperativa Educadores Gran Chaco"],
+  ["038", "Cooperativa Catedral"],
+  ["039", "Magisterio Rural"],
+  ["040", "Cooperativa San Joaquín"],
+  ["041", "Cooperativa Trapetrol Oriente"],
+  ["042", "Nacional Financiera Boliviana SAN"],
+  ["043", "Financiera Acceso La Paz"],
+  ["044", "Fondo Financiero de la Comunidad"],
+  ["045", "Banco FIE"],
+  ["046", "Banco Fassil"],
+  ["047", "Banco Ecofuturo"],
+  ["049", "Banco Fortaleza"],
+];
 
 export type BankAccount =
   | {
@@ -482,6 +532,7 @@ export type BankAccount =
   | {
       type: "PeruBankAccount";
       account_holder_full_name: string;
+      account_type: string;
       account_number: string;
       account_number_confirmation: string;
     }
@@ -723,10 +774,9 @@ const BankAccountSection = ({
   bankAccountDetails,
   bankAccount,
   updateBankAccount,
-  hasConnectedStripe,
+  isBlockedByStripeConnect,
   user,
   isFormDisabled,
-  feeInfoText,
   showNewBankAccount,
   setShowNewBankAccount,
   errorFieldNames,
@@ -734,10 +784,9 @@ const BankAccountSection = ({
   bankAccountDetails: BankAccountDetails;
   bankAccount: Partial<BankAccount> | null;
   updateBankAccount: (newBankAccount: Partial<BankAccount>) => void;
-  hasConnectedStripe: boolean;
+  isBlockedByStripeConnect: boolean;
   user: User;
   isFormDisabled: boolean;
-  feeInfoText: string;
   showNewBankAccount: boolean;
   setShowNewBankAccount: (showNewBankAccount: boolean) => void;
   errorFieldNames: Set<FormFieldName>;
@@ -817,6 +866,8 @@ const BankAccountSection = ({
     ? COUNTRY_ACCOUNT_NUMBER_HINTS[user.country_code]
     : undefined) ?? { placeholder: "1234567890" };
 
+  const ibanPlaceholder = (user.country_code ? COUNTRY_IBAN_PLACEHOLDERS[user.country_code] : undefined) ?? "";
+
   const getRoutingNumberLabel = (countryCode: string) => {
     switch (true) {
       case countryCode === "CA":
@@ -835,6 +886,8 @@ const BankAccountSection = ({
         return "SWIFT/BIC and branch code";
       case BANK_AND_BRANCH_CODE_COUNTRIES.includes(countryCode):
         return "Bank and branch code";
+      case countryCode === "BO":
+        return "Bank";
       case BANK_CODE_COUNTRIES.includes(countryCode):
         return "Bank code";
       case SWIFT_BIC_CODE_COUNTRIES.includes(countryCode):
@@ -844,7 +897,10 @@ const BankAccountSection = ({
     }
   };
 
+  // Runs again whenever the form's bank details lose their type: a saved country change resets them to
+  // the props, which carry none, and a save without a type stores nothing (gumroad-private#6228).
   React.useEffect(() => {
+    if (bankAccount?.type) return;
     const countryToBankAccountTypeMapping: Record<string, BankAccount["type"]> = {
       US: "AchAccount",
       AU: "AustralianBankAccount",
@@ -954,7 +1010,7 @@ const BankAccountSection = ({
     } else if (user.is_from_europe) {
       updateBankAccount({ type: "EuropeanBankAccount" });
     }
-  }, []);
+  }, [bankAccount?.type]);
 
   const [holderNameTouched, setHolderNameTouched] = React.useState(false);
   const jpHolderNameClientError = (() => {
@@ -975,7 +1031,6 @@ const BankAccountSection = ({
 
   return (
     <>
-      <div className="whitespace-pre-line">{feeInfoText}</div>
       <section className="grid gap-8">
         <Fieldset
           state={errorFieldNames.has("account_holder_full_name") || jpHolderNameClientError ? "danger" : undefined}
@@ -1003,6 +1058,8 @@ const BankAccountSection = ({
         <div className="grid gap-2">
           {showNewBankAccount ? (
             <div className="grid gap-5 md:auto-cols-fr md:grid-flow-col">
+              {/* A placeholder must not complete the country's Stripe test routing pair: live mode
+                  refuses it outright and the seller cannot tell it apart from a real branch code. */}
               {user.country_code === "CA" ? (
                 <>
                   <Fieldset state={errorFieldNames.has("transit_number") ? "danger" : undefined}>
@@ -1223,29 +1280,32 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="ABCDKR00123"
+                    placeholder="NACFKRSEXXX"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
                     aria-invalid={errorFieldNames.has("bank_code")}
                     onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
                   />
+                  <FieldsetDescription>
+                    Your bank's SWIFT/BIC code, 8 or 11 uppercase characters (e.g. NACFKRSE or NACFKRSEXXX).
+                  </FieldsetDescription>
                 </Fieldset>
               ) : user.country_code === "VN" ? (
                 <Fieldset state={errorFieldNames.has("bank_code") ? "danger" : undefined}>
                   <FieldsetTitle>
-                    <Label htmlFor={`${uid}-bank-code`}>Bank Code</Label>
+                    <Label htmlFor={`${uid}-bank-code`}>Bank code</Label>
                   </FieldsetTitle>
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="01101100"
                     maxLength={8}
                     required
                     disabled={isFormDisabled}
                     aria-invalid={errorFieldNames.has("bank_code")}
                     onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
                   />
+                  <FieldsetDescription>The 8-digit code of your own bank.</FieldsetDescription>
                 </Fieldset>
               ) : user.country_code === "TW" ? (
                 <Fieldset state={errorFieldNames.has("bank_code") ? "danger" : undefined}>
@@ -1255,7 +1315,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAATWTXXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1271,7 +1331,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="000"
+                    placeholder="123"
                     maxLength={3}
                     inputMode="numeric"
                     pattern="[0-9]{3}"
@@ -1290,7 +1350,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAMAMAXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1356,13 +1416,13 @@ const BankAccountSection = ({
                     <Input
                       type="text"
                       id={`${uid}-bank-code`}
-                      placeholder="111"
                       maxLength={3}
                       required
                       disabled={isFormDisabled}
                       aria-invalid={errorFieldNames.has("bank_code")}
                       onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
                     />
+                    <FieldsetDescription>The 3-digit code of your own bank.</FieldsetDescription>
                   </Fieldset>
                   <Fieldset state={errorFieldNames.has("branch_code") ? "danger" : undefined}>
                     <FieldsetTitle>
@@ -1371,13 +1431,13 @@ const BankAccountSection = ({
                     <Input
                       type="text"
                       id={`${uid}-branch-code`}
-                      placeholder="00000"
                       maxLength={5}
                       required
                       disabled={isFormDisabled}
                       aria-invalid={errorFieldNames.has("branch_code")}
                       onChange={(evt) => updateBankAccount({ branch_code: evt.target.value })}
                     />
+                    <FieldsetDescription>The 5-digit code of your own bank branch.</FieldsetDescription>
                   </Fieldset>
                 </>
               ) : user.country_code === "UY" ? (
@@ -1404,7 +1464,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAAGAGXYZ"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1420,7 +1480,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAALCLCXYZ"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1436,7 +1496,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAATZTXXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1452,7 +1512,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAANANXXYZ"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1468,13 +1528,16 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="12345678901"
+                    placeholder="BOPIPHMM"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
                     aria-invalid={errorFieldNames.has("bank_code")}
                     onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
                   />
+                  <FieldsetDescription>
+                    Your bank's 8 or 11 character SWIFT/BIC code, using letters and numbers.
+                  </FieldsetDescription>
                 </Fieldset>
               ) : user.country_code === "ZA" ? (
                 <Fieldset state={errorFieldNames.has("bank_code") ? "danger" : undefined}>
@@ -1563,6 +1626,28 @@ const BankAccountSection = ({
                     />
                   </Fieldset>
                 </>
+              ) : user.country_code === "PE" ? (
+                <Fieldset state={errorFieldNames.has("account_type") ? "danger" : undefined}>
+                  <FieldsetTitle>
+                    <Label htmlFor={`${uid}-account-type`}>Account Type</Label>
+                  </FieldsetTitle>
+                  <Select
+                    id={`${uid}-account-type`}
+                    required
+                    disabled={isFormDisabled}
+                    aria-invalid={errorFieldNames.has("account_type")}
+                    onChange={(evt) => updateBankAccount({ account_type: evt.target.value })}
+                    value={(bankAccount?.type === "PeruBankAccount" && bankAccount.account_type) || "Select"}
+                  >
+                    <option disabled>Select</option>
+                    <option key="savings" value="savings">
+                      Savings
+                    </option>
+                    <option key="checking" value="checking">
+                      Checking
+                    </option>
+                  </Select>
+                </Fieldset>
               ) : user.country_code === "CO" ? (
                 <>
                   <Fieldset state={errorFieldNames.has("account_type") ? "danger" : undefined}>
@@ -1610,7 +1695,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAARWRWXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1626,7 +1711,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAECE1XXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1642,7 +1727,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAABWBWXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1658,7 +1743,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAOMOMXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1690,7 +1775,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAMGMGXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1706,13 +1791,15 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="022112"
                     maxLength={6}
+                    pattern="(?!123456$)[0-9]{6}"
+                    title="Enter the 6-digit sort code of your own bank branch"
                     required
                     disabled={isFormDisabled}
                     aria-invalid={errorFieldNames.has("bank_code")}
                     onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
                   />
+                  <FieldsetDescription>The 6-digit sort code of your own bank branch.</FieldsetDescription>
                 </Fieldset>
               ) : user.country_code === "US" ? (
                 <Fieldset state={errorFieldNames.has("routing_number") ? "danger" : undefined}>
@@ -1738,7 +1825,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAMDMDXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1754,13 +1841,16 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAPAPAXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
                     aria-invalid={errorFieldNames.has("bank_code")}
                     onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
                   />
+                  <FieldsetDescription>
+                    Your bank's SWIFT/BIC code, 8 or 11 characters (e.g. BAGEPAPA or BAGEPAPAXXX).
+                  </FieldsetDescription>
                 </Fieldset>
               ) : user.country_code === "DO" ? (
                 <>
@@ -1835,21 +1925,23 @@ const BankAccountSection = ({
               ) : user.country_code === "BO" ? (
                 <Fieldset state={errorFieldNames.has("bank_code") ? "danger" : undefined}>
                   <FieldsetTitle>
-                    <Label htmlFor={`${uid}-bank-code`}>Bank code</Label>
+                    <Label htmlFor={`${uid}-bank-code`}>Bank</Label>
                   </FieldsetTitle>
-                  <Input
-                    type="text"
+                  <Select
                     id={`${uid}-bank-code`}
-                    placeholder="Enter your bank's 3-digit ASFI code"
-                    maxLength={3}
                     required
                     disabled={isFormDisabled}
                     aria-invalid={errorFieldNames.has("bank_code")}
                     onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
-                  />
-                  <FieldsetDescription>
-                    Your bank's 3-digit ASFI code. Find it on your bank's statement or ask your bank.
-                  </FieldsetDescription>
+                    value={(bankAccount?.type === "BoliviaBankAccount" && bankAccount.bank_code) || "Select"}
+                  >
+                    <option disabled>Select</option>
+                    {BOLIVIA_BANKS.map(([code, name]) => (
+                      <option key={code} value={code}>
+                        {name}
+                      </option>
+                    ))}
+                  </Select>
                 </Fieldset>
               ) : user.country_code === "NG" ? (
                 <Fieldset state={errorFieldNames.has("bank_code") ? "danger" : undefined}>
@@ -1859,7 +1951,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAANGLAXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1875,7 +1967,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAAMNNXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1892,7 +1984,7 @@ const BankAccountSection = ({
                     <Input
                       type="text"
                       id={`${uid}-bank-code`}
-                      placeholder="AAAALKLXXXX"
+                      placeholder="Your bank's SWIFT / BIC code"
                       maxLength={11}
                       required
                       disabled={isFormDisabled}
@@ -1924,7 +2016,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAETETXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1940,7 +2032,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAABNBBXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -1957,7 +2049,7 @@ const BankAccountSection = ({
                     <Input
                       type="text"
                       id={`${uid}-bank-code`}
-                      placeholder="AAAAGYGGXYZ"
+                      placeholder="Your bank's SWIFT / BIC code"
                       maxLength={11}
                       required
                       disabled={isFormDisabled}
@@ -1990,7 +2082,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAMK2XXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2001,18 +2093,20 @@ const BankAccountSection = ({
               ) : user.country_code === "BD" ? (
                 <Fieldset state={errorFieldNames.has("bank_code") ? "danger" : undefined}>
                   <FieldsetTitle>
-                    <Label htmlFor={`${uid}-bank-code`}>Bank Code</Label>
+                    <Label htmlFor={`${uid}-bank-code`}>Bank code</Label>
                   </FieldsetTitle>
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="110000000"
                     maxLength={9}
+                    pattern="[0-9]{9}"
+                    inputMode="numeric"
                     required
                     disabled={isFormDisabled}
                     aria-invalid={errorFieldNames.has("bank_code")}
                     onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
                   />
+                  <FieldsetDescription>The 9-digit BEFTN routing number of your own bank.</FieldsetDescription>
                 </Fieldset>
               ) : user.country_code === "BT" ? (
                 <Fieldset state={errorFieldNames.has("bank_code") ? "danger" : undefined}>
@@ -2022,7 +2116,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAABTBTXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2038,7 +2132,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAALALAXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2054,7 +2148,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAMZMXXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2077,6 +2171,9 @@ const BankAccountSection = ({
                     aria-invalid={errorFieldNames.has("bank_code")}
                     onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
                   />
+                  <FieldsetDescription>
+                    Your bank's SWIFT/BIC code, 8 or 11 characters (e.g. QNBAQAQA or QNBAQAQAXXX).
+                  </FieldsetDescription>
                 </Fieldset>
               ) : user.country_code === "GA" ? (
                 <Fieldset state={errorFieldNames.has("bank_code") ? "danger" : undefined}>
@@ -2086,7 +2183,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAGAGAXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2118,7 +2215,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAABSNSXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2134,7 +2231,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAKHPPXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2150,7 +2247,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAMNUBXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2166,7 +2263,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAADZDZXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2182,7 +2279,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAAMOMXXXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2198,7 +2295,7 @@ const BankAccountSection = ({
                   <Input
                     type="text"
                     id={`${uid}-bank-code`}
-                    placeholder="AAAASVS1XXX"
+                    placeholder="Your bank's SWIFT / BIC code"
                     maxLength={11}
                     required
                     disabled={isFormDisabled}
@@ -2217,7 +2314,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="AAAAPKKAXXX"
+                        placeholder="Your bank's SWIFT / BIC code"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2233,7 +2330,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="AAAAGTGCXYZ"
+                        placeholder="Your bank's SWIFT / BIC code"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2265,7 +2362,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="NBEGEGCX331"
+                        placeholder="NBEGEGCX"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2281,13 +2378,17 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="NCBKSAJE101"
+                        placeholder="NCBKSAJE"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
                         aria-invalid={errorFieldNames.has("bank_code")}
+                        aria-describedby={`${uid}-bank-code-hint`}
                         onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
                       />
+                      <FieldsetDescription id={`${uid}-bank-code-hint`}>
+                        Your bank's SWIFT/BIC code, 8 characters or 11 ending in XXX (e.g. NCBKSAJE or NCBKSAJEXXX).
+                      </FieldsetDescription>
                     </Fieldset>
                   ) : user.country_code === "MU" ? (
                     <Fieldset state={errorFieldNames.has("bank_code") ? "danger" : undefined}>
@@ -2297,7 +2398,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="AAAAMUMUXYZ"
+                        placeholder="Your bank's SWIFT / BIC code"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2313,7 +2414,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="AAAAKZKZXXX"
+                        placeholder="Your bank's SWIFT / BIC code"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2329,7 +2430,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="AAAAALTXXXX"
+                        placeholder="Your bank's SWIFT / BIC code"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2345,7 +2446,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="AAAABHBMXYZ"
+                        placeholder="Your bank's SWIFT / BIC code"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2361,7 +2462,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="AAAAJOJOXXX"
+                        placeholder="Your bank's SWIFT / BIC code"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2378,13 +2479,13 @@ const BankAccountSection = ({
                         <Input
                           type="text"
                           id={`${uid}-bank-code`}
-                          placeholder="123456"
                           maxLength={6}
                           required
                           disabled={isFormDisabled}
                           aria-invalid={errorFieldNames.has("bank_code")}
                           onChange={(evt) => updateBankAccount({ bank_code: evt.target.value })}
                         />
+                        <FieldsetDescription>The 6-digit code of your own bank.</FieldsetDescription>
                       </Fieldset>
                       <Fieldset state={errorFieldNames.has("branch_code") ? "danger" : undefined}>
                         <FieldsetTitle>
@@ -2393,13 +2494,13 @@ const BankAccountSection = ({
                         <Input
                           type="text"
                           id={`${uid}-branch-code`}
-                          placeholder="123456"
                           maxLength={6}
                           required
                           disabled={isFormDisabled}
                           aria-invalid={errorFieldNames.has("branch_code")}
                           onChange={(evt) => updateBankAccount({ branch_code: evt.target.value })}
                         />
+                        <FieldsetDescription>The 6-digit code of your own bank branch.</FieldsetDescription>
                       </Fieldset>
                     </>
                   ) : user.country_code === "AO" ? (
@@ -2410,7 +2511,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="AAAAAOAOXXX"
+                        placeholder="Your bank's SWIFT / BIC code"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2426,7 +2527,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="AAAASMSMXXX"
+                        placeholder="Your bank's SWIFT / BIC code"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2442,7 +2543,7 @@ const BankAccountSection = ({
                       <Input
                         type="text"
                         id={`${uid}-bank-code`}
-                        placeholder="AAAAKWKWXYZ"
+                        placeholder="Your bank's SWIFT / BIC code"
                         maxLength={11}
                         required
                         disabled={isFormDisabled}
@@ -2458,11 +2559,7 @@ const BankAccountSection = ({
                     <Input
                       type="text"
                       id={`${uid}-account-number`}
-                      placeholder={
-                        user.country_code === "MG"
-                          ? "MG4800005000011234567890123"
-                          : `${user.country_code || ""}1234567890`
-                      }
+                      placeholder={ibanPlaceholder}
                       required
                       disabled={isFormDisabled}
                       aria-invalid={errorFieldNames.has("account_number")}
@@ -2476,11 +2573,7 @@ const BankAccountSection = ({
                     <Input
                       type="text"
                       id={`${uid}-confirm-account-number`}
-                      placeholder={
-                        user.country_code === "MG"
-                          ? "MG4800005000011234567890123"
-                          : `${user.country_code || ""}1234567890`
-                      }
+                      placeholder={ibanPlaceholder}
                       required
                       disabled={isFormDisabled}
                       aria-invalid={errorFieldNames.has("account_number_confirmation")}
@@ -2546,7 +2639,12 @@ const BankAccountSection = ({
                     <Input
                       id={`${uid}-saved-routing-number`}
                       disabled
-                      value={bankAccountDetails.routing_number || ""}
+                      value={
+                        (user.country_code === "BO" &&
+                          BOLIVIA_BANKS.find(([code]) => code === bankAccountDetails.routing_number)?.[1]) ||
+                        bankAccountDetails.routing_number ||
+                        ""
+                      }
                     />
                   </Fieldset>
                 )}
@@ -2574,7 +2672,7 @@ const BankAccountSection = ({
         </div>
       </section>
 
-      {hasConnectedStripe ? (
+      {isBlockedByStripeConnect ? (
         <section>
           <Alert variant="warning">
             You cannot change your payout method to bank account because you have a stripe account connected.

@@ -31,9 +31,64 @@ export const GetUser = () => (
     "user_id": "G_-mnBf9b1j9A7a4ub4nFQ==",
     "email": "johnsmith@gumroad.com", # available with the 'view_sales' scope
     "url": "https://gumroad.com/sailorjohn", # only if username is set
-    "profile_picture_url": "https://assets.gumroad.com/user/abc/avatar"
+    "profile_picture_url": "https://assets.gumroad.com/user/abc/avatar",
+    "share_image_url": null # available with the 'view_profile', 'edit_profile' or 'account' scope
   }
 }`}
+    </CodeSnippet>
+  </ApiEndpoint>
+);
+
+export const UpdateUser = () => (
+  <ApiEndpoint
+    method="put"
+    path="/user"
+    description={
+      <>
+        <p>
+          Update the user's profile details and how their storefront appears in search results and link previews.
+          Requires the <code>edit_profile</code> scope and a confirmed email address. Parameters you leave out are not
+          changed.
+        </p>
+        <p>
+          The share image replaces the generated subscribe card (or the profile picture, for a seller without one) in
+          link previews of the storefront and its pages. It doesn't change any product's images. Upload a JPG or PNG of
+          up to 5 MB: reserve it with <code>POST /v2/direct_uploads</code> passing <code>purpose=media</code>, upload
+          the bytes to the URL it returns with every header from <code>direct_upload.headers</code>, then pass the
+          returned signed ID here. The image is served as uploaded. The recommended size is 1024x536px (1.91:1). Apps
+          that show link previews may crop it, some to a square, so keep important content in the center.
+        </p>
+      </>
+    }
+  >
+    <ApiParameters>
+      <ApiParameter name="name" description="(optional) - The user's display name" />
+      <ApiParameter name="bio" description="(optional) - The user's bio" />
+      <ApiParameter
+        name="seo_title"
+        description="(optional) - The storefront's title in search results, up to 70 characters; null or an empty string uses the default"
+      />
+      <ApiParameter
+        name="seo_description"
+        description="(optional) - The storefront's description in search results, up to 320 characters; null or an empty string uses the default"
+      />
+      <ApiParameter
+        name="share_image_signed_blob_id"
+        description="(optional) - A signed blob ID from a POST /v2/direct_uploads reservation made by this account, which hasn't been used anywhere else yet; null or an empty string removes the share image"
+      />
+    </ApiParameters>
+    <ApiResponseFields>
+      {renderFields([
+        { name: "success", type: "boolean", description: "Whether the request succeeded" },
+        { name: "user", type: "object", description: "The updated user object", children: USER_FIELDS },
+      ])}
+    </ApiResponseFields>
+    <CodeSnippet caption="cURL example">
+      {`curl https://api.gumroad.com/v2/user \\
+  -X PUT \\
+  -H "Authorization: Bearer ACCESS_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"seo_title":"Hand-lettered posters","share_image_signed_blob_id":"SIGNED_BLOB_ID"}'`}
     </CodeSnippet>
   </ApiEndpoint>
 );
@@ -102,8 +157,10 @@ const ProfileCustomHtmlDocumentation = () => (
         <code>data-gumroad-field="currency"</code> the same way for the three-letter code that price is in (rendered
         uppercase, e.g. <code>EUR</code>), and <code>data-gumroad-field="original-price"</code> for the pre-discount
         amount — filled only while a default offer code discounts the product, so leave that element empty and it stays
-        empty outside a sale. The permalink is the last path segment of the product's URL. An unrecognized permalink
-        leaves the element's own text alone, so write your set price inside it as a fallback.
+        empty outside a sale. Add <code>data-gumroad-option="&lt;variant name&gt;"</code> to any of these three to show
+        one variant's, version's or tier's values instead. The permalink is the last path segment of the product's URL.
+        An unrecognized permalink or variant name leaves the element's own text alone, so write your set price inside it
+        as a fallback.
       </li>
     </ul>
     <p>
@@ -112,14 +169,16 @@ const ProfileCustomHtmlDocumentation = () => (
       <code>&lt;script type="application/json" id="gumroad-prices"&gt;</code> blob keyed by permalink — each entry has{" "}
       <code>price</code>, <code>price_cents</code>, <code>currency_code</code> (lowercase) and <code>localized</code>,
       plus <code>original_price</code> and <code>original_price_cents</code> while a default offer code discounts the
-      product — for pages that build their cards in JavaScript rather than marking up each price. For pay-what-you-want
-      products, <code>price_cents</code> is the minimum. These are the prices checkout honors — your default offer code
-      applied, memberships quoted at their default recurrence — while the <code>price</code> in{" "}
-      <code>gumroad-data</code> is your raw set price, so prefer these whenever you display one. They're included only
-      when your page references them: use a <code>data-gumroad-product</code> attribute or the literal id{" "}
-      <code>gumroad-prices</code> in your HTML. Both cover the same products as <code>gumroad-data</code> — your newest
-      100 — so on a larger catalogue, keep price markup to products that appear there. Both are specific to your profile
-      page; your slug pages are served without them.
+      product — for pages that build their cards in JavaScript rather than marking up each price. A product with
+      variants, versions or tiers also has an <code>options</code> array, in the product's own order, whose items carry
+      the variant's <code>id</code> and <code>name</code> plus those same price keys. For pay-what-you-want products,{" "}
+      <code>price_cents</code> is the minimum. These are the prices checkout honors — your default offer code applied,
+      memberships quoted at their default recurrence — while the <code>price</code> in <code>gumroad-data</code> is your
+      raw set price, so prefer these whenever you display one. They're included only when your page references them: use
+      a <code>data-gumroad-product</code> attribute or the literal id <code>gumroad-prices</code> in your HTML. Both
+      cover the same products as <code>gumroad-data</code> — your newest 100 — so on a larger catalogue, keep price
+      markup to products that appear there. Both are specific to your profile page; your slug pages are served without
+      them.
     </p>
     <p>
       Unlike a product landing page, a profile has no native checkout, so there are no buy buttons —{" "}

@@ -17,7 +17,13 @@ worker_timeout 3600 if ENV.fetch("RAILS_ENV", "development") == "development"
 
 # Specifies the `port` that Puma will listen on to receive requests, default is 3000.
 #
-port ENV.fetch("PORT") { 3000 }
+# Spelled as `bind` rather than `port` only because the backlog has to ride on the query
+# string -- the `port` DSL builds a bare tcp:// URI, so it always takes Puma's default
+# backlog of 1024. That queue is shared by every worker and drained by workers * threads
+# request slots, so a burst of slow requests fills it in seconds; past that the kernel
+# drops SYNs and nginx reports a connect timeout. 4096 matches the listen backlog nginx
+# uses out front, and somaxconn clamps both to the same ceiling.
+bind "tcp://0.0.0.0:#{ENV.fetch("PORT") { 3000 }}?backlog=4096"
 
 # Specifies the `environment` that Puma will run in.
 #
@@ -43,19 +49,51 @@ if env != "development"
   #
   preload_app!
 
-  # The code in the `on_worker_boot` will be called if you are using
-  # clustered mode by specifying a number of `workers`. After each worker
-  # process is booted this block will be run, if you are using `preload_app!`
-  # option you will want to use this block to reconnect to any threads
-  # or connections that may have been created at application boot, Ruby
-  # cannot share connections between processes.
-  #
-  on_worker_boot do
-    if defined?(ActiveRecord::Base)
-      ActiveRecord::Base.establish_connection
-      Makara::Context.release_all
-    end
+  # No `on_worker_boot` reconnect. Rails 7.2 discards every pool after a fork
+  # (ActiveSupport::ForkTracker, connection_adapters/pool_config.rb), so the old
+  # ActiveRecord::Base.establish_connection here was already redundant — and it is
+  # now actively harmful: ApplicationRecord.connects_to shares ActiveRecord::Base's
+  # pool, so re-establishing hands `connection_class` back to ActiveRecord::Base and
+  # mysql2_proxy stops honoring ApplicationRecord.connected_to(role: :writing).
+
+  # Some deploys see the container outlive its 30 s kill timeout after "Gracefully shutting
+  # down workers...". These two lines show whether a worker's server, a worker's exit, or the
+  # master is what waits.
+  on_worker_shutdown do |index|
+    $stdout.syswrite("puma_shutdown event=worker_server_stopped worker=#{index} pid=#{Process.pid} at=#{Time.now.utc.strftime("%Y-%m-%dT%H:%M:%S.%LZ")}\n")
   end
+
+  on_stopped do
+    $stdout.syswrite("puma_shutdown event=master_workers_reaped pid=#{Process.pid} at=#{Time.now.utc.strftime("%Y-%m-%dT%H:%M:%S.%LZ")}\n")
+  end
+
+  # Some workers never log worker_server_stopped and are killed at the container's kill
+  # timeout. Server#stop runs from the worker's TERM trap, so a stuck worker without the
+  # first line never ran its trap; one with it waits inside the graceful shutdown, and the
+  # thread dump shows on what. Workers that exit normally are gone before the dump.
+  shutdown_dump_after_seconds = 3
+  shutdown_dump_frames = 15
+  require "puma/server"
+  Puma::Server.prepend(Module.new do
+    define_method(:stop) do |*args|
+      # The master repeats its TERM while the worker waits.
+      return super(*args) if @shutdown_trace_started
+      @shutdown_trace_started = true
+      pid = Process.pid
+      $stdout.syswrite("puma_shutdown event=worker_stop_requested pid=#{pid} at=#{Time.now.utc.strftime("%Y-%m-%dT%H:%M:%S.%LZ")}\n")
+      Thread.new do
+        sleep shutdown_dump_after_seconds
+        threads = Thread.list - [Thread.current]
+        threads.each_with_index do |thread, i|
+          $stdout.syswrite("puma_shutdown event=worker_still_running pid=#{pid} thread=#{i + 1}/#{threads.size} name=#{thread.name.inspect} status=#{thread.status.inspect}\n")
+          Array(thread.backtrace).first(shutdown_dump_frames).each do |frame|
+            $stdout.syswrite("puma_shutdown event=thread_frame pid=#{pid} thread=#{i + 1} #{frame}\n")
+          end
+        end
+      end
+      super(*args)
+    end
+  end)
 end
 
 pidfile "tmp/pids/puma.pid"

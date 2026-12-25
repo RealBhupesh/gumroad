@@ -5,26 +5,23 @@ import { NodeSelection, Selection, TextSelection } from "@tiptap/pm/state";
 import { NodeViewContent, NodeViewProps, NodeViewWrapper, ReactNodeViewRenderer } from "@tiptap/react";
 import cx from "classnames";
 import * as React from "react";
-import typia from "typia";
 
 import { classNames } from "$app/utils/classNames";
+import { assertString } from "$app/utils/guards";
 
 import { Button, buttonVariants } from "$app/components/Button";
 import { Modal } from "$app/components/Modal";
 import { Popover, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { MenuItem, validateUrl } from "$app/components/RichTextEditor";
 import { showAlert } from "$app/components/server-components/Alert";
+import { NodeActionsMenu, NodeActionsWrapper } from "$app/components/TiptapExtensions/NodeActionsMenu";
 import { Fieldset } from "$app/components/ui/Fieldset";
 import { Input } from "$app/components/ui/Input";
 import { MenuItem as MenuListItem } from "$app/components/ui/Menu";
 
-export const tiptapButtonClassName = classNames(
-  buttonVariants({ size: "default", color: "accent" }),
-  "-translate-1 shadow-[0.25rem_0.25rem_0_var(--color-black)]",
-);
+export const tiptapButtonClassName = buttonVariants({ size: "default", color: "accent" });
 
-export const emailPrimaryButtonStyle =
-  "background-color: #ff90e8; color: #000000; border-color: #000000; box-shadow: 0.25rem 0.25rem 0 #000000;";
+export const emailPrimaryButtonStyle = "background-color: #ff90e8; color: #000000; border-color: #ff90e8;";
 
 export const LinkDialog = ({
   editor,
@@ -95,6 +92,7 @@ export const LinkDialog = ({
           value={addingLink.label}
           onChange={(el) => setAddingLink({ ...addingLink, label: el.target.value })}
           onKeyDown={(el) => {
+            if (el.nativeEvent.isComposing || el.nativeEvent.keyCode === 229) return; // IME composition
             if (el.key === "Enter") onAddLink();
           }}
         />
@@ -106,6 +104,7 @@ export const LinkDialog = ({
         value={addingLink.url}
         onChange={(el) => setAddingLink({ ...addingLink, url: el.target.value })}
         onKeyDown={(el) => {
+          if (el.nativeEvent.isComposing || el.nativeEvent.keyCode === 229) return; // IME composition
           if (el.key === "Enter") onAddLink();
         }}
       />
@@ -121,7 +120,7 @@ const LinkNodeView = ({ node, editor, getPos, deleteNode }: NodeViewProps) => {
   const [isPopoverVisible, setIsPopoverVisible] = React.useState(false);
   const [link, setLink] = React.useState<{ label: string; url: string }>({
     label: node.textContent,
-    url: typia.assert<string>(node.attrs.href),
+    url: assertString(node.attrs.href),
   });
 
   const linkInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -184,6 +183,7 @@ const LinkNodeView = ({ node, editor, getPos, deleteNode }: NodeViewProps) => {
   };
 
   const handleKeyPress = (evt: React.KeyboardEvent<HTMLInputElement>) => {
+    if (evt.nativeEvent.isComposing || evt.nativeEvent.keyCode === 229) return; // IME composition
     if (evt.key === "Enter") handleSave();
   };
 
@@ -205,78 +205,90 @@ const LinkNodeView = ({ node, editor, getPos, deleteNode }: NodeViewProps) => {
     if (node.textContent.trim() === "") queueMicrotask(() => getPos() && deleteNode());
   }, [node.textContent]);
 
+  const content =
+    editor.isEditable && (isPopoverShown || isButton) ? (
+      <Popover
+        open={isPopoverShown}
+        onOpenChange={(open) => {
+          setLink({ label: node.textContent, url: assertString(node.attrs.href) });
+          setIsPopoverShown(open);
+        }}
+      >
+        <PopoverTrigger className={classNames("invisible all-unset", { visible: isButton || isPopoverVisible })}>
+          <NodeViewContent
+            as="a"
+            href={assertString(node.attrs.href)}
+            className={cx({ [tiptapButtonClassName]: isButton })}
+            target="_blank"
+            rel="noopener noreferrer nofollow"
+          />
+        </PopoverTrigger>
+        <PopoverContent usePortal>
+          <Fieldset>
+            <Input
+              placeholder="Enter text"
+              value={link.label}
+              onChange={(evt) => setLink({ ...link, label: evt.target.value })}
+              onKeyDown={handleKeyPress}
+            />
+            <Input
+              placeholder="Enter URL"
+              value={link.url}
+              ref={linkInputRef}
+              onChange={(evt) => setLink({ ...link, url: evt.target.value })}
+              onKeyDown={handleKeyPress}
+            />
+            <div className="flex items-end gap-2">
+              {!isButton && (
+                <Button contentEditable={false} color="danger" onClick={removeLink}>
+                  Remove link
+                </Button>
+              )}
+              <Button
+                contentEditable={false}
+                color="primary"
+                onClick={handleSave}
+                disabled={(link.url === node.attrs.href && link.label === node.textContent) || link.label.trim() === ""}
+              >
+                Save
+              </Button>
+            </div>
+          </Fieldset>
+        </PopoverContent>
+      </Popover>
+    ) : (
+      <NodeViewContent
+        style={{ display: "grid" }}
+        as="a"
+        href={assertString(node.attrs.href)}
+        contentEditable={editor.isEditable}
+        className={cx({ [tiptapButtonClassName]: isButton })}
+        target="_blank"
+        rel="noopener noreferrer nofollow"
+        onClick={(event: React.MouseEvent) => {
+          if (editor.isEditable) {
+            event.preventDefault();
+            setLink({ label: node.textContent, url: assertString(node.attrs.href) });
+            setIsPopoverShown(true);
+          }
+        }}
+      />
+    );
+
+  if (isButton && editor.isEditable) {
+    return (
+      <NodeActionsWrapper asChild>
+        <NodeViewWrapper as="span" style={{ display: "inline-block" }}>
+          <NodeActionsMenu editor={editor} getPos={getPos} className="max-lg:static" />
+          {content}
+        </NodeViewWrapper>
+      </NodeActionsWrapper>
+    );
+  }
+
   return (
     <NodeViewWrapper as="span" style={{ display: "inline-block" }}>
-      {editor.isEditable && (isPopoverShown || isButton) ? (
-        <Popover
-          open={isPopoverShown}
-          onOpenChange={(open) => {
-            setLink({ label: node.textContent, url: typia.assert<string>(node.attrs.href) });
-            setIsPopoverShown(open);
-          }}
-        >
-          <PopoverTrigger className={classNames("invisible all-unset", { visible: isButton || isPopoverVisible })}>
-            <NodeViewContent
-              as="a"
-              href={typia.assert<string>(node.attrs.href)}
-              className={cx({ [tiptapButtonClassName]: isButton })}
-              target="_blank"
-              rel="noopener noreferrer nofollow"
-            />
-          </PopoverTrigger>
-          <PopoverContent usePortal>
-            <Fieldset>
-              <Input
-                placeholder="Enter text"
-                value={link.label}
-                onChange={(evt) => setLink({ ...link, label: evt.target.value })}
-                onKeyDown={handleKeyPress}
-              />
-              <Input
-                placeholder="Enter URL"
-                value={link.url}
-                ref={linkInputRef}
-                onChange={(evt) => setLink({ ...link, url: evt.target.value })}
-                onKeyDown={handleKeyPress}
-              />
-              <div className="flex items-end gap-2">
-                {!isButton && (
-                  <Button contentEditable={false} color="danger" onClick={removeLink}>
-                    Remove link
-                  </Button>
-                )}
-                <Button
-                  contentEditable={false}
-                  color="primary"
-                  onClick={handleSave}
-                  disabled={
-                    (link.url === node.attrs.href && link.label === node.textContent) || link.label.trim() === ""
-                  }
-                >
-                  Save
-                </Button>
-              </div>
-            </Fieldset>
-          </PopoverContent>
-        </Popover>
-      ) : (
-        <NodeViewContent
-          style={{ display: "grid" }}
-          as="a"
-          href={typia.assert<string>(node.attrs.href)}
-          contentEditable={editor.isEditable}
-          className={cx({ [tiptapButtonClassName]: isButton })}
-          target="_blank"
-          rel="noopener noreferrer nofollow"
-          onClick={(event: React.MouseEvent) => {
-            if (editor.isEditable) {
-              event.preventDefault();
-              setLink({ label: node.textContent, url: typia.assert<string>(node.attrs.href) });
-              setIsPopoverShown(true);
-            }
-          }}
-        />
-      )}
+      {content}
     </NodeViewWrapper>
   );
 };
@@ -422,7 +434,7 @@ export const Link = Node.create({
         const link = node.marks.find((mark) => mark.type.name === "link");
         if (link) {
           const mappedPos = tr.mapping.map(pos);
-          const href = typia.assert<string>(link.attrs.href);
+          const href = assertString(link.attrs.href);
           const LinkNode =
             this.editor.schema.nodes[Link.name]?.create({ href }, this.editor.schema.text(node.text || "")) ?? node;
           tr.setSelection(new NodeSelection(tr.doc.resolve(mappedPos)));
@@ -439,5 +451,16 @@ export const Link = Node.create({
         .setMeta("addToHistory", false),
     );
   },
-  addExtensions: () => [BaseLink.extend({ parseHTML: () => undefined }).configure({ openOnClick: false })],
+  addExtensions: () => [
+    BaseLink.extend({
+      parseHTML: () => undefined,
+      // Read-only views (profile sections) render stored JSON link marks as-is, so ignore a stored rel.
+      addAttributes() {
+        return {
+          ...this.parent?.(),
+          rel: { default: "noopener noreferrer nofollow", renderHTML: () => ({ rel: "noopener noreferrer nofollow" }) },
+        };
+      },
+    }).configure({ openOnClick: false }),
+  ],
 });

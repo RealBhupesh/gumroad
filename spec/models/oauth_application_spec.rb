@@ -64,7 +64,7 @@ describe OauthApplication do
     let(:default_scopes) { Doorkeeper.configuration.default_scopes.map(&:to_sym) }
     let(:public_scopes) { Doorkeeper.configuration.public_scopes.map(&:to_sym) }
     let(:public_api_read_scopes) { Doorkeeper.configuration.public_api_read_scopes.map(&:to_sym) }
-    let(:private_scopes) { %i[refund_sales mobile_api creator_api helper_api unfurl] }
+    let(:private_scopes) { %i[refund_sales mobile_api creator_api helper_api unfurl partner_api] }
 
     it "all public scopes are included in Doorkeeper's scopes" do
       public_scopes.each do |scope|
@@ -120,6 +120,32 @@ describe OauthApplication do
       end.to change(Doorkeeper::AccessToken, :count).by(1)
     end
 
+    it "generates a token with a prefix that secret scanners can recognize" do
+      expect(@oauth_application.get_or_generate_access_token.token).to match(/\Agmrd_at_[A-Za-z0-9]{49}\z/)
+    end
+
+    it "ends a new token with the base62 CRC32 of its random part" do
+      token = @oauth_application.get_or_generate_access_token.token
+      random_part, checksum = token.delete_prefix("gmrd_at_").match(/\A(.{43})(.{6})\z/).captures
+      alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+      expect(checksum.chars.reduce(0) { |sum, char| sum * 62 + alphabet.index(char) }).to eq(Zlib.crc32(random_part))
+    end
+
+    it "pads a short checksum to 6 characters" do
+      allow(Zlib).to receive(:crc32).and_return(61)
+
+      expect(OauthAccessTokenGenerator.checksum("a" * 43)).to eq("00000z")
+    end
+
+    it "keeps returning and accepting a token issued before the prefix and checksum existed" do
+      access_token = @oauth_application.get_or_generate_access_token
+      access_token.update_column(:token, "a" * 43)
+
+      expect(@oauth_application.get_or_generate_access_token.token).to eq("a" * 43)
+      expect(Doorkeeper::AccessToken.by_token("a" * 43)).to eq(access_token)
+    end
+
     it "generates access tokens and grants using the application scopes" do
       @oauth_application.update!(scopes: "edit_products view_sales")
 
@@ -127,6 +153,32 @@ describe OauthApplication do
 
       expect(access_token.scopes.to_s).to eq("edit_products view_sales")
       expect(@oauth_application.access_grants.last.scopes.to_s).to eq("edit_products view_sales")
+    end
+
+    context "when read_only is true" do
+      it "generates a token that can read but not write" do
+        access_token = @oauth_application.get_or_generate_access_token(read_only: true)
+
+        expect(access_token.scopes.to_a).to eq(%w[view_public view_profile view_sales view_payouts])
+      end
+
+      it "does not give the token a right that the application lacks" do
+        @oauth_application.update!(scopes: "edit_products view_sales")
+
+        access_token = @oauth_application.get_or_generate_access_token(read_only: true)
+
+        expect(access_token.scopes.to_a).to eq(%w[view_public view_sales])
+      end
+
+      it "does not return an existing full access token" do
+        full_access_token = @oauth_application.get_or_generate_access_token
+
+        read_only_token = @oauth_application.get_or_generate_access_token(read_only: true)
+
+        expect(read_only_token).not_to eq(full_access_token)
+        expect(@oauth_application.get_or_generate_access_token(read_only: true)).to eq(read_only_token)
+        expect(@oauth_application.get_or_generate_access_token).to eq(full_access_token)
+      end
     end
 
     it "reloads the application scopes under its lock before generating credentials" do
@@ -198,6 +250,15 @@ describe OauthApplication do
       end.to change { ResourceSubscription.alive.count }.by(-1)
 
       expect(@oauth_application.resource_subscriptions.alive.count).to eq(0)
+    end
+
+    it "deletes the application's MCP event subscriptions and leaves other applications' alone" do
+      create(:mcp_event_subscription, oauth_application: @oauth_application)
+      other_subscription = create(:mcp_event_subscription)
+
+      @oauth_application.mark_deleted!
+
+      expect(McpEventSubscription.all).to eq([other_subscription])
     end
 
     it "revokes access grants" do
@@ -299,6 +360,16 @@ describe OauthApplication do
       expect(@oauth_application.resource_subscriptions.where(user: @subscriber_2).alive.count).to eq(1)
     end
 
+    it "deletes the user's MCP event subscriptions to the application, and no one else's" do
+      create(:mcp_event_subscription, oauth_application: @oauth_application, user: @subscriber_1)
+      other_user_subscription = create(:mcp_event_subscription, oauth_application: @oauth_application, user: @subscriber_2)
+      other_application_subscription = create(:mcp_event_subscription, user: @subscriber_1)
+
+      @oauth_application.revoke_access_for(@subscriber_1)
+
+      expect(McpEventSubscription.all).to contain_exactly(other_user_subscription, other_application_subscription)
+    end
+
     it "denies approved device authorizations for the user" do
       pending_authorization_with_owner = create(
         :oauth_device_authorization,
@@ -365,6 +436,66 @@ describe OauthApplication do
 
       expect(poll_result).to eq([OauthDeviceAuthorization::POLL_ACCESS_DENIED, nil])
       expect(device_authorization.reload).to have_attributes(status: OauthDeviceAuthorization::STATUS_DENIED, access_token: nil)
+    end
+  end
+
+  describe "#with_application_lock" do
+    before do
+      @oauth_application = create(:oauth_application, owner: create(:user))
+      allow_any_instance_of(described_class).to receive(:sleep)
+    end
+
+    it "retries a lock wait timeout and returns the block result" do
+      attempts = 0
+      result = @oauth_application.with_application_lock do
+        attempts += 1
+        raise ActiveRecord::LockWaitTimeout if attempts < 3
+
+        :done
+      end
+
+      expect(result).to eq(:done)
+      expect(attempts).to eq(3)
+    end
+
+    it "re-raises once attempts are exhausted" do
+      attempts = 0
+      expect do
+        @oauth_application.with_application_lock { attempts += 1; raise ActiveRecord::LockWaitTimeout }
+      end.to raise_error(ActiveRecord::LockWaitTimeout)
+      expect(attempts).to eq(described_class::LOCK_ATTEMPTS)
+    end
+
+    it "does not retry inside a caller's transaction" do
+      attempts = 0
+      expect do
+        described_class.transaction do
+          @oauth_application.with_application_lock { attempts += 1; raise ActiveRecord::LockWaitTimeout }
+        end
+      end.to raise_error(ActiveRecord::LockWaitTimeout)
+      expect(attempts).to eq(1)
+    end
+
+    it "restores the session lock wait timeout" do
+      before = described_class.connection.select_value("SELECT @@SESSION.innodb_lock_wait_timeout")
+      @oauth_application.with_application_lock { nil }
+      expect(described_class.connection.select_value("SELECT @@SESSION.innodb_lock_wait_timeout")).to eq(before)
+    end
+
+    it "bounds the session lock wait timeout while the lock is held" do
+      bounded = nil
+      @oauth_application.with_application_lock do
+        bounded = described_class.connection.select_value("SELECT @@SESSION.innodb_lock_wait_timeout")
+      end
+      expect(bounded.to_i).to eq(described_class::LOCK_WAIT_SECONDS)
+    end
+
+    it "restores the session lock wait timeout after an exception" do
+      before = described_class.connection.select_value("SELECT @@SESSION.innodb_lock_wait_timeout")
+      expect do
+        @oauth_application.with_application_lock { raise ActiveRecord::LockWaitTimeout }
+      end.to raise_error(ActiveRecord::LockWaitTimeout)
+      expect(described_class.connection.select_value("SELECT @@SESSION.innodb_lock_wait_timeout")).to eq(before)
     end
   end
 end

@@ -58,22 +58,18 @@ module Product::Prices
     create_or_update_new_price!(price_cents: rental_price_cents, recurrence: subscription_duration.try(:to_s), is_rental: true)
   end
 
+  # A $0 base is pay-what-you-want by default, but beside a paid version the flag is the
+  # seller's: the editor switch is live, and the amount box floor is the selected version's
+  # total (Purchase#minimum_paid_price_cents), so forcing it either way would be wrong.
   def set_customizable_price
     return if is_tiered_membership
     return unless default_price_cents == 0
     # Coffee is deliberately $0-base with paid "Suggested Amounts" variants and a free-entry box
-    # (initialize_suggested_amount_if_needed! sets both in one write), so the clear below would
-    # undo it. Above the paid-variant branch, matching the pre-existing behaviour: coffee always
-    # trips that branch, so it never reached the set either.
+    # (initialize_suggested_amount_if_needed! sets both in one write), so it keeps its own flag
+    # rather than being forced on below.
     return if native_type == Link::NATIVE_TYPE_COFFEE
-    # Clearing, not returning: a $0-base product that gains a paid variant keeps the stale
-    # `true` otherwise, and no editor control switches PWYW off on a $0 base — so checkout
-    # offers a free-entry amount box whose minimum on the free option is 0 and a buyer can
-    # pay full price for the free tier (gumroad-private#1660).
-    if variant_categories_alive.joins(:variants).merge(BaseVariant.alive).sum("base_variants.price_difference_cents") > 0
-      write_customizable_price_column(false)
-      return
-    end
+    return if variant_categories_alive.joins(:variants).merge(BaseVariant.alive).sum("base_variants.price_difference_cents") > 0
+
     write_customizable_price_column(true)
   end
 
@@ -131,9 +127,12 @@ module Product::Prices
   # Pass `duration_in_months:` to engage the finite-term wording the native card renders
   # ("once" for a single-charge term, "a month x 6" for a longer fixed one); nil keeps the
   # open-ended label every existing caller shows today.
-  def price_formatted_verbose_for_price_cents(price_cents, recurrence: display_recurrence, duration_in_months: nil)
+  #
+  # Pass `customizable:` when the amount is one option's, whose "+" follows that option's own
+  # pay-what-you-want setting rather than the product's.
+  def price_formatted_verbose_for_price_cents(price_cents, recurrence: display_recurrence, duration_in_months: nil, customizable: show_customizable_price_indicator?)
     formatted = format_price(display_price_for_price_cents(price_cents))
-    "#{formatted}#{show_customizable_price_indicator? ? '+' : ''}#{is_recurring_billing ? " #{recurrence_label(recurrence, duration_in_months)}" : ''}"
+    "#{formatted}#{customizable ? '+' : ''}#{is_recurring_billing ? " #{recurrence_label(recurrence, duration_in_months)}" : ''}"
   end
 
   def price_formatted_including_rental_verbose
@@ -190,6 +189,16 @@ module Product::Prices
     errors.add(:base, "The suggested price you entered was too low.")
   end
 
+  # The column is a 32-bit integer and both the dashboard save and API v2 assign this straight
+  # from the request. Out of range, the UPDATE's bind serialization raises ActiveModel::RangeError
+  # after validation, so the save can only answer "something went wrong".
+  def suggested_price_must_be_within_storage_range
+    return if suggested_price_cents.nil?
+    return if suggested_price_cents.between?(BasePrice::Shared::MIN_PRICE_CENTS, BasePrice::Shared::MAX_PRICE_CENTS)
+
+    errors.add(:base, suggested_price_cents.positive? ? "Sorry, the suggested price entered is too large." : "Sorry, the suggested price entered is too low.")
+  end
+
   def write_customizable_price(price_string)
     return if is_tiered_membership
     price_customizable = price_string[-1, 1] == "+" || price_cents == 0
@@ -215,23 +224,63 @@ module Product::Prices
   # The default offer code taken off a base price, which is what a buyer would be charged
   # buying one of this product right now. A surface showing a lower number quotes a price
   # checkout will not honour, so every code the default one-product checkout rejects is left on
-  # the shelf: existing-customers-only (a first-time visitor does not get it), a quantity
+  # the shelf: existing-customers-only (a first-time visitor does not get it),
+  # new-customers-only (the page has no buyer to match a purchase against), a quantity
   # minimum above one (the native page shows the quantity-1 price undiscounted for those, per
   # ProductPresenter::ProductProps#discounted_price_cents), a spend minimum this product alone
   # cannot meet (Purchase::CreateService raises below it), and a spent use cap. Erring the
   # other way is safe — a buyer who qualifies later sees the price drop at checkout, where the
   # binding amount is minted. PPP stays out entirely: it needs per-cart context.
-  def discounted_price_cents(base_price_cents)
-    offer_code = default_offer_code
-    return base_price_cents if offer_code.blank? || offer_code.deleted? || offer_code.inactive? || offer_code.existing_customers_only?
+  #
+  # Pass `option:` when base_price_cents is that option's price, so an option-scoped code is
+  # checked against that option instead of the lowest-priced one.
+  def discounted_price_cents(base_price_cents, option: nil)
+    offer_code = effective_default_offer_code
+    return base_price_cents if offer_code.blank? || offer_code.deleted? || offer_code.inactive? || offer_code.existing_customers_only? || offer_code.new_customers_only?
     # A fixed-cents code stops matching after a product currency change; checkout's
     # find_offer_code refuses that pair, so the quote must too.
     return base_price_cents unless offer_code.is_currency_valid?(self)
     return base_price_cents if offer_code.minimum_quantity.to_i > 1
     return base_price_cents if offer_code.minimum_amount_cents.to_i > base_price_cents
     return base_price_cents unless default_offer_code_uses_left?(offer_code)
+    if option
+      preload_scoped_variant_categories(offer_code)
+      return base_price_cents unless offer_code.applicable_to_variant?(self, option)
+    else
+      return base_price_cents unless discounts_lowest_priced_option?(offer_code)
+    end
 
     [base_price_cents - offer_code.amount_off(base_price_cents), 0].max
+  end
+
+  # Every option of #options priced the way display_price_cents(for_default_duration: true) and
+  # discounted_price_cents price the product, for surfaces that quote one option. A tier with no
+  # price at the default recurrence is left out rather than quoted at zero.
+  def option_prices
+    option_records.filter_map do |option|
+      if is_tiered_membership?
+        tier_price = option.alive_prices.select { |price| price.is_buy? && price.recurrence == subscription_duration }.last
+        next if tier_price.nil?
+
+        base_price_cents = tier_price.price_cents
+        customizable = option.customizable_price?
+      else
+        base_price_cents = (default_price_cents || 0) + option.price_difference_cents.to_i
+        customizable = customizable_price?
+      end
+      price_cents = discounted_price_cents(base_price_cents, option:)
+
+      {
+        id: option.external_id,
+        # Same naming as BaseVariant#to_option and Sku#to_option_for_product, which is what a
+        # data-gumroad-option value is matched against.
+        name: (skus_enabled? || option.name != "Untitled") ? option.name.to_s : name,
+        base_price_cents:,
+        price_cents:,
+        customizable:,
+        price: price_formatted_verbose_for_price_cents(price_cents, recurrence: subscription_duration, duration_in_months:, customizable:),
+      }
+    end
   end
 
   def display_price(additional_attrs = {})
@@ -305,11 +354,18 @@ module Product::Prices
         if rent_only?
           prices.alive.is_rental.where(currency: price_currency_type).pluck(:price_cents)
         else
-          prices.alive.is_buy.pluck(:price_cents)
+          prices.alive.is_buy.where(currency: price_currency_type).pluck(:price_cents)
         end
       end
 
     available_prices.uniq
+  end
+
+  # Discover filters on this. Discount checks keep available_price_cents, which includes closed tiers.
+  def discover_price_cents
+    return available_price_cents unless is_tiered_membership?
+
+    VariantPrice.where(variant_id: tiers_for_new_buyers.map(&:id)).alive.is_buy.pluck(:price_cents).uniq
   end
 
   private
@@ -407,44 +463,91 @@ module Product::Prices
     def show_customizable_price_indicator?
       return customizable_price unless is_tiered_membership
 
-      # for tiered products, show `+` in formatted price if:
-      # 1. there are multiple tiers, or
-      # 2. any tiers have PWYW enabled, or
-      # 3. there's only 1 tier but it has multiple prices
+      # The + follows the price a new buyer sees. A closed customizable tier must not add it.
       if (preloaded_tiers = preloaded_membership_tiers_with_prices)
-        any_customizable = preloaded_tiers.any?(&:customizable_price?)
-        # With one tier, that tier is the default; only then do multiple buy prices matter.
-        multiple_tier_prices = preloaded_tiers.size == 1 &&
-          preloaded_tiers.first.alive_prices.count(&:is_buy?) > 1
-        return preloaded_tiers.size > 1 || any_customizable || multiple_tier_prices
+        offered = tiers_for_displayed_price(preloaded_tiers)
+        any_customizable = offered.any?(&:customizable_price?)
+        multiple_tier_prices = offered.size == 1 && offered.first.alive_prices.count(&:is_buy?) > 1
+        return offered.size > 1 || any_customizable || multiple_tier_prices
       end
 
-      any_customizable =
-        if association(:tiers).loaded?
-          tiers.any?(&:customizable_price?)
+      offered = tiers_for_displayed_price
+      any_customizable = offered.any?(&:customizable_price?)
+      multiple_tier_prices = offered.size == 1 && offered.first.prices.alive.is_buy.size > 1
+      offered.size > 1 || any_customizable || multiple_tier_prices
+    end
+
+    # Alive tiers a new buyer can purchase. No fallback: Discover must not treat a fully closed membership as priced.
+    def tiers_for_new_buyers(candidates = nil)
+      list = Array(candidates || tiers.alive)
+      list.select(&:alive?).reject(&:closed_to_new_buyers?)
+    end
+
+    # Card quote only. A fully closed membership still shows its price instead of a false $0.
+    def tiers_for_displayed_price(candidates = nil)
+      list = Array(candidates || tiers.alive)
+      tiers_for_new_buyers(list).presence || list.select(&:alive?)
+    end
+
+    # base_price_cents is the lowest option's price, so an option-scoped code that leaves that
+    # option out would quote a price the buyer only reaches by picking a dearer option.
+    def discounts_lowest_priced_option?(offer_code)
+      preload_scoped_variant_categories(offer_code)
+
+      restricted_ids = offer_code.restricted_variants_for(self).map(&:id)
+      return true if restricted_ids.empty?
+
+      lowest_ids =
+        if is_tiered_membership?
+          lowest_priced_tier_ids
+        elsif (options = preloaded_options)
+          minimum = options.map(&:price_difference_cents).compact.min
+          options.filter_map { |option| option.id if option.price_difference_cents == minimum }
         else
-          tiers.where(customizable_price: true).exists?
+          current_base_variants.where(price_difference_cents: lowest_variant_price_difference_cents).pluck(:id)
         end
-      multiple_tier_prices =
-        if default_tier.present? && default_tier.association(:alive_prices).loaded?
-          default_tier.alive_prices.count(&:is_buy?) > 1
-        else
-          default_tier.present? && default_tier.prices.alive.is_buy.size > 1
-        end
-      tiers.size > 1 || any_customizable || multiple_tier_prices
+
+      (lowest_ids & restricted_ids).any?
+    end
+
+    # restricted_variants_for reads each scoped option's owning product. Categories are loaded for
+    # the Variants only: a SKU has no variant_category to preload, and an includes on
+    # ProductPresenter::Card::ASSOCIATIONS would raise for a SKU-scoped code.
+    def preload_scoped_variant_categories(offer_code)
+      unloaded = offer_code.variants.grep(Variant).reject { |variant| variant.association(:variant_category).loaded? }
+      ActiveRecord::Associations::Preloader.new(records: unloaded, associations: :variant_category).call if unloaded.any?
+    end
+
+    # Every tier tied at the default-duration lowest price, since a code covering any of them
+    # gives the buyer that price.
+    def lowest_priced_tier_ids
+      cents = lowest_tier_price(for_default_duration: true)&.price_cents
+      return [] if cents.nil?
+
+      if (preloaded_tiers = preloaded_membership_tiers_with_prices)
+        tiers_for_displayed_price(preloaded_tiers)
+          .filter_map do |tier|
+            tier.id if tier.alive_prices.any? { |p| p.is_buy? && p.recurrence == subscription_duration && p.price_cents == cents }
+          end
+      else
+        VariantPrice.where(variant_id: tiers_for_displayed_price.map(&:id))
+                    .alive.is_buy.where(recurrence: subscription_duration, price_cents: cents).pluck(:variant_id)
+      end
     end
 
     def lowest_tier_price(for_default_duration: false)
       return unless is_tiered_membership
 
       if (preloaded_tiers = preloaded_membership_tiers_with_prices)
-        candidates = preloaded_tiers.flat_map(&:alive_prices).select(&:is_buy?)
+        offered = tiers_for_displayed_price(preloaded_tiers)
+        candidates = offered.flat_map(&:alive_prices).select(&:is_buy?)
         candidates = candidates.select { |p| p.recurrence == subscription_duration } if for_default_duration
         return candidates.min_by(&:price_cents) ||
                VariantPrice.new(price_cents: 0, recurrence: subscription_duration)
       end
 
-      relation = VariantPrice.where(variant_id: tiers.map(&:id)).alive.is_buy
+      offered_ids = tiers_for_displayed_price.map(&:id)
+      relation = VariantPrice.where(variant_id: offered_ids).alive.is_buy
       relation = relation.where(recurrence: subscription_duration) if for_default_duration
       lowest = relation.order("price_cents asc").take
 
@@ -484,6 +587,12 @@ module Product::Prices
       # CollabProductsPagePresenter#display_price_cents,
       # Product::StructuredData#minimum_offer_price_cents) don't pay a
       # per-category N+1.
+      options = preloaded_options
+      options ? options.map(&:price_difference_cents).compact.min : current_base_variants.minimum(:price_difference_cents)
+    end
+
+    # Alive SKUs plus alive variants, from associations the caller already loaded; nil when any is missing.
+    def preloaded_options
       preloaded_skus =
         if association(:skus_alive).loaded?
           skus_alive.to_a
@@ -491,14 +600,11 @@ module Product::Prices
           skus.select(&:alive?)
         end
 
-      if preloaded_skus &&
-         association(:variant_categories_alive).loaded? &&
-         variant_categories_alive.all? { |c| c.association(:alive_variants).loaded? }
-        candidates = preloaded_skus + variant_categories_alive.flat_map(&:alive_variants)
-        candidates.map(&:price_difference_cents).compact.min
-      else
-        current_base_variants.minimum(:price_difference_cents)
-      end
+      return unless preloaded_skus &&
+                    association(:variant_categories_alive).loaded? &&
+                    variant_categories_alive.all? { |c| c.association(:alive_variants).loaded? }
+
+      preloaded_skus + variant_categories_alive.flat_map(&:alive_variants)
     end
 
     def display_recurrence

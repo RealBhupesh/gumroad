@@ -22,6 +22,7 @@ import { Modal } from "$app/components/Modal";
 import { NumberInput } from "$app/components/NumberInput";
 import { PriceInput } from "$app/components/PriceInput";
 import { useProductUrl } from "$app/components/ProductEdit/Layout";
+import { VariantDescriptionInput } from "$app/components/ProductEdit/ProductTab/VariantDescriptionInput";
 import { RecurrencePriceValue, Tier, useProductEditContext } from "$app/components/ProductEdit/state";
 import { RichTextEditor } from "$app/components/RichTextEditor";
 import { showAlert } from "$app/components/server-components/Alert";
@@ -36,7 +37,6 @@ import { LinkButton } from "$app/components/ui/LinkButton";
 import { Placeholder } from "$app/components/ui/Placeholder";
 import { Row, RowActions, RowContent, RowDetails, Rows } from "$app/components/ui/Rows";
 import { Switch } from "$app/components/ui/Switch";
-import { Textarea } from "$app/components/ui/Textarea";
 import { useDebouncedCallback } from "$app/components/useDebouncedCallback";
 import { useRunOnce } from "$app/components/useRunOnce";
 import { WithTooltip } from "$app/components/WithTooltip";
@@ -49,7 +49,7 @@ const areAllEnabledPricesZero = (recurrencePriceValues: Record<string, Recurrenc
 };
 
 export const TiersEditor = ({ tiers, onChange }: { tiers: Tier[]; onChange: (tiers: Tier[]) => void }) => {
-  const { updateProduct } = useProductEditContext();
+  const { updateProduct, canCloseMembershipTiers } = useProductEditContext();
   const updateVersion = (id: string, update: Partial<Tier>) => {
     onChange(tiers.map((version) => (version.id === id ? { ...version, ...update } : version)));
   };
@@ -90,6 +90,7 @@ export const TiersEditor = ({ tiers, onChange }: { tiers: Tier[]; onChange: (tie
             max_purchase_count: null,
             customizable_price: false,
             apply_price_changes_to_existing_memberships: false,
+            ...(canCloseMembershipTiers && { closed_to_new_purchases: false }),
             subscription_price_change_effective_date: null,
             subscription_price_change_message: null,
             recurrence_price_values: {
@@ -147,6 +148,7 @@ export const TiersEditor = ({ tiers, onChange }: { tiers: Tier[]; onChange: (tie
           <TierEditor
             key={version.id}
             tier={version}
+            canCloseTiers={canCloseMembershipTiers}
             updateTier={(update) => updateVersion(version.id, update)}
             onDelete={() => setDeletionModalVersionId(version.id)}
           />
@@ -161,10 +163,12 @@ const PLACEHOLDER_VALUES = { monthly: "5", quarterly: "15", biannually: "30", ye
 
 const TierEditor = ({
   tier,
+  canCloseTiers,
   updateTier,
   onDelete,
 }: {
   tier: Tier;
+  canCloseTiers: boolean;
   updateTier: (update: Partial<Tier>) => void;
   onDelete: () => void;
 }) => {
@@ -259,14 +263,11 @@ const TierEditor = ({
                 </a>
               </InputGroup>
             </Fieldset>
-            <Fieldset>
-              <Label htmlFor={`${uid}-description`}>Description</Label>
-              <Textarea
-                id={`${uid}-description`}
-                value={tier.description}
-                onChange={(evt) => updateTier({ description: evt.target.value })}
-              />
-            </Fieldset>
+            <VariantDescriptionInput
+              id={`${uid}-description`}
+              value={tier.description}
+              onChange={(description) => updateTier({ description })}
+            />
             <Fieldset>
               <Label htmlFor={`${uid}-max-purchase-count`}>Maximum number of active supporters</Label>
               <NumberInput
@@ -278,6 +279,13 @@ const TierEditor = ({
                 )}
               </NumberInput>
             </Fieldset>
+            {canCloseTiers ? (
+              <Switch
+                checked={tier.closed_to_new_purchases === true}
+                onChange={(e) => updateTier({ closed_to_new_purchases: e.target.checked })}
+                label="Stop accepting new supporters"
+              />
+            ) : null}
             <Fieldset
               style={{
                 display: "grid",

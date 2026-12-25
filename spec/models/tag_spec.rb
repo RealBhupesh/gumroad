@@ -69,6 +69,12 @@ describe Tag do
     expect(@product.tags.last.name).to eq("ocelot")
   end
 
+  it "Tags with an existing tag by name when only whitespace differs" do
+    create(:tag, name: "greeting cards")
+    expect { @product.tag!("greeting  cards") }.to_not change { Tag.count }
+    expect(@product.tags.last.name).to eq("greeting cards")
+  end
+
   it "Lists tags for a product" do
     @product.tag!("otter")
     @product.tag!("brontosaurus")
@@ -110,6 +116,12 @@ describe Tag do
       expect { @product.untag!("wIlDeBeeST") }.to change { @product.tags.count }.to(0)
       expect(@product.has_tag?("wildebeest")).to be(false)
     end.to change { Tag.count }.by(4)
+  end
+
+  it "Untags a tag whose name differs only in whitespace" do
+    @product.tag!("greeting cards")
+
+    expect { @product.untag!(" greeting  cards ") }.to change { @product.tags.count }.to(0)
   end
 
   describe "taggings_count counter cache" do
@@ -166,6 +178,11 @@ describe Tag do
     it "respects the limit" do
       %w[quail quokka quoll].each { |name| create(:tag, name:) }
       expect(Tag.by_text(text: "q", limit: 2).length).to eq(2)
+    end
+
+    it "returns no results when text is not a string" do
+      create(:tag, name: "lemur")
+      expect(Tag.by_text(text: ["le"])).to be_empty
     end
   end
 

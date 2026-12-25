@@ -40,6 +40,17 @@ describe ForeignWebhooksController do
       expect(response).to be_a_bad_request
       expect(HandleStripeEventWorker.jobs.size).to eq(0)
     end
+
+    it "answers 503 so Stripe redelivers when the enqueue cannot reach Redis" do
+      json = { type: "charge.succeeded", id: "evt_dafasdfadsf", pending_webhooks: "0", user_id: "1" }
+      request.headers["Stripe-Signature"] = stripe_signature_header(json, GlobalConfig.dig(:stripe, :endpoint_secret))
+      allow(HandleStripeEventWorker).to receive(:perform_async).and_raise(Redis::CannotConnectError)
+      expect(ErrorNotifier).to receive(:notify).with(an_instance_of(Redis::CannotConnectError), action: "stripe")
+
+      post :stripe, params: json, as: :json
+
+      expect(response).to have_http_status(:service_unavailable)
+    end
   end
 
   describe "#stripe_connect" do
@@ -219,6 +230,21 @@ describe ForeignWebhooksController do
     end
 
     context "with missing headers" do
+      it "does not enqueue unsigned events when the enforcement flag is unavailable" do
+        allow(Feature).to receive(:active?).with(:verify_sendgrid_webhook_signatures).and_call_original
+        Feature.activate(:verify_sendgrid_webhook_signatures)
+        allow($redis).to receive(:hgetall).and_call_original
+        allow($redis).to receive(:hgetall).with("verify_sendgrid_webhook_signatures").and_raise(Redis::TimeoutError)
+        allow(ErrorNotifier).to receive(:notify)
+        request.headers["X-Twilio-Email-Event-Webhook-Signature"] = nil
+
+        post :sendgrid, body: raw_body, as: :json
+
+        expect(response).to have_http_status(:service_unavailable)
+        expect(ErrorNotifier).to have_received(:notify).with(an_instance_of(Redis::TimeoutError), action: "sendgrid")
+        expect(HandleSendgridEventJob.jobs.size).to eq(0)
+      end
+
       it "returns 500 so SendGrid retries when signature header is missing" do
         request.headers["X-Twilio-Email-Event-Webhook-Signature"] = nil
         expect(ErrorNotifier).to receive(:notify).with("Error verifying SendGrid webhook: Missing signature")
@@ -286,6 +312,18 @@ describe ForeignWebhooksController do
       post :sendgrid, body: raw_body, as: :json
     end
 
+    context "when the body holds a number JSON cannot serialize" do
+      # A raw body, because the Ruby literal 1e400 is already Infinity and cannot be re-encoded.
+      let(:raw_body) { '{"_json":{"event":"open","email":"p@example.invalid","timestamp":1e400}}' }
+
+      it "answers 400 instead of raising inside Sidekiq and enqueues nothing" do
+        post :sendgrid, body: raw_body, as: :json
+
+        expect(response).to be_a_bad_request
+        expect(HandleSendgridEventJob.jobs.size).to eq(0)
+      end
+    end
+
     context "when verify_sendgrid_webhook_signatures feature flag is disabled" do
       before do
         allow(Feature).to receive(:active?).with(:verify_sendgrid_webhook_signatures).and_return(false)
@@ -345,6 +383,22 @@ describe ForeignWebhooksController do
         )
         expect(HandleResendEventJob).to have_enqueued_sidekiq_job(expected_params)
         expect(response).to be_successful
+      end
+
+      it "reports and answers 503 so the event is redelivered when the enqueue cannot reach Redis" do
+        error = RedisClient::CannotConnectError.new("unreachable")
+        allow(HandleResendEventJob).to receive(:perform_async).and_raise(error)
+        expect(ErrorNotifier).to receive(:notify).with(error, action: "resend")
+
+        post :resend, params: payload, as: :json
+
+        expect(response).to have_http_status(:service_unavailable)
+      end
+
+      it "still raises an unrelated error" do
+        allow(HandleResendEventJob).to receive(:perform_async).and_raise(NoMethodError)
+
+        expect { post :resend, params: payload, as: :json }.to raise_error(NoMethodError)
       end
     end
 
@@ -473,54 +527,12 @@ describe ForeignWebhooksController do
     end
   end
 
-  describe "POST sns" do
-    context "when SNS notification is valid" do
-      before do
-        allow_any_instance_of(Aws::SNS::MessageVerifier).to receive(:authentic?).and_return(true)
-      end
-
-      it "enqueues a HandleSnsTranscoderEventWorker job with correct params" do
-        notification = { abc: "123" }
-        post :sns, body: notification.to_json, as: :json
-
-        expect(HandleSnsTranscoderEventWorker).to have_enqueued_sidekiq_job(notification)
-      end
-
-      context "body contains invalid chars" do
-        controller(ForeignWebhooksController) do
-          skip_before_action :set_signup_referrer
-        end
-
-        before do
-          routes.draw { post "sns" => "foreign_webhooks#sns" }
-        end
-
-        it "enqueues a HandleSnsTranscoderEventWorker job after removing invalid chars" do
-          post :sns, body: '{ "abc"#012: "xyz" }', as: :json
-
-          expect(HandleSnsTranscoderEventWorker).to have_enqueued_sidekiq_job({ abc: "xyz" })
-        end
-      end
-    end
-
-    context "when SNS notification is invalid" do
-      before do
-        allow_any_instance_of(Aws::SNS::MessageVerifier).to receive(:authentic?).and_return(false)
-      end
-
-      it "renders bad request response and does not enqueue a job" do
-        post :sns, body: { abc: "123" }.to_json, as: :json
-
-        expect(response).to be_a_bad_request
-        expect(HandleSnsTranscoderEventWorker.jobs.size).to eq(0)
-      end
-    end
-  end
-
   describe "POST mediaconvert" do
     let(:notification) do
       {
         "Type" => "Notification",
+        "SignatureVersion" => "2",
+        "TopicArn" => "arn:aws:sns:us-east-1:#{AWS_ACCOUNT_ID}:mediaconvert-events",
         "Message" => {
           "detail" => {
             "jobId" => "abcd",
@@ -545,6 +557,20 @@ describe ForeignWebhooksController do
 
         expect(HandleSnsMediaconvertEventWorker).to have_enqueued_sidekiq_job(notification)
       end
+
+      it "rejects a notification signed with SignatureVersion 1" do
+        post :mediaconvert, body: notification.merge("SignatureVersion" => "1").to_json, as: :json
+
+        expect(response).to be_a_bad_request
+        expect(HandleSnsMediaconvertEventWorker.jobs.size).to eq(0)
+      end
+
+      it "rejects a notification from a same-named topic in another AWS account" do
+        post :mediaconvert, body: notification.merge("TopicArn" => "arn:aws:sns:us-east-1:999999999999:mediaconvert-events").to_json, as: :json
+
+        expect(response).to be_a_bad_request
+        expect(HandleSnsMediaconvertEventWorker.jobs.size).to eq(0)
+      end
     end
 
     context "when SNS notification is invalid" do
@@ -559,10 +585,30 @@ describe ForeignWebhooksController do
         expect(HandleSnsMediaconvertEventWorker.jobs.size).to eq(0)
       end
     end
+
+    context "when the body is not a JSON object" do
+      [%w[not_json not-json], %w[null null], %w[array []], %w[number 123], %w[boolean true], %w[string "\"abc\""]].each do |name, body|
+        it "renders bad request for a #{name} body and does not enqueue a job" do
+          request.headers["CONTENT_TYPE"] = "text/plain"
+          post :mediaconvert, body: body
+
+          expect(response).to be_a_bad_request
+          expect(response.media_type).to eq("application/json")
+          expect(response.parsed_body).to eq({ "success" => false })
+          expect(HandleSnsMediaconvertEventWorker.jobs.size).to eq(0)
+        end
+      end
+    end
   end
 
   describe "POST sns_aws_config" do
-    let(:notification) { { "configurationItemDiff" => { "changeType" => "UPDATE" } } }
+    let(:notification) do
+      {
+        "SignatureVersion" => "2",
+        "TopicArn" => "arn:aws:sns:us-east-1:#{AWS_ACCOUNT_ID}:logs-config",
+        "configurationItemDiff" => { "changeType" => "UPDATE" }
+      }
+    end
 
     context "when SNS notification is valid" do
       before do
@@ -574,6 +620,20 @@ describe ForeignWebhooksController do
 
         expect(HandleSnsAwsConfigEventWorker).to have_enqueued_sidekiq_job(notification)
       end
+
+      it "rejects a notification with no SignatureVersion" do
+        post :sns_aws_config, body: notification.except("SignatureVersion").to_json, as: :json
+
+        expect(response).to be_a_bad_request
+        expect(HandleSnsAwsConfigEventWorker.jobs.size).to eq(0)
+      end
+
+      it "rejects a notification from the MediaConvert topic" do
+        post :sns_aws_config, body: notification.merge("TopicArn" => "arn:aws:sns:us-east-1:#{AWS_ACCOUNT_ID}:mediaconvert-events").to_json, as: :json
+
+        expect(response).to be_a_bad_request
+        expect(HandleSnsAwsConfigEventWorker.jobs.size).to eq(0)
+      end
     end
 
     context "when SNS notification is invalid" do
@@ -583,6 +643,17 @@ describe ForeignWebhooksController do
 
       it "renders bad request response and does not enqueue a job" do
         post :sns_aws_config, body: notification.to_json, as: :json
+
+        expect(response).to be_a_bad_request
+        expect(HandleSnsAwsConfigEventWorker.jobs.size).to eq(0)
+      end
+    end
+
+    context "when the body has a signature but no SigningCertURL" do
+      it "renders bad request and does not enqueue a job" do
+        body = notification.merge("Type" => "Notification", "MessageId" => "x", "Message" => "{}", "Signature" => "abc")
+
+        post :sns_aws_config, body: body.to_json, as: :json
 
         expect(response).to be_a_bad_request
         expect(HandleSnsAwsConfigEventWorker.jobs.size).to eq(0)

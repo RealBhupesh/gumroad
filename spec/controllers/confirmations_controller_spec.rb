@@ -57,6 +57,33 @@ describe ConfirmationsController do
         get :show, params: { confirmation_token: @confirmation_token }
         expect(response).to redirect_to root_url
       end
+
+      it "says the account has already been confirmed" do
+        get :show, params: { confirmation_token: @confirmation_token }
+        expect(flash[:alert]).to eq("You have already been confirmed.")
+      end
+    end
+
+    describe "a token that no longer resolves to a user" do
+      it "explains the link is no longer valid rather than claiming the account was confirmed" do
+        get :show, params: { confirmation_token: "superseded-token" }
+
+        expect(response).to redirect_to root_url
+        expect(flash[:alert]).to eq("This confirmation link is no longer valid. If you requested a new confirmation email, please use the link in the most recent one.")
+      end
+    end
+
+    describe "a token that resolves but cannot confirm the pending address" do
+      it "reports why the confirmation failed instead of claiming the account was confirmed" do
+        create(:user, email: "taken@example.com")
+        @user.update_columns(unconfirmed_email: "taken@example.com")
+
+        get :show, params: { confirmation_token: @user.confirmation_token }
+
+        expect(response).to redirect_to root_url
+        expect(flash[:alert]).to eq("An account already exists with this email.")
+        expect(@user.reload.unconfirmed_email).to eq("taken@example.com")
+      end
     end
 
     describe "logged in" do
@@ -70,6 +97,88 @@ describe ConfirmationsController do
         end.to change {
           @user.reload.confirmed?
         }.from(false).to(true)
+      end
+
+      it "invalidates the user's other sessions" do
+        expect do
+          get :show, params: { confirmation_token: @user.confirmation_token }
+        end.to change { @user.reload.last_active_sessions_invalidated_at }.from(nil)
+      end
+
+      it "refreshes the current session's sign-in timestamp so it stays active" do
+        request.env["warden"].session["last_sign_in_at"] = 1.hour.ago.to_i
+
+        freeze_time do
+          get :show, params: { confirmation_token: @user.confirmation_token }
+
+          expect(request.env["warden"].session["last_sign_in_at"]).to eq(DateTime.current.to_i)
+        end
+      end
+    end
+
+    describe "when the person confirming is signed in as somebody else" do
+      let(:seller) { create(:user) }
+      let(:brand_account) do
+        service = User::CreateBrandAccountService.new(
+          creator: seller,
+          email: "brand@example.com",
+          username: "creatorbrand",
+          name: "Creator Brand",
+          account_created_ip: "1.2.3.4",
+        )
+        service.perform
+        service.brand_user
+      end
+
+      before { sign_in seller }
+
+      it "confirms the brand account without replacing the signed-in user's session" do
+        expect do
+          get :show, params: { confirmation_token: brand_account.confirmation_token }
+        end.to change { brand_account.reload.confirmed? }.from(false).to(true)
+
+        expect(request.env["warden"].user(:user)).to eq(seller)
+      end
+
+      it "does not invalidate the signed-in user's other sessions" do
+        expect do
+          get :show, params: { confirmation_token: brand_account.confirmation_token }
+        end.to_not change { seller.reload.last_active_sessions_invalidated_at }
+      end
+
+      it "still invalidates the confirmed account's browser sessions, but not its mobile app sign-ins" do
+        application = create(:oauth_application, uid: OauthApplication::MOBILE_API_OAUTH_APPLICATION_UID)
+        mobile_token = create("doorkeeper/access_token", application:, resource_owner_id: brand_account.id, scopes: "mobile_api")
+
+        expect do
+          get :show, params: { confirmation_token: brand_account.confirmation_token }
+        end.to change { brand_account.reload.last_active_sessions_invalidated_at }.from(nil)
+
+        expect(mobile_token.reload.revoked_at).to be_nil
+      end
+
+      it "still invalidates the confirmed account's browser sessions when its stored data no longer passes validation" do
+        brand_account.update_column(:payment_address, "not-an-email")
+
+        freeze_time do
+          get :show, params: { confirmation_token: brand_account.confirmation_token }
+
+          expect(response).to redirect_to(dashboard_path)
+          expect(brand_account.reload).to be_confirmed
+          expect(brand_account.last_active_sessions_invalidated_at).to eq(DateTime.current)
+          expect(request.env["warden"].user(:user)).to eq(seller)
+        end
+      end
+
+      it "sends the signed-in user to their own home, not the confirmed account's" do
+        buyer = create(:user, confirmed_at: nil)
+        create(:purchase, purchaser: buyer)
+
+        get :show, params: { confirmation_token: buyer.confirmation_token }
+
+        expect(buyer.reload.confirmed?).to be(true)
+        expect(response).to redirect_to(dashboard_path)
+        expect(flash[:notice]).to eq("Your account has been successfully confirmed!")
       end
     end
 
@@ -133,6 +242,37 @@ describe ConfirmationsController do
             get :show, params: { confirmation_token: @user.confirmation_token }
           end.to change { @user.reload.reset_password_token }.to(nil)
           .and change { @user.reset_password_sent_at }.to(nil)
+        end
+
+        [false, true].each do |affiliate_requests_processed|
+          it "completes confirmation when the account's stored data no longer passes validation (affiliate requests processed: #{affiliate_requests_processed})" do
+            @user.update!(pre_signup_affiliate_request_processed: affiliate_requests_processed)
+            @user.update_column(:payment_address, "not-an-email")
+            expect(@user.reload.reset_password_token).to be_present
+            expect(@user.pre_signup_affiliate_request_processed).to be(affiliate_requests_processed)
+            guest_purchase = create(:purchase, email: @user.email, purchaser: nil)
+            token_when_queued = :not_queued
+            allow(AttachPastPurchasesToUserWorker).to receive(:perform_async).and_wrap_original do |original, *args|
+              token_when_queued = User.find(@user.id).reset_password_token
+              original.call(*args)
+            end
+
+            freeze_time do
+              get :show, params: { confirmation_token: @user.confirmation_token }
+
+              expect(response).to redirect_to dashboard_url
+              expect(flash[:notice]).to eq("Your account has been successfully confirmed!")
+              expect(@user.reload).to be_confirmed
+              expect(@user.reset_password_token).to be_nil
+              expect(@user.last_active_sessions_invalidated_at).to eq(DateTime.current)
+              expect(request.env["warden"].session["last_sign_in_at"]).to eq(DateTime.current.to_i)
+            end
+            expect(token_when_queued).to be_nil
+
+            AttachPastPurchasesToUserWorker.drain
+
+            expect(@user.purchases.visible_in_library).to contain_exactly(guest_purchase)
+          end
         end
       end
 

@@ -9,13 +9,15 @@ class PostResendApi
 
   def self.process(**args) = new(**args).send_emails
 
-  def initialize(post:, recipients:, cache: {}, blast: nil, preview: false, after_provider_delivery: nil)
+  def initialize(post:, recipients:, cache: {}, blast: nil, preview: false, after_provider_delivery: nil, handoff_admission: nil, on_withheld: nil)
     @post = post
     @recipients = recipients
     @cache = cache
     @blast = blast
     @preview = preview
     @after_provider_delivery = after_provider_delivery
+    @handoff_admission = handoff_admission
+    @on_withheld = on_withheld
 
     @cache[@post] ||= {}
   end
@@ -26,30 +28,38 @@ class PostResendApi
     validate_recipients!
     fetch_rendered_template
 
-    emails = build_emails
-    if Rails.application.config.action_mailer.perform_deliveries != false && !Rails.env.test?
-      Resend.api_key = GlobalConfig.get("RESEND_CREATORS_API_KEY")
-      duration = Benchmark.realtime do
-        response = TransientDeliveryRetry.call(context: "PostResendApi post_id=#{@post.id}") do
-          if emails.size == 1
-            Resend::Emails.send(emails.first)
-          else
-            Resend::Batch.send(emails)
+    built_emails = build_emails
+    email_by_recipient = {}.compare_by_identity
+    @recipients.each_with_index { email_by_recipient[_1] = built_emails[_2] }
+    # Only the provider call runs inside the handoff; the records below commit apart from it and count only
+    # the recipients it handed over.
+    @recipients = PostFollowerHandoff.hold(post: @post, recipients: @recipients, admission: @handoff_admission, on_withheld: @on_withheld) do |recipients|
+      emails = recipients.map { email_by_recipient.fetch(_1) }
+      if Rails.application.config.action_mailer.perform_deliveries != false && !Rails.env.test?
+        Resend.api_key = GlobalConfig.get("RESEND_CREATORS_API_KEY")
+        duration = Benchmark.realtime do
+          response = TransientDeliveryRetry.call(context: "PostResendApi post_id=#{@post.id}") do
+            if emails.size == 1
+              Resend::Emails.send(emails.first)
+            else
+              Resend::Batch.send(emails)
+            end
+          end
+          unless response.success?
+            raise ResendApiResponseError.new(response.body)
           end
         end
-        unless response.success?
-          raise ResendApiResponseError.new(response.body)
-        end
-      end
 
-      Rails.logger.info(
-        "[#{self.class.name}] Sent post #{@post.id} to #{@recipients.size} recipients" \
-        " (duration: #{duration.round(3)}s)")
-    else
-      Rails.logger.info(
-        "[#{self.class.name}] Would have sent post #{@post.id} to #{@recipients.size} recipients" \
-        " (perform_deliveries = false)")
+        Rails.logger.info(
+          "[#{self.class.name}] Sent post #{@post.id} to #{recipients.size} recipients" \
+          " (duration: #{duration.round(3)}s)")
+      else
+        Rails.logger.info(
+          "[#{self.class.name}] Would have sent post #{@post.id} to #{recipients.size} recipients" \
+          " (perform_deliveries = false)")
+      end
     end
+    return true if @recipients.empty?
 
     @after_provider_delivery&.call
 
@@ -87,7 +97,7 @@ class PostResendApi
       )
 
       email = {
-        from: "#{from_email_address_name(@post.seller.name)} <#{creators_from_email_address(@post.seller.username)}>",
+        from: from_address_with_name(@post.seller.name, creators_from_email_address(@post.seller.username)),
         reply_to: @post.reply_to_email,
         to: [recipient[:email]],
         subject: @post.subject,
@@ -115,7 +125,8 @@ class PostResendApi
         "{{subject}}" => @post.subject,
         "{{t_powered_by}}" => "Powered by",
         "{{t_unsubscribe}}" => "Unsubscribe",
-        "{{unsubscribe_url}}" => build_unsubscribe_url(recipient)
+        "{{unsubscribe_url}}" => build_unsubscribe_url(recipient),
+        "{{seller_update_reason}}" => PostEmailFooterReason.build(post: @post, recipient:, cache: @cache),
       }
 
       if assigns[:has_post_url]
@@ -129,10 +140,6 @@ class PostResendApi
 
       if assigns[:has_comment_button]
         substitutions["{{t_post_a_comment}}"] = "Reply with a comment"
-      end
-
-      if assigns[:has_seller_update_reason]
-        substitutions["{{seller_update_reason}}"] = build_seller_update_reason(recipient)
       end
 
       content = content.dup
@@ -152,36 +159,11 @@ class PostResendApi
       end
     end
 
-    def build_seller_update_reason(recipient)
-      # Recipients who got the product for free ($0 purchase, free download, PWYW at $0)
-      # never "purchased" anything, so the footer uses "got"/"downloaded" wording for them.
-      free_purchase = recipient[:purchase]&.free_purchase?
-      if @post.seller_type?
-        seller_name = @post.seller.name.presence || @post.seller.email || "Gumroad"
-        free_purchase ?
-          "You've received this email because you got a product from #{seller_name}." :
-          "You've received this email because you've purchased a product from #{seller_name}."
-      elsif @post.product_or_variant_type?
-        product_name = recipient[:product_name] || @cache[@post][:sanitized_product_name]
-        download_url_or_product_url = recipient[:url_redirect]&.download_page_url || @post.link.long_url
-        if @post.member_cancellation_trigger?
-          "You've received this email because you cancelled your membership to <a href=\"#{download_url_or_product_url}\">#{product_name}</a>."
-        elsif @post.link.is_recurring_billing
-          "You've received this email because you subscribed to <a href=\"#{download_url_or_product_url}\">#{product_name}</a>."
-        elsif free_purchase
-          "You've received this email because you downloaded <a href=\"#{download_url_or_product_url}\">#{product_name}</a>."
-        else
-          "You've received this email because you've purchased <a href=\"#{download_url_or_product_url}\">#{product_name}</a>."
-        end
-      end
-    end
-
     def fetch_rendered_template
       @cache[@post][:assigns] ||= {
         has_post_url: @post.shown_on_profile?,
         has_download_button: @cache[@post][:has_files?],
         has_comment_button: @post.shown_on_profile? && @post.allow_comments?,
-        has_seller_update_reason: @post.seller_or_product_or_variant_type?,
         gumroad_url: root_url,
       }
       @cache[@post][:template] ||= begin
@@ -247,7 +229,10 @@ class PostResendApi
         state: "sent",
         sent_at: Time.current,
       }
-      EmailInfo.create_with(base_attributes).insert_all!(attributes)
+      # Rails 7.2's insert_all! drops the STI column from the create_with scope
+      # (InsertAll#initialize: `scope_for_create.except(inheritance_column)`), so `type`
+      # would come through NULL. Merge the shared columns into each row instead.
+      EmailInfo.insert_all!(attributes.map { |row| base_attributes.merge(row) })
     end
 
     def log_mail_debug_info(email, recipient)

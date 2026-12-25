@@ -14,7 +14,7 @@ import {
 import { AudioPlayer } from "$app/components/AudioPlayer";
 import { Button } from "$app/components/Button";
 import { FileRowContent } from "$app/components/FileRowContent";
-import { usePublicFilesSettings } from "$app/components/ProductEdit/ProductTab/DescriptionEditor";
+import { PublicFileWithStatus } from "$app/components/ProductEdit/state";
 import { MenuItem } from "$app/components/RichTextEditor";
 import { showAlert } from "$app/components/server-components/Alert";
 import { NodeActionsMenu, NodeActionsWrapper } from "$app/components/TiptapExtensions/NodeActionsMenu";
@@ -23,7 +23,28 @@ import { Input } from "$app/components/ui/Input";
 import { Label } from "$app/components/ui/Label";
 import { Row, RowActions, RowContent, RowDetails } from "$app/components/ui/Rows";
 
-const NodeView = ({ editor, node }: NodeViewProps) => {
+export const PublicFilesSettingsContext = React.createContext<{
+  onUpload?: ({
+    file,
+    onSuccess,
+    onError,
+  }: {
+    file: File;
+    onSuccess?: (id: string) => void;
+    onError?: (error: Error | null) => void;
+  }) => void;
+  cancelUpload?: (id: string) => void;
+  updateFile?: (id: string, file: Partial<PublicFileWithStatus>) => void;
+  files: PublicFileWithStatus[];
+} | null>(null);
+
+export const usePublicFilesSettings = () => {
+  const context = React.useContext(PublicFilesSettingsContext);
+  if (!context) throw new Error("usePublicFilesSettings must be used within a PublicFilesSettingsContext");
+  return context;
+};
+
+const NodeView = ({ editor, node, getPos }: NodeViewProps) => {
   const uid = React.useId();
   const { files, updateFile, cancelUpload } = usePublicFilesSettings();
   const id = String(node.attrs.id);
@@ -43,7 +64,7 @@ const NodeView = ({ editor, node }: NodeViewProps) => {
     <NodeViewWrapper contentEditable={false}>
       <NodeActionsWrapper selected={selected} isEditable={editor.isEditable} asChild>
         <Row className="embed">
-          {editor.isEditable ? <NodeActionsMenu editor={editor} /> : null}
+          {editor.isEditable ? <NodeActionsMenu editor={editor} getPos={getPos} /> : null}
           <RowContent className="content">
             <FileRowContent
               extension={file.extension}

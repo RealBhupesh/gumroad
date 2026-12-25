@@ -2,19 +2,21 @@ import { ChevronDown, Sparkle } from "@boxicons/react";
 import { Link, useForm, usePage } from "@inertiajs/react";
 import * as React from "react";
 import { useState } from "react";
-import typia from "typia";
 
-import { RecurringProductType } from "$app/data/products";
-import { ProductNativeType, ProductServiceType } from "$app/parsers/product";
+import { isRecurringProductType } from "$app/data/products";
+import { isProductNativeType, ProductNativeType, ProductServiceType } from "$app/parsers/product";
+import { cast } from "$app/utils/cast";
 import { classNames } from "$app/utils/classNames";
-import { CurrencyCode, currencyCodeList, findCurrencyByCode } from "$app/utils/currency";
+import { CurrencyCode, currencyCodeList, findCurrencyByCode, isCurrencyCode } from "$app/utils/currency";
+import { isNumber, isRecord, isString } from "$app/utils/guards";
+import { priceCommaHint, sanitizePriceRangeInput } from "$app/utils/price";
 import {
   RecurrenceId,
   durationInMonthsToRecurrenceId,
   recurrenceIds,
   recurrenceLabels,
 } from "$app/utils/recurringPricing";
-import { assertResponseError, RateLimitError, request } from "$app/utils/request";
+import { assertResponseError, RateLimitError, request, ResponseError } from "$app/utils/request";
 
 import { Button } from "$app/components/Button";
 import Errors from "$app/components/Form/Errors";
@@ -22,11 +24,12 @@ import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "$app/com
 import { showAlert } from "$app/components/server-components/Alert";
 import { TypeSafeOptionSelect } from "$app/components/TypeSafeOptionSelect";
 import { Alert } from "$app/components/ui/Alert";
-import { Fieldset, FieldsetTitle } from "$app/components/ui/Fieldset";
+import { Fieldset, FieldsetDescription, FieldsetTitle } from "$app/components/ui/Fieldset";
 import { FormSection } from "$app/components/ui/FormSection";
 import { Input } from "$app/components/ui/Input";
 import { InputGroup } from "$app/components/ui/InputGroup";
 import { Label } from "$app/components/ui/Label";
+import { LinkButton } from "$app/components/ui/LinkButton";
 import { PageHeader } from "$app/components/ui/PageHeader";
 import { Pill } from "$app/components/ui/Pill";
 import { Tab, Tabs } from "$app/components/ui/Tabs";
@@ -47,6 +50,36 @@ const nativeTypeIcons = Object.fromEntries(
 const defaultRecurrence: RecurrenceId = "monthly";
 
 const MIN_AI_PROMPT_LENGTH = 10;
+
+// Typed grouping commas count toward the limit, so it must fit the largest storable grouped
+// amount ("21,474,836.47"); a cut-off keystroke otherwise saves a smaller price.
+const MAX_PRICE_INPUT_LENGTH = 15;
+
+// The details come from a language model, which can leave fields out, so they are checked before they
+// reach the form.
+type AiProductDetails = {
+  name: string;
+  description: string;
+  summary: string;
+  price: number;
+  currency_code: string;
+  price_frequency_in_months: number | null;
+  native_type: ProductNativeType;
+  number_of_content_pages: number | null;
+};
+
+const isNullableNumber = (value: unknown) => value === null || isNumber(value);
+
+export const isAiProductDetails = (data: unknown): data is AiProductDetails =>
+  isRecord(data) &&
+  isString(data.name) &&
+  isString(data.description) &&
+  isString(data.summary) &&
+  isNumber(data.price) &&
+  isString(data.currency_code) &&
+  isNullableNumber(data.price_frequency_in_months) &&
+  isProductNativeType(data.native_type) &&
+  isNullableNumber(data.number_of_content_pages);
 
 type NewProductFormData = {
   link: {
@@ -94,7 +127,7 @@ const NewProductPage = () => {
     ai_generation_enabled,
     ai_promo_dismissed,
     is_mobile_app_web_view,
-  } = typia.assert<NewProductPageProps>(usePage().props);
+  } = cast<NewProductPageProps>(usePage().props);
 
   const isMobileAppWebView =
     Boolean(is_mobile_app_web_view) ||
@@ -121,13 +154,13 @@ const NewProductPage = () => {
     },
   });
 
-  const errors = typia.assert<FormErrors>(form.errors);
+  const errors = cast<FormErrors>(form.errors);
 
   const [aiPromoVisible, setAiPromoVisible] = useState(ai_generation_enabled && !ai_promo_dismissed);
   const [aiPopoverOpen, setAiPopoverOpen] = useState(false);
   const [isGeneratingUsingAi, setIsGeneratingUsingAi] = useState(false);
 
-  const isRecurringBilling = typia.is<RecurringProductType>(form.data.link.native_type);
+  const isRecurringBilling = isRecurringProductType(form.data.link.native_type);
 
   const selectedCurrency = findCurrencyByCode(form.data.link.price_currency_type);
 
@@ -136,8 +169,8 @@ const NewProductPage = () => {
       ...form.data.link,
       native_type: type,
       is_physical: type === "physical",
-      is_recurring_billing: typia.is<RecurringProductType>(type),
-      subscription_duration: typia.is<RecurringProductType>(type)
+      is_recurring_billing: isRecurringProductType(type),
+      subscription_duration: isRecurringProductType(type)
         ? form.data.link.subscription_duration || defaultRecurrence
         : null,
     });
@@ -175,27 +208,10 @@ const NewProductPage = () => {
         data: { prompt: form.data.link.ai_prompt.trim() },
       });
 
-      const result = typia.assert<
-        | {
-            success: true;
-            data: {
-              name: string;
-              description: string;
-              summary: string;
-              price: number;
-              currency_code: string;
-              price_frequency_in_months: number | null;
-              native_type: ProductNativeType;
-              number_of_content_pages: number | null;
-            };
-          }
-        | {
-            success: false;
-            error: string;
-          }
-      >(await response.json());
+      const result = cast<{ success: true; data: unknown } | { success: false; error: string }>(await response.json());
 
       if (result.success) {
+        if (!isAiProductDetails(result.data)) throw new ResponseError();
         const aiData = result.data;
         const subscriptionDuration =
           aiData.native_type === "membership" && aiData.price_frequency_in_months
@@ -210,11 +226,11 @@ const NewProductPage = () => {
           native_type: aiData.native_type,
           number_of_content_pages: aiData.number_of_content_pages,
           price_range: aiData.price.toString(),
-          price_currency_type: typia.is<CurrencyCode>(aiData.currency_code)
+          price_currency_type: isCurrencyCode(aiData.currency_code)
             ? aiData.currency_code
             : form.data.link.price_currency_type,
           is_physical: aiData.native_type === "physical",
-          is_recurring_billing: typia.is<RecurringProductType>(aiData.native_type),
+          is_recurring_billing: isRecurringProductType(aiData.native_type),
           subscription_duration: subscriptionDuration,
         });
 
@@ -272,7 +288,7 @@ const NewProductPage = () => {
   return (
     <>
       <PageHeader
-        className="sticky-top"
+        className="sticky top-0 z-10 bg-body"
         title={show_orientation_text ? "Publish your first product" : "What are you creating?"}
         actions={
           <>
@@ -363,9 +379,12 @@ const NewProductPage = () => {
                         Learn more
                       </a>
                     </div>
-                    <button className="underline" onClick={() => void dismissAiPromo()}>
+                    <LinkButton
+                      className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+                      onClick={() => void dismissAiPromo()}
+                    >
                       close
-                    </button>
+                    </LinkButton>
                   </div>
                 </Alert>
               ) : null}
@@ -388,8 +407,9 @@ const NewProductPage = () => {
               </Fieldset>
 
               <Fieldset>
-                <FieldsetTitle>Products</FieldsetTitle>
+                <FieldsetTitle id={`product-types-${formUID}`}>Products</FieldsetTitle>
                 <ProductTypeSelector
+                  labelledBy={`product-types-${formUID}`}
                   selectedType={form.data.link.native_type}
                   types={native_product_types}
                   onChange={handleProductTypeChange}
@@ -397,8 +417,9 @@ const NewProductPage = () => {
               </Fieldset>
               {service_product_types.length > 0 ? (
                 <Fieldset>
-                  <FieldsetTitle>Services</FieldsetTitle>
+                  <FieldsetTitle id={`service-types-${formUID}`}>Services</FieldsetTitle>
                   <ProductTypeSelector
+                    labelledBy={`service-types-${formUID}`}
                     selectedType={form.data.link.native_type}
                     types={service_product_types}
                     onChange={handleProductTypeChange}
@@ -441,22 +462,16 @@ const NewProductPage = () => {
                     id={`price-${formUID}`}
                     type="text"
                     inputMode="decimal"
-                    maxLength={10}
+                    maxLength={MAX_PRICE_INPUT_LENGTH}
                     value={form.data.link.price_range}
                     onChange={(e) => {
-                      let newValue = e.target.value;
-                      newValue = newValue.replace(/[.,]+/gu, ".");
-                      newValue = newValue.replace(/[^0-9.]/gu, "");
-                      const firstDotIndex = newValue.indexOf(".");
-                      if (firstDotIndex !== -1) {
-                        newValue =
-                          newValue.slice(0, firstDotIndex + 1) + newValue.slice(firstDotIndex + 1).replace(/\./gu, "");
-                      }
+                      const newValue = sanitizePriceRangeInput(e.target.value);
                       form.setData("link.price_range", newValue);
                       form.clearErrors("link.price_range");
                     }}
                     autoComplete="off"
                     aria-invalid={!!errors["link.price_range"] || !!errors["link.base"]}
+                    aria-describedby={`price-hint-${formUID}`}
                     ref={priceInputRef}
                   />
 
@@ -481,6 +496,9 @@ const NewProductPage = () => {
                     </Pill>
                   ) : null}
                 </InputGroup>
+                <FieldsetDescription id={`price-hint-${formUID}`}>
+                  {priceCommaHint(selectedCurrency.isSingleUnit)}
+                </FieldsetDescription>
                 <Errors errors={errors["link.price_range"]} label="Price" />
                 <Errors errors={errors["link.base"]} label="" />
               </Fieldset>
@@ -548,16 +566,19 @@ const ProductTypeSelector = ({
   types,
   onChange,
   disabled,
+  labelledBy,
 }: {
   selectedType: ProductNativeType;
   types: ProductNativeType[];
   onChange: (type: ProductNativeType) => void;
   disabled?: boolean;
+  labelledBy: string;
 }) => (
   <Tabs
     variant="buttons"
     className="gap-4 sm:grid-cols-2 md:grid-flow-row md:grid-cols-3 2xl:grid-cols-5"
     role="radiogroup"
+    aria-labelledby={labelledBy}
   >
     {types.map((type) => {
       const isSelected = type === selectedType;

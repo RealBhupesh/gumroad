@@ -1,6 +1,5 @@
-import typia from "typia";
-
-import { request, ResponseError } from "$app/utils/request";
+import { cast } from "$app/utils/cast";
+import { request, ResponseError, readJson } from "$app/utils/request";
 
 import { ProductToAdd } from "$app/components/Checkout/cartState";
 import { Upsell, SortKey } from "$app/components/CheckoutDashboard/UpsellsPage";
@@ -19,6 +18,7 @@ export type UpsellPayload = {
   offerCode: { amount_cents: number } | { amount_percentage: number } | null;
   productIds: string[];
   upsellVariants: { selectedVariantId: string; offeredVariantId: string }[];
+  offerMatchingVersion: boolean;
   paused: boolean;
 };
 
@@ -34,6 +34,7 @@ export const createUpsell = async ({
   offerCode,
   productIds,
   upsellVariants,
+  offerMatchingVersion,
   paused,
 }: UpsellPayload) => {
   const response = await request({
@@ -55,10 +56,11 @@ export const createUpsell = async ({
         selected_variant_id: selectedVariantId,
         offered_variant_id: offeredVariantId,
       })),
+      offer_matching_version: offerMatchingVersion,
       paused,
     },
   });
-  const responseData = typia.assert<
+  const responseData = cast<
     { success: true; upsells: Upsell[]; pagination: PaginationProps } | { success: false; error: string }
   >(await response.json());
   if (!responseData.success) throw new ResponseError(responseData.error);
@@ -80,6 +82,7 @@ export const updateUpsell = async (
     offerCode,
     productIds,
     upsellVariants,
+    offerMatchingVersion,
     paused,
   }: UpsellPayload,
 ) => {
@@ -102,10 +105,11 @@ export const updateUpsell = async (
         selected_variant_id: selectedVariantId,
         offered_variant_id: offeredVariantId,
       })),
+      offer_matching_version: offerMatchingVersion,
       paused,
     },
   });
-  const responseData = typia.assert<
+  const responseData = cast<
     { success: true; upsells: Upsell[]; pagination: PaginationProps } | { success: false; error: string }
   >(await response.json());
   if (!responseData.success) throw new ResponseError(responseData.error);
@@ -119,7 +123,7 @@ export const deleteUpsell = async (id: string) => {
     accept: "json",
     url: Routes.checkout_upsell_path(id),
   });
-  const responseData = typia.assert<
+  const responseData = cast<
     { success: true; upsells: Upsell[]; pagination: PaginationProps } | { success: false; error: string }
   >(await response.json());
   if (!responseData.success) throw new ResponseError(responseData.error);
@@ -152,9 +156,7 @@ export const getPagedUpsells = (page: number, query: string | null, sort: Sort<S
     accept: "json",
     url: Routes.paged_checkout_upsells_path({ page, query, sort }),
     abortSignal: abort.signal,
-  })
-    .then((res) => res.json())
-    .then((json) => typia.assert<{ upsells: Upsell[]; pagination: PaginationProps }>(json));
+  }).then((res) => readJson<{ upsells: Upsell[]; pagination: PaginationProps }>(res));
 
   return {
     response,
@@ -176,7 +178,7 @@ export const getStatistics = (id: string) =>
       if (!res.ok) throw new ResponseError();
       return res.json();
     })
-    .then((json) => typia.assert<UpsellStatistics>(json));
+    .then((json) => cast<UpsellStatistics>(json));
 
 export const getCartItem = (productId: string) =>
   request({
@@ -188,4 +190,4 @@ export const getCartItem = (productId: string) =>
       if (!res.ok) throw new ResponseError();
       return res.json();
     })
-    .then((json) => typia.assert<ProductToAdd>(json));
+    .then((json) => cast<ProductToAdd>(json));

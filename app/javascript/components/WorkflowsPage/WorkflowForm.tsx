@@ -1,4 +1,4 @@
-import { Link, useForm } from "@inertiajs/react";
+import { Link, useForm, usePage } from "@inertiajs/react";
 import * as React from "react";
 
 import {
@@ -10,10 +10,12 @@ import {
   ProductOption,
   VariantOption,
 } from "$app/types/workflow";
+import { cast } from "$app/utils/cast";
 
 import { Button } from "$app/components/Button";
 import { NumberInput } from "$app/components/NumberInput";
 import { TagInput } from "$app/components/TagInput";
+import { Alert } from "$app/components/ui/Alert";
 import { Checkbox } from "$app/components/ui/Checkbox";
 import { Fieldset, FieldsetDescription, FieldsetTitle } from "$app/components/ui/Fieldset";
 import { FormSection } from "$app/components/ui/FormSection";
@@ -36,6 +38,7 @@ import audienceTriggerImage from "$assets/images/workflows/triggers/audience.svg
 import memberCancelsTriggerImage from "$assets/images/workflows/triggers/member_cancels.svg";
 import newAffiliateTriggerImage from "$assets/images/workflows/triggers/new_affiliate.svg";
 import newSubscriberTriggerImage from "$assets/images/workflows/triggers/new_subscriber.svg";
+import openedNoClickTriggerImage from "$assets/images/workflows/triggers/opened_no_click.svg";
 import purchaseTriggerImage from "$assets/images/workflows/triggers/purchase.svg";
 
 // "legacy_audience" is for backwards compatibility and is only shown while editing an existing workflow of that type
@@ -44,6 +47,7 @@ export type WorkflowTrigger =
   | "purchase"
   | "new_subscriber"
   | "member_cancels"
+  | "opened_no_click"
   | "new_affiliate"
   | "abandoned_cart";
 
@@ -53,6 +57,7 @@ export const determineWorkflowTrigger = (workflow: Workflow): WorkflowTrigger =>
   if (workflow.workflow_type === "follower") return "new_subscriber";
   if (workflow.workflow_type === "affiliate") return "new_affiliate";
   if (workflow.workflow_trigger === "member_cancellation") return "member_cancels";
+  if (workflow.workflow_trigger === "opened_no_click") return "opened_no_click";
   return "purchase";
 };
 
@@ -76,6 +81,7 @@ const selectableProductAndVariantOptions = (
 type WorkflowFormState = {
   name: string;
   trigger: WorkflowTrigger;
+  triggerPostId: string;
   sendToPastCustomers: boolean;
   affiliatedProducts: string[];
   bought: string[];
@@ -99,6 +105,7 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
       return {
         name: "",
         trigger: "purchase",
+        triggerPostId: "",
         sendToPastCustomers: false,
         affiliatedProducts: [],
         bought: [],
@@ -119,10 +126,11 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
     return {
       name: workflow.name,
       trigger: determineWorkflowTrigger(workflow),
+      triggerPostId: workflow.workflow_trigger_post_id ?? "",
       sendToPastCustomers: workflow.send_to_past_customers,
       affiliatedProducts: workflow.affiliate_products ?? [],
       bought,
-      notBought: workflow.not_bought_products || workflow.not_bought_variants || [],
+      notBought: [...(workflow.not_bought_products ?? []), ...(workflow.not_bought_variants ?? [])],
       paidMoreThan: workflow.paid_more_than ? parseInt(workflow.paid_more_than.replaceAll(",", ""), 10) : null,
       paidLessThan: workflow.paid_less_than ? parseInt(workflow.paid_less_than.replaceAll(",", ""), 10) : null,
       afterDate: workflow.created_after ?? "",
@@ -131,8 +139,15 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
     };
   });
   const form = useForm({});
+  // The controller answers a failed save with a redirect carrying `inertia: { errors: { base: [...] } }`,
+  // i.e. the message arrives as a *page prop* on the re-rendered form, not as a 422 JSON body. Reading
+  // the prop spells that out rather than depending on `useForm` syncing the flashed errors into
+  // `form.errors`. `base` is a one-element array from this controller; a bare string is accepted too.
+  const baseErrors = cast<{ base?: string | string[] } | undefined>(usePage().props.errors)?.base;
+  const baseError = Array.isArray(baseErrors) ? baseErrors[0] : baseErrors;
   const [invalidFields, setInvalidFields] = React.useState<Set<keyof WorkflowFormState>>(() => new Set());
   const nameInputRef = React.useRef<HTMLInputElement>(null);
+  const triggerPostRef = React.useRef<HTMLSelectElement>(null);
   const paidMoreThanInputRef = React.useRef<HTMLInputElement>(null);
   const afterDateInputRef = React.useRef<HTMLInputElement>(null);
 
@@ -143,8 +158,14 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
     formState.trigger === "new_subscriber" ||
     formState.trigger === "abandoned_cart";
   const triggerSupportsDateFilters = formState.trigger !== "abandoned_cart";
-  const triggerSupportsPaidFilters = formState.trigger === "purchase" || formState.trigger === "member_cancels";
-  const triggerSupportsFromCountryFilter = formState.trigger === "purchase" || formState.trigger === "member_cancels";
+  const triggerSupportsPaidFilters =
+    formState.trigger === "purchase" ||
+    formState.trigger === "member_cancels" ||
+    formState.trigger === "opened_no_click";
+  const triggerSupportsFromCountryFilter =
+    formState.trigger === "purchase" ||
+    formState.trigger === "member_cancels" ||
+    formState.trigger === "opened_no_click";
 
   const updateFormState = (value: Partial<WorkflowFormState>) => {
     const updatedInvalidFields = new Set(invalidFields);
@@ -176,6 +197,11 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
     }
 
     if (wasPublishedPreviously) return invalidFieldNames.size === 0;
+
+    if (formState.trigger === "opened_no_click" && formState.triggerPostId === "") {
+      invalidFieldNames.add("triggerPostId");
+      invalidFieldRefs.push(triggerPostRef);
+    }
 
     if (
       triggerSupportsPaidFilters &&
@@ -214,7 +240,11 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
     );
     const workflowType = determineWorkflowType(formState.trigger, boughtItems);
     const workflowTrigger: LegacyWorkflowTrigger =
-      formState.trigger === "member_cancels" ? "member_cancellation" : null;
+      formState.trigger === "member_cancels"
+        ? "member_cancellation"
+        : formState.trigger === "opened_no_click"
+          ? "opened_no_click"
+          : null;
     const productPermalink =
       workflowType === "product" || workflowType === "variant" ? (boughtItems[0]?.product_permalink ?? null) : null;
     const variantId = workflowType === "variant" ? (boughtItems[0]?.id ?? null) : null;
@@ -243,6 +273,7 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
         name: formState.name,
         workflow_type: workflowType,
         workflow_trigger: workflowTrigger,
+        workflow_trigger_post_id: formState.trigger === "opened_no_click" ? formState.triggerPostId : null,
         bought_products: bought.productIds,
         bought_variants: bought.variantIds,
         variant_external_id: variantId,
@@ -262,7 +293,7 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
 
     if (workflow) {
       form.patch(Routes.workflow_path(workflow.external_id), {
-        only: ["workflow", "flash"],
+        only: ["workflow", "flash", "errors"],
       });
     } else {
       form.post(Routes.workflows_path());
@@ -325,6 +356,13 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
       }
     >
       <form className="space-y-4">
+        {/* FormSection's insets keep the banner off the header and page edges; mb-0 cancels the form's
+            space-y gap so the space below matches the other three sides. */}
+        {baseError ? (
+          <div className="mb-0 p-4! md:p-8!">
+            <Alert variant="danger">{baseError}</Alert>
+          </div>
+        ) : null}
         <FormSection
           header={<>Workflows allow you to send scheduled emails to a subset of your audience based on a trigger.</>}
         >
@@ -349,6 +387,7 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
               variant="buttons"
               className="gap-4 sm:grid-cols-2 md:grid-flow-row md:grid-cols-3 2xl:grid-cols-5"
               role="radiogroup"
+              aria-label="Trigger"
             >
               {workflow && workflow.workflow_type === "audience" ? (
                 <Tab isSelected={formState.trigger === "legacy_audience"} asChild>
@@ -411,6 +450,26 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
                   />
                   <div>
                     <h4 className="font-bold">Member cancels</h4>A membership product subscriber cancels
+                  </div>
+                </Button>
+              </Tab>
+              <Tab isSelected={formState.trigger === "opened_no_click"} asChild>
+                <Button
+                  className="flex-col"
+                  role="radio"
+                  aria-checked={formState.trigger === "opened_no_click"}
+                  disabled={wasPublishedPreviously}
+                  onClick={() => updateFormState({ trigger: "opened_no_click" })}
+                >
+                  <img
+                    src={openedNoClickTriggerImage}
+                    width={40}
+                    height={40}
+                    className="shrink-0"
+                    style={{ objectFit: "contain" }}
+                  />
+                  <div>
+                    <h4 className="font-bold">Opened, no click</h4>A customer opens an email and doesn&apos;t click
                   </div>
                 </Button>
               </Tab>
@@ -493,6 +552,36 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
               )}
             </Fieldset>
           ) : null}
+          {formState.trigger === "opened_no_click" ? (
+            <Fieldset state={invalidFields.has("triggerPostId") ? "danger" : undefined}>
+              <FieldsetTitle>
+                <Label htmlFor="workflow_trigger_post">Email to watch</Label>
+              </FieldsetTitle>
+              {context.emailed_posts.length > 0 ? (
+                <Select
+                  id="workflow_trigger_post"
+                  ref={triggerPostRef}
+                  value={formState.triggerPostId}
+                  disabled={wasPublishedPreviously}
+                  onChange={(event) => updateFormState({ triggerPostId: event.target.value })}
+                  // A native select has no placeholder, so the unset option is muted like the composer's.
+                  style={formState.triggerPostId ? undefined : { color: "var(--color-muted)" }}
+                >
+                  <option value="">Select…</option>
+                  {context.emailed_posts.map((post) => (
+                    <option key={post.external_id} value={post.external_id}>
+                      {post.name}
+                    </option>
+                  ))}
+                </Select>
+              ) : null}
+              <FieldsetDescription>
+                {context.emailed_posts.length > 0
+                  ? "Your email's delay is counted from each customer's own open of this email. Opens are approximate: a mail app can open an email the customer never read."
+                  : "Publish an email first. This trigger waits on one of your sent emails, and your delivered emails will show up here."}
+              </FieldsetDescription>
+            </Fieldset>
+          ) : null}
           {triggerSupportsBoughtFilter ? (
             <Fieldset>
               <FieldsetTitle>
@@ -531,9 +620,12 @@ const WorkflowForm = ({ context, workflow }: WorkflowFormProps) => {
                 tagIds={formState.notBought}
                 tagList={selectableProductAndVariantOptions(context.products_and_variant_options, formState.notBought)}
                 onChangeTagIds={(notBought) => updateFormState({ notBought })}
-                // Displayed as a multi-select for consistency, but supports only one option for now
-                maxTags={1}
               />
+              {formState.trigger === "abandoned_cart" ? null : (
+                <FieldsetDescription>
+                  Customers who bought any of these won't get emails from this workflow
+                </FieldsetDescription>
+              )}
             </Fieldset>
           ) : null}
           {triggerSupportsPaidFilters ? (

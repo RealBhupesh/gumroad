@@ -5,6 +5,7 @@ import { classNames } from "$app/utils/classNames";
 import { Product, Purchase } from "$app/components/Product";
 import { ConfigurationSelector, PriceSelection } from "$app/components/Product/ConfigurationSelector";
 import { CtaButton, getCtaName } from "$app/components/Product/CtaButton";
+import { WaitlistForm } from "$app/components/Product/WaitlistForm";
 import { Fieldset } from "$app/components/ui/Fieldset";
 
 export const CoffeeProduct = ({
@@ -51,7 +52,7 @@ export const CoffeeProduct = ({
     </>
   );
   return (
-    <section className={classNames("grid grow content-center gap-12 px-4", className)}>
+    <section className={classNames("grid grow content-center gap-12", className)}>
       <section className="grid gap-8">
         <h1>{product.name}</h1>
         {product.description_html ? <h3 dangerouslySetInnerHTML={{ __html: product.description_html }} /> : null}
@@ -62,7 +63,11 @@ export const CoffeeProduct = ({
           maxWidth: "32rem",
         }}
       >
-        {product.options.length === 1 ? (
+        {product.waitlist ? (
+          <section className="grid gap-4">
+            <WaitlistForm product={product} waitlist={product.waitlist} />
+          </section>
+        ) : product.options.length === 1 ? (
           <Fieldset
             style={{
               display: "grid",

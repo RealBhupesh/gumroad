@@ -1,34 +1,38 @@
 import * as React from "react";
 
+import { cast } from "$app/utils/cast";
 import { assertResponseError, request, ResponseError } from "$app/utils/request";
 
 import { Button } from "$app/components/Button";
 import { CopyToClipboard } from "$app/components/CopyToClipboard";
 import { Modal } from "$app/components/Modal";
-import { useProductUrl } from "$app/components/ProductEdit/Layout";
-import { useProductEditContext } from "$app/components/ProductEdit/state";
 import { showAlert } from "$app/components/server-components/Alert";
 import { AgentSupportFallbackNote } from "$app/components/Support/AgentSupportFallbackNote";
 import { Alert } from "$app/components/ui/Alert";
 import { Details, DetailsToggle } from "$app/components/ui/Details";
 
-export const LandingPageEditor = () => {
-  const { product, uniquePermalink, customHtmlPagesEnabled, updateProduct } = useProductEditContext();
-  const url = useProductUrl();
-  const hasLandingPage = !!product.custom_html?.trim();
+type LandingPageEditorProps = {
+  uniquePermalink: string;
+  url: string;
+  hasLandingPage: boolean;
+  onRemoved: () => void;
+};
+
+export const LandingPageEditor = ({ uniquePermalink, url, hasLandingPage, onRemoved }: LandingPageEditorProps) => {
   const [isRemoveOpen, setIsRemoveOpen] = React.useState(false);
   const [isRemoving, setIsRemoving] = React.useState(false);
 
-  if (!customHtmlPagesEnabled) return null;
-
   const agentPrompt = `Build and publish a custom landing page for my Gumroad product ${uniquePermalink}.
 
-Design a unique, conversion-focused page tailored to this product — fully responsive, accessible, and supporting light and dark mode. Save it as one self-contained file, landing.html. The page is sanitized and runs sandboxed: inline CSS/JS (animations, scroll effects, modals) and a Tailwind CDN work. For images and media, use only your product's own assets (run gumroad products view ${uniquePermalink} for its cover and thumbnail URLs), inline data: URIs, or CSS — external image/media hosts are blocked, and the page can't fetch external URLs or read the buyer's account.
+Design a unique, conversion-focused page tailored to this product — fully responsive, accessible, and supporting light and dark mode. Save it as one self-contained file, landing.html. The page is sanitized and runs sandboxed: inline CSS/JS (animations, scroll effects, modals) and a Tailwind CDN work. For images and media, use only your product's own assets (run gumroad products view ${uniquePermalink} for its cover and thumbnail URLs) or CSS — external image/media hosts are blocked, and the page can't fetch external URLs or read the buyer's account. A page is capped at 500,000 characters, so inline an image as a data: URI only when it is small: a full-size photo inlined as base64 runs to megabytes and the publish is rejected.
 
 IMPORTANT: a custom landing page REPLACES the entire product page, including the native price and "I want this!" button. Your HTML must include at least one buy element (see below) or the product becomes unpurchasable. Always end by loading the live page and clicking through to checkout to confirm the buy flow works.
 
 Mark live values and buy buttons with data attributes that Gumroad fills in server-side:
-- data-gumroad-field="name|price|description|rating|review-count" — interpolated with the product's current values. rating and review-count are left as you wrote them when reviews are hidden or the product has none, so put a fallback like "Be the first to review" inside those elements.
+- data-gumroad-field="name|price|description|rating|review-count" — interpolated with the product's current values. price is the amount a first-time buyer pays here, with any discount code in the visitor's link applied the way the native page applies it. rating and review-count are left as you wrote them when reviews are hidden or the product has none, so put a fallback like "Be the first to review" inside those elements.
+- data-gumroad-field="original-price" — the pre-discount amount, written only while something comes off the price. Leave the element empty and it stays empty at full price; pair it with price for a strikethrough.
+- data-gumroad-field="price" plus data-gumroad-option="<variant name>" — that variant/version/tier's current price instead of the product's, so never hand-type a tier price. An unknown name keeps your own text.
+- data-gumroad-field="refund-policy" and data-gumroad-field="refund-policy-fine-print" — the refund policy title and its fine print, the same policy the native page shows. If the waitlist is open or you have no policy, both elements keep your text. If the policy has no fine print, only the fine print element keeps your text.
 - data-gumroad-action="buy" — wired up to launch the Gumroad checkout. Use on any element (<a>, <button>, <div>).
 
 For products with selection state, set the choice directly on the buy element so the checkout opens pre-selected (an invalid value silently falls back to the product defaults — it won't break the page):
@@ -53,6 +57,15 @@ For a pay-what-you-want product where the buyer should name their OWN price on t
     });
   </script>
 
+To collect waitlist signups before launch, add a waitlist form. It only works while the product is unpublished with its waitlist turned on, and visitors see your page before launch only if it has the form or the hook below; otherwise they get Gumroad's own waitlist page. Gumroad sends the email and writes its reply into the optional message element:
+  <form data-gumroad-waitlist>
+    <input type="email" name="email" required placeholder="you@example.com" />
+    <button type="submit">Notify me</button>
+    <p data-gumroad-waitlist-message></p>
+  </form>
+Or have an inline <script> on the page post { type: "gumroad:waitlist", email, requestId } (requestId a string) to its parent; Gumroad replies with a "gumroad:waitlist:result" message carrying success, message, and the same requestId.
+Once the product is published, <html> gets data-gumroad-launched and the form stops working, so hide it with html[data-gumroad-launched] form[data-gumroad-waitlist] { display: none; } and keep a buy element on the page for launch day.
+
 Links to your own Gumroad pages (your storefront, your other products) work as ordinary links — write them plainly and they open in the same tab, no target="_blank" needed. Links to any other site still need target="_blank".
 
 Then preview, publish, and verify it with the Gumroad CLI:
@@ -65,9 +78,7 @@ Then preview, publish, and verify it with the Gumroad CLI:
 If the gumroad CLI isn't installed: brew install antiwork/cli/gumroad (or curl -fsSL https://gumroad.com/install-cli.sh | bash), then run gumroad auth login.`;
 
   const removeLandingPage = async () => {
-    const previousCustomHtml = product.custom_html;
     setIsRemoving(true);
-    updateProduct({ custom_html: null });
 
     try {
       const response = await request({
@@ -76,14 +87,14 @@ If the gumroad CLI isn't installed: brew install antiwork/cli/gumroad (or curl -
         url: Routes.link_path(uniquePermalink),
         data: { custom_html: null },
       });
-      const json: { success?: boolean; message?: string; error_message?: string } = await response.json();
+      const json = cast<{ success?: boolean; message?: string; error_message?: string }>(await response.json());
       if (!response.ok || json.success === false) throw new ResponseError(json.message ?? json.error_message);
 
       setIsRemoveOpen(false);
+      onRemoved();
       showAlert("Landing page removed.", "success");
     } catch (e) {
       assertResponseError(e);
-      updateProduct({ custom_html: previousCustomHtml });
       showAlert(e.message, "error");
     } finally {
       setIsRemoving(false);
@@ -101,7 +112,7 @@ If the gumroad CLI isn't installed: brew install antiwork/cli/gumroad (or curl -
       {hasLandingPage ? (
         <Alert role="status" variant="success">
           <div className="flex flex-col justify-between sm:flex-row">
-            A custom landing page is live on this product.
+            A custom landing page is set on this product.
             <a href={url} target="_blank" rel="noreferrer">
               View
             </a>
@@ -146,8 +157,8 @@ If the gumroad CLI isn't installed: brew install antiwork/cli/gumroad (or curl -
             </>
           }
         >
-          This removes your live landing page, so buyers will see your default product page again. You can't undo it —
-          if you might want the page back, save its HTML first.
+          This removes your custom landing page and restores your default product page. You can't undo it — if you might
+          want the page back, save its HTML first.
         </Modal>
       ) : null}
     </section>

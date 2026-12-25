@@ -13,6 +13,7 @@ export const Modal = ({
   onClose,
   modal = true,
   usePortal = true,
+  onCloseAutoFocus,
   ...props
 }: {
   className?: string;
@@ -22,6 +23,7 @@ export const Modal = ({
   allowClose?: boolean;
   usePortal?: boolean;
   onClose?: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
 } & Omit<React.ComponentProps<typeof Dialog.Root>, "onOpenChange">) => {
   const content = (
     <>
@@ -33,6 +35,13 @@ export const Modal = ({
         )}
         onOpenAutoFocus={(e) => {
           if (!modal) e.preventDefault();
+        }}
+        onCloseAutoFocus={onCloseAutoFocus}
+        onEscapeKeyDown={(event) => {
+          if (!allowClose) event.preventDefault();
+        }}
+        onInteractOutside={(event) => {
+          if (!allowClose) event.preventDefault();
         }}
       >
         {title ? (
@@ -53,7 +62,13 @@ export const Modal = ({
   );
 
   return (
-    <Dialog.Root onOpenChange={() => onClose?.()} modal={modal} {...props}>
+    <Dialog.Root
+      onOpenChange={(open) => {
+        if (!open && allowClose) onClose?.();
+      }}
+      modal={modal}
+      {...props}
+    >
       {usePortal ? <Dialog.Portal>{content}</Dialog.Portal> : content}
     </Dialog.Root>
   );

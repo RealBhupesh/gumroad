@@ -41,11 +41,49 @@ describe CurrencyHelper do
       expect(helper.buyer_currency_for_country("JP")).to eq("jpy")
       expect(helper.buyer_currency_for_country("BR")).to eq("brl")
       expect(helper.buyer_currency_for_country("KR")).to eq("krw")
+      expect(helper.buyer_currency_for_country("SE")).to eq("sek")
+      expect(helper.buyer_currency_for_country("NO")).to eq("nok")
+      expect(helper.buyer_currency_for_country("DK")).to eq("dkk")
+      expect(helper.buyer_currency_for_country("MX")).to eq("mxn")
+      expect(helper.buyer_currency_for_country("SA")).to eq("sar")
+      expect(helper.buyer_currency_for_country("AE")).to eq("aed")
+      expect(helper.buyer_currency_for_country("TR")).to eq("try")
+      expect(helper.buyer_currency_for_country("CO")).to eq("cop")
+      expect(helper.buyer_currency_for_country("RO")).to eq("ron")
+      expect(helper.buyer_currency_for_country("TH")).to eq("thb")
+      expect(helper.buyer_currency_for_country("MY")).to eq("myr")
+      expect(helper.buyer_currency_for_country("ID")).to eq("idr")
+      expect(helper.buyer_currency_for_country("TW")).to eq("twd")
+      expect(helper.buyer_currency_for_country("VN")).to eq("vnd")
     end
 
     it "maps any country in the eurozone to eur, not just a hardcoded subset" do
       expect(helper.buyer_currency_for_country("EE")).to eq("eur") # Estonia
       expect(helper.buyer_currency_for_country("SK")).to eq("eur") # Slovakia
+    end
+
+    it "maps every eurozone member to eur, including Croatia and Bulgaria" do
+      %w[AT BE BG HR CY EE FI FR DE GR IE IT LV LT LU MT NL PT SK SI ES].each do |country_code|
+        expect(helper.buyer_currency_for_country(country_code)).to eq("eur"), "expected #{country_code} to resolve to eur"
+      end
+    end
+
+    it "maps Bulgaria to eur regardless of the case of the country code" do
+      expect(helper.buyer_currency_for_country("bg")).to eq("eur")
+    end
+
+    it "does not offer eur for Bulgaria when eur is not a supported checkout currency" do
+      stub_const("CURRENCY_CHOICES", CURRENCY_CHOICES.except("eur"))
+
+      expect(helper.buyer_currency_for_country("BG")).to be_nil
+      expect(helper.buyer_currency_for_country("DE")).to be_nil
+    end
+
+    it "keeps non-euro neighbours on their own currency or no currency" do
+      expect(helper.buyer_currency_for_country("RO")).to eq("ron")
+      expect(helper.buyer_currency_for_country("TR")).to eq("try")
+      expect(helper.buyer_currency_for_country("HU")).to be_nil # HUF is not a checkout currency
+      expect(helper.buyer_currency_for_country("RS")).to be_nil # RSD is not a checkout currency
     end
 
     it "returns nil for unknown countries" do
@@ -54,12 +92,28 @@ describe CurrencyHelper do
     end
 
     it "returns nil for countries whose currency is not supported for display or input" do
-      expect(helper.buyer_currency_for_country("SE")).to be_nil # sek is not in currencies.json
-      expect(helper.buyer_currency_for_country("MX")).to be_nil # mxn is not in currencies.json
+      expect(CURRENCY_CHOICES).not_to have_key(:pen)
+      expect(helper.buyer_currency_for_country("PE")).to be_nil
     end
   end
 
   describe "#buyer_currency_for_ip" do
+    def geoip_result(country_name, country_code)
+      GeoIp::Result.new(country_name:, country_code:, region_name: nil, city_name: nil, postal_code: nil, latitude: nil, longitude: nil)
+    end
+
+    it "resolves an IP that GeoIP places in Bulgaria to eur" do
+      allow(GeoIp).to receive(:lookup).with("203.0.113.50").and_return(geoip_result("Bulgaria", "BG"))
+
+      expect(helper.buyer_currency_for_ip("203.0.113.50")).to eq("eur")
+    end
+
+    it "returns nil when GeoIP cannot place the IP" do
+      allow(GeoIp).to receive(:lookup).with("203.0.113.51").and_return(nil)
+
+      expect(helper.buyer_currency_for_ip("203.0.113.51")).to be_nil
+    end
+
     it "returns nil when GeoIP lookup fails" do
       allow(GeoIp).to receive(:lookup).with("2.2.2.2").and_raise(StandardError)
 
@@ -184,8 +238,8 @@ describe CurrencyHelper do
     end
 
     it "never returns nil for buyer_currency_shown / product_currency in the rescue path" do
-      # The TS BuyerCurrencyDisplay type declares both fields non-nullable; a nil here makes
-      # typia.assert throw and breaks the CHECKOUT page. Lock in non-nil string currencies.
+      # The TS BuyerCurrencyDisplay type declares both fields non-nullable, and the CHECKOUT page
+      # uses them as strings. Lock in non-nil string currencies.
       allow(helper).to receive(:buyer_currency_for_ip).and_raise(StandardError)
 
       props = helper.buyer_currency_display_props(product:, price_cents: 1000, ip: "1.2.3.4")
@@ -246,6 +300,53 @@ describe CurrencyHelper do
       expect(props).to include(display_mode: "buyer_local", buyer_currency_shown: "eur")
     end
 
+    context "when GeoIP places the buyer in Bulgaria" do
+      let(:bulgarian_ip) { "203.0.113.50" }
+
+      before do
+        allow(helper).to receive(:buyer_currency_for_ip).and_call_original
+        allow(GeoIp).to receive(:lookup).with(bulgarian_ip).and_return(
+          GeoIp::Result.new(country_name: "Bulgaria", country_code: "BG", region_name: nil, city_name: nil, postal_code: nil, latitude: nil, longitude: nil)
+        )
+      end
+
+      it "shows the euro price for a USD listing" do
+        props = helper.buyer_currency_display_props(product:, price_cents: 1000, ip: bulgarian_ip)
+
+        expect(props).to include(
+          display_mode: "buyer_local",
+          buyer_currency_shown: "eur",
+          product_currency: "usd",
+          buyer_local_price_cents: 800,
+          rate: 0.8
+        )
+      end
+
+      it "shows the listed price when the seller has opted out of buyer-local currency" do
+        seller.update!(disable_buyer_local_currency: true)
+
+        props = helper.buyer_currency_display_props(product: product.reload, price_cents: 1000, ip: bulgarian_ip)
+
+        expect(props).to include(display_mode: "default", buyer_currency_shown: "usd", rate: nil)
+      end
+
+      it "shows the listed price when the buyer-local currency feature is off for the seller" do
+        Feature.deactivate_user(:buyer_local_currency, seller)
+
+        props = helper.buyer_currency_display_props(product:, price_cents: 1000, ip: bulgarian_ip)
+
+        expect(props).to include(display_mode: "default", buyer_currency_shown: "usd", rate: nil)
+      end
+
+      it "shows the listed price when the seller's account cannot settle eur" do
+        merchant_account.record_settlement_currency_mismatch!("eur")
+
+        props = helper.buyer_currency_display_props(product:, price_cents: 1000, ip: bulgarian_ip)
+
+        expect(props).to include(display_mode: "default", buyer_currency_shown: "usd", rate: nil)
+      end
+    end
+
     it "prefers an explicit currency choice over the IP-detected currency" do
       allow(helper).to receive(:buyer_local_currency_rate).with(from_currency: "usd", to_currency: "gbp").and_return(BigDecimal("0.75"))
 
@@ -270,6 +371,25 @@ describe CurrencyHelper do
       expect(props).to include(display_mode: "default", buyer_currency_shown: "usd", rate: nil)
     end
 
+    it "shows EUR on the platform account when native EUR charging is on for the seller" do
+      platform = MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id) ||
+        create(:merchant_account, user: nil, charge_processor_merchant_id: "acct_gumroad", currency: Currency::USD)
+      platform.record_settlement_currency_mismatch!("eur")
+      platform_seller = create(:user, disable_buyer_local_currency: false)
+      platform_product = create(:product, user: platform_seller, price_cents: 1000, price_currency_type: "usd")
+      Feature.activate_user(:buyer_local_currency, platform_seller)
+      Feature.activate_user(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, platform_seller)
+      Feature.activate_user(Checkout::BuyerCurrencyEligibility::EUR_NATIVE_CHARGING_FEATURE_NAME, platform_seller)
+
+      props = helper.buyer_currency_display_props(product: platform_product, price_cents: 1000, ip: "1.2.3.4")
+
+      expect(props).to include(display_mode: "buyer_local", buyer_currency_shown: "eur")
+    ensure
+      Feature.deactivate_user(:buyer_local_currency, platform_seller) if platform_seller
+      Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, platform_seller) if platform_seller
+      Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::EUR_NATIVE_CHARGING_FEATURE_NAME, platform_seller) if platform_seller
+    end
+
     it "keeps showing another currency the same account can still settle" do
       merchant_account.record_settlement_currency_mismatch!("eur")
       allow(helper).to receive(:buyer_currency_for_ip).and_return("gbp")
@@ -280,9 +400,8 @@ describe CurrencyHelper do
     end
 
     it "hides the buyer currency when Gumroad and Stripe disagree on its minor units" do
-      # HUF is charged by Stripe only in amounts divisible by 100, so the charge path
-      # refuses it — see StripeChargeProcessor.charge_minor_units_compatible?.
-      allow(helper).to receive(:buyer_currency_for_ip).and_return("huf")
+      # KWD is a 3-decimal currency Stripe charges in thousandths; we do not convert it.
+      allow(helper).to receive(:buyer_currency_for_ip).and_return("kwd")
 
       props = helper.buyer_currency_display_props(product:, price_cents: 1000, ip: "1.2.3.4")
 
@@ -300,7 +419,7 @@ describe CurrencyHelper do
       Feature.activate_user(Checkout::BuyerCurrencyEligibility::SUBSCRIPTION_FEATURE_NAME, seller)
       Feature.activate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, seller)
       allow(helper).to receive(:buyer_currency_merchant_account).with(seller).and_return(platform_merchant_account)
-      allow(helper).to receive(:buyer_currency_for_ip).and_return(Currency::AUD)
+      allow(helper).to receive(:buyer_currency_for_ip).and_return(Currency::DKK)
 
       props = helper.buyer_currency_display_props(product: membership, price_cents: 1000, ip: "1.2.3.4")
 

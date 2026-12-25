@@ -49,6 +49,16 @@ class MerchantRegistrationMailer < ApplicationMailer
     mail(subject: "Your payouts are temporarily paused", from: NOREPLY_EMAIL_WITH_NAME, reply_to: SUPPORT_EMAIL, to: user.email)
   end
 
+  # Stripe told us a court order froze the seller's connected account. Stripe has already paused the
+  # account; we only relay the law firm's contact details and never advise on the order itself
+  # (gumroad-private#3598).
+  def stripe_restraint_notice(user_id, firm_name, firm_email)
+    @user = User.find(user_id)
+    @firm_name = firm_name
+    @firm_email = firm_email
+    mail(subject: "Important notice regarding your Gumroad payment account", from: NOREPLY_EMAIL_WITH_NAME, reply_to: SUPPORT_EMAIL, to: @user.email)
+  end
+
   def stripe_account_rejected(user_id)
     @user = User.find(user_id)
     # Whether the remaining balance pays out automatically depends on whether
@@ -61,6 +71,7 @@ class MerchantRegistrationMailer < ApplicationMailer
     @payouts_blocked = @payouts_blocked_by_stripe || @user.payouts_paused?
     @balance_cents = @user.unpaid_balance_cents
     @formatted_balance = @user.formatted_dollar_amount(@balance_cents)
+    @usual_minimum_cents = @user.local_payout_minimum ? @user.minimum_payout_threshold_cents : Payouts::MIN_AMOUNT_CENTS
     # When the payout will run automatically, tell the seller the actual date
     # (their two questions are "how much" and "when"). The template falls back
     # to "your next scheduled payout" if the date can't be computed.

@@ -11,6 +11,7 @@ import {
   File,
   FileDetail,
   FolderPlus,
+  Globe,
   Grid,
   Images,
   Key,
@@ -21,30 +22,38 @@ import {
   Rename,
   Star,
   TwitterX,
+  X,
 } from "@boxicons/react";
 import { type Editor, findChildren, generateJSON, Node as TiptapNode } from "@tiptap/core";
 import { DOMSerializer } from "@tiptap/pm/model";
+import { NodeSelection, type Transaction } from "@tiptap/pm/state";
 import { EditorContent } from "@tiptap/react";
 import { parseISO } from "date-fns";
 import { partition } from "lodash-es";
 import * as React from "react";
 import { ReactSortable } from "react-sortablejs";
-import typia from "typia";
 
 import { fetchDropboxFiles, ResponseDropboxFile, uploadDropboxFile } from "$app/data/dropbox_upload";
 import {
   copyRichContentPages,
+  fileEmbedChanges,
+  filesOnNoPage,
+  markFileRemoved,
   prepareRichContentPagesForMove,
+  reconcileFileRemovalsWithEmbeds,
   reconcileMountedEditorFileEmbedIds,
   reconcileMountedEditorFileEmbeds,
   removedFileEmbedIdsForPage,
   resolveServerIdMapping,
   scopedRichContentPageKey,
+  withoutFileEmbeds,
+  withoutFileEmbedsFromVariants,
 } from "$app/data/product_edit";
 import { reorderRowsPreservingMembership } from "$app/data/product_save_contract";
 import { type Post } from "$app/types/workflow";
 import { escapeRegExp } from "$app/utils";
 import { assertDefined } from "$app/utils/assert";
+import { cast } from "$app/utils/cast";
 import { classNames } from "$app/utils/classNames";
 import { formatDate } from "$app/utils/date";
 import FileUtils from "$app/utils/file";
@@ -70,8 +79,15 @@ import { Modal } from "$app/components/Modal";
 import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { EpubNudge } from "$app/components/ProductEdit/ContentTab/EpubNudge";
 import { FileEmbedGroup } from "$app/components/ProductEdit/ContentTab/FileEmbedGroup";
+import { VersionHistory } from "$app/components/ProductEdit/ContentTab/VersionHistoryButton";
 import { Layout } from "$app/components/ProductEdit/Layout";
-import { ExistingFileEntry, FileEntry, useProductEditContext, Variant } from "$app/components/ProductEdit/state";
+import {
+  ExistingFileEntry,
+  FileEntry,
+  hasLiveBuildFile,
+  useProductEditContext,
+  Variant,
+} from "$app/components/ProductEdit/state";
 import { ReviewForm } from "$app/components/ReviewForm";
 import {
   baseEditorOptions,
@@ -79,6 +95,7 @@ import {
   lastContentResetFailed,
   PopoverMenuItem,
   RichTextEditorToolbar,
+  selectionAfterInsertedNode,
   useImageUploadSettings,
   useRichTextEditor,
   validateUrl,
@@ -97,12 +114,14 @@ import { MoveNode } from "$app/components/TiptapExtensions/MoveNode";
 import { Posts, PostsProvider } from "$app/components/TiptapExtensions/Posts";
 import { ShortAnswer } from "$app/components/TiptapExtensions/ShortAnswer";
 import { UpsellCard } from "$app/components/TiptapExtensions/UpsellCard";
+import { Alert } from "$app/components/ui/Alert";
 import { Card, CardContent } from "$app/components/ui/Card";
 import { Checkbox } from "$app/components/ui/Checkbox";
 import { Details, DetailsToggle } from "$app/components/ui/Details";
 import { Input } from "$app/components/ui/Input";
 import { InputGroup } from "$app/components/ui/InputGroup";
 import { Label } from "$app/components/ui/Label";
+import { LinkButton } from "$app/components/ui/LinkButton";
 import { Menu, MenuItem } from "$app/components/ui/Menu";
 import { Row, RowContent, Rows } from "$app/components/ui/Rows";
 import { Tab, Tabs } from "$app/components/ui/Tabs";
@@ -112,9 +131,13 @@ import { useIsAboveBreakpoint } from "$app/components/useIsAboveBreakpoint";
 import { useRefToLatest } from "$app/components/useRefToLatest";
 import { WithTooltip } from "$app/components/WithTooltip";
 
+import { DisableDownloadsForAllFiles } from "./DisableDownloadsForAllFiles";
+import type { FileActionResult } from "./FileActionResult";
 import { FileEmbed, FileEmbedConfig } from "./FileEmbed";
+import { PageLayoutMenu } from "./PageLayoutMenu";
 import { Page, PageTab, titleWithFallback } from "./PageTab";
 import { resolveCopiedFileEmbeds } from "./resolveCopiedFileEmbeds";
+import { StampAllPdfs } from "./StampAllPdfs";
 import { NodeVisibilityProvider } from "./useNodeVisibility";
 
 declare global {
@@ -162,12 +185,14 @@ const FileUploadMenu = ({
   onClickComputerFiles,
   onSelectExistingFiles,
   onUploadFromDropbox,
+  onAddWebApp,
 }: {
   existingFiles: ExistingFileEntry[];
   onEmbedMedia: () => void;
   onClickComputerFiles: () => void;
   onSelectExistingFiles: () => void;
   onUploadFromDropbox: () => void;
+  onAddWebApp: (() => void) | null;
 }) => (
   <Menu aria-label="Image and file uploader">
     <PopoverClose asChild>
@@ -196,6 +221,14 @@ const FileUploadMenu = ({
         <span>Dropbox files</span>
       </MenuItem>
     </PopoverClose>
+    {onAddWebApp ? (
+      <PopoverClose asChild>
+        <MenuItem onClick={onAddWebApp}>
+          <Globe className="size-5" />
+          <span>Web app</span>
+        </MenuItem>
+      </PopoverClose>
+    ) : null}
   </Menu>
 );
 
@@ -212,10 +245,15 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
     richContentIdMappings,
     fileIdMappings,
     richContentRemovedFileEmbedIds,
+    deletedFileIds,
+    hasWebBuilds,
+    webBuildPlayerEnabled,
   } = useProductEditContext();
+  const [webAppHistoryOpen, setWebAppHistoryOpen] = React.useState(false);
   const uid = React.useId();
   const scrollContainerRef = React.useRef<HTMLDivElement>(null);
   const isDesktop = useIsAboveBreakpoint("lg");
+  const PageListContainer = isDesktop ? React.Fragment : PageList;
   const imageSettings = useImageUploadSettings();
 
   const selectedVariant = product.has_same_rich_content_for_all_variants
@@ -321,17 +359,27 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
 
   const onSelectFiles = (ids: string[]) => {
     if (!editor) return;
+    const insertAt = getInsertAtFromSelection(editor.state.selection);
     if (ids.length > 1) {
       const fileEmbedSchema = assertDefined(editor.view.state.schema.nodes[FileEmbed.name]);
       editor.commands.insertFileEmbedGroup({
         content: ids.map((id) => fileEmbedSchema.create({ id, uid: GuidGenerator.generate() })),
-        pos: getInsertAtFromSelection(editor.state.selection),
+        pos: insertAt,
       });
     } else if (ids[0]) {
-      editor.commands.insertContentAt(getInsertAtFromSelection(editor.state.selection), {
+      editor.commands.insertContentAt(insertAt, {
         type: FileEmbed.name,
         attrs: { id: ids[0], uid: GuidGenerator.generate() },
       });
+      // insertContentAt parks the selection on the node it inserted, and the next pick would
+      // then insert above it.
+      const { selection } = editor.state;
+      if (selection instanceof NodeSelection)
+        editor.view.dispatch(
+          editor.state.tr.setSelection(
+            selectionAfterInsertedNode(editor.state.doc, selection.from + selection.node.nodeSize),
+          ),
+        );
     }
   };
   const uploader = assertDefined(useEvaporateUploader());
@@ -346,7 +394,11 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
     fileInputHeldRef.current = held;
     setFileInputHeld(held);
   };
+  // A retry pick over the snapshot budget keeps its original handle, so its input is held here
+  // until the upload settles, after the row has already swapped in a fresh input.
+  const heldRetryInputsRef = React.useRef(new Map<string, HTMLInputElement>());
   const settleFileInputUpload = (fileId: string) => {
+    heldRetryInputsRef.current.delete(fileId);
     const pending = pendingFileInputResetRef.current;
     if (!pending?.uploadIds.delete(fileId) || pending.uploadIds.size > 0) return;
     pendingFileInputResetRef.current = null;
@@ -354,75 +406,131 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
     const input = fileInputRef.current;
     if (input && fileListMatchesPickedFiles(input.files, pending.picked)) input.value = "";
   };
+  const pickedFileFields = (file: File) => {
+    const extension = FileUtils.getFileExtension(file.name).toUpperCase();
+    return {
+      display_name: FileUtils.getFileNameWithoutExtension(file.name),
+      extension,
+      file_size: file.size,
+      is_pdf: extension === "PDF",
+      is_streamable: FileUtils.isFileExtensionStreamable(extension),
+    };
+  };
+  // Returns the new status and whether Evaporate accepted the file. A rejected file is marked
+  // failed right away so its row offers "Upload again" instead of sitting at 0%.
+  const startUpload = (id: string, file: File) => {
+    const { s3key, fileUrl } = s3UploadConfig.generateS3KeyForUpload(id, file.name);
+    const fileStatus: FileEntry["status"] = {
+      type: "unsaved",
+      uploadStatus: { type: "uploading", progress: { percent: 0, bitrate: 0 } },
+      url: URL.createObjectURL(file),
+    };
+    const status = uploader.scheduleUpload({
+      cancellationKey: `file_${id}`,
+      name: s3key,
+      file,
+      mimeType: getMimeType(file.name),
+      onComplete: () => {
+        fileStatus.uploadStatus = { type: "uploaded" };
+        updateProduct((product) => {
+          product.files = [...product.files];
+        });
+        settleFileInputUpload(id);
+      },
+      onError: () => {
+        uploader.cancelUpload(`file_${id}`);
+        fileStatus.uploadStatus = { type: "failed" };
+        updateProduct((product) => {
+          product.files = [...product.files];
+        });
+        showAlert(`Could not upload ${file.name}. Select "Upload again" on the file to retry.`, "error");
+        settleFileInputUpload(id);
+      },
+      onProgress: (progress) => {
+        fileStatus.uploadStatus = { type: "uploading", progress };
+        updateProduct((product) => {
+          product.files = [...product.files];
+        });
+      },
+    });
+    const scheduled = typeof status !== "string";
+    if (!scheduled) {
+      // status contains error string if any, otherwise index of file in array
+      showAlert(status, "error");
+      fileStatus.uploadStatus = { type: "failed" };
+    }
+    return { fileUrl, fileStatus, scheduled };
+  };
+  const newFileEntry = (id: string, file: File, upload: ReturnType<typeof startUpload>): FileEntry => ({
+    ...pickedFileFields(file),
+    description: null,
+    pdf_stamp_enabled: false,
+    hide_kindle_and_read_buttons: false,
+    stream_only: false,
+    is_transcoding_in_progress: false,
+    id,
+    subtitle_files: [],
+    url: upload.fileUrl,
+    status: upload.fileStatus,
+    thumbnail: null,
+  });
   const uploadFiles = (files: File[]) => {
     const scheduledIds: string[] = [];
     const fileEntries = files.map((file) => {
       const id = FileUtils.generateGuid();
-      const { s3key, fileUrl } = s3UploadConfig.generateS3KeyForUpload(id, file.name);
-      const mimeType = getMimeType(file.name);
-      const extension = FileUtils.getFileExtension(file.name).toUpperCase();
-      const fileStatus: FileEntry["status"] = {
-        type: "unsaved",
-        uploadStatus: { type: "uploading", progress: { percent: 0, bitrate: 0 } },
-        url: URL.createObjectURL(file),
-      };
-      const fileEntry: FileEntry = {
-        display_name: FileUtils.getFileNameWithoutExtension(file.name),
-        extension,
-        description: null,
-        file_size: file.size,
-        is_pdf: extension === "PDF",
-        pdf_stamp_enabled: false,
-        hide_kindle_and_read_buttons: false,
-        is_streamable: FileUtils.isFileExtensionStreamable(extension),
-        stream_only: false,
-        is_transcoding_in_progress: false,
-        id,
-        subtitle_files: [],
-        url: fileUrl,
-        status: fileStatus,
-        thumbnail: null,
-      };
-      const status = uploader.scheduleUpload({
-        cancellationKey: `file_${id}`,
-        name: s3key,
-        file,
-        mimeType,
-        onComplete: () => {
-          fileStatus.uploadStatus = { type: "uploaded" };
-          updateProduct((product) => {
-            product.files = [...product.files];
-          });
-          settleFileInputUpload(id);
-        },
-        onProgress: (progress) => {
-          fileStatus.uploadStatus = { type: "uploading", progress };
-          updateProduct((product) => {
-            product.files = [...product.files];
-          });
-        },
-      });
-      if (typeof status === "string") {
-        // status contains error string if any, otherwise index of file in array
-        showAlert(status, "error");
-      } else {
-        scheduledIds.push(id);
-      }
-      return fileEntry;
+      const upload = startUpload(id, file);
+      if (upload.scheduled) scheduledIds.push(id);
+      return newFileEntry(id, file, upload);
     });
     updateProduct({ files: [...product.files, ...fileEntries] });
     onSelectFiles(fileEntries.map((file) => file.id));
     return scheduledIds;
   };
+  const productRef = useRefToLatest(product);
+  // Keeps the file id, so every embed of the failed file stays where the seller put it.
+  const retryUpload = (fileId: string, input: HTMLInputElement) => {
+    const picked = input.files?.[0];
+    if (!picked) return;
+    void snapshotPickedFiles([picked])
+      .then(([file = picked]) => {
+        const failed = productRef.current.files.find((existing) => existing.id === fileId);
+        // Removed while the pick was being copied.
+        if (failed?.status.type !== "unsaved" || failed.status.uploadStatus.type !== "failed") return;
+        URL.revokeObjectURL(failed.status.url);
+        const upload = startUpload(fileId, file);
+        if (upload.scheduled && file === picked) heldRetryInputsRef.current.set(fileId, input);
+        // A fresh entry: settings made for the old file, such as an ISBN, may not fit the new file type.
+        updateProduct((product) => {
+          product.files = product.files.map((existing) =>
+            existing.id === fileId
+              ? { ...newFileEntry(fileId, file, upload), description: existing.description }
+              : existing,
+          );
+        });
+      })
+      .catch((error: unknown) => {
+        showAlert(error instanceof Error ? error.message : "Could not read the selected file.", "error");
+      });
+  };
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  // A held input used to swallow the pick with no request, no row and no message, so the
+  // seller had no way to learn why their file never appeared (gp#5601). Say it instead.
+  const fileInputHeldNotice = "Wait for the files from your last pick to finish uploading, then pick this file again.";
   const openToolbarFileInput = () => {
-    if (fileInputHeldRef.current || pendingFileInputResetRef.current) return;
+    if (fileInputHeldRef.current || pendingFileInputResetRef.current) {
+      showAlert(fileInputHeldNotice, "warning");
+      return;
+    }
     fileInputRef.current?.click();
   };
   const uploadFileInput = (input: HTMLInputElement) => {
+    if (!input.files?.length) return;
     // A second pick replaces this input's FileList; Chromium can revoke the
     // original handles an in-flight over-budget upload still needs.
-    if (fileInputHeldRef.current || pendingFileInputResetRef.current || !input.files?.length) return;
+    if (fileInputHeldRef.current || pendingFileInputResetRef.current) {
+      showAlert(fileInputHeldNotice, "warning");
+      return;
+    }
     const picked = [...input.files];
     holdFileInput(true);
     void snapshotPickedFiles(picked)
@@ -451,7 +559,11 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
     prepareDownload: save,
     filesById,
   });
-  const fileEmbedConfig = useRefToLatest<FileEmbedConfig>({ filesById, onUploadCancelled: settleFileInputUpload });
+  const fileEmbedConfig = useRefToLatest<FileEmbedConfig>({
+    filesById,
+    onUploadCancelled: settleFileInputUpload,
+    onRetryUpload: retryUpload,
+  });
   const uploadFilesRef = useRefToLatest(uploadFiles);
   const contentEditorExtensions = extensions(id, [
     FileEmbedGroup.configure({ getConfig: () => fileEmbedGroupConfig.current }),
@@ -487,8 +599,27 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
     });
   }, [selectedScopedPageKey, editor]);
   React.useEffect(() => {
-    if (editor) reconcileMountedEditorFileEmbedIds(editor, fileIdMappings);
+    // Runs again for every new editor, so only ids no product file has still need it: a save renames
+    // its files in the same commit, and a library file pasted, or picked again while its copy here is
+    // attached, keeps its own id.
+    if (editor)
+      reconcileMountedEditorFileEmbedIds(
+        editor,
+        Object.fromEntries(Object.entries(fileIdMappings).filter(([fileId]) => !filesById.has(fileId))),
+      );
   }, [editor, fileIdMappings]);
+  const savedThisSessionFileIds = React.useMemo(() => new Set(Object.values(fileIdMappings)), [fileIdMappings]);
+  // A file restored while its deleting save ran is stored anew by the next save, so its first id can
+  // map through several copies before one is deleted. The walk stops at a file the product still has.
+  const mapsToDeletedFile = (fileId: string) => {
+    const seen = new Set([fileId]);
+    for (let id = fileIdMappings[fileId]; id !== undefined && !seen.has(id); id = fileIdMappings[id]) {
+      if (deletedFileIds.has(id)) return true;
+      if (filesById.has(id)) return false;
+      seen.add(id);
+    }
+    return false;
+  };
   React.useEffect(() => {
     if (editor && removedFileEmbedIds?.length) {
       // A save can remove a legacy file node from product state while this
@@ -498,7 +629,7 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
       reconcileMountedEditorFileEmbeds(editor, removedFileEmbedIds);
     }
   }, [editor, removedFileEmbedIds]);
-  const updateContentRef = useRefToLatest(() => {
+  const updateContentRef = useRefToLatest((transaction?: Transaction | null) => {
     if (!editor) return;
     // Mounted doc still belongs to the previous page during the switch window
     // (gp#1943); skip rather than misfile it under the newly selected page.
@@ -506,6 +637,20 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
 
     // Correctly set the IDs of the file embeds copied from another product
     const fragment = DOMSerializer.fromSchema(editor.schema).serializeFragment(editor.state.doc.content);
+    // Undo can restore a block under the id its file had before a save mapped it. A block pasted from
+    // another product (it carries a url) keeps that product's id, and a save renames the product files
+    // it maps, so neither mapping is followed.
+    const pastedFileIds = new Set(
+      Array.from(fragment.querySelectorAll("file-embed[url]"), (node) => node.getAttribute("id"))
+        // A drag leaves a url as well, so only a file the library lists counts as pasted.
+        .filter((id) => existingFiles.some((file) => file.id === id)),
+    );
+    const isDeletedFileId = (fileId: string) =>
+      deletedFileIds.has(fileId) || (!filesById.has(fileId) && !pastedFileIds.has(fileId) && mapsToDeletedFile(fileId));
+    // A block for a file a save deleted is taken back below, so it must not resolve to another file
+    // with the same url and reach the page content.
+    for (const node of fragment.querySelectorAll("file-embed"))
+      if (isDeletedFileId(node.getAttribute("id") ?? "")) node.remove();
     const newFiles: FileEntry[] = resolveCopiedFileEmbeds(fragment, filesById, existingFiles);
     if (newFiles.length > 0) {
       updateProduct({ files: [...product.files.filter((f) => !newFiles.includes(f)), ...newFiles] });
@@ -517,6 +662,25 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
 
     if (selectedPage) setPages(pages.map((page) => (page === selectedPage ? { ...page, description } : page)));
     else addPage(description);
+
+    if (!transaction?.docChanged) return;
+    const embedChanges = fileEmbedChanges(transaction.before, transaction.doc);
+    if (embedChanges.deleted.size > 0 || embedChanges.inserted.size > 0)
+      updateProduct((current) => {
+        current.files = reconcileFileRemovalsWithEmbeds(current, embedChanges, savedThisSessionFileIds);
+      });
+    const deletedFileEmbedIds = [...embedChanges.inserted].filter(isDeletedFileId);
+    if (deletedFileEmbedIds.length > 0) {
+      // Queued: this runs inside the editor's own update.
+      queueMicrotask(() => reconcileMountedEditorFileEmbeds(editor, deletedFileEmbedIds));
+      updateProduct((current) => {
+        for (const fileId of deletedFileEmbedIds) {
+          current.rich_content = withoutFileEmbeds(current.rich_content, fileId);
+          withoutFileEmbedsFromVariants(current.variants, fileId);
+        }
+      });
+      showAlert("This file was deleted from the product when you saved. Upload it again to add it back.", "warning");
+    }
   });
   const handleCreatePageClick = () => {
     setPagesExpanded(true);
@@ -525,7 +689,8 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
   React.useEffect(() => {
     if (!editor) return;
 
-    const updateContent = () => updateContentRef.current();
+    const updateContent = ({ transaction }: { transaction?: Transaction | null }) =>
+      updateContentRef.current(transaction);
     editor.on("update", updateContent);
     editor.on("blur", updateContent);
     return () => {
@@ -621,6 +786,16 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
     return existingFiles.filter((file) => regex.test(file.display_name));
   }, [existingFiles, selectingExistingFiles?.query]);
 
+  // On no page means no embed to strip: the removed status alone puts the file in deleted_ids.files.
+  const unplacedFiles = React.useMemo(
+    () => filesOnNoPage(product, savedThisSessionFileIds),
+    [product, savedThisSessionFileIds],
+  );
+  const removeProductFile = (fileId: string) =>
+    updateProduct((product) => {
+      product.files = markFileRemoved(product.files, fileId);
+    });
+
   const fetchLatestExistingFiles = async () => {
     try {
       const [response] = await Promise.all([
@@ -633,7 +808,7 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
         new Promise((resolve) => setTimeout(resolve, 250)),
       ]);
       if (!response.ok) throw new ResponseError();
-      const parsedResponse = typia.assert<{ existing_files: ExistingFileEntry[] }>(await response.json());
+      const parsedResponse = cast<{ existing_files: ExistingFileEntry[] }>(await response.json());
       setExistingFiles(parsedResponse.existing_files);
     } catch (error) {
       assertResponseError(error);
@@ -704,6 +879,7 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
   }, [editor]);
 
   const [showUpsellModal, setShowUpsellModal] = React.useState(false);
+  const [fileActionResult, setFileActionResult] = React.useState<FileActionResult | null>(null);
   const [showReviewModal, setShowReviewModal] = React.useState(false);
   const [copyFromOpen, setCopyFromOpen] = React.useState(false);
 
@@ -793,6 +969,63 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
         onChange={(e) => uploadFileInput(e.target)}
       />
       <div className="h-screen sm:h-full md:flex md:flex-col">
+        {fileActionResult ? (
+          <div className="p-4 md:px-8">
+            <Alert role="status" variant={fileActionResult.status}>
+              <div className="flex flex-1 items-start gap-2">
+                <span className="flex-1">{fileActionResult.message}</span>
+                <button
+                  type="button"
+                  aria-label="Dismiss"
+                  className="relative flex size-[1lh] shrink-0 cursor-pointer items-center justify-center text-muted all-unset before:absolute before:-inset-2 before:content-[''] hover:text-primary"
+                  onClick={() => setFileActionResult(null)}
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+            </Alert>
+          </div>
+        ) : null}
+        {webBuildPlayerEnabled ? <VersionHistory open={webAppHistoryOpen} onOpenChange={setWebAppHistoryOpen} /> : null}
+        {hasWebBuilds && !hasLiveBuildFile(product) ? (
+          <div className="p-4 md:px-8">
+            <Alert role="status" variant="info">
+              Your web app is not in this product's content yet.{" "}
+              <LinkButton onClick={() => setWebAppHistoryOpen(true)}>Open version history</LinkButton>
+            </Alert>
+          </div>
+        ) : null}
+        {unplacedFiles.length > 0 ? (
+          <div className="p-4 md:px-8">
+            <Alert role="status" variant="info">
+              <p>
+                {unplacedFiles.length === 1 ? "This file is" : "These files are"} attached to this product but not on
+                any page.
+              </p>
+              <ul className="m-0 mt-2 grid list-none gap-2 p-0">
+                {unplacedFiles.map((file) => (
+                  <li key={file.id} className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+                    <strong className="break-all">{file.display_name}</strong>
+                    <span className="flex gap-4">
+                      <LinkButton
+                        aria-label={`Add ${file.display_name} to this page`}
+                        onClick={() => onSelectFiles([file.id])}
+                      >
+                        Add to page
+                      </LinkButton>
+                      <LinkButton
+                        aria-label={`Remove ${file.display_name} from this product`}
+                        onClick={() => removeProductFile(file.id)}
+                      >
+                        Remove
+                      </LinkButton>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </Alert>
+          </div>
+        ) : null}
         {editor ? (
           <RichTextEditorToolbar
             color="ghost"
@@ -812,8 +1045,11 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
                       void fetchLatestExistingFiles();
                     }}
                     onUploadFromDropbox={uploadFromDropbox}
+                    onAddWebApp={webBuildPlayerEnabled ? () => setWebAppHistoryOpen(true) : null}
                   />
                 </PopoverMenuItem>
+                <DisableDownloadsForAllFiles onResult={setFileActionResult} />
+                <StampAllPdfs onResult={setFileActionResult} />
                 {selectingExistingFiles ? (
                   <Modal
                     open
@@ -825,16 +1061,24 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
                         <Button
                           color="primary"
                           onClick={() => {
-                            // A picked file already attached to this product is a deliberate
-                            // re-attach (e.g. embedding it on another version), so submit it
-                            // under a fresh client id: resending the row's canonical id would
-                            // resolve to the existing row on the server and no second row —
-                            // and no second embed target — would ever be created.
+                            // A file no page shows goes back as itself. Any other attached file is a
+                            // deliberate re-attach: a fresh client id makes the server create a
+                            // second row, where the row's own id would resolve to the first.
                             const existingIds = new Set(product.files.map((file) => file.id));
+                            const placeableIds = new Set([
+                              ...product.files.filter((file) => file.status.type === "removed").map((file) => file.id),
+                              ...unplacedFiles.map((file) => file.id),
+                            ]);
+                            // So is a library file whose copy here a save deleted: under its own id, it
+                            // would read as that deleted copy.
                             const selected = selectingExistingFiles.selected.map((file) =>
-                              existingIds.has(file.id) ? { ...file, id: FileUtils.generateGuid() } : file,
+                              (existingIds.has(file.id) && !placeableIds.has(file.id)) || mapsToDeletedFile(file.id)
+                                ? { ...file, id: FileUtils.generateGuid() }
+                                : file,
                             );
-                            updateProduct({ files: [...product.files, ...selected] });
+                            updateProduct({
+                              files: [...product.files, ...selected.filter((file) => !existingIds.has(file.id))],
+                            });
                             onSelectFiles(selected.map((file) => file.id));
                             setSelectingExistingFiles(null);
                           }}
@@ -1059,6 +1303,18 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
                 >
                   <Plus className="size-5" /> Page
                 </button>
+                {selectedPage ? (
+                  <PageLayoutMenu
+                    layout={selectedPage.layout}
+                    onChange={(layout) =>
+                      setPages(
+                        pagesRef.current.map((existing) =>
+                          existing === selectedPage ? { ...existing, layout } : existing,
+                        ),
+                      )
+                    }
+                  />
+                ) : null}
               </>
             }
           />
@@ -1071,26 +1327,29 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
             !isDesktop && !showPageList ? null : (
               <div className="flex flex-col gap-4">
                 {showPageList ? (
-                  <ReactSortable
-                    draggable="[role=tab]"
-                    handle="[aria-grabbed]"
-                    tag={PageList}
-                    list={pages.map((page) => ({ ...page, id: page.id }))}
-                    setList={reorderPages}
-                  >
-                    <>
-                      {isDesktop ? null : (
-                        <PageListItem asChild className="tailwind-override text-left">
-                          <button className="cursor-pointer all-unset" onClick={() => setPagesExpanded(!pagesExpanded)}>
-                            <span className="flex-1">
-                              <strong>Table of contents:</strong> {titleWithFallback(selectedPage?.title)}
-                            </span>
+                  <PageListContainer>
+                    {/* Keep the summary outside Sortable so its raw child indices match the pages. */}
+                    {isDesktop ? null : (
+                      <PageListItem asChild className="tailwind-override text-left">
+                        <button className="cursor-pointer all-unset" onClick={() => setPagesExpanded(!pagesExpanded)}>
+                          <span className="flex-1">
+                            <strong>Table of contents:</strong>{" "}
+                            <span dir="auto">{titleWithFallback(selectedPage?.title)}</span>
+                          </span>
 
-                            {pagesExpanded ? <ChevronDown className="size-5" /> : <ChevronRight className="size-5" />}
-                          </button>
-                        </PageListItem>
-                      )}
-                      {isDesktop || pagesExpanded ? (
+                          {pagesExpanded ? <ChevronDown className="size-5" /> : <ChevronRight className="size-5" />}
+                        </button>
+                      </PageListItem>
+                    )}
+                    {isDesktop || pagesExpanded ? (
+                      <ReactSortable
+                        draggable="[role=tab]"
+                        handle="[aria-grabbed]"
+                        tag={isDesktop ? PageList : "div"}
+                        className={isDesktop ? undefined : "grid border-t [&>:first-child]:rounded-t-none"}
+                        list={pages.map((page) => ({ ...page, id: page.id }))}
+                        setList={reorderPages}
+                      >
                         <>
                           {pages.map((page) => (
                             <PageTab
@@ -1158,9 +1417,9 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
                             </button>
                           </PageListItem>
                         </>
-                      ) : null}
-                    </>
-                  </ReactSortable>
+                      </ReactSortable>
+                    ) : null}
+                  </PageListContainer>
                 ) : null}
                 {isDesktop ? (
                   <>
@@ -1226,6 +1485,7 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
                             void fetchLatestExistingFiles();
                           }}
                           onUploadFromDropbox={uploadFromDropbox}
+                          onAddWebApp={webBuildPlayerEnabled ? () => setWebAppHistoryOpen(true) : null}
                         />
                       </PopoverContent>
                     </Popover>
@@ -1301,6 +1561,7 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
               value={addingButton?.label ?? ""}
               onChange={(el) => setAddingButton({ label: el.target.value, url: addingButton?.url ?? "" })}
               onKeyDown={(el) => {
+                if (el.nativeEvent.isComposing || el.nativeEvent.keyCode === 229) return; // IME composition
                 if (el.key === "Enter") onInsertButton();
               }}
             />
@@ -1310,6 +1571,7 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
               value={addingButton?.url ?? ""}
               onChange={(el) => setAddingButton({ label: addingButton?.label ?? "", url: el.target.value })}
               onKeyDown={(el) => {
+                if (el.nativeEvent.isComposing || el.nativeEvent.keyCode === 229) return; // IME composition
                 if (el.key === "Enter") onInsertButton();
               }}
             />
@@ -1356,7 +1618,7 @@ export const ContentTabContent = ({ selectedVariantId }: { selectedVariantId: st
 
 //TODO inline this once all the crazy providers are gone
 export const ContentTab = () => {
-  const { id, awsKey, s3Url, seller, product, updateProduct, uniquePermalink, variantIdMappings } =
+  const { id, awsKey, s3Url, currentSellerExternalId, product, updateProduct, uniquePermalink, variantIdMappings } =
     useProductEditContext();
   const [rawSelectedVariantId, setSelectedVariantId] = React.useState(product.variants[0]?.id ?? null);
   // A successful save swaps the client-generated ids of variants created this
@@ -1408,7 +1670,8 @@ export const ContentTab = () => {
   const { evaporateUploader, s3UploadConfig } = useConfigureEvaporate({
     aws_access_key_id: awsKey,
     s3_url: s3Url,
-    user_id: seller.id,
+    // Keyed by the editing account, not `seller` (the owner): the signature endpoint checks current_seller.
+    user_id: currentSellerExternalId,
   });
 
   const loadedPostsData = React.useRef(
@@ -1429,9 +1692,7 @@ export const ContentTab = () => {
         accept: "json",
       });
       if (!response.ok) throw new ResponseError();
-      const parsedResponse = typia.assert<{ posts: Post[]; total: number; next_page: number | null }>(
-        await response.json(),
-      );
+      const parsedResponse = cast<{ posts: Post[]; total: number; next_page: number | null }>(await response.json());
       loadedPostsData.current.set(
         selectedVariantId,
         refresh
@@ -1471,81 +1732,78 @@ export const ContentTab = () => {
         <EvaporateUploaderProvider value={evaporateUploader}>
           <S3UploadConfigProvider value={s3UploadConfig}>
             <Layout
-              headerActions={
+              versionPicker={
                 product.variants.length > 0 ? (
-                  <>
-                    <hr className="relative left-1/2 my-2 w-screen max-w-none -translate-x-1/2 border-border lg:hidden" />
-                    <ComboBox<Variant>
-                      input={(props) => (
-                        <InputGroup {...props} className="cursor-pointer py-3" aria-label="Select a version">
-                          <span className="flex-1 truncate">
-                            {selectedVariant && !product.has_same_rich_content_for_all_variants
-                              ? `Editing: ${selectedVariant.name || "Untitled"}`
-                              : "Editing: All versions"}
-                          </span>
-                          <ChevronDown className="size-5" />
-                        </InputGroup>
-                      )}
-                      options={product.variants}
-                      option={(item, props, index) => (
-                        <>
-                          <div
-                            {...props}
-                            onClick={(e) => {
-                              props.onClick?.(e);
-                              setSelectedVariantId(item.id);
-                            }}
-                            aria-selected={item.id === selectedVariantId}
-                            inert={product.has_same_rich_content_for_all_variants}
-                            className={classNames(
-                              props.className,
-                              product.has_same_rich_content_for_all_variants ? "opacity-30" : undefined,
-                            )}
-                          >
-                            <div className="flex-1">
-                              <h4>{item.name || "Untitled"}</h4>
-                              {item.id === selectedVariant?.id ? (
-                                <small className="block">Editing</small>
-                              ) : product.has_same_rich_content_for_all_variants || item.rich_content.length ? (
-                                <small className="block">
-                                  Last edited on{" "}
-                                  {formatDate(
-                                    (product.has_same_rich_content_for_all_variants
-                                      ? product.rich_content
-                                      : item.rich_content
-                                    ).reduce<Date | null>((acc: Date | null, item: { updated_at: string }) => {
-                                      const date = parseISO(item.updated_at);
-                                      return acc && acc > date ? acc : date;
-                                    }, null) ?? new Date(),
-                                  )}
-                                </small>
-                              ) : (
-                                <small className="block text-muted">No content yet</small>
-                              )}
-                            </div>
-                            {item.id === selectedVariant?.id && (
-                              <CheckCircle pack="filled" className="ml-auto size-5 text-success" />
+                  <ComboBox<Variant>
+                    input={(props) => (
+                      <InputGroup {...props} className="cursor-pointer py-3" aria-label="Select a version">
+                        <span className="flex-1 truncate">
+                          {selectedVariant && !product.has_same_rich_content_for_all_variants
+                            ? `Editing: ${selectedVariant.name || "Untitled"}`
+                            : "Editing: All versions"}
+                        </span>
+                        <ChevronDown className="size-5" />
+                      </InputGroup>
+                    )}
+                    options={product.variants}
+                    option={(item, props, index) => (
+                      <>
+                        <div
+                          {...props}
+                          onClick={(e) => {
+                            props.onClick?.(e);
+                            setSelectedVariantId(item.id);
+                          }}
+                          aria-selected={item.id === selectedVariantId}
+                          inert={product.has_same_rich_content_for_all_variants}
+                          className={classNames(
+                            props.className,
+                            product.has_same_rich_content_for_all_variants ? "opacity-30" : undefined,
+                          )}
+                        >
+                          <div className="flex-1">
+                            <h4>{item.name || "Untitled"}</h4>
+                            {item.id === selectedVariant?.id ? (
+                              <small className="block">Editing</small>
+                            ) : product.has_same_rich_content_for_all_variants || item.rich_content.length ? (
+                              <small className="block">
+                                Last edited on{" "}
+                                {formatDate(
+                                  (product.has_same_rich_content_for_all_variants
+                                    ? product.rich_content
+                                    : item.rich_content
+                                  ).reduce<Date | null>((acc: Date | null, item: { updated_at: string }) => {
+                                    const date = parseISO(item.updated_at);
+                                    return acc && acc > date ? acc : date;
+                                  }, null) ?? new Date(),
+                                )}
+                              </small>
+                            ) : (
+                              <small className="block text-muted">No content yet</small>
                             )}
                           </div>
-                          {index === product.variants.length - 1 ? (
-                            <div className="flex cursor-pointer items-center px-4 py-2">
-                              <Label className="items-center">
-                                <Checkbox
-                                  checked={product.has_same_rich_content_for_all_variants}
-                                  onChange={() => {
-                                    if (!product.has_same_rich_content_for_all_variants && product.variants.length > 1)
-                                      return setConfirmingDiscardVariantContent(true);
-                                    setHasSameRichContent(!product.has_same_rich_content_for_all_variants);
-                                  }}
-                                />
-                                <small className="block">Use the same content for all versions</small>
-                              </Label>
-                            </div>
-                          ) : null}
-                        </>
-                      )}
-                    />
-                  </>
+                          {item.id === selectedVariant?.id && (
+                            <CheckCircle pack="filled" className="ml-auto size-5 text-success" />
+                          )}
+                        </div>
+                        {index === product.variants.length - 1 ? (
+                          <div className="flex cursor-pointer items-center px-4 py-2">
+                            <Label className="items-center">
+                              <Checkbox
+                                checked={product.has_same_rich_content_for_all_variants}
+                                onChange={() => {
+                                  if (!product.has_same_rich_content_for_all_variants && product.variants.length > 1)
+                                    return setConfirmingDiscardVariantContent(true);
+                                  setHasSameRichContent(!product.has_same_rich_content_for_all_variants);
+                                }}
+                              />
+                              <small className="block">Use the same content for all versions</small>
+                            </Label>
+                          </div>
+                        ) : null}
+                      </>
+                    )}
+                  />
                 ) : null
               }
             >

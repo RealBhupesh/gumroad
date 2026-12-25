@@ -17,6 +17,15 @@ describe OfferCodeDiscountComputingService do
     }
   end
 
+  it "leaves out a product whose currency no longer matches a fixed code" do
+    fixed = create(:offer_code, user: seller, products: [product, product2], amount_cents: 500, amount_percentage: nil, currency_type: "usd")
+    product2.update!(price_currency_type: "eur", price_range: "20")
+
+    result = OfferCodeDiscountComputingService.new(fixed.code, products_data).process
+
+    expect(result[:products_data].keys).to eq([product.unique_permalink])
+  end
+
   it "reads quantities from each entry, not from the caller's choice of hash key" do
     index_keyed = {
       "0" => { quantity: "3", permalink: product.unique_permalink },
@@ -905,7 +914,22 @@ describe OfferCodeDiscountComputingService do
       create(:purchase, purchaser: buyer, link: owned_product, seller:, price_cents: owned_product.price_cents)
       result = OfferCodeDiscountComputingService.new(offer_code.code, products_data, buyer:).process
       expect(result[:error_code]).to be_nil
-      expect(result[:products_data][product.unique_permalink][:discount]).to include(type: "percent", percents: 25)
+      expect(result[:products_data][product.unique_permalink][:discount]).to include(type: "percent", percents: 25, existing_customers_only: true)
+    end
+
+    it "includes the gift rate alongside the owner's rate" do
+      offer_code.update!(
+        existing_customers_only: false,
+        ownership_duration_tiers: [
+          { "months" => 0, "amount_percentage" => 10 },
+          { "months" => 6, "amount_percentage" => 30 },
+        ]
+      )
+      create(:purchase, purchaser: buyer, link: owned_product, seller:, created_at: 8.months.ago)
+
+      result = described_class.new(offer_code.code, products_data, buyer:).process
+
+      expect(result[:products_data][product.unique_permalink][:discount]).to include(percents: 30, gift_percents: 10)
     end
 
     it "resolves to the matching tier percentage when the code is tiered" do
@@ -922,6 +946,217 @@ describe OfferCodeDiscountComputingService do
 
       expect(result[:error_code]).to be_nil
       expect(result[:products_data][product.unique_permalink][:discount]).to include(type: "percent", percents: 30)
+    end
+  end
+
+  describe "new-customers-only offer codes" do
+    let(:buyer) { create(:user) }
+    let(:new_customers_code) do
+      create(:offer_code,
+             user: seller,
+             products: [product],
+             new_customers_only: true,
+             amount_cents: nil,
+             amount_percentage: 25,
+             currency_type: nil)
+    end
+    let(:single_product_data) do
+      { product.unique_permalink => { quantity: "1", permalink: product.unique_permalink } }
+    end
+
+    it "applies the discount for a buyer with no purchase history" do
+      result = OfferCodeDiscountComputingService.new(new_customers_code.code, single_product_data, buyer:).process
+
+      expect(result[:error_code]).to be_nil
+      expect(result[:products_data][product.unique_permalink][:discount]).to include(type: "percent", percents: 25)
+    end
+
+    it "rejects redemption with :not_new_customer when the buyer already bought from the seller" do
+      other_product = create(:product, user: seller, price_cents: 5_00)
+      create(:purchase, purchaser: buyer, link: other_product, seller:, price_cents: 0)
+
+      result = OfferCodeDiscountComputingService.new(new_customers_code.code, single_product_data, buyer:).process
+
+      expect(result[:error_code]).to eq(:not_new_customer)
+      expect(result[:products_data]).to be_empty
+    end
+
+    # Checkout decides on the email the buyer enters; before that the discount is only tentative.
+    it "applies the discount while the buyer is anonymous" do
+      create(:purchase, link: create(:product, user: seller), purchaser: nil, email: "repeat.buyer@example.com")
+
+      result = OfferCodeDiscountComputingService.new(new_customers_code.code, single_product_data, buyer: nil).process
+
+      expect(result[:error_code]).to be_nil
+      expect(result[:products_data][product.unique_permalink][:discount]).to include(type: "percent", percents: 25)
+    end
+
+    it "rejects a buyer whose unconfirmed account email matches an earlier guest purchase" do
+      unconfirmed_buyer = create(:unconfirmed_user, email: "guest.buyer@example.com")
+      create(:purchase, link: create(:product, user: seller), purchaser: nil, email: "Guest.Buyer@Example.com")
+
+      result = OfferCodeDiscountComputingService.new(new_customers_code.code, single_product_data, buyer: unconfirmed_buyer).process
+
+      expect(result[:error_code]).to eq(:not_new_customer)
+    end
+
+    it "ignores the buyer's purchases from other sellers" do
+      create(:purchase, link: create(:product), purchaser: buyer, email: buyer.email)
+
+      result = OfferCodeDiscountComputingService.new(new_customers_code.code, single_product_data, buyer:).process
+
+      expect(result[:error_code]).to be_nil
+    end
+
+    it "discounts every line of a first order from the seller" do
+      new_customers_code.update!(products: [product, product2])
+      cart = single_product_data.merge(product2.unique_permalink => { quantity: "2", permalink: product2.unique_permalink })
+
+      result = OfferCodeDiscountComputingService.new(new_customers_code.code, cart, buyer:).process
+
+      expect(result[:products_data].keys).to contain_exactly(product.unique_permalink, product2.unique_permalink)
+    end
+  end
+
+  describe "option scope" do
+    let(:category) { create(:variant_category, link: product) }
+    let(:tier) { create(:variant, variant_category: category, name: "Basic") }
+    let(:other_tier) { create(:variant, variant_category: category, name: "Pro") }
+    let(:scoped_code) do
+      create(
+        :offer_code,
+        user: seller,
+        products: [product],
+        code: "tieronly",
+        amount_percentage: 50,
+        amount_cents: nil,
+        currency_type: product.price_currency_type,
+        variants: [tier]
+      )
+    end
+
+    it "returns the discount with option scope when the preview does not name an option" do
+      expect(tier.link_id).to be_nil
+
+      result = described_class.new(
+        scoped_code.code,
+        { product.unique_permalink => { quantity: "1", permalink: product.unique_permalink } }
+      ).process
+
+      expect(result[:error_code]).to be_nil
+      expect(result[:products_data][product.unique_permalink][:discount][:option_ids_by_product]).to eq({ product.external_id => [tier.external_id] })
+    end
+
+    it "rejects a line that names an option outside the scope" do
+      result = described_class.new(
+        scoped_code.code,
+        { "0" => { quantity: "1", permalink: product.unique_permalink, variant_external_id: other_tier.external_id } },
+        key_by_input: true
+      ).process
+
+      expect(result[:products_data]).to eq({})
+      expect(result[:error_code]).to eq(:option_not_eligible)
+    end
+
+    it "applies the discount when the line names the scoped option" do
+      result = described_class.new(
+        scoped_code.code,
+        { "0" => { quantity: "1", permalink: product.unique_permalink, variant_external_id: tier.external_id } },
+        key_by_input: true
+      ).process
+
+      expect(result[:error_code]).to be_nil
+      expect(result[:products_data]).to have_key("0")
+    end
+
+    [false, true].each do |key_by_input|
+      it "reports skipped options with key_by_input=#{key_by_input}" do
+        result = described_class.new(
+          scoped_code.code,
+          {
+            "0" => { quantity: "1", permalink: product.unique_permalink, variant_external_id: other_tier.external_id },
+            "1" => { quantity: "1", permalink: product.unique_permalink, variant_external_id: tier.external_id },
+          },
+          key_by_input:
+        ).process
+        expect(result[:error_code]).to be_nil
+        expect(result[:products_data].keys).to eq([key_by_input ? "1" : product.unique_permalink])
+        expect(result[:partial_ineligibility_code]).to eq(:option_not_eligible)
+      end
+    end
+
+    it "rejects an explicitly empty option but preserves unconfigured previews" do
+      result = described_class.new(scoped_code.code, {
+                                     "0" => { quantity: "1", permalink: product.unique_permalink, variant_external_id: "" }
+                                   }).process
+      expect(result[:error_code]).to eq(:option_not_eligible)
+    end
+
+    it "still limits a sku when the line names one" do
+      sku = create(:sku, link: product)
+      other_sku = create(:sku, link: product, name: "Small")
+      code = create(
+        :offer_code,
+        user: seller,
+        products: [product],
+        code: "skuonly",
+        amount_percentage: 50,
+        amount_cents: nil,
+        currency_type: product.price_currency_type,
+        variants: [sku]
+      )
+
+      rejected = described_class.new(
+        code.code,
+        { "0" => { quantity: "1", permalink: product.unique_permalink, variant_external_id: other_sku.external_id } },
+        key_by_input: true
+      ).process
+      expect(rejected[:error_code]).to eq(:option_not_eligible)
+
+      applied = described_class.new(
+        code.code,
+        { "0" => { quantity: "1", permalink: product.unique_permalink, variant_external_id: sku.external_id } },
+        key_by_input: true
+      ).process
+      expect(applied[:error_code]).to be_nil
+    end
+
+    it "keeps the product restricted after every scoped option is deleted" do
+      scoped_code
+      tier.mark_deleted!
+
+      preview = described_class.new(
+        scoped_code.code,
+        { product.unique_permalink => { quantity: "1", permalink: product.unique_permalink } }
+      ).process
+      expect(preview[:error_code]).to be_nil
+      expect(preview[:products_data][product.unique_permalink][:discount][:option_ids_by_product]).to eq({ product.external_id => [tier.external_id] })
+
+      applied = described_class.new(
+        scoped_code.code,
+        { "0" => { quantity: "1", permalink: product.unique_permalink, variant_external_id: other_tier.external_id } },
+        key_by_input: true
+      ).process
+      expect(applied[:error_code]).to eq(:option_not_eligible)
+    end
+
+    it "keeps the remaining live option limited after another scoped option is deleted" do
+      scoped_code.variants << other_tier
+      tier.mark_deleted!
+      third = create(:variant, variant_category: category, name: "Team")
+
+      preview = described_class.new(
+        scoped_code.code,
+        { product.unique_permalink => { quantity: "1", permalink: product.unique_permalink } }
+      ).process
+      expect(preview[:products_data][product.unique_permalink][:discount][:option_ids_by_product]).to eq({ product.external_id => [tier.external_id, other_tier.external_id] })
+
+      rejected = described_class.new(
+        scoped_code.code,
+        { "0" => { quantity: "1", permalink: product.unique_permalink, variant_external_id: third.external_id } },
+        key_by_input: true
+      ).process
+      expect(rejected[:error_code]).to eq(:option_not_eligible)
     end
   end
 end

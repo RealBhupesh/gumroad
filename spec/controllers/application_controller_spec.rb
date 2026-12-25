@@ -175,6 +175,22 @@ describe ApplicationController do
     end
   end
 
+  describe "open redirect protection" do
+    controller do
+      def index
+        redirect_to "/login"
+      end
+    end
+
+    it "answers 400 when the Host header is not a parseable host" do
+      @request.host = "evil.example\\#@x"
+
+      get :index
+
+      expect(response).to have_http_status(:bad_request)
+    end
+  end
+
   describe "#set_default_page_title" do
     controller(ApplicationController) do
       before_action :set_default_page_title
@@ -223,6 +239,11 @@ describe ApplicationController do
 
     it "returns true for googlebotty stuff" do
       request.env["HTTP_USER_AGENT"] = "something new googlebot"
+      expect(subject.is_bot?).to be(true)
+    end
+
+    it "returns true for Bytespider traffic" do
+      request.env["HTTP_USER_AGENT"] = "Mozilla/5.0 (compatible; Bytespider; spider-feedback@bytedance.com) AppleWebKit/537.36"
       expect(subject.is_bot?).to be(true)
     end
   end
@@ -295,8 +316,10 @@ describe ApplicationController do
 
   describe "after_sign_in_path_for" do
     controller do
+      # Both real callers (the signed-in bounce and PublicController#home) pass allow_other_host,
+      # which an absolute seller URL needs.
       def index
-        redirect_to after_sign_in_path_for(logged_in_user)
+        redirect_to after_sign_in_path_for(logged_in_user), allow_other_host: true
       end
     end
 
@@ -322,9 +345,21 @@ describe ApplicationController do
           expect(response).to redirect_to "/evil.org"
         end
 
-        it "redirects to relative path if next is a subdomain URL" do
+        it "keeps the seller subdomain URL, so a custom permalink still resolves there" do
           stub_const("ROOT_DOMAIN", "test.gumroad.com")
-          get :index, params: { next: "https://username.test.gumroad.com/l/sample" }
+          get :index, params: { next: "https://username.test.gumroad.com/l/custom-permalink" }
+          expect(response).to redirect_to "https://username.test.gumroad.com/l/custom-permalink"
+        end
+
+        it "keeps the path when next is a host we do not control" do
+          stub_const("ROOT_DOMAIN", "test.gumroad.com")
+          get :index, params: { next: "https://evil.example.com/l/sample" }
+          expect(response).to redirect_to "/l/sample"
+        end
+
+        it "keeps the path when next is a seller's own custom domain" do
+          stub_const("ROOT_DOMAIN", "test.gumroad.com")
+          get :index, params: { next: "https://shop.example.com/l/sample" }
           expect(response).to redirect_to "/l/sample"
         end
       end
@@ -356,6 +391,21 @@ describe ApplicationController do
       it "goes to appropriate page after logging out" do
         allow(controller.request).to receive(:referrer).and_return("/about")
         expect(subject.send(:after_sign_out_path_for, @user)).to eq "/about"
+      end
+    end
+
+    describe "on another host" do
+      it "goes to the homepage instead of the foreign referrer" do
+        allow(controller.request).to receive(:referrer).and_return("https://mail.google.com/mail/u/0/")
+        expect(subject.send(:after_sign_out_path_for, @user)).to eq "/"
+      end
+    end
+
+    describe "on this host" do
+      it "goes to the absolute referrer after logging out" do
+        referrer = "https://#{@request.host}/l/wq"
+        allow(controller.request).to receive(:referrer).and_return(referrer)
+        expect(subject.send(:after_sign_out_path_for, @user)).to eq referrer
       end
     end
   end
@@ -491,6 +541,54 @@ describe ApplicationController do
 
       get :index
       expect(session).to_not have_key(:signup_referrer)
+    end
+  end
+
+  describe "#check_payment_details" do
+    let(:seller) { create(:user) }
+
+    before do
+      allow(controller).to receive(:current_seller).and_return(seller)
+    end
+
+    it "does not fail the request when the Redis payment-requirements read stalls" do
+      allow($redis).to receive(:sismember)
+        .with(RedisKey.user_ids_with_payment_requirements_key, seller.id)
+        .and_raise(RedisClient::Error.new("Waited 1.0 seconds"))
+
+      expect { controller.send(:check_payment_details) }.not_to raise_error
+      expect(controller.send(:seller_has_payment_requirements?)).to be(false)
+    end
+
+    it "still reports a seller who is in the payment-requirements set" do
+      allow($redis).to receive(:sismember)
+        .with(RedisKey.user_ids_with_payment_requirements_key, seller.id)
+        .and_return(true)
+
+      expect(controller.send(:seller_has_payment_requirements?)).to be(true)
+    end
+
+    it "keeps the flash across the compliance redirect so an earlier alert survives it" do
+      allow($redis).to receive(:sismember).and_return(true)
+      allow(seller).to receive_message_chain(:merchant_accounts, :alive, :stripe, :last).and_return(double)
+      allow(seller).to receive_message_chain(:user_compliance_info_requests, :requested, :present?).and_return(true)
+      allow(controller).to receive(:redirect_to).and_return(true)
+      expect(controller.flash).to receive(:keep)
+
+      controller.send(:check_payment_details)
+    end
+
+    it "does not keep the flash when the seller's Stripe capabilities are active and the page renders" do
+      allow($redis).to receive(:sismember).and_return(true)
+      allow($redis).to receive(:srem)
+      merchant_account = double(charge_processor_merchant_id: "acct_123")
+      allow(seller).to receive_message_chain(:merchant_accounts, :alive, :stripe, :last).and_return(merchant_account)
+      allow(seller).to receive_message_chain(:user_compliance_info_requests, :requested, :present?).and_return(false)
+      allow(Stripe::Account).to receive(:retrieve).with("acct_123").and_return(double(capabilities: { card_payments: "active", transfers: "active" }))
+      expect(controller.flash).not_to receive(:keep)
+      expect(controller).not_to receive(:redirect_to)
+
+      controller.send(:check_payment_details)
     end
   end
 end

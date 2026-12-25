@@ -5,6 +5,103 @@ describe PayoutsPresenter do
   include CurrencyHelper
 
   describe "#next_payout_period_data" do
+    context "when the chargeback reserve leaves a positive payout" do
+      let(:user) { create(:compliant_user, payment_address: "payout@example.com") }
+      let(:period) { described_class.new(seller: user).next_payout_period_data }
+
+      before do
+        user.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+        user.comments.create!(content: "Payouts automatically paused due to chargeback rate.",
+                              comment_type: Comment::COMMENT_TYPE_ON_PROBATION,
+                              author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate])
+        4.times { |i| create(:balance, user:, amount_cents: 100_00, date: 3.weeks.ago.to_date + i) }
+      end
+
+      it "estimates the date for an eligible PayPal account" do
+        create(:user_compliance_info, user:)
+
+        expect(period).to include(payout_cents: 300_00, payout_method_type: "paypal", payout_date_formatted: formatted_payout_date(user.next_payout_date))
+      end
+
+      it "omits the date while a minor needs a guardian" do
+        create(:user_compliance_info, user:, birthday: 15.years.ago.to_date, guardian: nil)
+
+        expect(period).to include(payout_cents: 300_00, payout_date_formatted: "")
+      end
+
+      it "checks eligibility even when a cached period has a date" do
+        create(:user_compliance_info, user:)
+        cached = described_class.new(seller: user).next_payout_period_data
+        expect(cached[:payout_date_formatted]).to be_present
+        allow_any_instance_of(UserBalanceStatsService).to receive(:fetch_payout_periods).and_return(next_payout_period_data: cached)
+        user.update!(user_risk_state: "not_reviewed")
+
+        expect(period[:payout_date_formatted]).to eq("")
+        expect(cached[:payout_date_formatted]).to be_present
+      end
+
+      it "omits the date when the cached schedule has expired" do
+        create(:user_compliance_info, user:)
+        cached = described_class.new(seller: user).next_payout_period_data.merge(payout_date_formatted: formatted_payout_date(Date.yesterday))
+        allow_any_instance_of(UserBalanceStatsService).to receive(:fetch_payout_periods).and_return(next_payout_period_data: cached)
+
+        expect(period[:payout_date_formatted]).to eq("")
+      end
+
+      it "does not call PayPal to verify a cached Connect address" do
+        user.update!(payment_address: nil)
+        create(:merchant_account_paypal, user:, charge_processor_merchant_id: "B66YJBBNCRW6L")
+        cached = { payout_reserve_percent: 25, payout_cents: 300_00, payout_method_type: "paypal",
+                   paypal_address: "cached@example.com", payout_date_formatted: formatted_payout_date(user.next_payout_date) }
+        allow_any_instance_of(UserBalanceStatsService).to receive(:fetch_payout_periods).and_return(next_payout_period_data: cached)
+        expect(user).not_to receive(:paypal_payout_email)
+
+        expect(period[:payout_date_formatted]).to eq("")
+      end
+
+      it "omits the date when the live amount differs from a cached estimate" do
+        create(:user_compliance_info, user:)
+        cached = described_class.new(seller: user).next_payout_period_data
+        allow_any_instance_of(UserBalanceStatsService).to receive(:fetch_payout_periods).and_return(next_payout_period_data: cached)
+        create(:balance, user:, amount_cents: 200_00, date: 2.weeks.ago.to_date)
+
+        expect(period[:payout_date_formatted]).to eq("")
+      end
+
+      it "does not estimate a PayPal payout for balances held by a former Stripe account" do
+        create(:user_compliance_info, user:)
+        account = create(:merchant_account, user:, charge_processor_alive_at: nil)
+        user.balances.update_all(merchant_account_id: account.id)
+
+        expect(period).to include(payout_cents: 300_00, payout_method_type: "paypal", payout_date_formatted: "")
+      end
+
+      it "omits the estimate when a bank changes after the period was cached" do
+        create(:merchant_account, user:, charge_processor_merchant_id: "acct_reserve")
+        create(:ach_account, user:, stripe_bank_account_id: "ba_example")
+        cached = described_class.new(seller: user).next_payout_period_data
+        expect(cached[:payout_date_formatted]).to be_present
+        cached[:account_number] = "******9999"
+        allow_any_instance_of(UserBalanceStatsService).to receive(:fetch_payout_periods).and_return(next_payout_period_data: cached)
+
+        expect(period[:payout_date_formatted]).to eq("")
+      end
+
+      it "omits the estimate when a different Stripe currency group has a debt" do
+        account = create(:merchant_account, user:, currency: Currency::USD, charge_processor_merchant_id: "acct_reserve")
+        create(:ach_account, user:, stripe_bank_account_id: "ba_example")
+        create(:balance, user:, merchant_account: account, date: 2.weeks.ago.to_date, holding_currency: "eur", amount_cents: -10_00)
+
+        expect(period).to include(payout_cents: 200_00, payout_date_formatted: "")
+      end
+
+      it "omits the date for an unlinked bank" do
+        create(:ach_account, user:, stripe_bank_account_id: nil)
+
+        expect(period).to include(payout_cents: 300_00, payout_method_type: "bank", payout_date_formatted: "")
+      end
+    end
+
     it "returns not_payable status when user balance is below minimum" do
       user = create(:user, user_risk_state: "compliant")
       instance = described_class.new(seller: user)
@@ -12,19 +109,29 @@ describe PayoutsPresenter do
       expect(instance.next_payout_period_data).to include(
         status: "not_payable",
         is_user_payable: false,
-        has_stripe_connect: false
+        stripe_connect_routing_active: false
       )
     end
 
-    it "returns has_stripe_connect set to false if the user is not stripe connect" do
+    it "returns stripe_connect_routing_active set to false if the user is not stripe connect" do
       user = create(:user, user_risk_state: "compliant")
       instance = described_class.new(seller: user)
 
-      expect(instance.next_payout_period_data).to include(has_stripe_connect: false)
+      expect(instance.next_payout_period_data).to include(stripe_connect_routing_active: false)
     end
 
-    it "returns has_stripe_connect set to true if the user is stripe connect" do
+    it "returns stripe_connect_routing_active set to false for a linked Stripe account that card sales are not routed to" do
       user = create(:user, user_risk_state: "compliant")
+      create(:merchant_account_stripe_connect, user:)
+      expect(user.has_stripe_account_connected?).to be false
+
+      instance = described_class.new(seller: user)
+
+      expect(instance.next_payout_period_data).to include(stripe_connect_routing_active: false)
+    end
+
+    it "returns stripe_connect_routing_active set to true if the user is stripe connect" do
+      user = create(:user, user_risk_state: "compliant", check_merchant_account_is_linked: true)
       MerchantAccount.create!(
         user: user,
         charge_processor_id: StripeChargeProcessor.charge_processor_id,
@@ -35,7 +142,7 @@ describe PayoutsPresenter do
       )
       instance = described_class.new(seller: user)
 
-      expect(instance.next_payout_period_data).to include(has_stripe_connect: true)
+      expect(instance.next_payout_period_data).to include(stripe_connect_routing_active: true)
     end
   end
 
@@ -64,8 +171,8 @@ describe PayoutsPresenter do
       expect(instance.processing_payout_periods_data).to eq([])
     end
 
-    it "adds has_stripe_connect to each processing payout period" do
-      user = create(:user, user_risk_state: "compliant")
+    it "adds stripe_connect_routing_active to each processing payout period" do
+      user = create(:user, user_risk_state: "compliant", check_merchant_account_is_linked: true)
       MerchantAccount.create!(
         user: user,
         charge_processor_id: StripeChargeProcessor.charge_processor_id,
@@ -77,7 +184,7 @@ describe PayoutsPresenter do
       instance = described_class.new(seller: user)
 
       instance.processing_payout_periods_data.each do |period|
-        expect(period).to include(has_stripe_connect: true)
+        expect(period).to include(stripe_connect_routing_active: true)
       end
     end
   end
@@ -88,6 +195,34 @@ describe PayoutsPresenter do
       instance = described_class.new(seller: user)
 
       expect(instance.instant_payout_data).to be_nil
+    end
+
+    it "enables the instant option and daily frequency only once a Connect-only seller is seasoned" do
+      user = create(:compliant_user)
+      create(:user_compliance_info, user:)
+      create(:payment_completed, user:)
+      # A migrated seller: Connect routing is what makes their connected account the payout
+      # destination.
+      Feature.activate_user(:merchant_migration, user)
+      account = create(:merchant_account_stripe_connect, user:, created_at: 59.days.ago)
+      bank_account = create(:ach_account, user:)
+      allow(user).to receive(:active_bank_account).and_return(bank_account)
+      allow(bank_account).to receive(:supports_instant_payouts?).and_return(true)
+      allow(user).to receive(:instantly_payable_unpaid_balance_cents).and_return(1000)
+      allow(user).to receive(:instant_payout_unsettled_balance_cents).and_return(0)
+      allow(user).to receive(:instantly_payable_unpaid_balances).and_return([])
+      payouts = described_class.new(seller: user)
+      settings = SettingsPresenter.new(pundit_user: SellerContext.new(user:, seller: user))
+
+      expect(user.stripe_account).to be_nil
+      expect(payouts.instant_payout_data).to be_nil
+      expect(settings.payments_props[:payout_frequency_daily_supported]).to eq(false)
+
+      account.update!(created_at: 60.days.ago)
+      user.reload
+
+      expect(payouts.instant_payout_data).to include(payable_amount_cents: 1000)
+      expect(settings.payments_props[:payout_frequency_daily_supported]).to eq(true)
     end
 
     it "returns instant payout details when supported" do
@@ -106,6 +241,8 @@ describe PayoutsPresenter do
       expect(instance.instant_payout_data).to eq(
         {
           instant_payout_fee_percent: StripePayoutProcessor::INSTANT_PAYOUT_FEE_PERCENT,
+          payout_frequency: "weekly",
+          standard_payout_frequency: "weekly",
           payable_amount_cents: 1000,
           unpaid_amount_cents: 0,
           payable_balances: [],

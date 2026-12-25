@@ -5,6 +5,10 @@ require "spec_helper"
 describe SitemapService do
   let(:service) { described_class.new }
 
+  # sitemap_config sets process-global options, and the production branch's tmp/ public_path
+  # would follow later specs. This swaps in a new LinkSet; LinkSet#reset! would keep the options.
+  after { SitemapGenerator::Sitemap.reset! }
+
   describe "#generate" do
     before do
       @product = create(:product, created_at: Time.current)
@@ -80,6 +84,90 @@ describe SitemapService do
       expect(xml).to include(seller.subdomain_with_protocol)
       expect(xml).to include(product.reload.preview_url)
     end
+
+    # /l/<unique_permalink> 301s to /l/<custom_permalink> once the seller sets one, and a
+    # redirecting entry is non-canonical — so the entry has to be the redirect's target.
+    it "lists the seller's custom permalink instead of the short link that redirects to it" do
+      seller = create(:user, username: "sluggedseller")
+      product = create(:product, user: seller, created_at: Time.current, custom_permalink: "my-ebook")
+
+      date = product.created_at
+      path = "#{Rails.public_path}/sitemap/products/monthly/#{date.year}/#{date.month}/sitemap.xml.gz"
+      service.generate(date)
+
+      locs = Zlib::GzipReader.open(path, &:read).scan(%r{<loc>([^<]+)</loc>}).flatten
+      expect(locs).to include("#{seller.subdomain_with_protocol}/l/my-ebook")
+      expect(locs.grep(%r{/l/#{product.unique_permalink}\z})).to be_empty
+    end
+
+    it "keeps the unique permalink for a product with no custom permalink" do
+      seller = create(:user, username: "tokenseller")
+      product = create(:product, user: seller, created_at: Time.current)
+
+      date = product.created_at
+      path = "#{Rails.public_path}/sitemap/products/monthly/#{date.year}/#{date.month}/sitemap.xml.gz"
+      service.generate(date)
+
+      locs = Zlib::GzipReader.open(path, &:read).scan(%r{<loc>([^<]+)</loc>}).flatten
+      expect(locs).to include("#{seller.subdomain_with_protocol}/l/#{product.unique_permalink}")
+    end
+
+    it "lists only alive products created in the month, even when ids interleave with other months" do
+      month = Time.current.beginning_of_month
+      seller = create(:user, username: "monthseller")
+      inside = create(:product, user: seller, created_at: month + 1.day)
+      # Created after `inside` but backdated, so its id falls inside the month's id range.
+      outside = create(:product, user: seller, created_at: month - 1.day)
+      deleted = create(:product, user: seller, created_at: month + 2.days, deleted_at: Time.current)
+      last = create(:product, user: seller, created_at: month + 3.days)
+
+      path = "#{Rails.public_path}/sitemap/products/monthly/#{month.year}/#{month.month}/sitemap.xml.gz"
+      service.generate(month.to_date)
+
+      locs = Zlib::GzipReader.open(path, &:read).scan(%r{<loc>([^<]+)</loc>}).flatten
+      expect(locs.grep(%r{/l/#{inside.unique_permalink}\z})).to be_present
+      expect(locs.grep(%r{/l/#{last.unique_permalink}\z})).to be_present
+      expect(locs.grep(%r{/l/#{outside.unique_permalink}\z})).to be_empty
+      expect(locs.grep(%r{/l/#{deleted.unique_permalink}\z})).to be_empty
+    end
+
+    it "leaves out a product the seller keeps out of search" do
+      month = Time.current.beginning_of_month
+      seller = create(:user, username: "privateseller")
+      listed = create(:product, user: seller, created_at: month + 1.day)
+      hidden = create(:product, user: seller, created_at: month + 2.days, exclude_from_search: true)
+
+      path = "#{Rails.public_path}/sitemap/products/monthly/#{month.year}/#{month.month}/sitemap.xml.gz"
+      service.generate(month.to_date)
+
+      locs = Zlib::GzipReader.open(path, &:read).scan(%r{<loc>([^<]+)</loc>}).flatten
+      expect(locs.grep(%r{/l/#{listed.unique_permalink}\z})).to be_present
+      expect(locs.grep(%r{/l/#{hidden.unique_permalink}\z})).to be_empty
+    end
+
+    # Left to the optimizer, the batch query intersects the deleted_at/banned_at indexes and
+    # filesorts — 42s a batch in production, past the statement cap (the job died nightly).
+    it "walks the month's products in primary-key order within the month's id range" do
+      product = create(:product, created_at: Time.current)
+      batch_sql = []
+      subscriber = ActiveSupport::Notifications.subscribe("sql.active_record") do |*, payload|
+        batch_sql << payload[:sql] if payload[:sql].include?("`links`.*")
+      end
+      begin
+        service.generate(product.created_at.to_date)
+      ensure
+        ActiveSupport::Notifications.unsubscribe(subscriber)
+      end
+
+      expect(batch_sql).to be_present
+      expect(batch_sql).to all(include("FORCE INDEX (PRIMARY)"))
+      expect(batch_sql).to all(match(/`links`.`id` BETWEEN #{@product.id} AND #{product.id}/))
+    end
+
+    it "writes nothing and does not raise for a month with no products" do
+      expect { service.generate(Date.new(2001, 1, 1)) }.not_to raise_error
+      expect(File.exist?("#{Rails.public_path}/sitemap/products/monthly/2001/1/sitemap.xml.gz")).to be false
+    end
   end
 
   describe "#generate_categories" do
@@ -91,6 +179,25 @@ describe SitemapService do
       xml = Zlib::GzipReader.open(path, &:read)
       expect(xml).to include("#{UrlService.discover_domain_with_protocol}/3d")
       expect(xml).to include("#{UrlService.discover_domain_with_protocol}/software-development/programming")
+    end
+
+    it "lists the creator pages on the root host" do
+      path = "#{Rails.public_path}/#{SitemapService::SITEMAP_PATH_CATEGORIES}sitemap.xml.gz"
+      service.generate_categories
+
+      xml = Zlib::GzipReader.open(path, &:read)
+      ["/features", "/pricing", "/saas"].each do |page|
+        expect(xml).to include("<loc>#{UrlService.root_domain_with_protocol}#{page}</loc>")
+      end
+      expect(xml).not_to include("/sell/3d")
+    end
+
+    it "lists /sell/3d once the flag is on for everyone" do
+      Feature.activate(:sell_3d_page)
+      service.generate_categories
+
+      xml = Zlib::GzipReader.open("#{Rails.public_path}/#{SitemapService::SITEMAP_PATH_CATEGORIES}sitemap.xml.gz", &:read)
+      expect(xml).to include("<loc>#{UrlService.root_domain_with_protocol}/sell/3d</loc>")
     end
   end
 
@@ -178,6 +285,70 @@ describe SitemapService do
       service.generate_wishlists
 
       expect(redis_namespace.get(cache_key)).to eq nil
+    end
+  end
+
+  # Two generations in one process share SitemapGenerator::Sitemap's class-level output path,
+  # so an overlapping run writes its own links into the other run's file.
+  describe "generation lock" do
+    let(:lock_key) { RedisKey.sitemap_generation_lock }
+
+    after { $redis.del(lock_key) }
+
+    it "refuses to generate products while another generation holds the lock" do
+      product = create(:product, created_at: Time.current)
+      date = product.created_at
+      sitemap_file_path = "#{Rails.public_path}/sitemap/products/monthly/#{date.year}/#{date.month}/sitemap.xml.gz"
+      FileUtils.rm_f(sitemap_file_path) # earlier examples' output persists on disk
+      $redis.set(lock_key, "another-run", nx: true, ex: 60)
+
+      expect { service.generate(date) }.to raise_error(SitemapService::GenerationInProgress)
+      expect(File.exist?(sitemap_file_path)).to be false
+    end
+
+    it "refuses to generate wishlists or categories while another generation holds the lock" do
+      $redis.set(lock_key, "another-run", nx: true, ex: 60)
+
+      expect { service.generate_wishlists }.to raise_error(SitemapService::GenerationInProgress)
+      expect { service.generate_categories }.to raise_error(SitemapService::GenerationInProgress)
+    end
+
+    it "releases the lock after a run so the next run can write its own file" do
+      create(:product, created_at: Time.current)
+
+      service.generate(Date.current)
+      expect($redis.get(lock_key)).to be_nil
+
+      service.generate_wishlists
+      expect($redis.get(lock_key)).to be_nil
+    end
+
+    it "releases the lock when a run raises" do
+      allow(SitemapGenerator::Sitemap).to receive(:create).and_raise("boom")
+
+      expect { service.generate_categories }.to raise_error("boom")
+
+      expect($redis.get(lock_key)).to be_nil
+    end
+
+    # The release runs in an `ensure`, so it must not replace the result of the generation.
+    it "keeps a generation error when the release also fails" do
+      allow(SitemapGenerator::Sitemap).to receive(:create).and_raise("boom")
+      allow($redis).to receive(:eval).and_raise(Redis::BaseError.new("redis down"))
+      allow(Rails.logger).to receive(:error)
+
+      expect { service.generate_categories }.to raise_error("boom")
+      expect(Rails.logger).to have_received(:error).with(/could not release the sitemap generation lock/)
+    end
+
+    it "warns when a run outlived its own lock" do
+      allow(SitemapGenerator::Sitemap).to receive(:create)
+      allow($redis).to receive(:eval).and_return(0) # our token was already gone
+      allow(Rails.logger).to receive(:warn)
+
+      service.generate_categories
+
+      expect(Rails.logger).to have_received(:warn).with(/outlived its/)
     end
   end
 end

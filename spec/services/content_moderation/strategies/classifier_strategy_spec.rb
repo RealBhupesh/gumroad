@@ -211,6 +211,118 @@ RSpec.describe ContentModeration::Strategies::ClassifierStrategy, :vcr do
     expect(result.reasoning).to eq([described_class::UNAVAILABLE_REASON])
   end
 
+  it "reports a permanent rejection, not a retry-later one, for a stored URL OpenAI can never fetch" do
+    # The gp#2611 shape: a card image the page has always carried, whose asset
+    # has since stopped serving. The page holds the URL, so no save re-signs it.
+    image_urls = ["https://public-files.gumroad.com/7zginwv8lmcwwvztdwt0c4nug7k2"]
+    bad_response = instance_double(Faraday::Response, status: 400, body: "", headers: {})
+    unfetchable_error = Faraday::BadRequestError.new(
+      { status: 400, body: { "error" => { "code" => "image_url_unavailable" } } },
+      bad_response
+    )
+    allow(client).to receive(:moderations).and_raise(unfetchable_error)
+
+    result = described_class.new(text: "", image_urls:, max_images: :all, image_urls_are_stored: true).perform
+
+    expect(result.status).to eq("flagged")
+    expect(result.reasoning).to eq([described_class::UNFETCHABLE_IMAGE_REASON])
+    expect(result.reasoning).not_to eq([described_class::UNAVAILABLE_REASON])
+  end
+
+  it "reports an image the endpoint keeps failing on as unreviewable, not as a passing outage" do
+    # The gp#5227 shape: one image the endpoint 500s on for all three attempts,
+    # inside a save where the rest of the page's images were reviewed. The block
+    # is correct; "try again in a few minutes" is not — the page re-sends the
+    # same bytes, so replacing the image is the only way through.
+    image_urls = ["https://cdn.example.com/ok.png", "https://cdn.example.com/gray-alpha.png"]
+    allow(client).to receive(:moderations) do |parameters:|
+      urls = parameters[:input].map { |part| part.dig(:image_url, :url) }
+      raise Faraday::ServerError, "500 Internal Server Error" if urls.size > 1 || urls.first.to_s.include?("gray-alpha")
+
+      { "results" => [{ "category_scores" => {} }] }
+    end
+
+    result = described_class.new(text: "", image_urls:, max_images: :all, image_urls_are_stored: true).perform
+
+    expect(result.status).to eq("flagged")
+    expect(result.reasoning).to eq([described_class::ENDPOINT_FAILURE_IMAGE_REASON])
+    expect(result.reasoning).not_to eq([described_class::UNAVAILABLE_REASON])
+  end
+
+  it "keeps the retry reason when no image in the save got a verdict at all" do
+    # A save with no verdict anywhere is the service failing, not the payload,
+    # so the seller must still read the reason a retry can clear.
+    image_urls = ["https://cdn.example.com/gray-alpha.png"]
+    allow(client).to receive(:moderations).and_raise(Faraday::ServerError, "500 Internal Server Error")
+
+    result = described_class.new(text: "", image_urls:, max_images: :all, image_urls_are_stored: true).perform
+
+    expect(result.status).to eq("flagged")
+    expect(result.reasoning).to eq([described_class::UNAVAILABLE_REASON])
+  end
+
+  it "keeps the retry reason for a minted URL the endpoint keeps failing on" do
+    # A product's attachment URL is signed for the save that moderates it, so the
+    # next save sends a different one and the failure is worth retrying. Another
+    # image in the save gets a verdict, so only the stored-URL check separates
+    # this from the permanent case.
+    image_urls = ["https://cdn.example.com/ok.png", "https://cdn.example.com/photo.png?Expires=#{1.hour.from_now.to_i}&Signature=abc&Key-Pair-Id=APK"]
+    allow(client).to receive(:moderations) do |parameters:|
+      urls = parameters[:input].map { |part| part.dig(:image_url, :url) }
+      raise Faraday::ServerError, "500 Internal Server Error" if urls.size > 1 || urls.first.to_s.include?("photo.png")
+
+      { "results" => [{ "category_scores" => {} }] }
+    end
+
+    result = described_class.new(text: "", image_urls:, max_images: :all).perform
+
+    expect(result.status).to eq("flagged")
+    expect(result.reasoning).to eq([described_class::UNAVAILABLE_REASON])
+  end
+
+  it "keeps a text-only failure transient for a caller whose images come from stored content" do
+    # `skip_url` is nil on the text call, which has no image to replace.
+    allow(client).to receive(:moderations).and_raise(Faraday::ServerError, "500 Internal Server Error")
+
+    result = described_class.new(text: "safe text", image_urls: [], max_images: :all, image_urls_are_stored: true).perform
+
+    expect(result.status).to eq("flagged")
+    expect(result.reasoning).to eq([described_class::UNAVAILABLE_REASON])
+  end
+
+  it "keeps the retry reason for a URL the caller minted for this save" do
+    # A product's attachment URLs are signed in the request that moderates them,
+    # so a refused fetch is worth retrying: the next save mints a new grant.
+    image_urls = ["https://cdn.example.com/photo.png?Expires=#{1.hour.from_now.to_i}&Signature=abc&Key-Pair-Id=APK"]
+    bad_response = instance_double(Faraday::Response, status: 400, body: "", headers: {})
+    unfetchable_error = Faraday::BadRequestError.new(
+      { status: 400, body: { "error" => { "code" => "image_url_unavailable" } } },
+      bad_response
+    )
+    allow(client).to receive(:moderations).and_raise(unfetchable_error)
+
+    result = described_class.new(text: "", image_urls:, max_images: :all).perform
+
+    expect(result.status).to eq("flagged")
+    expect(result.reasoning).to eq([described_class::UNAVAILABLE_REASON])
+  end
+
+  it "reports the same URL as unfetchable once it is stored content, since no save renews its grant" do
+    # A seller can paste a signed URL into a page, where it outlives the grant.
+    image_urls = ["https://cdn.example.com/photo.png?Expires=1&Signature=abc&Key-Pair-Id=APK"]
+    bad_response = instance_double(Faraday::Response, status: 400, body: "", headers: {})
+    unfetchable_error = Faraday::BadRequestError.new(
+      { status: 400, body: { "error" => { "code" => "image_url_unavailable" } } },
+      bad_response
+    )
+    allow(client).to receive(:moderations).and_raise(unfetchable_error)
+
+    result = described_class.new(text: "", image_urls:, max_images: :all, image_urls_are_stored: true).perform
+
+    expect(result.status).to eq("flagged")
+    expect(result.reasoning).to eq([described_class::UNFETCHABLE_IMAGE_REASON])
+  end
+
   it "reports a permanent rejection, not a retry-later one, for a private S3 bucket URL OpenAI can never fetch" do
     image_urls = ["#{S3_BASE_URL}attachments/123/original/photo.png"]
     bad_response = instance_double(Faraday::Response, status: 400, body: "", headers: {})
@@ -223,7 +335,7 @@ RSpec.describe ContentModeration::Strategies::ClassifierStrategy, :vcr do
     result = described_class.new(text: "", image_urls:, max_images: :all).perform
 
     expect(result.status).to eq("flagged")
-    expect(result.reasoning).to eq([described_class::UNSUPPORTED_IMAGE_REASON])
+    expect(result.reasoning).to eq([described_class::UNFETCHABLE_IMAGE_REASON])
   end
 
   it "never logs an inline image payload verbatim" do
@@ -804,5 +916,37 @@ RSpec.describe ContentModeration::Strategies::ClassifierStrategy, :vcr do
       input_type: "text",
       skip_url: nil,
     )
+  end
+
+  it "retries a TLS handshake failure like any other transport failure" do
+    allow(client).to receive(:moderations).and_raise(Faraday::SSLError, "unexpected eof while reading")
+
+    result = described_class.new(text:, image_urls: []).perform
+
+    expect(result.status).to eq("flagged")
+    expect(result.reasoning).to eq([described_class::UNAVAILABLE_REASON])
+    expect(client).to have_received(:moderations).exactly(described_class::MAX_MODERATION_ATTEMPTS).times
+    expect(ErrorNotifier).to have_received(:notify).with(
+      instance_of(Faraday::SSLError),
+      attempts: described_class::MAX_MODERATION_ATTEMPTS,
+      input_type: "text",
+      skip_url: nil,
+    )
+  end
+
+  it "falls back to per-image requests when a batched request fails on TLS" do
+    image_urls = (1..2).map { |n| "https://cdn.example.com/#{n}.png" }
+    input_sizes = []
+    allow(client).to receive(:moderations) do |parameters:|
+      input_sizes << parameters[:input].size
+      raise Faraday::SSLError, "unexpected eof while reading" if parameters[:input].size > 1
+
+      { "results" => [{ "category_scores" => {} }] }
+    end
+
+    result = described_class.new(text: "", image_urls:, max_images: :all).perform
+
+    expect(input_sizes).to eq([2, 1, 1])
+    expect(result.status).to eq("compliant")
   end
 end

@@ -29,6 +29,10 @@ class LinkPolicy < ApplicationPolicy
   end
 
   def update?
+    # The record's owner needs no role lookup: `role_owner_for?` below answers for them anyway, and
+    # the collaborator check ahead of it is a links/affiliates query per row (a mobile product page
+    # of 20 paid 20 of them, all false). Both cheap conditions first, in that order.
+    return true if record.user == user && user.role_owner_for?(seller)
     return true if user.collaborator_for?(record)
     return false if record.user != seller
 
@@ -56,6 +60,18 @@ class LinkPolicy < ApplicationPolicy
     update?
   end
 
+  def disable_downloads_for_all_files?
+    update?
+  end
+
+  def stamp_all_pdfs?
+    update?
+  end
+
+  def remove_file?
+    update?
+  end
+
   def update_purchases_content?
     update?
   end
@@ -74,10 +90,15 @@ class LinkPolicy < ApplicationPolicy
       :quantity_enabled,
       :should_show_sales_count,
       :hide_sold_out_variants,
+      :waitlist_enabled,
+      :exclude_from_search,
       :custom_button_text_option,
       :custom_summary,
       :custom_view_content_button_text,
       :custom_receipt_text,
+      :receipt_upsell_product_id,
+      :receipt_upsell_text,
+      :custom_failed_payment_text,
       :is_epublication,
       :display_product_reviews,
       :is_adult,
@@ -105,7 +126,8 @@ class LinkPolicy < ApplicationPolicy
       refund_policy: [
         :max_refund_period_in_days,
         :title,
-        :fine_print
+        :fine_print,
+        :refund_approval_required
       ],
       covers: [],
       custom_attributes: [
@@ -141,6 +163,7 @@ class LinkPolicy < ApplicationPolicy
         :duration_in_minutes,
         :customizable_price,
         :apply_price_changes_to_existing_memberships,
+        :closed_to_new_purchases,
         :subscription_price_change_effective_date,
         :subscription_price_change_message,
         recurrence_price_values: BasePrice::Recurrence::PERMITTED_PARAMS,
@@ -152,11 +175,14 @@ class LinkPolicy < ApplicationPolicy
         :start_time,
         :end_time,
       ],
+      weekly_availability_rules: [:day_of_week, :start_time, :end_time],
+      closed_weekly_dates: [],
       shipping_destinations: [
         :country_code,
         :one_item_rate_cents,
         :multiple_items_rate_cents,
       ],
+      shipping_excluded_country_codes: [],
       section_ids: [],
       tags: [],
       rich_content:,
@@ -169,7 +195,8 @@ class LinkPolicy < ApplicationPolicy
       # not a deletion.
       preserved_rich_content_ids: [],
       files: [:id, :display_name, :description, :folder_id, :size, :position, :url, :isbn,
-              :extension, :stream_only, :pdf_stamp_enabled, :hide_kindle_and_read_buttons, :modified, subtitle_files: [:url, :language], thumbnail: [:signed_id]],
+              :extension, :stream_only, :pdf_stamp_enabled, :hide_kindle_and_read_buttons, :modified,
+              :file_size, subtitle_files: [:url, :language], thumbnail: [:signed_id]],
       call_limitation_info: [:minimum_notice_in_minutes, :maximum_calls_per_day],
       public_files: [:id, :name, status: [:type]],
       cancellation_discount: [
@@ -203,10 +230,13 @@ class LinkPolicy < ApplicationPolicy
       :custom_summary,
       :custom_view_content_button_text,
       :custom_receipt_text,
+      :receipt_upsell_product_id,
+      :receipt_upsell_text,
+      :custom_failed_payment_text,
       :is_epublication,
       :product_refund_policy_enabled,
       :seller_refund_policy_enabled,
-      refund_policy: [:max_refund_period_in_days, :title, :fine_print],
+      refund_policy: [:max_refund_period_in_days, :title, :fine_print, :refund_approval_required],
       section_ids: [],
       tags: [],
       covers: [],
@@ -237,6 +267,7 @@ class LinkPolicy < ApplicationPolicy
         # stored content in this same product before repairing it.
         :source_id,
         :title,
+        :layout,
         :updated_at,
         { description: {} }
       ]

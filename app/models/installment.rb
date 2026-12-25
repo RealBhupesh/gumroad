@@ -58,7 +58,10 @@ class Installment < ApplicationRecord
   }.freeze
 
   attr_json_data_accessor :workflow_trigger
+  attr_json_data_accessor :workflow_trigger_post_id
   attr_json_data_accessor :single_recipient_purchase_id
+  # Read through `delivery_counts_withheld?`: the json_data reader would turn a stored false into nil.
+  attr_json_data_writer :delivery_counts_withheld
 
   belongs_to :link, optional: true
   belongs_to :base_variant, optional: true
@@ -77,6 +80,11 @@ class Installment < ApplicationRecord
   friendly_id :slug_candidates, use: :slugged
 
   attr_accessor :publishing
+  # Skips validate_sending_limit_for_sellers for this record only: the always-on workflow templates
+  # the platform creates at a seller's payout are new-customers-only (they never mail the seller's
+  # existing audience), so their size must not stop the drafts from being created or published.
+  attr_accessor :skip_sending_limit
+  attr_writer :dynamo_engagement_summary
 
   validates :name, length: { maximum: 255 }
   validate :message_must_be_provided, :validate_call_to_action_url_and_text, :validate_channel,
@@ -101,6 +109,12 @@ class Installment < ApplicationRecord
             check_for_column: false
 
   scope :published,                       -> { where.not(published_at: nil) }
+  # The seller's posts whose opens and clicks can be read back per buyer: only a post emailed through
+  # the purchase mailer keys its clicks to a buyer, since a follower or affiliate send keys them to
+  # that follower or affiliate. Feeds the composer's behavior filters and a workflow's opened-no-click
+  # trigger; a saved choice that has fallen out of the recent window stays in the list.
+  scope :emailed_posts,                   -> { alive.not_workflow_installment.published.send_emails.not_single_recipient_email.seller_or_product_or_variant_type }
+
   scope :not_published,                   -> { where(published_at: nil) }
   scope :scheduled,                       -> { not_published.ready_to_publish }
   scope :draft,                           -> { not_published.not_ready_to_publish }
@@ -108,6 +122,10 @@ class Installment < ApplicationRecord
   scope :send_emails,                     -> { where("installments.flags & ? > 0", Installment.flag_mapping["flags"][:send_emails]) }
   scope :profile_only,                    -> { not_send_emails.shown_on_profile }
   scope :visible_on_profile,              -> { alive.published.audience_type.shown_on_profile.not_workflow_installment }
+
+  # Older posts identify the seller only through their product.
+  scope :legacy_posts_for, ->(seller) { not_workflow_installment.where(seller_id: nil, link_id: seller.links.visible.select(:id)) }
+  scope :owned_by_seller, ->(seller) { where(seller:).or(legacy_posts_for(seller)) }
 
   scope :ordered_updates, -> (user, type) {
     order_clause = if type == DRAFT
@@ -119,7 +137,7 @@ class Installment < ApplicationRecord
     #   - Keep all unpublished updates at the top
     #   - Sort unpublished updates by `created_at DESC` and sort published updates by `published_at DESC`
     by_seller_sql = where(seller: user).to_sql
-    by_product_sql = where(link_id: user.links.visible.select(:id)).to_sql
+    by_product_sql = legacy_posts_for(user).to_sql
     from("((#{by_seller_sql}) UNION (#{by_product_sql})) installments")
       .alive
       .not_workflow_installment
@@ -172,11 +190,19 @@ class Installment < ApplicationRecord
       select("installments.*, email_infos.sent_at, email_infos.delivered_at, email_infos.opened_at")
   }
 
-  scope :seller_with_sent_emails_for_purchases, -> (purchase_ids) {
+  # The seller posts that can be emailed, without the purchases join. Callers
+  # that already hold the candidate post ids (or their own (purchase, post)
+  # pairs) use this so the fan-out of `email_infos` never becomes the driving
+  # table — see the reload in `Purchase.preload_product_updates_data!`.
+  scope :seller_posts_with_sent_emails, -> {
     alive.
       published.
       send_emails.
-      seller_type.
+      seller_type
+  }
+
+  scope :seller_with_sent_emails_for_purchases, -> (purchase_ids) {
+    seller_posts_with_sent_emails.
       joins(:purchases).
       where("purchases.id IN (?)", purchase_ids)
   }
@@ -265,9 +291,23 @@ class Installment < ApplicationRecord
   }
 
   SENDING_LIMIT = 100
+  MINIMUM_BEHAVIOR_SEGMENT_SIZE = 5
+  BEHAVIOR_SEGMENT_TOO_SMALL_MESSAGE = "Fewer than #{MINIMUM_BEHAVIOR_SEGMENT_SIZE} customers match these filters. Remove a filter to send this email."
   MINIMUM_SALES_CENTS_VALUE = 100_00 # $100
 
   MEMBER_CANCELLATION_WORKFLOW_TRIGGER = "member_cancellation"
+  OPENED_NO_CLICK_WORKFLOW_TRIGGER = "opened_no_click"
+
+  # Options for the pickers that name one of the seller's emails (the composer's behavior filters and
+  # a workflow's opened-no-click trigger). A saved choice that has fallen out of the recent window
+  # stays in the list.
+  def self.emailed_post_options(seller:, limit:, saved_ids: [])
+    posts = seller.installments.emailed_posts.order(published_at: :desc).limit(limit)
+              .map { { external_id: _1.external_id, name: _1.displayed_name } }
+    missing = Array.wrap(saved_ids).compact_blank.uniq - posts.map { _1[:external_id] }
+    saved = missing.filter_map { seller.installments.alive.find_by_external_id(_1) }
+    saved.map { { external_id: _1.external_id, name: _1.displayed_name } } + posts
+  end
 
   def user
     seller.presence || link.user
@@ -326,17 +366,25 @@ class Installment < ApplicationRecord
     workflow.present? && workflow.member_cancellation_trigger?
   end
 
+  def opened_no_click_trigger?
+    return true if workflow_trigger == OPENED_NO_CLICK_WORKFLOW_TRIGGER
+
+    workflow.present? && workflow.opened_no_click_trigger?
+  end
+
   def displayed_name
     return name if name.present?
 
-    truncate(strip_tags(message), separator: " ", length: 48)
+    truncate(TextScrubber.plain_text(message), separator: " ", length: 48)
   end
 
   def truncated_description
     TextScrubber.format(message).squish.truncate(255)
   end
 
-  def message_with_inline_syntax_highlighting_and_upsells
+  # button_surface is the colour the message is printed on, when that is not the seller's own
+  # background: a button's border has to show against it.
+  def message_with_inline_syntax_highlighting_and_upsells(button_surface: nil)
     return message if message.blank?
 
     doc = Nokogiri::HTML.fragment(message)
@@ -347,7 +395,7 @@ class Installment < ApplicationRecord
       lexer = (language.present? ? LANGUAGE_LEXERS[language] : Rouge::Lexer.guesses(source: content).first) || Rouge::Lexers::PlainText
       tokens = lexer.lex(content)
       formatter = Rouge::Formatters::HTMLInline.new(CustomRougeTheme.mode(:light))
-      node.parent.replace(%(<pre style="white-space: revert; overflow: auto; border: 1px solid currentColor; border-radius: 4px; background-color: #fff;"><code style="max-width: unset; border-width: 0; width: 100vw; background-color: #fff;">#{formatter.format(tokens)}</code></pre>))
+      node.parent.replace(%(<pre><code>#{formatter.format(tokens)}</code></pre>))
     end
 
     doc.search("upsell-card").each do |card|
@@ -362,8 +410,9 @@ class Installment < ApplicationRecord
           layout: false,
           assigns: {
             product: product,
+            variant: upsell.variant,
             offer_code: upsell.offer_code,
-            upsell_url: checkout_url(accepted_offer_id: upsell.external_id, product: product.unique_permalink, host: DOMAIN)
+            upsell_url: checkout_url(accepted_offer_id: upsell.external_id, product: product.unique_permalink, option: upsell.variant&.external_id, host: DOMAIN)
           }
         )
       )
@@ -375,8 +424,25 @@ class Installment < ApplicationRecord
       alt_title = node["data-title"]
       return if target_url.blank?
 
-      content = thumbnail_url.present? ? "<img src='#{thumbnail_url}' alt='#{alt_title}' />" : alt_title.presence || target_url
+      # The thumbnail is the link's only content, so its alt is what names the link.
+      thumbnail_alt = ERB::Util.html_escape(alt_title.presence || "Open embedded media")
+      content = thumbnail_url.present? ? "<img src='#{ERB::Util.html_escape(thumbnail_url)}' alt='#{thumbnail_alt}' />" : alt_title.presence || target_url
       node.replace(%(<p><a href="#{target_url}" target="_blank" rel="noopener noreferrer">#{content}</a></p>))
+    end
+
+    # The editor saves images without an alt. A caption can stand in for one and a linked image
+    # needs some name; an image with neither is not decorative, so it is left without.
+    doc.search("img:not([alt])").each do |image|
+      alt = image.ancestors("figure").first&.at_css(".figcaption")&.text.to_s.strip.presence
+      alt ||= "Image" if image.ancestors("a").any?
+      image["alt"] = alt if alt
+    end
+
+    # The editor saves buttons with Gumroad pink inline, so the seller's accent replaces it here.
+    if seller.present?
+      seller_profile = seller.seller_profile
+      button_style = seller_profile.email_primary_button_style(surface: button_surface || seller_profile.background_color)
+      doc.search("a.tiptap__button").each { _1["style"] = button_style }
     end
 
     doc.to_html
@@ -388,7 +454,8 @@ class Installment < ApplicationRecord
     default_checkout_url = Rails.application.routes.url_helpers.checkout_url(host: UrlService.domain_with_protocol)
     checkout_url ||= default_checkout_url
 
-    doc = Nokogiri::HTML.fragment(message_with_inline_syntax_highlighting_and_upsells)
+    # An abandoned-cart email prints the message on the email's white card.
+    doc = Nokogiri::HTML.fragment(message_with_inline_syntax_highlighting_and_upsells(button_surface: ReceiptPresenter::EMAIL_CARD_COLOR))
     doc.search("#{PRODUCT_LIST_PLACEHOLDER_TAG_NAME}").each do |node|
       node.replace(
         ApplicationController.renderer.render(
@@ -427,8 +494,9 @@ class Installment < ApplicationRecord
     sale = Purchase.find(purchase_id)
     return if sale.is_recurring_subscription_charge
     # Cancellation posts are delivered on the subscription path, which rechecks the membership
-    # is still ended. This path can't, so stale enqueued jobs bail out here.
-    return if member_cancellation_trigger?
+    # is still ended, and opened-no-click posts on their own path, which rechecks the click. This
+    # path can't, so purchase-keyed jobs for either (a resubscription reschedule, say) bail out here.
+    return if member_cancellation_trigger? || opened_no_click_trigger?
 
     sale = sale.original_purchase
     return unless sale.can_contact?
@@ -447,7 +515,7 @@ class Installment < ApplicationRecord
       worker = reschedule_reference_time.present? ? SendWorkflowInstallmentRescheduleJob : SendWorkflowInstallmentWorker
       worker.perform_at(expected_delivery_time_for_sale + 1.minute, *args)
     else
-      SentPostEmail.ensure_uniqueness(post: self, email: sale.email) do
+      SentPostEmail.ensure_uniqueness(post: self, email: sale.email, source: sale) do
         recipient = { email: sale.email, purchase: sale }
         recipient[:url_redirect] = generate_url_redirect_for_purchase(sale) if has_files?
         send_email(recipient)
@@ -470,9 +538,43 @@ class Installment < ApplicationRecord
 
     return if workflow.present? && !workflow.applies_to_purchase?(sale)
 
-    SentPostEmail.ensure_uniqueness(post: self, email: sale.email) do
+    SentPostEmail.ensure_uniqueness(post: self, email: sale.email, source: sale) do
       recipient = { email: sale.email, purchase: sale, subscription: }
       recipient[:url_redirect] = generate_url_redirect_for_subscription(sale) if has_files?
+      send_email(recipient)
+    end
+  end
+
+  # A recipient's own open of the email this workflow watches starts their clock, so the scan that
+  # found them owns the timing and this only re-reads what can have changed since: a click, an
+  # unsubscribed or bounced address, or a refund.
+  def send_installment_from_workflow_for_opened_no_click(purchase_id, recipient_digest: nil)
+    return unless opened_no_click_trigger?
+    # Without the digest there is no click to rule out.
+    return if recipient_digest.blank?
+    # The scan stops when the watched email is gone; a send it queued before that has to stop there
+    # too, or a watched email deleted or unpublished in between still mails the recipients it found.
+    watched_post = workflow&.workflow_trigger_post
+    return if watched_post.nil?
+    # An open that turns into a click between the scan and this send is still a click, and the digest
+    # the scan walked is the same key the click was written under.
+    return if EmailEngagementDynamoStore.clicked?(installment_id: watched_post.id, recipient_digest:)
+
+    sale = Purchase.find_by(id: purchase_id)
+    return if sale.nil?
+
+    sale = sale.original_purchase
+    return if sale.subscription.present? && !sale.subscription.alive?
+    return unless sale.can_contact?
+    return if sale.chargedback_not_reversed_or_refunded?
+
+    return if already_emailed_workflow_purchase?(sale)
+
+    return if workflow.present? && !workflow.applies_to_purchase?(sale)
+
+    SentPostEmail.ensure_uniqueness(post: self, email: sale.email, source: sale) do
+      recipient = { email: sale.email, purchase: sale }
+      recipient[:url_redirect] = generate_url_redirect_for_purchase(sale) if has_files?
       send_email(recipient)
     end
   end
@@ -481,7 +583,7 @@ class Installment < ApplicationRecord
     follower = Follower.find_by(id: follower_id)
     return if follower.nil? || follower.deleted? || follower.unconfirmed? # check for nil followers because we removed duplicates that may have been queued
 
-    SentPostEmail.ensure_uniqueness(post: self, email: follower.email) do
+    SentPostEmail.ensure_uniqueness(post: self, email: follower.email, source: follower) do
       recipient = { email: follower.email, follower: }
       recipient[:url_redirect] = generate_url_redirect_for_follower if has_files?
       send_email(recipient)
@@ -492,7 +594,7 @@ class Installment < ApplicationRecord
     affiliate_user = User.find_by(id: affiliate_user_id)
     return if affiliate_user.nil?
 
-    SentPostEmail.ensure_uniqueness(post: self, email: affiliate_user.email) do
+    SentPostEmail.ensure_uniqueness(post: self, email: affiliate_user.email, source: affiliate_user) do
       recipient = { email: affiliate_user.email, affiliate: affiliate_user }
       recipient[:url_redirect] = generate_url_redirect_for_affiliate if has_files?
       send_email(recipient)
@@ -673,24 +775,50 @@ class Installment < ApplicationRecord
       send_emails: send_emails?,
       shown_on_profile: shown_on_profile?,
       audience_count: include_audience_count ? api_audience_members_count : nil,
-      recipients_count: published? ? customer_count : nil,
+      recipients_count: published? ? api_recipients_count : nil,
       url: published? ? public_page_location : nil,
       created_at:,
       updated_at:,
     }
   end
 
-  def publish!(published_at: nil)
+  # `skip_content_moderation` is for copy the platform wrote itself (the always-on workflow
+  # templates), where the seller is not the author: the check reads the seller's display name
+  # and storefront URL inside our own sentence, so a brand that reads as adult got Gumroad's
+  # text blocked, the publish rolled back, and the seller never got the workflow (GUMROAD-2E1).
+  # It lasts for this save only, so a later edit by the seller is checked as usual.
+  #
+  # `moderation_precheck` is a result from #precheck_content_moderation, taken before the caller
+  # locked anything. It is used only while the name and message still match what was checked;
+  # any other content is checked again here.
+  def publish!(published_at: nil, skip_content_moderation: false, moderation_precheck: nil, skip_sending_limit: false)
     enforce_user_email_confirmation!
     transcode_videos!
     self.published_at = published_at.presence || Time.current
     self.workflow_installment_published_once_already = true if workflow.present?
     self.publishing = true
+    @skip_content_moderation = skip_content_moderation
+    @moderation_precheck = moderation_precheck
+    previous_skip_sending_limit = self.skip_sending_limit
+    self.skip_sending_limit = skip_sending_limit if skip_sending_limit
     begin
       save!
     ensure
       self.publishing = false
+      @skip_content_moderation = false
+      @moderation_precheck = nil
+      self.skip_sending_limit = previous_skip_sending_limit if skip_sending_limit
     end
+  end
+
+  ModerationPrecheck = Data.define(:fingerprint, :result)
+
+  # Runs the publish-time content moderation now, so a caller that publishes under a row lock
+  # (Workflow#publish!) can do the slow AI calls before it takes the lock, not while holding it.
+  def precheck_content_moderation
+    return if user&.vip_creator?
+
+    ModerationPrecheck.new(fingerprint: content_moderation_fingerprint, result: ContentModeration::ModerateRecordService.check(self, :post))
   end
 
   def publishing?
@@ -713,6 +841,24 @@ class Installment < ApplicationRecord
 
   def stream_only?
     alive_product_files.all?(&:stream_only?)
+  end
+
+  # Posts have no stamped PDFs, so a file that can be zipped also makes the post downloadable.
+  def post_archive_buildable?
+    files = alive_product_files.select(&:archivable?)
+    files.any? && files.sum { _1.size.to_i } <= UpdateProductFilesArchiveWorker::PRODUCT_FILES_ARCHIVE_FILE_SIZE_LIMIT
+  end
+
+  # Any alive row (queued, building, ready, too large) means there is nothing to build, except a
+  # failed one whose cooldown has passed.
+  def post_archive_build_blocked?
+    product_files_archives.entity_archives.alive.any? { !_1.failed_rebuild_due? }
+  end
+
+  def generate_post_archive!
+    return if post_archive_build_blocked? || !post_archive_buildable?
+
+    generate_entity_archive!
   end
 
   def targeted_at_purchased_item?(purchase)
@@ -746,6 +892,12 @@ class Installment < ApplicationRecord
   def unique_open_count
     # DDB GetItem is cheap; caching it pins a first-read zero while opens still stream in.
     dynamo_engagement_summary[:open_count]
+  end
+
+  # One BatchGetItem for a list of posts, instead of a GetItem round trip per row.
+  def self.preload_engagement_summaries!(installments)
+    summaries = EmailEngagementDynamoStore.summaries(installments.map(&:id))
+    installments.each { _1.dynamo_engagement_summary = summaries[_1.id] }
   end
 
   # One SUMMARY read serves both counters when a render misses both caches.
@@ -792,7 +944,12 @@ class Installment < ApplicationRecord
   # purchase_id) is the right key because AudienceMember collapses a buyer's multiple
   # purchases into one row keyed by (seller_id, email), so the email_info purchase
   # may not match the audience row's max(purchase_id).
-  def unopened_recipient_emails
+  #
+  # An Everyone post is the exception: it addresses followers and affiliates as well as buyers, and
+  # only its buyer recipients get purchase-keyed email_infos rows, so it is computed from the post's
+  # own sent_post_emails minus Dynamo's per-recipient opens (recorded for every post type).
+  def unopened_recipient_emails(deadline: nil)
+    return emailed_recipient_emails - dynamo_opened_recipient_emails(deadline:) if audience_type?
     return [] unless seller_or_product_or_variant_type?
 
     emailed_ids = emailed_recipient_purchase_ids
@@ -801,6 +958,33 @@ class Installment < ApplicationRecord
     emailed_emails = purchase_emails_for(emailed_ids)
     opened_emails = purchase_emails_for(opened_recipient_purchase_ids)
     (emailed_emails - opened_emails).to_a
+  end
+
+  # Emails this post has been sent to, written at the original send's handoff. A non-opener resend
+  # only targets a subset of them, so this stays the original recipient set however often it is resent.
+  def emailed_recipient_emails
+    sent_post_emails.distinct.pluck(:email).compact.map(&:downcase).to_set
+  end
+
+  # Emails of the people who have opened this post's email. The Dynamo item names the purchase,
+  # follower or affiliate the send addressed, so all three have to be resolved to reach the
+  # follower and affiliate recipients an Everyone post has. Named apart from the memoized
+  # `opened_recipient_emails(post_external_id)` above, which serves the purchase-keyed filters.
+  def dynamo_opened_recipient_emails(deadline: nil)
+    ids = EmailEngagementDynamoStore.opened_recipient_ids(id, deadline:)
+    emails_for(Purchase, ids[:purchase_ids])
+      .merge(emails_for(Follower, ids[:follower_ids]))
+      .merge(affiliate_emails_for(ids[:affiliate_ids]))
+  end
+
+  # Emails of the people who opened this post's email and never clicked it. A last-day note goes to
+  # them: they read the message, so it reached them and interested them, and they did not act on it.
+  # Read from the same Dynamo digests as the opens, so buyers, followers and affiliates all count.
+  def opened_non_clicker_emails(deadline: nil)
+    ids = EmailEngagementDynamoStore.opened_recipient_ids_without_click(id, deadline:)
+    emails_for(Purchase, ids[:purchase_ids])
+      .merge(emails_for(Follower, ids[:follower_ids]))
+      .merge(affiliate_emails_for(ids[:affiliate_ids]))
   end
 
   # Accepts a precomputed `candidates` list so callers that already have the unopened
@@ -822,9 +1006,10 @@ class Installment < ApplicationRecord
     resendable_to_non_openers_emails(candidates:).size
   end
 
-  # Whether a "resend to non-openers" blast is applicable to this post.
+  # Whether a "resend to non-openers" blast is applicable to this post. A post whose send
+  # expired and never reached anyone has no non-openers.
   def resendable_to_non_openers?
-    published? && send_emails? && seller_or_product_or_variant_type?
+    published? && send_emails? && (seller_or_product_or_variant_type? || audience_type?) && !never_reached_anyone?
   end
 
   def unique_click_count
@@ -1012,18 +1197,99 @@ class Installment < ApplicationRecord
     if (date = safe_parse_filter_date(created_before))
       params[:created_before] = date.in_time_zone(seller.timezone).end_of_day.iso8601
     end
+    if (date = safe_parse_filter_date(not_purchased_since))
+      params[:not_purchased_since] = date.in_time_zone(seller.timezone).iso8601
+    end
     params[:bought_from] = bought_from if bought_from.present?
     params[:affiliate_product_ids] = seller.products.where(unique_permalink: affiliate_products).ids if affiliate_products.present?
+    if waitlisted_products.present?
+      # An unresolved selection must match nobody: compact_blank! below would drop an empty list and send to every follower.
+      params[:waitlisted_product_ids] = seller.products.where(unique_permalink: waitlisted_products).ids.presence || [nil]
+    end
+
+    # A post that does not resolve, or an empty opener list, must match nobody: compact_blank!
+    # below would drop an empty list and send to everyone, while "" matches nobody.
+    params[:include_emails] = opened_recipient_emails(opened_post_id).presence || [""] if opened_post_id.present?
+
+    if not_clicked_post_id.present?
+      clicked_emails = clicked_recipient_emails(not_clicked_post_id)
+      if clicked_emails.nil?
+        params[:include_emails] = [""]
+      elsif clicked_emails.any?
+        params[:exclude_emails] = clicked_emails
+      end
+    end
 
     params.compact_blank!
+  end
+
+  # Emails of the buyers who clicked the referenced post's email, or nil when it is not one of
+  # the seller's posts. Resolved here, where a saved filter turns into query params, so the
+  # count the seller sees and the recipients a blast picks up go through one path.
+  def clicked_recipient_emails(post_external_id)
+    (@clicked_recipient_emails ||= {})[post_external_id] ||= begin
+      post = seller.installments.find_by_external_id(post_external_id)
+      post && purchase_emails_for(EmailEngagementDynamoStore.clicked_recipient_purchase_ids(post.id)).to_a
+    end
+  end
+
+  # Both lists are memoized per instance: each read scans a whole Dynamo partition, and one
+  # request, blast or launch card resolves the filters several times.
+  def opened_recipient_emails(post_external_id)
+    (@opened_recipient_emails ||= {})[post_external_id] ||= begin
+      post = seller.installments.find_by_external_id(post_external_id)
+      post ? purchase_emails_for(EmailEngagementDynamoStore.opened_recipient_purchase_ids(post.id)).to_a : []
+    end
   end
 
   def audience_members_count(limit = nil)
     AudienceMember.filter_count(seller_id:, params: audience_members_filter_params, limit:)
   end
 
+  def behavior_filtered? = opened_post_id.present? || not_clicked_post_id.present?
+
+  # The count a seller may see, for the saved filters or a per-type split of them; nil when withheld.
+  def displayed_audience_members_count(params = audience_members_filter_params)
+    count = AudienceMember.filter_count(seller_id:, params:)
+    behavior_filtered? && behavior_count_withheld?(count, params) ? nil : count
+  end
+
+  # Stored by SendPostBlastEmailsJob against the audience the send went to. A post sent before
+  # that was stored is held against today's audience.
+  def delivery_counts_withheld?(sent_count = customer_count.to_i)
+    return false unless send_emails? && behavior_filtered?
+    return json_data["delivery_counts_withheld"] if json_data.key?("delivery_counts_withheld")
+
+    behavior_count_withheld?(sent_count, audience_members_filter_params)
+  end
+
+  # A behavior segment is withheld when it, or the part of a wider audience it leaves out, is
+  # below the floor: the seller reads the wider count by turning a behavior filter off, so
+  # either side can single out a buyer. The block, when given, counts a wider audience's params.
+  def behavior_count_withheld?(count, params, &wider_count)
+    return true if count < MINIMUM_BEHAVIOR_SEGMENT_SIZE
+
+    wider_count ||= ->(wider_params) { AudienceMember.filter_count(seller_id:, params: wider_params) }
+    wider = [params.except(:include_emails, :exclude_emails)]
+    wider += [params.except(:include_emails), params.except(:exclude_emails)] if params.key?(:include_emails) && params.key?(:exclude_emails)
+    wider.any? { (wider_count.call(_1) - count).in?(1...MINIMUM_BEHAVIOR_SEGMENT_SIZE) }
+  end
+
+  # Sending to fewer would single those buyers out, and the sent count would give away the size
+  # the composer withholds.
+  def behavior_segment_below_floor?
+    send_emails? && behavior_filtered? &&
+      audience_members_count(MINIMUM_BEHAVIOR_SEGMENT_SIZE) < MINIMUM_BEHAVIOR_SEGMENT_SIZE
+  end
+
   def api_audience_members_count
-    audience_members_count
+    displayed_audience_members_count
+  rescue StandardError
+    nil
+  end
+
+  def api_recipients_count
+    delivery_counts_withheld? ? nil : customer_count
   rescue StandardError
     nil
   end
@@ -1053,11 +1319,34 @@ class Installment < ApplicationRecord
     end.reverse
   end
 
+  def never_reached_anyone?
+    regular = blasts.reject(&:resend?)
+    regular.any? { _1.expired_at.present? } && regular.none? { _1.completed_at.present? || _1.first_email_delivered_at.present? }
+  end
+
   def has_been_blasted? = blasts.loaded? ? blasts.any? : blasts.exists?
+
+  # The send whose state the seller sees; resends to non-openers have their own rows.
+  def latest_regular_blast = blasts.reject(&:resend?).max_by(&:requested_at)
+
+  # "draft", "scheduled", "published" (live without an email), or the latest blast's delivery status.
+  def delivery_state
+    if published_at.present?
+      blast = latest_regular_blast
+      return blast.delivery_status if blast&.requested_at.present?
+
+      return "published"
+    end
+    return "scheduled" if ready_to_publish?
+
+    "draft"
+  end
+
   def can_be_blasted? = send_emails? && !has_been_blasted?
 
   def featured_image_url
-    return nil if message.blank?
+    # Most posts open with text, and a profile grid asks this of up to 999 posts per render: skip the parse when no figure exists.
+    return nil if message.blank? || !message.include?("<figure")
 
     fragment = Nokogiri::HTML.fragment(message)
     first_element = fragment.element_children.first
@@ -1073,7 +1362,7 @@ class Installment < ApplicationRecord
     # becomes `Hello World`.
     spaced_message = message.split(%r{</p>|<br\s*/?>}i).join(" ")
 
-    strip_tags(spaced_message)
+    TextScrubber.plain_text(spaced_message)
       .squish
       .truncate(200, separator: " ", omission: "...")
   end
@@ -1144,9 +1433,13 @@ class Installment < ApplicationRecord
       return if deleted_at.present?
       return if abandoned_cart_type?
       return if single_recipient_email?
+      return if user.email_sending_override_active?
+      return if skip_sending_limit
 
       if audience_members_count(SENDING_LIMIT + 1) > SENDING_LIMIT && user.sales_cents_total < MINIMUM_SALES_CENTS_VALUE
-        errors.add(:base, "<a href='/help/article/269-balance-page' target='_blank' rel='noreferrer'>Sorry, you cannot send out more than #{SENDING_LIMIT} emails until you have $#{MINIMUM_SALES_CENTS_VALUE / 100} in total earnings.</a>".html_safe)
+        # Plain text only: this message is shown in surfaces that render it as text (the Inertia
+        # flash toast, the emails JSON APIs), where an anchor tag arrived as visible raw markup.
+        errors.add(:base, "Sorry, you cannot send out more than #{SENDING_LIMIT} emails until you have $#{MINIMUM_SALES_CENTS_VALUE / 100} in total earnings.")
       end
     end
 
@@ -1202,21 +1495,42 @@ class Installment < ApplicationRecord
     def send_email(recipient)
       cache_key = "post_sendgrid_api:post:#{id}-#{updated_at}-#{REVISION}"
       cache = Rails.cache.read(cache_key) || {}
-      PostEmailApi.process(post: self, recipients: [recipient], cache:)
+      args = { post: self, recipients: [recipient], cache: }
+      admission = FeatureAnnouncementNewsletterCutover.handoff_admission_for(self)
+      args[:handoff_admission] = admission if admission
+      # A follow that ended after the worker checked it is withheld at the handoff, which isn't a send either.
+      args[:on_withheld] = ->(_) { SentPostEmail.where(post_id: id, email: recipient[:email]).delete_all } if recipient[:follower]
+      PostEmailApi.process(**args)
       Rails.cache.write(cache_key, cache)
+    rescue FeatureAnnouncementNewsletterCutover::Retired, FeatureAnnouncementNewsletterCutover::AdmissionTimeout, PostFollowerHandoff::LockUnavailable
+      # Refused or timed out before the provider saw it, so the claim SentPostEmail.ensure_uniqueness committed
+      # isn't a send.
+      SentPostEmail.where(post_id: id, email: recipient[:email]).delete_all
+      raise
+    end
+
+    # What the moderation of a post reads: its name, its message, and the seller (whose own URLs are
+    # left out of the text). A precheck is reused only while all three are unchanged.
+    def content_moderation_fingerprint
+      Digest::SHA256.hexdigest([user&.id, name, message].to_json)
     end
 
     def content_moderation_check
+      return if @skip_content_moderation
       return if user&.vip_creator?
 
-      result = ContentModeration::ModerateRecordService.check(self, :post)
+      result = if @moderation_precheck&.fingerprint == content_moderation_fingerprint
+        @moderation_precheck.result
+      else
+        ContentModeration::ModerateRecordService.check(self, :post)
+      end
       return if result.passed
 
       # Workflows publish all their emails in one action, so the error must
       # name the flagged one — otherwise the seller has no way to tell which
       # of their emails to fix.
       noun = workflow_id.present? ? "email" : "post"
-      errors.add(:base, ContentModeration::ModerateRecordService.seller_message(result.reasons, noun, title: name))
+      errors.add(:base, ContentModeration::ModerateRecordService.seller_message(result.reasons, noun, title: name, empty_storefront: result.empty_storefront))
     end
 
     def normalize_tag(raw)
@@ -1247,9 +1561,28 @@ class Installment < ApplicationRecord
     # quietly abandon the primary key and scan the entire purchases table. Returns a Set
     # because every caller only needs membership/difference.
     def purchase_emails_for(purchase_ids)
+      emails_for(Purchase, purchase_ids)
+    end
+
+    # Same chunked lookup for any record whose email a Dynamo engagement item can name
+    # (a purchase, a follower, or the user behind an affiliate).
+    # An affiliate recipient is addressed by its Affiliate row id (post_blast_sending builds
+    # `Affiliate.new(id: member.affiliate_id)`), and that row's address is its affiliate user's.
+    def affiliate_emails_for(ids)
       emails = Set.new
-      purchase_ids.each_slice(PURCHASE_LOOKUP_BATCH_SIZE) do |ids_slice|
-        emails.merge(Purchase.where(id: ids_slice).pluck(:email).compact.map(&:downcase))
+      ids.each_slice(PURCHASE_LOOKUP_BATCH_SIZE) do |ids_slice|
+        Affiliate.where(id: ids_slice).includes(:affiliate_user).each do |affiliate|
+          email = affiliate.affiliate_user&.email
+          emails << email.downcase if email.present?
+        end
+      end
+      emails
+    end
+
+    def emails_for(relation, ids)
+      emails = Set.new
+      ids.each_slice(PURCHASE_LOOKUP_BATCH_SIZE) do |ids_slice|
+        emails.merge(relation.where(id: ids_slice).pluck(:email).compact.map(&:downcase))
       end
       emails
     end

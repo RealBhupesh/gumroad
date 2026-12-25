@@ -17,27 +17,9 @@ describe("Product Edit Rich Text Editor", type: :system, js: true) do
 
   include_context "with switching account to user as admin for seller"
 
-  def stub_iframely_oembed
-    cors_headers = {
-      "Access-Control-Allow-Origin" => "*",
-      "Access-Control-Allow-Methods" => "GET, OPTIONS",
-      "Access-Control-Allow-Headers" => "Accept, Content-Type, X-CSRF-Token, X-Requested-With",
-    }
-
-    proxy.stub(%r{\Ahttps://iframe\.ly:443/api/oembed\?}, method: :options).and_return(code: 204, headers: cors_headers)
-    proxy.stub(%r{\Ahttps://iframe\.ly:443/api/oembed\?}).and_return(lambda do |params, _headers, _body, _url, _method|
-      url = params.fetch("url").first
-      escaped_url = CGI.escape(url)
-      {
-        json: {
-          html: %(<iframe src="https://iframely.net/api/iframe?app=1&url=#{escaped_url}"></iframe>),
-          title: "Gumroad on X",
-          url:,
-          provider_name: "X",
-        },
-        headers: cors_headers,
-      }
-    end)
+  def stub_x_oembed
+    WebMock.stub_request(:get, %r{\Ahttps://publish\.x\.com/oembed}).
+      to_return(status: 200, headers: { "Content-Type" => "application/json" }, body: { author_name: "Gumroad", provider_name: "X" }.to_json)
   end
 
   it "instantly preview changes to product description" do
@@ -405,9 +387,9 @@ describe("Product Edit Rich Text Editor", type: :system, js: true) do
     expect(@product.reload.description).to include("https://example.com/2?q=hello")
   end
 
-  it "supports twitter embeds", billy: true do
+  it "supports twitter embeds" do
     tweet_url = "https://twitter.com/gumroad/status/1380521414818557955"
-    stub_iframely_oembed
+    stub_x_oembed
 
     visit("/products/#{@product.unique_permalink}/edit")
     rich_text_editor_input = find("[aria-label='Description']")
@@ -422,7 +404,25 @@ describe("Product Edit Rich Text Editor", type: :system, js: true) do
     sleep 1
     expect(rich_text_editor_input.find("iframe")[:src]).to include "1380521414818557955"
     save_change
-    expect(@product.reload.description).to include "iframely.net/api/iframe?app=1&amp;url=#{CGI.escape(tweet_url)}"
+    expect(@product.reload.description).to include "https://platform.twitter.com/embed/Tweet.html?dnt=true&amp;id=1380521414818557955"
+  end
+
+  it "keeps focus in the post URL field after the Insert menu closes" do
+    tweet_url = "https://x.com/gumroad/status/1743053631640006693"
+
+    visit("/products/#{@product.unique_permalink}/edit")
+    select_disclosure "Insert" do
+      click_on "X post"
+    end
+    expect(page).not_to have_disclosure("Insert")
+    within_modal do
+      expect(page).to have_field("Post URL", focused: true)
+    end
+    # Typed at whatever has focus, unlike fill_in, which focuses the field first.
+    page.send_keys(tweet_url)
+    within_modal do
+      expect(page).to have_field("Post URL", with: tweet_url)
+    end
   end
 
   it "supports button embeds" do
@@ -545,9 +545,9 @@ describe("Product Edit Rich Text Editor", type: :system, js: true) do
       expect(page).not_to have_button("Upload your files")
     end
 
-    it "supports embedding tweets", billy: true do
+    it "supports embedding tweets" do
       tweet_url = "https://x.com/gumroad/status/1743053631640006693"
-      stub_iframely_oembed
+      stub_x_oembed
 
       product = create(:product, user: seller)
       visit edit_link_path(product) + "/content"
@@ -560,18 +560,38 @@ describe("Product Edit Rich Text Editor", type: :system, js: true) do
         click_on "Insert"
       end
       sleep 0.5 # wait for the editor to update the content
-      escaped_url = CGI.escape(tweet_url)
-      iframely_base = "https://iframely.net/api/iframe"
+      tweet_frame = "https://platform.twitter.com/embed/Tweet.html?dnt=true&id=1743053631640006693"
 
-      expect(rich_text_editor_input.find("iframe")[:src]).to include(iframely_base)
-      expect(rich_text_editor_input.find("iframe")[:src]).to include("url=#{escaped_url}")
+      expect(rich_text_editor_input.find("iframe")[:src]).to eq(tweet_frame)
 
       save_change
 
       description = product.reload.rich_contents.first.description.first
       expect(description["type"]).to eq("raw")
-      expect(description["attrs"]["html"]).to include(iframely_base)
-      expect(description["attrs"]["html"]).to include("url=#{escaped_url}")
+      expect(description["attrs"]["html"]).to include(tweet_frame.sub("&", "&amp;"))
+      expect(description["attrs"]["title"]).to eq("Gumroad on X")
+    end
+
+    it "selects a non-video embed on click so Backspace removes it and keeps its neighbours" do
+      product = create(:product, user: seller)
+      file = create(:product_file, display_name: "Workbook", link: product)
+      create(:product_rich_content, entity: product, description: [
+               { "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Intro" }] },
+               { "type" => "raw", "attrs" => { "html" => %(<iframe src="about:blank"></iframe>), "title" => "Flipbook", "url" => "https://heyzine.com/flip-book/x.html" } },
+               { "type" => "fileEmbed", "attrs" => { "id" => file.external_id, "uid" => SecureRandom.uuid } },
+             ])
+      visit edit_link_path(product) + "/content"
+
+      expect(page).to have_selector(".tiptap__raw")
+      expect(page).to_not have_selector(".outline-accent .tiptap__raw")
+      find("[aria-label='Content editor'] .tiptap__raw").click
+      expect(page).to have_selector(".outline-accent .tiptap__raw")
+      send_keys(:backspace)
+      expect(page).to_not have_selector(".tiptap__raw")
+      expect(page).to have_embed(name: "Workbook")
+
+      save_change
+      expect(product.reload.rich_contents.first.description.map { _1["type"] }).to eq(["paragraph", "fileEmbed"])
     end
   end
 
@@ -700,7 +720,7 @@ describe("Product Edit Rich Text Editor", type: :system, js: true) do
     end
   end
 
-  describe "More like this block" do
+  describe "More like this block", :elasticsearch_wait_for_refresh do
     let(:product) { create(:product, user: seller) }
     before { visit edit_link_path(product) + "/content" }
 
@@ -709,7 +729,7 @@ describe("Product Edit Rich Text Editor", type: :system, js: true) do
         click_on "More like this"
       end
 
-      expect(page).to have_selector("h2", text: "Customers who bought this product also bought")
+      expect(page).to have_selector("h2", text: "More from this creator")
 
       within ".node-moreLikeThis" do
         wait_for_ajax
@@ -1142,6 +1162,38 @@ describe("Product Edit Rich Text Editor", type: :system, js: true) do
           toggle_disclosure "Actions", expand: false
         end
       end
+    end
+
+    it "deletes the requested file after moving another file into a folder" do
+      target_file = create(:product_file, display_name: "File to delete", link: @product)
+      rich_content.update!(description: rich_content.description + [
+        { "type" => "fileEmbed", "attrs" => { "id" => target_file.external_id, "uid" => SecureRandom.uuid } }
+      ])
+      visit edit_link_path(@product) + "/content"
+
+      within find_embed(name: "First file").hover do
+        select_disclosure "Actions" do
+          click_on "Move to folder..."
+          click_on "Folder 1"
+        end
+      end
+      expect(page).to have_alert(text: 'Moved "First file" to "Folder 1".')
+
+      within find_embed(name: "File to delete").hover do
+        find_button("Actions").click(x: 4, y: 4, offset: :top_left)
+      end
+      page.document.click_on "Delete"
+      expect(page).to_not have_embed(name: "File to delete")
+      toggle_file_group "Folder 1"
+      within_file_group "Folder 1" do
+        expect(page).to have_embed(name: "First file")
+        expect(page).to have_embed(name: "Second file")
+        expect(page).to have_embed(name: "Third file")
+      end
+
+      save_change
+      expect(target_file.reload).to be_deleted
+      expect([file1, file2, file3].map { _1.reload.deleted? }).to eq([false, false, false])
     end
 
     it "supports moving non-nested file embeds to existing folders" do

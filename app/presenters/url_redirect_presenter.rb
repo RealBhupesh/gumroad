@@ -14,15 +14,19 @@ class UrlRedirectPresenter
 
   attr_reader :url_redirect, :logged_in_user, :product, :purchase
 
-  def initialize(url_redirect:, logged_in_user: nil)
+  # `buyer_verified:` says whether the request has cleared the email gate. The confirm page never
+  # has; the expired, rental-expired and inactive-membership pages are reached by the token alone,
+  # so their caller passes what the gate would decide. Left nil, it follows the reason code.
+  def initialize(url_redirect:, logged_in_user: nil, buyer_verified: nil)
     @url_redirect = url_redirect
+    @buyer_verified = buyer_verified
     @logged_in_user = logged_in_user
     @product = url_redirect.referenced_link
     @purchase = url_redirect.purchase
   end
 
   def download_attributes
-    files = url_redirect.alive_product_files.includes(:alive_subtitle_files).with_attached_thumbnail.in_order
+    files = url_redirect.alive_product_files.includes(:alive_subtitle_files, :product_build).with_attached_thumbnail.in_order
     folder_ids_with_files = files.map(&:folder_id).compact
     product_folders = url_redirect.referenced_link&.product_folders&.where(id: folder_ids_with_files)&.in_order || []
     commission = purchase&.commission
@@ -44,13 +48,16 @@ class UrlRedirectPresenter
   def download_page_with_content_props(extra_props = {})
     {
       content: content_props,
-      product_has_third_party_analytics: purchase&.link&.has_third_party_analytics?("receipt"),
+      product_has_third_party_analytics: product_with_seller&.has_third_party_analytics?("receipt"),
       seller_analytics: seller_analytics_props,
+      video_casting_enabled: url_redirect.video_casting_enabled?,
     }.merge(download_page_layout_props).merge(extra_props)
   end
 
   def download_page_without_content_props(extra_props = {})
-    download_page_layout_props(email_confirmation_required: extra_props[:content_unavailability_reason_code] == CONTENT_UNAVAILABILITY_REASON_CODES[:email_confirmation_required]).merge(extra_props)
+    buyer_verified = @buyer_verified
+    buyer_verified = extra_props[:content_unavailability_reason_code] != CONTENT_UNAVAILABILITY_REASON_CODES[:email_confirmation_required] if buyer_verified.nil?
+    download_page_layout_props(buyer_verified:).merge(extra_props)
   end
 
   def stream_page_props(product_file:)
@@ -61,8 +68,10 @@ class UrlRedirectPresenter
       index_to_play: videos_playlist[:index_to_play].to_i,
       url_redirect_id: url_redirect.external_id,
       purchase_id: purchase&.external_id,
-      should_show_transcoding_notice: logged_in_user == url_redirect.seller && !url_redirect.with_product_files.has_been_transcoded?,
-      transcode_on_first_sale: product_file.link&.transcode_videos_on_purchase.present?
+      should_show_transcoding_notice: show_transcoding_notice?,
+      transcode_on_first_sale: product_file.link&.transcode_videos_on_purchase.present?,
+      video_casting_enabled: url_redirect.video_casting_enabled?,
+      token: url_redirect.token,
     }
   end
 
@@ -86,7 +95,11 @@ class UrlRedirectPresenter
       PurchaseSellerAnalyticsPresenter.new(purchase).props
     end
 
-    def download_page_layout_props(email_confirmation_required: false)
+    def product_with_seller
+      purchase.link if purchase&.link&.user
+    end
+
+    def download_page_layout_props(buyer_verified: true)
       review = purchase&.original_product_review
       call = purchase&.call
 
@@ -100,8 +113,12 @@ class UrlRedirectPresenter
           id: purchase.external_id,
           # The purchase the receipt and invoice links point at; equal to `id` for a one-off purchase.
           receipt_purchase_id: receipt_purchase&.external_id,
-          email: email_confirmation_required ? nil : purchase.email,
-          email_digest: purchase.email_digest,
+          # The email and the digest derived from it stay off the page until the request proves
+          # it is the buyer's: the digest authorises writing the buyer's review.
+          email: buyer_verified ? purchase.email : nil,
+          free: purchase.free_purchase?,
+          seller_name: purchase.seller.name_or_username,
+          email_digest: buyer_verified ? purchase.email_digest : nil,
           created_at: purchase.created_at,
           is_archived: purchase.is_archived,
           # Whether an invoice can be produced at all for the purchase the receipt/invoice links
@@ -116,11 +133,12 @@ class UrlRedirectPresenter
           product_id: purchase.link&.external_id,
           product_name: purchase.link&.name,
           variant_id: url_redirect.with_product_files&.is_a?(BaseVariant) ? url_redirect.with_product_files.external_id : nil,
-          product_long_url: purchase.link&.long_url,
+          product_long_url: product_with_seller&.long_url,
           allows_review: purchase.allows_review?,
           product_available: !purchase.link&.deleted?,
           disable_reviews_after_year: purchase.seller.disable_reviews_after_year?,
           review: review.present? ? ProductReviewPresenter.new(review).review_form_props : nil,
+          review_account_name: purchase.rater_account_name,
           membership: purchase.subscription.present? ? {
             has_active_subscription: purchase.has_active_subscription?,
             subscription_id: purchase.subscription.external_id,
@@ -166,6 +184,7 @@ class UrlRedirectPresenter
       {
         license:,
         content_items: download_attributes[:content_items],
+        **commission_deliverables_props,
         bundle_products: bundle_product_props,
         rich_content_pages:,
         last_content_page_id: purchase&.last_content_page_id,
@@ -178,19 +197,24 @@ class UrlRedirectPresenter
         community_chat_url:,
         ios_app_url: IOS_APP_STORE_URL,
         android_app_url: ANDROID_APP_STORE_URL,
-        download_all_button: product_files.any? && url_redirect.with_product_files&.is_a?(Installment) && url_redirect.with_product_files&.is_downloadable? && url_redirect.entity_archive ? {
-          files: JSON.parse(url_redirect.product_files_hash),
+        download_all_button: product_files.any? && url_redirect.with_product_files.is_a?(Installment) && url_redirect.with_product_files.post_archive_buildable? ? {
+          name: url_redirect.with_product_files.name,
         } : nil,
       }
     end
 
-    # The members a bundle's own download page links to. Only populated for a bundle parent whose
-    # buyer has no account: everyone else is redirected to /library before this renders.
+    # A bundle link has no files of its own. Members already in a library are reached
+    # through /library. Once this purchase is claimed, only a same-email unclaimed member
+    # stays listed: the member URL is the access token.
     def bundle_product_props
-      return [] unless purchase&.is_bundle_purchase? && purchase.purchaser_id.nil?
+      return [] unless purchase&.is_bundle_purchase?
 
       purchase.product_purchases.filter_map do |member|
         next unless member.has_content?
+        if purchase.purchaser_id.present?
+          next if member.purchaser_id.present?
+          next unless purchase.email.present? && member.email.to_s.casecmp?(purchase.email)
+        end
 
         {
           id: member.link.external_id,
@@ -256,17 +280,25 @@ class UrlRedirectPresenter
 
     def map_file(file)
       media_location = media_locations_by_file[file.id]
+      download_url = url_redirect.is_file_downloadable?(file) ? url_redirect_download_product_files_path(url_redirect.token, { product_file_ids: [file.external_id] }) : nil
+      # A promoted web build's zip is labelled for the buyer; every hand-uploaded file leaves it nil.
+      web_build = file.is_a?(ProductFile) ? file.web_build_summary(purchase) : nil
 
       {
         type: "file",
         file_name: file.name_displayable,
         description: file.description,
         extension: file.display_extension,
+        web_build:,
         file_size: file.size,
         pagelength: (file.epub? ? nil : file.pagelength),
         duration: file.duration,
         id: file.external_id,
-        download_url: url_redirect.is_file_downloadable?(file) ? url_redirect_download_product_files_path(url_redirect.token, { product_file_ids: [file.external_id] }) : nil,
+        download_url:,
+        # The shared folder ZIP skips stream_only files, including ones this buyer was granted.
+        archivable: file.archivable?,
+        # The original, not the thumbnail: texture buyers judge texel detail at 1:1.
+        view_url: file.browser_renderable_image? ? download_url : nil,
         stream_url: file.streamable? ? url_redirect_stream_page_for_product_file_path(url_redirect.token, file.external_id) : nil,
         kindle_data: file.can_send_to_kindle? && !file.try(:hide_kindle_and_read_buttons?) ?
                        { email: logged_in_user&.kindle_email, icon_url: ActionController::Base.helpers.image_path("white-15.png") } :
@@ -274,11 +306,19 @@ class UrlRedirectPresenter
         latest_media_location: file.media_location_for_download_page(media_location),
         content_length: file.content_length,
         isbn: file.isbn,
-        read_url: file.browser_readable? && !file.try(:hide_kindle_and_read_buttons?) ? (
+        # A file with downloads disabled keeps its reader: for a document that is the only
+        # way to open it, whatever the seller's button opt-out says.
+        read_url: file.browser_readable? && (!file.try(:hide_kindle_and_read_buttons?) || file.try(:stream_only?)) ? (
           file.is_a?(Link) ? url_redirect_read_url(url_redirect.token) : file.is_a?(ProductFile) ? url_redirect_read_for_product_file_path(url_redirect.token, file.external_id) : nil
         ) : nil,
         external_link_url: file.external_link? ? file.url : nil,
-        subtitle_files: file.alive_subtitle_files.map do |subtitle_file|
+        subtitle_files: file.alive_subtitle_files.filter_map do |subtitle_file|
+          signed_url = file.safe_signed_download_url(subtitle_file.s3_key, subtitle_file.s3_filename, is_video: true)
+          # A subtitle whose stored object is gone is left out of the page, as in ProductFile#as_json
+          # and #subtitle_files_for_mobile. Raising here failed the whole download page for every
+          # file in the product (Sentry GUMROAD-2F7).
+          next if signed_url.nil?
+
           {
             url: subtitle_file.url,
             file_name: subtitle_file.s3_display_name,
@@ -286,7 +326,7 @@ class UrlRedirectPresenter
             language: subtitle_file.language,
             file_size: subtitle_file.size,
             download_url: url_redirect_download_subtitle_file_path(url_redirect.token, file.external_id, subtitle_file.external_id),
-            signed_url: file.signed_download_url_for_s3_key_and_filename(subtitle_file.s3_key, subtitle_file.s3_filename, is_video: true),
+            signed_url:,
             # What the video player should load as the caption track: the
             # serve-time SRT→VTT conversion endpoint, which returns WebVTT with
             # explicit centered cue positioning so iOS Safari's native caption
@@ -309,12 +349,23 @@ class UrlRedirectPresenter
       }
     end
 
+    def show_transcoding_notice?
+      logged_in_user.present? && logged_in_user == url_redirect.seller && !url_redirect.with_product_files.has_been_transcoded?
+    end
+
     def video_transcoding_info
       return unless url_redirect.rich_content_json.present?
       return unless url_redirect.alive_product_files.any?(&:streamable?)
-      return unless logged_in_user == url_redirect.seller && !url_redirect.with_product_files.has_been_transcoded?
+      return unless show_transcoding_notice?
 
       { transcode_on_first_sale: product&.transcode_videos_on_purchase.present? }
+    end
+
+    def commission_deliverables_props
+      commission = purchase&.commission
+      return {} unless commission&.is_completed?
+
+      { commission_deliverables: commission.files.map { |file| map_commission_file(file) } }
     end
 
     def media_locations_by_file
@@ -332,6 +383,7 @@ class UrlRedirectPresenter
         duration: nil,
         id: file.signed_id,
         download_url: file.blob.url,
+        view_url: nil,
         stream_url: nil,
         kindle_data: nil,
         latest_media_location: nil,

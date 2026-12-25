@@ -44,6 +44,32 @@ describe Checkout::DiscountsController do
       expect(props["products"]).to all(have_key("name"))
       expect(props["products"]).to all(have_key("archived"))
     end
+
+    it "shows the flash sale entry point only to sellers with the flag" do
+      # Pin the assignment: for_seller! freezes `marketing_holdout` from a hash of the
+      # seller's auto-increment id, so ~20% of the ids CI happens to allocate for
+      # `named_seller` land in the holdout, where flash_sale_enabled is false whatever the
+      # flag says — that is the green-locally/red-in-CI split this example used to have.
+      create(:marketing_holdout_assignment, user: seller, marketing_holdout: false)
+
+      get :index
+      props = JSON.parse(CGI.unescapeHTML(response.body.match(/data-page="([^"]*)"/)[1]))["props"]
+      expect(props["flash_sale_enabled"]).to eq(false)
+
+      Feature.activate_user(:flash_sale, seller)
+      get :index
+      props = JSON.parse(CGI.unescapeHTML(response.body.match(/data-page="([^"]*)"/)[1]))["props"]
+      expect(props["flash_sale_enabled"]).to eq(true)
+    end
+
+    it "does not show the flash sale entry point to a holdout seller even with the flag on" do
+      create(:marketing_holdout_assignment, user: seller, marketing_holdout: true)
+      Feature.activate_user(:flash_sale, seller)
+
+      get :index
+      props = JSON.parse(CGI.unescapeHTML(response.body.match(/data-page="([^"]*)"/)[1]))["props"]
+      expect(props["flash_sale_enabled"]).to eq(false)
+    end
   end
 
   describe "GET paged" do
@@ -60,6 +86,40 @@ describe Checkout::DiscountsController do
     it_behaves_like "authorize called for action", :get, :paged do
       let(:policy_klass) { Checkout::OfferCodePolicy }
       let(:record) { OfferCode }
+    end
+
+    it "loads every offer code's options and their categories in one query each" do
+      stub_const("Checkout::DiscountsController::PER_PAGE", 3)
+      product = create(:product, user: seller)
+      offer_codes.each do |offer_code|
+        option = create(:variant, variant_category: create(:variant_category, link: product))
+        offer_code.update!(universal: false, products: [product], variants: [option])
+      end
+
+      category_queries = nil
+      option_queries = count_queries(matching: /offer_codes_variants/) do
+        category_queries = count_queries(matching: /FROM `variant_categories`/) { get :paged, params: { page: 1 } }
+      end
+
+      expect([option_queries, category_queries]).to eq([1, 1])
+      expect(response.parsed_body["offer_codes"].size).to eq(3)
+    end
+
+    it "loads every offer code's ownership options and their categories in one query each" do
+      stub_const("Checkout::DiscountsController::PER_PAGE", 3)
+      product = create(:product, user: seller)
+      offer_codes.each do |offer_code|
+        option = create(:variant, variant_category: create(:variant_category, link: product))
+        offer_code.update!(existing_customers_only: true, ownership_variants: [option])
+      end
+
+      category_queries = nil
+      option_queries = count_queries(matching: /offer_codes_ownership_variants/) do
+        category_queries = count_queries(matching: /FROM `variant_categories`/) { get :paged, params: { page: 1 } }
+      end
+
+      expect([option_queries, category_queries]).to eq([1, 1])
+      expect(response.parsed_body["offer_codes"].map { _1["ownership_option_ids_by_product"] }).to all(match(ObfuscateIds.encrypt(product.id) => [an_instance_of(String)]))
     end
 
     it "returns HTTP success and renders correct JSON response" do
@@ -148,6 +208,14 @@ describe Checkout::DiscountsController do
       let(:record) { offer_code }
     end
 
+    it "raises RecordNotFound for another seller's offer code" do
+      other_code = create(:offer_code)
+
+      expect do
+        get :statistics, params: { id: other_code.external_id }, as: :json
+      end.to raise_error(ActiveRecord::RecordNotFound)
+    end
+
     it "returns the offer code's statistics" do
       get :statistics, params: { id: offer_code.external_id }, as: :json
 
@@ -230,6 +298,38 @@ describe Checkout::DiscountsController do
     it_behaves_like "authorize called for action", :post, :create do
       let(:policy_klass) { Checkout::OfferCodePolicy }
       let(:record) { OfferCode }
+    end
+
+    it "saves the auto apply toggle and sale label" do
+      post :create, params: {
+        name: "BF", code: "bf30", amount_percentage: 30, universal: true, selected_product_ids: [],
+        auto_apply: true, sale_label: "  Black Friday ",
+      }, as: :json
+
+      expect(response.parsed_body["success"]).to eq(true)
+      offer_code = seller.offer_codes.find_by(code: "bf30")
+      expect(offer_code.auto_apply).to eq(true)
+      expect(offer_code.sale_label).to eq("Black Friday")
+      expect(response.parsed_body["offer_codes"].first).to include("auto_apply" => true, "sale_label" => "Black Friday")
+    end
+
+    it "refuses a second auto-applied code with a clear message" do
+      seller.offer_codes.create!(code: "first", amount_percentage: 10, universal: true, products: [], auto_apply: true)
+
+      post :create, params: { name: "BF", code: "bf30", amount_percentage: 30, universal: true, selected_product_ids: [], auto_apply: true }, as: :json
+
+      expect(response.parsed_body["success"]).to eq(false)
+      expect(response.parsed_body["error_message"]).to include("already applied automatically")
+    end
+
+    it "saves an auto-applied code with no dates once the previous one has ended" do
+      seller.offer_codes.create!(code: "ended", amount_percentage: 10, universal: true, products: [], auto_apply: true,
+                                 valid_at: 2.weeks.ago, expires_at: 1.week.ago)
+
+      post :create, params: { name: "BF", code: "bf30", amount_percentage: 30, universal: true, selected_product_ids: [], auto_apply: true }, as: :json
+
+      expect(response.parsed_body["success"]).to eq(true)
+      expect(seller.offer_codes.find_by(code: "bf30").auto_apply).to eq(true)
     end
 
     it "returns HTTP success and creates an offer code" do
@@ -349,6 +449,52 @@ describe Checkout::DiscountsController do
         expect(offer_code.universal).to eq(false)
         expect(offer_code.products).to eq([@product1])
         expect(offer_code.excluded_products).to eq([])
+      end
+    end
+
+    context "when the offer code is limited to specific options" do
+      it "saves a version and a sku, and drops an option from a product the code does not cover" do
+        product = create(:product, user: seller)
+        other = create(:product, user: seller)
+        tier = create(:variant, variant_category: create(:variant_category, link: product))
+        sku = create(:sku, link: product)
+        foreign = create(:variant, variant_category: create(:variant_category, link: other))
+        expect(tier.link_id).to be_nil
+
+        expect do
+          post :create, params: {
+            name: "Tier only",
+            code: "tieronly",
+            amount_percentage: 100,
+            currency_type: nil,
+            universal: false,
+            selected_product_ids: [product.external_id],
+            selected_option_ids: [tier.external_id, sku.external_id, foreign.external_id],
+          }, as: :json
+        end.to change { seller.offer_codes.count }.by(1)
+
+        expect(response.parsed_body["success"]).to eq(true), response.body
+        expect(seller.offer_codes.find_by!(code: "tieronly").variants).to contain_exactly(tier, sku)
+      end
+
+      it "preserves the scope if an option is deleted before saving" do
+        product = create(:product, user: seller)
+        tier = create(:variant, variant_category: create(:variant_category, link: product))
+        removed = create(:variant, variant_category: tier.variant_category, name: "Early bird")
+        removed.mark_deleted!
+
+        post :create, params: {
+          name: "Live only",
+          code: "liveonly",
+          amount_percentage: 100,
+          currency_type: nil,
+          universal: false,
+          selected_product_ids: [product.external_id],
+          selected_option_ids: [tier.external_id, removed.external_id],
+        }, as: :json
+
+        expect(response.parsed_body["success"]).to eq(true), response.body
+        expect(seller.offer_codes.find_by!(code: "liveonly").variants).to contain_exactly(tier, removed)
       end
     end
 
@@ -480,6 +626,51 @@ describe Checkout::DiscountsController do
                                                                      ])
       end
 
+      it "limits the ownership requirement to one option" do
+        owned_product = create(:product, user: seller)
+        owned_option = create(:variant, variant_category: create(:variant_category, link: owned_product))
+
+        expect do
+          post :create, params: {
+            name: "Option renewal",
+            code: "optionrenew",
+            amount_percentage: 50,
+            currency_type: nil,
+            universal: false,
+            selected_product_ids: [subject_product.external_id],
+            existing_customers_only: true,
+            ownership_product_ids: [],
+            ownership_option_ids: [owned_option.external_id],
+          }, as: :json
+        end.to change { seller.offer_codes.count }.by(1)
+
+        expect(response.parsed_body["success"]).to eq(true), response.body
+        offer_code = seller.offer_codes.find_by!(code: "optionrenew")
+        expect(offer_code.ownership_products).to be_empty
+        expect(offer_code.ownership_variants).to contain_exactly(owned_option)
+      end
+
+      it "drops an option that belongs to another seller" do
+        owned_product = create(:product, user: seller)
+        owned_option = create(:variant, variant_category: create(:variant_category, link: owned_product))
+        foreign_option = create(:variant, variant_category: create(:variant_category, link: create(:product)))
+
+        post :create, params: {
+          name: "Option renewal",
+          code: "optionrenew",
+          amount_percentage: 50,
+          currency_type: nil,
+          universal: false,
+          selected_product_ids: [subject_product.external_id],
+          existing_customers_only: true,
+          ownership_product_ids: [],
+          ownership_option_ids: [owned_option.external_id, foreign_option.external_id],
+        }, as: :json
+
+        expect(response.parsed_body["success"]).to eq(true), response.body
+        expect(seller.offer_codes.find_by!(code: "optionrenew").ownership_variants).to contain_exactly(owned_option)
+      end
+
       it "creates a tiered offer code without an existing-customers flag" do
         expect do
           post :create, params: {
@@ -508,6 +699,47 @@ describe Checkout::DiscountsController do
                                                                      ])
       end
     end
+    context "when limited to new customers" do
+      let(:subject_product) { create(:product, user: seller, price_cents: 2_00) }
+
+      it "creates a new-customers-only offer code" do
+        expect do
+          post :create, params: {
+            name: "Welcome offer",
+            code: "welcome",
+            amount_percentage: 25,
+            currency_type: nil,
+            universal: false,
+            selected_product_ids: [subject_product.external_id],
+            new_customers_only: true,
+          }, as: :json
+        end.to change { seller.offer_codes.count }.by(1)
+
+        expect(response.parsed_body["success"]).to eq(true)
+        offer_code = seller.offer_codes.last
+        expect(offer_code.new_customers_only?).to eq(true)
+        expect(offer_code.existing_customers_only?).to eq(false)
+      end
+
+      it "returns the validation error when the code is limited to both new and existing customers" do
+        expect do
+          post :create, params: {
+            name: "Contradictory",
+            code: "contradictory",
+            amount_percentage: 25,
+            currency_type: nil,
+            universal: false,
+            selected_product_ids: [subject_product.external_id],
+            existing_customers_only: true,
+            new_customers_only: true,
+            ownership_product_ids: [subject_product.external_id],
+          }, as: :json
+        end.not_to change { seller.offer_codes.count }
+
+        expect(response.parsed_body["success"]).to eq(false)
+        expect(response.parsed_body["error_message"]).to eq("A discount code can't be limited to new customers and existing customers at the same time.")
+      end
+    end
   end
 
   describe "PUT update" do
@@ -518,6 +750,17 @@ describe Checkout::DiscountsController do
       let(:policy_klass) { Checkout::OfferCodePolicy }
       let(:record) { offer_code }
       let(:request_params) { { id: offer_code.external_id } }
+    end
+
+    it "turns auto apply and the label on and off" do
+      universal = create(:offer_code, user: seller, products: [], universal: true, code: "uni", amount_percentage: 10, currency_type: nil)
+
+      put :update, params: { id: universal.external_id, universal: true, selected_product_ids: [], auto_apply: true, sale_label: "Easter" }, as: :json
+      expect(response.parsed_body["success"]).to eq(true)
+      expect(universal.reload).to have_attributes(auto_apply: true, sale_label: "Easter")
+
+      put :update, params: { id: universal.external_id, universal: true, selected_product_ids: [], auto_apply: false, sale_label: nil }, as: :json
+      expect(universal.reload).to have_attributes(auto_apply: false, sale_label: nil)
     end
 
     it "returns HTTP success and updates the offer code" do
@@ -635,6 +878,31 @@ describe Checkout::DiscountsController do
       expect(offer_code.products).to eq([subject_product])
     end
 
+    it "drops option restrictions for products removed by a partial update" do
+      subject_product = create(:product, user: seller)
+      option = create(:variant, variant_category: create(:variant_category, link: subject_product))
+      offer_code.update!(universal: false, products: [subject_product], variants: [option])
+      replacement = create(:product, user: seller)
+
+      put :update, params: { id: offer_code.external_id, selected_product_ids: [replacement.external_id] }, as: :json
+
+      expect(response.parsed_body["success"]).to eq(true)
+      expect(offer_code.reload.products).to eq([replacement])
+      expect(offer_code.variants).to be_empty
+    end
+
+    it "preserves a deleted option when editing the discount name" do
+      subject_product = create(:product, user: seller)
+      option = create(:variant, variant_category: create(:variant_category, link: subject_product))
+      offer_code.update!(universal: false, products: [subject_product], variants: [option])
+      option.mark_deleted!
+
+      put :update, params: { id: offer_code.external_id, name: "Renamed", selected_option_ids: [option.external_id] }, as: :json
+
+      expect(response.parsed_body["success"]).to eq(true)
+      expect(offer_code.reload.variants).to eq([option])
+    end
+
     it "preserves a percentage offer code's amount on a partial update that omits both amount keys" do
       percent_code = create(:percentage_offer_code, user: seller, code: "CODE1")
 
@@ -700,6 +968,63 @@ describe Checkout::DiscountsController do
       expect(offer_code.name).to eq("Renamed discount")
       expect(offer_code.existing_customers_only?).to eq(true)
       expect(offer_code.ownership_products).to eq([owned_product])
+    end
+
+    it "preserves the ownership options when a partial update omits them" do
+      owned_product = create(:product, user: seller)
+      owned_option = create(:variant, variant_category: create(:variant_category, link: owned_product))
+      subject_product = create(:product, user: seller, price_cents: 2_00)
+      offer_code.update!(
+        products: [subject_product],
+        ownership_products: [],
+        ownership_variants: [owned_option],
+        existing_customers_only: true,
+        amount_cents: nil,
+        amount_percentage: 25,
+        duration_in_billing_cycles: nil,
+      )
+
+      put :update, params: {
+        id: offer_code.external_id,
+        name: "Renamed discount",
+        amount_percentage: 25,
+        existing_customers_only: true,
+      }, as: :json
+
+      expect(response).to be_successful
+      expect(response.parsed_body["success"]).to eq(true), response.body
+
+      expect(offer_code.reload.ownership_variants).to contain_exactly(owned_option)
+    end
+
+    it "replaces the ownership options when the form submits an empty list" do
+      owned_product = create(:product, user: seller)
+      owned_option = create(:variant, variant_category: create(:variant_category, link: owned_product))
+      subject_product = create(:product, user: seller, price_cents: 2_00)
+      offer_code.update!(
+        products: [subject_product],
+        ownership_products: [owned_product],
+        ownership_variants: [owned_option],
+        existing_customers_only: true,
+        amount_cents: nil,
+        amount_percentage: 25,
+        duration_in_billing_cycles: nil,
+      )
+
+      put :update, params: {
+        id: offer_code.external_id,
+        name: "Renamed discount",
+        amount_percentage: 25,
+        existing_customers_only: true,
+        ownership_product_ids: [owned_product.external_id],
+        ownership_option_ids: [],
+      }, as: :json
+
+      expect(response.parsed_body["success"]).to eq(true), response.body
+
+      offer_code.reload
+      expect(offer_code.ownership_products).to eq([owned_product])
+      expect(offer_code.ownership_variants).to be_empty
     end
 
     it "keeps exclusions for deleted products when their ids are resubmitted" do
@@ -782,6 +1107,30 @@ describe Checkout::DiscountsController do
       expect(offer_code.ownership_products).to eq([])
       expect(offer_code.ownership_duration_tiers).to eq(nil)
       expect(offer_code.amount_percentage).to eq(25)
+    end
+
+    it "switches an existing-customer code to new customers only" do
+      owned_product = create(:product, user: seller)
+      subject_product = create(:product, user: seller, price_cents: 2_00)
+      offer_code.update!(products: [subject_product], ownership_products: [owned_product], existing_customers_only: true, duration_in_billing_cycles: nil)
+
+      put :update, params: {
+        id: offer_code.external_id,
+        name: "Discount 1",
+        amount_percentage: 10,
+        currency_type: nil,
+        universal: false,
+        selected_product_ids: [subject_product.external_id],
+        existing_customers_only: false,
+        new_customers_only: true,
+        ownership_product_ids: [],
+      }, as: :json
+
+      expect(response.parsed_body["success"]).to eq(true)
+      offer_code.reload
+      expect(offer_code.new_customers_only?).to eq(true)
+      expect(offer_code.existing_customers_only?).to eq(false)
+      expect(offer_code.ownership_products).to eq([])
     end
 
     context "when the offer code has several products" do
@@ -908,6 +1257,26 @@ describe Checkout::DiscountsController do
         expect(response.parsed_body["error_message"]).to eq("This discount code is currently set as the default discount for one or more active or archived products. Please remove it from all products before deleting.")
 
         expect(offer_code.reload.deleted_at).to be_nil
+      end
+    end
+
+    context "when the offer code has lapsed and is set as a default on a product" do
+      let(:offer_code) { create(:offer_code, user: seller, valid_at: 2.days.ago, expires_at: 1.day.ago) }
+      let(:product) { create(:product, user: seller) }
+
+      before do
+        offer_code.products << product
+        product.update_column(:default_offer_code_id, offer_code.id)
+      end
+
+      it "deletes it and detaches it from that product" do
+        delete :destroy, params: { id: offer_code.external_id }, as: :json
+
+        expect(response).to be_successful
+        expect(response.parsed_body["success"]).to eq(true)
+
+        expect(offer_code.reload.deleted_at).to_not be_nil
+        expect(product.reload.default_offer_code_id).to be_nil
       end
     end
 

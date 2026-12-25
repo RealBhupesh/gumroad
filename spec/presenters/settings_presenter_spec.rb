@@ -15,7 +15,7 @@ describe SettingsPresenter do
     context "with owner as logged in user" do
       it "returns correct pages" do
         expect(presenter.pages).to eq(
-          %w(main team payments billing password third_party_analytics advanced)
+          %w(main team payments billing password social_connections third_party_analytics advanced)
         )
       end
 
@@ -92,9 +92,11 @@ describe SettingsPresenter do
           enable_free_downloads_email: true,
           enable_free_downloads_push_notification: true,
           announcement_notification_enabled: true,
+          feature_announcements: { subscribed: false, version: 0 },
           disable_comments_email: false,
           disable_reviews_email: false,
           disable_review_reminders: false,
+          review_reminder_message: "",
           show_nsfw_products: false,
           disable_affiliate_requests: false,
           product_level_support_emails: [],
@@ -246,6 +248,7 @@ describe SettingsPresenter do
       before do
         allow(CustomDomainVerificationService).to receive(:new).and_return(double(process: true))
         seller.update!(notification_endpoint: "https://example.org")
+        seller.create_ping_signing_setting!(secret: "abc123")
       end
 
       it "returns correct props" do
@@ -253,12 +256,14 @@ describe SettingsPresenter do
                                                  settings_pages: presenter.pages,
                                                  user_id: ObfuscateIds.encrypt(seller.id),
                                                  notification_endpoint: "https://example.org",
+                                                 ping_signing_secret: "abc123",
                                                  blocked_customer_emails: "",
                                                  custom_domain_name: "example.com",
                                                  custom_domain_verification_status: { message: "example.com domain is correctly configured!", success: true },
                                                  applications: [],
                                                  allow_deactivation: true,
                                                  formatted_balance_to_forfeit_on_account_deletion: nil,
+                                                 recent_ping_deliveries: [],
                                                })
       end
     end
@@ -275,12 +280,14 @@ describe SettingsPresenter do
                                                  settings_pages: presenter.pages,
                                                  user_id: ObfuscateIds.encrypt(seller.id),
                                                  notification_endpoint: "",
+                                                 ping_signing_secret: nil,
                                                  blocked_customer_emails: "test1@example.com\ntest2@example.net",
                                                  custom_domain_name: "example.com",
                                                  custom_domain_verification_status: nil,
                                                  applications: [],
                                                  allow_deactivation: true,
                                                  formatted_balance_to_forfeit_on_account_deletion: nil,
+                                                 recent_ping_deliveries: [],
                                                })
       end
     end
@@ -295,13 +302,38 @@ describe SettingsPresenter do
                                                  settings_pages: presenter.pages,
                                                  user_id: ObfuscateIds.encrypt(seller.id),
                                                  notification_endpoint: "",
+                                                 ping_signing_secret: nil,
                                                  blocked_customer_emails: "",
                                                  custom_domain_name: "example.com",
                                                  custom_domain_verification_status: { message: "Domain verification failed. Please make sure you have correctly configured the DNS record for example.com.", success: false },
                                                  applications: [],
                                                  allow_deactivation: true,
                                                  formatted_balance_to_forfeit_on_account_deletion: Money.new(2500, :usd).format(no_cents_if_whole: true),
+                                                 recent_ping_deliveries: [],
                                                })
+      end
+    end
+
+    context "when the seller has ping deliveries" do
+      let!(:ping_delivery) do
+        purchase = create(:free_purchase, seller:, link: create(:product, user: seller))
+        create(:ping_delivery, user: seller, purchase:)
+      end
+
+      it "returns the most recent deliveries for that seller" do
+        expect(presenter.advanced_props[:recent_ping_deliveries]).to eq([
+                                                                          {
+                                                                            id: ping_delivery.id,
+                                                                            resource_name: "sale",
+                                                                            sale_id: ping_delivery.purchase.external_id_numeric.to_s,
+                                                                            subscription_id: nil,
+                                                                            post_url: "https://example.com/hook",
+                                                                            attempt: 1,
+                                                                            outcome: "HTTP 200",
+                                                                            succeeded: true,
+                                                                            created_at: ping_delivery.created_at.as_json,
+                                                                          },
+                                                                        ])
       end
     end
   end
@@ -317,6 +349,7 @@ describe SettingsPresenter do
         tiktok_pixel_id: "",
         skip_free_sale_analytics: false,
         facebook_meta_tag: "",
+        google_meta_tag: "",
         enable_verify_domain_third_party_services: false,
         snippets: [{
           id: third_party_analytic.external_id,
@@ -337,6 +370,7 @@ describe SettingsPresenter do
           tiktok_pixel_id: "CFH83AJC77UUUGLE2TJG",
           skip_free_sale_analytics: true,
           facebook_meta_tag: '<meta name="facebook-domain-verification" content="y5fgkbh7x91y5tnt6yt3sttk" />',
+          google_meta_tag: '<meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx" />',
           enable_verify_domain_third_party_services: true,
         }
       end
@@ -363,8 +397,31 @@ describe SettingsPresenter do
     end
   end
 
+  describe "#meta_conversions_props" do
+    it "returns nil when the feature is off for the seller" do
+      seller.create_meta_conversions_setting!(access_token: "token")
+
+      expect(presenter.meta_conversions_props).to be_nil
+    end
+
+    context "when the feature is on for the seller" do
+      before { Feature.activate_user(:meta_conversions_api, seller) }
+
+      it "reports that no token is saved" do
+        expect(presenter.meta_conversions_props).to eq(token_saved: false, token_rejected_at: nil)
+      end
+
+      it "reports a saved token and its rejection time without the token" do
+        rejected_at = Time.utc(2026, 1, 2, 3, 4, 5)
+        seller.create_meta_conversions_setting!(access_token: "token", token_rejected_at: rejected_at)
+
+        expect(presenter.meta_conversions_props).to eq(token_saved: true, token_rejected_at: rejected_at)
+      end
+    end
+  end
+
   describe "#password_props" do
-    let(:settings_pages) { %w(main team payments billing password third_party_analytics advanced) }
+    let(:settings_pages) { %w(main team payments billing password social_connections third_party_analytics advanced) }
 
     context "when seller is registered using a social provider" do
       before do
@@ -395,6 +452,67 @@ describe SettingsPresenter do
     end
   end
 
+  describe "#social_connections_props" do
+    it "reports X connected from the current link rather than a manually entered handle" do
+      seller.update!(twitter_handle: "example_creator")
+      expect(presenter.social_connections_props[:twitter_connected]).to eq(false)
+      expect(presenter.social_connections_props[:twitter_handle]).to eq("example_creator")
+
+      seller.update!(twitter_user_id: "example-social-id")
+      expect(presenter.social_connections_props[:twitter_connected]).to eq(true)
+    end
+
+    # A read-only token reads as connected, so the row would show a healthy connection with no
+    # reason for the Reconnect it offers.
+    it "reports a missing X write permission while an action is still blocked on it" do
+      expect(presenter.social_connections_props[:twitter_write_permission_missing]).to eq(false)
+
+      create(:marketing_action, user: seller, link: create(:product, user: seller),
+                                error_code: Marketing::Action::X_WRITE_PERMISSION_MISSING)
+
+      expect(described_class.new(pundit_user:).social_connections_props[:twitter_write_permission_missing]).to eq(true)
+    end
+
+    it "stops reporting a missing X write permission once the action closes" do
+      create(:marketing_action, user: seller, link: create(:product, user: seller), status: "posted",
+                                error_code: Marketing::Action::X_WRITE_PERMISSION_MISSING)
+
+      expect(presenter.social_connections_props[:twitter_write_permission_missing]).to eq(false)
+    end
+
+    it "includes the YouTube handle only when connected" do
+      expect(presenter.social_connections_props[:youtube_connected]).to eq(false)
+      create(:user_youtube_identity, user: seller, channel_id: "UC123", handle: "googledevelopers")
+      seller.reload
+      props = described_class.new(pundit_user:).social_connections_props
+      expect(props[:youtube_connected]).to eq(true)
+      expect(props[:youtube_handle]).to eq("googledevelopers")
+    end
+
+    it "reports Instagram connected from the live identity, not a dormant verification row" do
+      create(:social_connect_verification, user: seller, platform: "instagram", uid: "17841400000000000", handle: "oldhandle")
+      seller.reload
+      props = described_class.new(pundit_user:).social_connections_props
+      expect(props[:instagram_connected]).to eq(false)
+      expect(props[:instagram_handle]).to be_nil
+
+      create(:user_instagram_identity, user: seller, instagram_user_id: "17841400000000000", handle: "gumroad")
+      seller.reload
+      props = described_class.new(pundit_user:).social_connections_props
+      expect(props[:instagram_connected]).to eq(true)
+      expect(props[:instagram_handle]).to eq("gumroad")
+    end
+
+    it "reports TikTok connected from the live identity" do
+      expect(presenter.social_connections_props[:tiktok_connected]).to eq(false)
+      create(:user_tiktok_identity, user: seller, tiktok_open_id: "open-123", handle: "gumroad")
+      seller.reload
+      props = described_class.new(pundit_user:).social_connections_props
+      expect(props[:tiktok_connected]).to eq(true)
+      expect(props[:tiktok_handle]).to eq("gumroad")
+    end
+  end
+
   describe "#authorized_applications_props" do
     context "when some applications have no access grants" do
       let(:oauth_application1) { create(:oauth_application, owner: seller) }
@@ -415,7 +533,7 @@ describe SettingsPresenter do
                                                                   scopes: oauth_application1.scopes,
                                                                   id: oauth_application1.external_id,
                                                                 }],
-                                                                settings_pages: %w(main team payments billing authorized_applications password third_party_analytics advanced),
+                                                                settings_pages: %w(main team payments billing authorized_applications password social_connections third_party_analytics advanced),
                                                               })
       end
     end
@@ -438,7 +556,7 @@ describe SettingsPresenter do
                                                                   scopes: oauth_application1.scopes,
                                                                   id: oauth_application1.external_id,
                                                                 }],
-                                                                settings_pages: %w(main team payments billing authorized_applications password third_party_analytics advanced),
+                                                                settings_pages: %w(main team payments billing authorized_applications password social_connections third_party_analytics advanced),
                                                               })
       end
     end
@@ -474,7 +592,7 @@ describe SettingsPresenter do
                                                                 scopes: oauth_application1.scopes,
                                                                 id: oauth_application1.external_id,
                                                               }],
-                                                              settings_pages: %w(main team payments billing authorized_applications password third_party_analytics advanced),
+                                                              settings_pages: %w(main team payments billing authorized_applications password social_connections third_party_analytics advanced),
                                                             })
     end
 
@@ -568,9 +686,9 @@ describe SettingsPresenter do
         .to contain_exactly(%w[account refund_sales], %w[view_payouts], %w[view_payouts])
     end
 
-    # The page runs `typia.assert<Props>` on these props and indexes SCOPE_DESCRIPTIONS by scope, so
-    # a scope Doorkeeper allows but the component's Scope union omits crashes Authorized Applications
-    # rather than rendering an empty bullet. Adding a scope to doorkeeper.rb has to touch Index.tsx.
+    # The page indexes SCOPE_DESCRIPTIONS by scope, so a scope Doorkeeper allows but the component's
+    # Scope union omits shows an empty bullet in Authorized Applications. Adding a scope to
+    # doorkeeper.rb has to touch Index.tsx.
     it "cannot emit a scope the settings page has no description for" do
       scope_union = File.read(Rails.root.join("app/javascript/pages/Settings/AuthorizedApplications/Index.tsx"))
                         .split("type Scope =").second.split(";").first.scan(/"([a-z_]+)"/).flatten
@@ -606,10 +724,14 @@ describe SettingsPresenter do
         stripe_connect: {
           has_connected_stripe: false,
           stripe_connect_account_id: nil,
+          stripe_connect_routing_active: false,
+          blocks_managed_account: false,
           stripe_disconnect_allowed: true,
           supported_countries_help_text: "This feature is available in <a href='https://stripe.com/en-in/global'>all countries where Stripe operates</a>, except India, Indonesia, Malaysia, Mexico, Philippines, and Thailand.",
         },
         countries: Compliance::Countries.for_select_for_seller_compliance.to_h,
+        person_countries: Compliance::Countries.for_select.to_h,
+        representative_countries: Compliance::Countries.for_select_for_business_representative.to_h,
         ip_country_code: nil,
         bank_account_details: {
           show_bank_account: false,
@@ -621,11 +743,23 @@ describe SettingsPresenter do
           account_number_visual: nil,
           bank_account: nil,
         },
-        paypal_address: seller.payment_address,
+        paypal_address: nil,
+        paypal_connect_email: nil,
         fee_info: {
-          card_fee_info_text: "All sales will incur fees based on how customers find your product:\n\n• Direct sales: 10% + 50¢ Gumroad fee + 2.9% + 30¢ credit card fee.\n• Discover sales: 30% flat\n",
-          paypal_fee_info_text: "All sales will incur fees based on how customers find your product:\n\n• Direct sales: 10% + 50¢ Gumroad fee + 2.9% + 30¢ PayPal fee.\n• Discover sales: 30% flat\n",
-          connect_account_fee_info_text: "All sales will incur fees based on how customers find your product:\n\n• Direct sales: 10% + 50¢\n• Discover sales: 30% flat\n",
+          merchant_account_fee_info: {
+            summary: "Your fees depend on how buyers find your product:",
+            items: [
+              { label: "Direct sales", value: "10% + 50¢ Gumroad fee + 2.9% + 30¢ processing fee" },
+              { label: "Discover sales", value: "30%, processing fee included" },
+            ],
+          },
+          connect_account_fee_info: {
+            summary: "Your fees depend on how buyers find your product:",
+            items: [
+              { label: "Direct sales", value: "10% + 50¢ Gumroad fee" },
+              { label: "Discover sales", value: "30% Gumroad fee" },
+            ],
+          },
         },
         user: {
           country_supports_native_payouts: false,
@@ -659,6 +793,10 @@ describe SettingsPresenter do
           individual_tax_id_last_four: nil,
           individual_tax_id_is_last_four: false,
           has_outstanding_full_ssn_requirement: false,
+          has_outstanding_identity_document_requirement: false,
+          has_outstanding_nationality_requirement: false,
+          has_outstanding_state_requirement: false,
+          has_outstanding_business_state_requirement: false,
           business_tax_id_entered: false,
           business_tax_id_last_four: nil,
           requires_credit_card: false,
@@ -706,6 +844,7 @@ describe SettingsPresenter do
           dob_year: 0,
         },
         min_dob_year: Date.today.year - UserComplianceInfo::MINIMUM_DATE_OF_BIRTH_AGE,
+        us_business_types: UserComplianceInfo::BusinessTypes::BUSINESS_TYPES_US.map { |code, name| { code:, name: } },
         uae_business_types: UserComplianceInfo::BusinessTypes::BUSINESS_TYPES_UAE.map { |code, name| { code:, name: } },
         india_business_types: UserComplianceInfo::BusinessTypes::BUSINESS_TYPES_INDIA.map { |code, name| { code:, name: } },
         canada_business_types: UserComplianceInfo::BusinessTypes::BUSINESS_TYPES_CANADA.map { |code, name| { code:, name: } },
@@ -722,6 +861,7 @@ describe SettingsPresenter do
         saved_card: nil,
         formatted_balance_to_forfeit_on_country_change: nil,
         formatted_balance_to_forfeit_on_payout_method_change: nil,
+        paypal_switch_loses_bank_rail: false,
         account_status: {
           show_section: false,
           is_suspended: false,
@@ -729,14 +869,15 @@ describe SettingsPresenter do
           compliance_actions: [],
           needs_id_upload: false,
           gumroad_status: nil,
+          social_connections_for_review: nil,
           stripe_rejected: false,
           stripe_rejected_balance_status: nil,
           stripe_rejected_formatted_balance: nil,
           stripe_rejected_payout_date: nil,
         },
         payouts_paused_internally: false,
+        automatic_payout_hold: nil,
         payouts_paused_by: nil,
-        payout_reserve_percent: nil,
         payouts_paused_by_user: false,
         payout_threshold_cents: Payouts::MIN_AMOUNT_CENTS,
         minimum_payout_threshold_cents: Payouts::MIN_AMOUNT_CENTS,
@@ -760,6 +901,17 @@ describe SettingsPresenter do
         expect(countries).to have_key(territory), "expected #{territory} to remain selectable but it was excluded"
       end
       expect(countries).to have_key("US")
+    end
+
+    it "excludes the French overseas departments from the compliance dropdown but keeps them for people's countries" do
+      props = presenter.payments_props
+      %w[GF GP MQ YT MF].each do |code|
+        expect(props[:countries]).not_to have_key(code)
+        expect(props[:person_countries]).to have_key(code)
+        expect(props[:representative_countries]).to have_key(code)
+      end
+      expect(props[:countries]).to include("FR", "RE")
+      expect(props[:representative_countries]).not_to have_key("PR")
     end
 
     it "names a Stripe-restricted country even though it is omitted from the dropdown" do
@@ -914,10 +1066,23 @@ describe SettingsPresenter do
                                                                        stripe_connect: {
                                                                          has_connected_stripe: true,
                                                                          stripe_connect_account_id: stripe_connect_account.charge_processor_merchant_id,
+                                                                         stripe_connect_routing_active: false,
+                                                                         blocks_managed_account: true,
                                                                          stripe_disconnect_allowed: true,
                                                                          supported_countries_help_text: "This feature is available in <a href='https://stripe.com/en-in/global'>all countries where Stripe operates</a>, except India, Indonesia, Malaysia, Mexico, Philippines, and Thailand.",
                                                                        },
                                                                      }))
+      end
+
+      it "stops a non-routing Stripe Connect account from blocking a managed account once the rollout is on for the seller" do
+        create(:merchant_account_stripe_connect, user: seller)
+        Feature.activate_user(User::FeatureStatus::MANAGED_ACCOUNT_BESIDE_INACTIVE_CONNECT_FEATURE, seller)
+
+        expect(presenter.payments_props[:stripe_connect]).to include(
+          has_connected_stripe: true,
+          stripe_connect_routing_active: false,
+          blocks_managed_account: false,
+        )
       end
 
       it "includes Stripe verification requests if applicable" do
@@ -927,7 +1092,11 @@ describe SettingsPresenter do
                                               verification_error: { code: "verification_failed_keyed_identity" })
 
         expect(presenter.payments_props).to eq(@base_us_props.merge!({
-                                                                       user: @base_us_props[:user].merge({ need_full_ssn: true, has_outstanding_full_ssn_requirement: true }),
+                                                                       user: @base_us_props[:user].merge(
+                                                                         need_full_ssn: true,
+                                                                         has_outstanding_full_ssn_requirement: true,
+                                                                         has_outstanding_identity_document_requirement: true,
+                                                                       ),
                                                                        account_status: @base_us_props[:account_status].merge(
                                                                          show_section: true,
                                                                          compliance_actions: [{ message: "Complete pending verification requirements via Stripe", href: "/settings/payments/remediation" }],
@@ -1365,11 +1534,13 @@ describe SettingsPresenter do
         seller.put_on_probation!(author_name: "test")
 
         expect(presenter.payments_props).to eq(@base_us_props.merge!({
+                                                                       user: @base_us_props[:user].merge(has_outstanding_identity_document_requirement: true),
                                                                        account_status: @base_us_props[:account_status].merge(
                                                                          show_section: true,
                                                                          compliance_actions: [{ message: "Complete pending verification requirements via Stripe", href: "/settings/payments/remediation" }],
                                                                          needs_id_upload: true,
-                                                                         gumroad_status: "Your account is under review and payouts are on hold until it's resolved.",
+                                                                         gumroad_status: "Your account is under review and payouts are on hold until it's resolved. We're reviewing it because our team is looking at activity on your account before releasing your payouts.",
+                                                                         social_connections_for_review: [{ provider: "twitter", connected: false }],
                                                                        ),
                                                                      }))
       end
@@ -1380,6 +1551,7 @@ describe SettingsPresenter do
         seller.update!(payouts_paused_internally: true)
 
         expect(presenter.payments_props).to eq(@base_us_props.merge!({
+                                                                       user: @base_us_props[:user].merge(has_outstanding_identity_document_requirement: true),
                                                                        payouts_paused_internally: true,
                                                                        payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_ADMIN,
                                                                        account_status: @base_us_props[:account_status].merge(
@@ -1397,13 +1569,15 @@ describe SettingsPresenter do
         seller.update!(payouts_paused_internally: true)
 
         expect(presenter.payments_props).to eq(@base_us_props.merge!({
+                                                                       user: @base_us_props[:user].merge(has_outstanding_identity_document_requirement: true),
                                                                        payouts_paused_internally: true,
                                                                        payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_ADMIN,
                                                                        account_status: @base_us_props[:account_status].merge(
                                                                          show_section: true,
                                                                          compliance_actions: [{ message: "Complete pending verification requirements via Stripe", href: "/settings/payments/remediation" }],
                                                                          needs_id_upload: true,
-                                                                         gumroad_status: "Your account is under review and payouts are on hold until it's resolved.",
+                                                                         gumroad_status: "Your account is under review and payouts are on hold until it's resolved. We're reviewing it because our team is looking at activity on your account before releasing your payouts.",
+                                                                         social_connections_for_review: [{ provider: "twitter", connected: false }],
                                                                        ),
                                                                      }))
       end
@@ -1465,7 +1639,7 @@ describe SettingsPresenter do
 
     context "when a stored tax ID contains Unicode whitespace (legacy rows saved before write-time normalization)" do
       it "serializes payments_props to JSON and exposes the last four digits" do
-        # Strongbox decrypt returns a BINARY string; a trailing multi-byte character
+        # Tax IDs come back BINARY from their binary columns; a trailing multi-byte character
         # like U+202F used to get cut in half by the byte-based [-4..] slice, producing
         # invalid UTF-8 that crashed JSON serialization and 500ed /settings/payments.
         create(:user_compliance_info_business, user: seller, country: "France", business_country: "France", business_tax_id: "912\u202F904\u202F331", individual_tax_id: "12\u202F345\u202F678")
@@ -1531,13 +1705,79 @@ describe SettingsPresenter do
       end
     end
 
+    describe "has_outstanding_identity_document_requirement" do
+      it "is true when Stripe's verification.document request is open" do
+        create(:user_compliance_info_request, user: seller,
+                                              field_needed: UserComplianceInfoFields::Individual::STRIPE_IDENTITY_DOCUMENT_ID)
+
+        expect(presenter.payments_props[:user][:has_outstanding_identity_document_requirement]).to be(true)
+      end
+
+      it "is false once the document request was provided" do
+        request = create(:user_compliance_info_request, user: seller,
+                                                        field_needed: UserComplianceInfoFields::Individual::STRIPE_IDENTITY_DOCUMENT_ID)
+        request.mark_provided!
+
+        expect(presenter.payments_props[:user][:has_outstanding_identity_document_requirement]).to be(false)
+      end
+
+      it "is false when no document request exists" do
+        expect(presenter.payments_props[:user][:has_outstanding_identity_document_requirement]).to be(false)
+      end
+    end
+
+    describe "has_outstanding_nationality_requirement" do
+      it "is true when Stripe's individual.nationality requirement is open" do
+        create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::NATIONALITY)
+
+        expect(presenter.payments_props[:user][:has_outstanding_nationality_requirement]).to be(true)
+      end
+
+      it "is true for an existing raw Stripe nationality request" do
+        create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::STRIPE_NATIONALITY)
+
+        expect(presenter.payments_props[:user][:has_outstanding_nationality_requirement]).to be(true)
+      end
+
+      it "is false when the nationality request was already provided" do
+        request = create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::NATIONALITY)
+        request.mark_provided!
+
+        expect(presenter.payments_props[:user][:has_outstanding_nationality_requirement]).to be(false)
+      end
+
+      it "is false when no nationality request exists" do
+        expect(presenter.payments_props[:user][:has_outstanding_nationality_requirement]).to be(false)
+      end
+    end
+
+    describe "outstanding state requirements" do
+      it "flags the individual state when Stripe's individual.address.state requirement is open" do
+        create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::Address::STATE)
+
+        expect(presenter.payments_props[:user]).to include(has_outstanding_state_requirement: true, has_outstanding_business_state_requirement: false)
+      end
+
+      it "flags the business state when Stripe's company.address.state requirement is open" do
+        create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::LegalEntity::Address::STATE)
+
+        expect(presenter.payments_props[:user]).to include(has_outstanding_state_requirement: false, has_outstanding_business_state_requirement: true)
+      end
+
+      it "flags neither once the state request was provided" do
+        create(:user_compliance_info_request, user: seller, field_needed: UserComplianceInfoFields::Individual::Address::STATE).mark_provided!
+
+        expect(presenter.payments_props[:user]).to include(has_outstanding_state_requirement: false, has_outstanding_business_state_requirement: false)
+      end
+    end
+
     context "when the seller is from Brazil" do
       before do
         @user_compliance_info = create(:user_compliance_info, user: seller, country: "Brazil")
       end
 
-      it "returns 0% Gumroad fee in the fee info text" do
-        expect(presenter.payments_props[:fee_info][:connect_account_fee_info_text]).to eq "All sales will incur a 0% Gumroad fee."
+      it "returns 0% Gumroad fee in the connect account fee info" do
+        expect(presenter.payments_props[:fee_info][:connect_account_fee_info]).to eq(summary: "You pay a 0% Gumroad fee on all sales.", items: [])
       end
     end
 
@@ -1546,10 +1786,10 @@ describe SettingsPresenter do
         seller.update!(custom_fee_per_thousand: 75)
       end
 
-      it "returns custom Gumroad fee percent in the fee info text" do
-        expect(presenter.payments_props[:fee_info][:card_fee_info_text]).to eq "All sales will incur fees based on how customers find your product:\n\n• Direct sales: 7.5% + 50¢ Gumroad fee + 2.9% + 30¢ credit card fee.\n• Discover sales: 30% flat\n"
-        expect(presenter.payments_props[:fee_info][:paypal_fee_info_text]).to eq "All sales will incur fees based on how customers find your product:\n\n• Direct sales: 7.5% + 50¢ Gumroad fee + 2.9% + 30¢ PayPal fee.\n• Discover sales: 30% flat\n"
-        expect(presenter.payments_props[:fee_info][:connect_account_fee_info_text]).to eq "All sales will incur fees based on how customers find your product:\n\n• Direct sales: 7.5% + 50¢\n• Discover sales: 30% flat\n"
+      it "returns custom Gumroad fee percent in the fee info" do
+        fee_info = presenter.payments_props[:fee_info]
+        expect(fee_info[:merchant_account_fee_info][:items].first).to eq(label: "Direct sales", value: "7.5% + 50¢ Gumroad fee + 2.9% + 30¢ processing fee")
+        expect(fee_info[:connect_account_fee_info][:items].first).to eq(label: "Direct sales", value: "7.5% + 50¢ Gumroad fee")
       end
     end
 
@@ -1560,6 +1800,42 @@ describe SettingsPresenter do
 
       it "returns true for payouts_paused_internally" do
         expect(presenter.payments_props[:payouts_paused_internally]).to eq(true)
+      end
+    end
+
+    context "when payouts are paused by the chargeback-rate check" do
+      def pause_for_chargeback_rate!
+        seller.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+        seller.comments.create!(
+          content: "Payouts automatically paused due to chargeback rate.",
+          comment_type: Comment::COMMENT_TYPE_ON_PROBATION,
+          author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:high_chargeback_rate]
+        )
+      end
+
+      it "flags the reserve as available, also when the seller has paused their own payouts" do
+        pause_for_chargeback_rate!
+        expect(presenter.payments_props[:automatic_payout_hold]).to eq({ reason: "chargeback_rate", limit_percent: 1.5, reserve_percent: 25 })
+
+        seller.update!(payouts_paused_by_user: true)
+        expect(presenter.payments_props[:automatic_payout_hold]).to eq({ reason: "chargeback_rate", limit_percent: 1.5, reserve_percent: 25 })
+        expect(presenter.payments_props[:payouts_paused_by_user]).to eq(true)
+      end
+
+      it "names the chargeback hold while the reserve is switched off" do
+        pause_for_chargeback_rate!
+        allow(Feature).to receive(:active?).and_call_original
+        allow(Feature).to receive(:active?).with(:disable_chargeback_rate_payout_reserve).and_return(true)
+
+        expect(presenter.payments_props[:automatic_payout_hold]).to eq({ reason: "chargeback_rate", limit_percent: 1.5, reserve_percent: nil })
+      end
+
+      it "does not flag other internal pauses" do
+        seller.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+        expect(presenter.payments_props[:automatic_payout_hold]).to be_nil
+
+        seller.update!(payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_ADMIN)
+        expect(presenter.payments_props[:automatic_payout_hold]).to be_nil
       end
     end
 
@@ -1580,6 +1856,31 @@ describe SettingsPresenter do
 
       it "returns the payout threshold" do
         expect(presenter.payments_props[:payout_threshold_cents]).to eq(5000)
+      end
+
+      it "returns a number when the stored threshold is a string" do
+        seller.update!(payout_threshold_cents: "5000")
+
+        expect(presenter.payments_props[:payout_threshold_cents]).to eq(5000)
+      end
+    end
+
+    context "when the seller's country has a local payout minimum" do
+      before do
+        Redis::Namespace.new(:currencies, redis: $redis).set("INR", "92.82")
+        create(:user_compliance_info_empty, user: seller, country: "India")
+        seller.update!(payout_threshold_cents: 100_00)
+      end
+
+      it "leaves the props alone while the flag is off" do
+        expect(presenter.payments_props).to include(payout_threshold_cents: 100_00, minimum_payout_threshold_cents: 100_00)
+        expect(presenter.payments_props).not_to have_key(:formatted_minimum_payout_threshold)
+      end
+
+      it "sends the local minimum, and not the $100 older saves stored" do
+        Feature.activate_user(:local_payout_minimums, seller)
+
+        expect(presenter.payments_props).to include(payout_threshold_cents: 10_00, minimum_payout_threshold_cents: 10_00, formatted_minimum_payout_threshold: "$10 (based on ₹1,000)")
       end
     end
 
@@ -1626,6 +1927,46 @@ describe SettingsPresenter do
         expect(presenter.payments_props[:bank_account_details][:show_paypal]).to eq(false)
       end
 
+      context "when the seller is paid through a connected PayPal account with no saved address" do
+        before do
+          create(:user_compliance_info, user: seller, country: "Norway")
+          seller.update!(payment_address: "")
+          create(:merchant_account_paypal, user: seller, charge_processor_merchant_id: "B66YJBBNCRW6L")
+          allow_any_instance_of(MerchantAccount).to receive(:paypal_account_details).and_return({ "primary_email" => "connected@example.com" })
+        end
+
+        it "offers the PayPal form, filled with the address payouts go to" do
+          expect(seller.native_payouts_supported?).to eq(true)
+
+          props = presenter.payments_props
+          expect(props[:bank_account_details][:show_paypal]).to eq(true)
+          expect(props[:paypal_address]).to be_nil
+          expect(props[:paypal_connect_email]).to eq("connected@example.com")
+        end
+
+        it "still renders the page when PayPal cannot be reached" do
+          allow_any_instance_of(MerchantAccount).to receive(:paypal_account_details).and_raise(StandardError, "PayPal is down")
+          expect(ErrorNotifier).to receive(:notify).with(instance_of(StandardError))
+
+          props = presenter.payments_props
+          expect(props[:paypal_connect_email]).to be_nil
+          expect(props[:bank_account_details][:show_paypal]).to eq(true)
+        end
+
+        it "skips the PayPal lookup when the seller receives bank payouts" do
+          create(:norway_bank_account, user: seller)
+          expect_any_instance_of(MerchantAccount).not_to receive(:paypal_account_details)
+
+          expect(presenter.payments_props[:paypal_connect_email]).to be_nil
+        end
+
+        it "shows the saved address once the seller sets their own" do
+          seller.update!(payment_address: "payme@example.com")
+
+          expect(presenter.payments_props).to include(paypal_address: "payme@example.com", paypal_connect_email: nil)
+        end
+      end
+
       it "returns true for show_paypal if user country is Egypt" do
         create(:user_compliance_info, user: seller, country: "Egypt")
         seller.update!(payment_address: nil)
@@ -1668,6 +2009,13 @@ describe SettingsPresenter do
         expect(presenter.payments_props[:payouts_paused_by_user]).to be(false)
         expect(presenter.payments_props[:payouts_paused_by]).to eq(nil)
       end
+    end
+
+    it "masks a cross-border SEPA IBAN without the seller's country" do
+      create(:user_compliance_info, user: seller, country: "Czechia")
+      create(:czech_republic_bank_account, user: seller, account_number: "LT121000011101001000", account_number_last_four: "1000")
+
+      expect(presenter.payments_props[:bank_account_details][:account_number_visual]).to eq("******1000")
     end
   end
 

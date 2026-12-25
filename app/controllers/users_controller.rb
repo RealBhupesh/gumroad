@@ -4,7 +4,7 @@ class UsersController < ApplicationController
   include ProductsHelper, SearchProducts, CustomDomainConfig, SocialShareUrlHelper, ActionView::Helpers::SanitizeHelper,
           AffiliateCookie
 
-  include PageMeta::Favicon, PageMeta::User
+  include PageMeta::Favicon, PageMeta::User, PageMeta::Product
   include RendersCustomHtmlPages
   include CurrencyHelper
 
@@ -14,9 +14,10 @@ class UsersController < ApplicationController
 
   after_action :verify_authorized, only: %i[deactivate edit]
 
-  before_action :stick_to_primary_for_landing_iframe, only: %i[landing_iframe_content landing_version landing_products]
+  around_action :use_primary_for_landing_iframe, only: %i[landing_iframe_content landing_version landing_products]
   before_action :set_as_modal, only: %i[show]
   before_action :set_user_and_custom_domain_config, only: %i[show edit coffee subscribe subscribe_preview landing_iframe_content landing_version landing_products]
+  before_action :set_noindex_header_for_unproven_storefront, only: %i[show coffee subscribe subscribe_preview landing_iframe_content]
   before_action :set_page_attributes, only: %i[show]
   before_action :set_user_for_action, only: %i[email_unsubscribe]
   before_action :check_if_needs_redirect, only: %i[show]
@@ -31,8 +32,12 @@ class UsersController < ApplicationController
     respond_to do |format|
       format.html do
         set_user_page_meta(@user)
+        set_profile_home_seo_meta(@user)
+        set_profile_canonical_tag(@user)
         set_favicon_meta_tags(@user)
-        render inertia: "Users/Show", props: ProfilePresenter.new(pundit_user:, seller: @user).profile_props(seller_custom_domain_url:, request:)
+        props = ProfilePresenter.new(pundit_user:, seller: @user).profile_props(seller_custom_domain_url:, request:)
+        set_profile_page_crawl_fallback(props)
+        render inertia: "Users/Show", props:
       end
       format.json { render json: ProfilePresenter::PublicApiProps.new(seller: @user, seller_custom_domain_url:).props }
       format.any { e404 }
@@ -62,6 +67,7 @@ class UsersController < ApplicationController
       navigation_bridge: custom_html_navigation_bridge_script(allowed_hostnames: profile_store_hostnames(@user)),
       follow_bridge: FOLLOW_BRIDGE_SCRIPT,
       products_bridge: PRODUCTS_BRIDGE_SCRIPT,
+      storage_bridge: Feature.active?(:custom_page_storage_bridge, @user) ? STORAGE_BRIDGE_SCRIPT : "",
     ).html_safe, layout: false
   end
 
@@ -97,7 +103,11 @@ class UsersController < ApplicationController
 
   def coffee
     if params[:purchase_email].present?
-      flash[:notice] = "Your purchase was successful! We sent a receipt to #{params[:purchase_email]}."
+      flash[:notice] = if params[:purchase_free] == "true"
+        "You signed up with #{@user.name_or_username} for free. We emailed the details to #{params[:purchase_email]}."
+      else
+        "Your purchase was successful! We sent a receipt to #{params[:purchase_email]}."
+      end
       return redirect_to request.path
     end
 
@@ -105,6 +115,21 @@ class UsersController < ApplicationController
     set_user_page_meta(@user)
     product = @user.products.visible_and_not_archived.find_by(native_type: Link::NATIVE_TYPE_COFFEE)
     e404 if product.nil?
+
+    # /coffee is a coffee product's canonical URL, so a published landing page has to
+    # render here too — otherwise the seller's own product link shows the standard page.
+    # The custom page's buy button arrives as /l/:permalink?wanted=true, which redirects
+    # here (LinksController#show) carrying the flag; re-rendering the custom page would
+    # send the buyer back to the button they just clicked. ?native=true is the same
+    # standard-page escape /l/:permalink offers.
+    if product_custom_html_visible?(product) && params[:wanted] != "true" && params[:native] != "true"
+      coffee_url = custom_domain_coffee_url(host: custom_domain_host_for_meta(product) || @user.subdomain_with_protocol)
+      nonce = SecureHeaders.content_security_policy_script_nonce(request)
+      # /coffee is the product's canonical URL, so a ?code= on it means the same thing here as on
+      # /l/:permalink: the wrapper carries it into checkout and the frame prices the page with it.
+      offer_code = params[:offer_code].presence || params[:code].presence
+      return render html: product_custom_html_wrapper_document(product, nonce:, offer_code:, canonical_url: coffee_url).html_safe, layout: false
+    end
 
     set_meta_tag(title: product.name)
 
@@ -155,6 +180,9 @@ class UsersController < ApplicationController
     if params[:email_type] == "notify"
       @user.enable_payment_email = false
       flash[:notice] = "You have been unsubscribed from purchase notifications."
+    elsif params[:email_type] == "free_downloads"
+      @user.enable_free_downloads_email = false
+      flash[:notice] = "You have been unsubscribed from free download notifications."
     elsif params[:email_type] == "seller_update"
       @user.weekly_notification = false
       flash[:notice] = "You have been unsubscribed from weekly sales updates."
@@ -188,15 +216,25 @@ class UsersController < ApplicationController
   end
 
   def add_purchase_to_library
-    purchase = Purchase.find_by_external_id(params["user"]["purchase_id"])
-    if purchase.present? && ActiveSupport::SecurityUtils.secure_compare(purchase.email.to_s, params["user"]["purchase_email"].to_s)
+    # A malformed or legacy request can send `user` as a scalar, an array, or not at all;
+    # read that as absent rather than raising while parsing this public endpoint's params.
+    user_params = params["user"]
+    return render json: { success: false } unless user_params.is_a?(ActionController::Parameters)
+
+    purchase = Purchase.find_by_external_id(user_params["purchase_id"])
+    if purchase.present? && ActiveSupport::SecurityUtils.secure_compare(purchase.email.to_s, user_params["purchase_email"].to_s)
       # A reassignment-locked purchase is frozen by our support team while its
       # ownership is being reviewed, so knowing the purchase email is not
       # enough to move it into another account. Deny before changing the
       # purchaser or signing anyone in.
       return render json: { success: false } if purchase.is_reassignment_locked?
+      # The confirm page exposes this id, and a seller's own purchase email is public.
+      # Moving the purchase makes is_test_purchase? false, so the delivery guard stops applying.
+      return render json: { success: false } if purchase.is_test_purchase?
 
       if logged_in_user.present?
+        return render json: { success: false, error_message: "This is your customer's purchase, so it can't be moved into your account." } if purchase.claim_by_seller?(logged_in_user)
+
         purchase.purchaser = logged_in_user
         # Same legacy charge-incomplete successful rows as change_purchaser: skip
         # charge-field validators so a library claim does not silently no-op.
@@ -204,7 +242,7 @@ class UsersController < ApplicationController
         return render json: { success: true, redirect_location: library_path }
       else
         user = User.alive.find_by(email: purchase.email)
-        if user.present? && user.valid_password?(params["user"]["password"])
+        if user.present? && user.valid_password?(user_params["password"])
           purchase.purchaser = user
           purchase.save!(validate: false)
 
@@ -219,6 +257,32 @@ class UsersController < ApplicationController
   end
 
   private
+    # The profile ships as an Inertia shell: the name, bio and product links live only in the
+    # payload, so a fetcher that does not run JavaScript reads an empty <body>. Skipped for an
+    # Inertia visit, where no document is served.
+    def set_profile_page_crawl_fallback(props)
+      return if request.inertia?
+
+      # The page renders only sections a tab points at, in tab order; a saved section that no tab
+      # references never appears, so linking its products would be crawler-only.
+      sections_by_id = Array(props[:sections]).index_by { _1[:id] }
+      sections = Array(props[:tabs]).flat_map { _1[:sections] }.uniq.filter_map { sections_by_id[_1] }
+      cards = sections.flat_map do |section|
+        case section[:type]
+        when "SellerProfileProductsSection" then Array(section.dig(:search_results, :products))
+        # A featured section carries the product page's payload, with its card under :product.
+        when "SellerProfileFeaturedProductSection" then [section.dig(:props, :product)].compact
+        else []
+        end
+      end
+      products = cards.uniq { _1[:id] }.filter_map do |card|
+        href = card[:url].presence || card[:long_url].presence
+        { href:, label: card[:name] } if href.present? && card[:name].present?
+      end
+
+      @seo_profile_fallback = { name: @user.name_or_username, bio: @user.bio, products: }
+    end
+
     # The profile is authored entirely through the seller's agent + CLI, so the
     # custom HTML never carries a buy affordance — there's no checkout bridge or
     # ?wanted=true fall-through like the product landing page has. Store links
@@ -276,21 +340,15 @@ class UsersController < ApplicationController
     # validates against the seller's store hostnames. Without the bridge, a
     # product link navigates the iframe onto the opaque origin and checkout breaks.
     def profile_custom_html_wrapper_document(user)
-      iframe_src = ERB::Util.h(profile_landing_src(user, "embed"))
+      storage_token = SecureRandom.hex(16) if Feature.active?(:custom_page_storage_bridge, user)
+      iframe_src = profile_landing_src(user, "embed")
+      iframe_src += "#gumroad-storage=#{storage_token}" if storage_token
       title = ERB::Util.h(user.name_or_username.to_s)
+      document_title = ERB::Util.h(profile_home_title(user))
       canonical = ERB::Util.h(user.profile_url(custom_domain_url: seller_custom_domain_url).to_s)
+      description = ERB::Util.h(profile_home_meta_description(user))
       store_hostnames_json = ERB::Util.json_escape(profile_store_hostnames(user).to_json)
       nonce = SecureHeaders.content_security_policy_script_nonce(request)
-      # Share-card chain (PageMeta::User): subscribe-preview, then uploaded
-      # avatar, then generic banner. avatar_url always returns a value — only
-      # advertise it when the seller uploaded one. Resolve the preview once
-      # (rescues to nil internally). This <head> is hand-built, so the generic
-      # fallback must be an absolute URL: a relative path would resolve against
-      # the seller's custom domain, which does not serve Gumroad's assets.
-      preview_url = user.subscribe_preview_url.presence
-      avatar_url = user.avatar_url if user.avatar.attached?
-      share_image = preview_url || avatar_url || ActionController::Base.helpers.image_url("opengraph_image.png")
-      escaped_share_image = ERB::Util.h(share_image)
       # This <head> is hand-built (bypasses PageMeta::Favicon). user.avatar_url
       # always resolves — to the default avatar when none is uploaded — so
       # this always emits a seller-scoped icon.
@@ -299,32 +357,21 @@ class UsersController < ApplicationController
         <link rel="shortcut icon" href="#{favicon_url}">
         <link rel="apple-touch-icon" href="#{favicon_url}">
       HTML
-      alt = if preview_url
-        title
-      elsif avatar_url
-        "#{title}'s profile picture"
+      # This <head> is hand-built, so the banner fallback must be an absolute URL:
+      # a relative path would resolve against the seller's custom domain, which
+      # does not serve Gumroad's assets.
+      share_card = PageMeta::ShareCard.for(user)
+      share_image_tags = if share_card
+        share_card.to_html
       else
-        "Gumroad"
+        banner_url = ERB::Util.h(ActionController::Base.helpers.image_url("opengraph_image.png"))
+        %(<meta property="og:image" content="#{banner_url}">\n<meta property="og:image:alt" content="Gumroad">)
       end
-      share_image_tags = [%(<meta property="og:image" content="#{escaped_share_image}">),
-                          %(<meta property="og:image:alt" content="#{alt}">)]
-      if preview_url
-        # Dimensions + type mirror PageMeta::User: they let Facebook's crawler
-        # render the card on the FIRST share after a scrape instead of an
-        # imageless preview while it processes the image asynchronously.
-        share_image_tags << %(<meta property="og:image:type" content="image/png">)
-        share_image_tags << %(<meta property="og:image:width" content="#{SubscribePreviewGeneratorService::OUTPUT_WIDTH}">)
-        share_image_tags << %(<meta property="og:image:height" content="#{SubscribePreviewGeneratorService::OUTPUT_HEIGHT}">)
-        share_image_tags << %(<meta property="twitter:card" content="summary_large_image">)
-        share_image_tags << %(<meta property="twitter:image" content="#{escaped_share_image}">)
-        share_image_tags << %(<meta property="twitter:image:alt" content="#{alt}">)
-      end
-      share_image_tags = share_image_tags.join("\n    ")
-      fb_verification_content = facebook_domain_verification_content(user)
-      fb_verification_tag = if fb_verification_content
-        %(<meta name="facebook-domain-verification" content="#{ERB::Util.h(fb_verification_content)}">)
-      else
-        ""
+      verification_tags = [
+        ["facebook-domain-verification", facebook_domain_verification_content(user)],
+        ["google-site-verification", google_domain_verification_content(user)],
+      ].filter_map do |name, content|
+        %(<meta name="#{name}" content="#{ERB::Util.h(content)}">) if content
       end
       live_reload = if current_seller_owns_profile?
         custom_html_live_reload_script(version_src: profile_landing_src(user, "version"), nonce:)
@@ -337,25 +384,31 @@ class UsersController < ApplicationController
           <head>
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>#{title}</title>
+            <title>#{document_title}</title>
             <link rel="canonical" href="#{canonical}">
             #{favicon_tags}
-            <meta property="og:title" content="#{title}">
+            <meta property="og:title" content="#{document_title}">
             <meta property="og:type" content="profile">
             <meta property="og:url" content="#{canonical}">
+            <meta name="description" content="#{description}">
+            <meta property="og:description" content="#{description}">
             #{share_image_tags}
-            #{fb_verification_tag}
+            #{verification_tags.join("\n")}
             #{profile_custom_html_analytics_head(user)}
             <meta name="csrf-token" content="#{CsrfTokenInjector::TOKEN_PLACEHOLDER}">
-            <style>html,body{margin:0;padding:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}</style>
+            <style>html,body{margin:0;padding:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}#{custom_html_wrapper_theme_background_css(user)}#{CUSTOM_HTML_FLASH_BANNER_CSS}</style>
+            #{custom_html_storage_wrapper_script(seller_external_id: user.external_id, token: storage_token, nonce:) if storage_token}
           </head>
           <body>
             <iframe
               id="gumroad-landing-frame"
-              src="#{iframe_src}"
+              src="#{ERB::Util.h(storage_token ? 'about:blank' : iframe_src)}"
               title="#{title}"
               sandbox="#{CUSTOM_HTML_SANDBOX}"
+              #{'referrerpolicy="no-referrer"' if storage_token}
             ></iframe>
+            #{custom_html_storage_frame_navigation_script(iframe_src:, nonce:) if storage_token}
+            #{custom_html_wrapper_flash_banner(nonce:)}
             <script nonce="#{ERB::Util.h(nonce)}" data-cfasync="false">
               (function () {
                 var frame = document.getElementById("gumroad-landing-frame");

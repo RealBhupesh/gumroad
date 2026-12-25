@@ -26,6 +26,45 @@ describe CustomerMailer do
       expect(mail[:reply_to].value).to eq("bob@gumroad.com")
     end
 
+    it "titles the HTML document with the subject" do
+      expect(Nokogiri::HTML(mail.html_body.decoded).at_css("head title").text).to eq("You bought #{@purchase.link.name}!")
+    end
+
+    context "with a free purchase from a new seller (gp#4366)" do
+      let(:seller) { create(:user, email: "new-seller@example.com", name: "Alex") }
+      let(:product) { create(:product, user: seller, price_cents: 0, name: "Starter Pack") }
+
+      def receipt_for(email:, product_name: nil, seller_name: nil)
+        product.update!(name: product_name) if product_name
+        seller.update_columns(name: seller_name) if seller_name
+        purchase = create(:free_purchase, link: product, seller:, email:)
+        described_class.receipt(purchase.id)
+      end
+
+      it "skips the email to a gumroad.com address" do
+        expect(receipt_for(email: "staff@gumroad.com").message).to be_a(ActionMailer::Base::NullMail)
+      end
+
+      it "skips the email when the seller name poses as Gumroad staff" do
+        expect(receipt_for(email: "buyer@example.com", seller_name: "Gumroad Security Team").message).to be_a(ActionMailer::Base::NullMail)
+      end
+
+      it "sends a normal free receipt to an outside buyer" do
+        expect(receipt_for(email: "buyer@example.com").subject).to eq("You got Starter Pack!")
+      end
+
+      it "sends once the seller is established" do
+        seller.update_columns(created_at: 60.days.ago)
+        expect(receipt_for(email: "staff@gumroad.com").to).to eq(["staff@gumroad.com"])
+      end
+
+      it "always sends a paid receipt" do
+        product.update!(price_cents: 500)
+        purchase = create(:purchase, link: product, seller:, email: "staff@gumroad.com")
+        expect(described_class.receipt(purchase.id).to).to eq(["staff@gumroad.com"])
+      end
+    end
+
     context "when the purchase belongs to a two-purchase charge" do
       let(:seller) { create(:named_seller) }
       let(:purchase) { create(:purchase, link: create(:product, user: seller, name: "Paid edition"), seller:, email: "buyer@example.com") }
@@ -50,6 +89,33 @@ describe CustomerMailer do
 
         expect(purchase.split_charge_receipt_sent?).to be(false)
         expect(rendered.subject).to eq("You bought Paid edition and Free edition")
+      end
+
+      it "links each split receipt to the receipt page for the whole order" do
+        rendered = described_class.receipt(purchase.id, single_purchase: true)
+
+        expect(rendered.html_body).to have_link("View every item in this order", href: receipt_purchase_url(purchase.external_id, host: UrlService.domain_with_protocol))
+      end
+
+      it "omits the whole-order link when the items went to different buyer emails" do
+        purchase_two.update!(email: "another-buyer@example.com")
+
+        rendered = described_class.receipt(purchase.id, single_purchase: true)
+
+        expect(rendered.html_body).not_to have_link("View every item in this order")
+      end
+    end
+
+    context "when the charge has no successful purchases" do
+      let(:seller) { create(:named_seller) }
+      let(:product) { create(:product, user: seller) }
+      let(:failed_purchase) { create(:failed_purchase, link: product, seller:) }
+      let!(:charge) { create(:charge, purchases: [failed_purchase], seller:) }
+
+      it "renders nothing instead of raising mid-render" do
+        rendered = described_class.receipt(failed_purchase.id)
+
+        expect(rendered.message).to be_a(ActionMailer::Base::NullMail)
       end
     end
 
@@ -188,12 +254,12 @@ describe CustomerMailer do
     end
 
     it "renders the body" do
-      expect(mail.body.sanitized).to match(@purchase.link_name)
-      expect(mail.body.sanitized).to have_text(
+      expect(mail.html_body.sanitized).to match(@purchase.link_name)
+      expect(mail.html_body.sanitized).to have_text(
         "All charges are processed in United States Dollars. " +
         "Your bank or financial institution may apply their own fees for currency conversion."
       )
-      expect(mail.body.sanitized).to have_text("The charge will be listed as GUMRD.COM* on your credit card statement.")
+      expect(mail.html_body.sanitized).to have_text("The charge will be listed as GUMRD.COM* on your credit card statement.")
     end
 
     it "renders persisted buyer-presentment amounts" do
@@ -226,9 +292,9 @@ describe CustomerMailer do
 
       mail = CustomerMailer.receipt(purchase.id)
 
-      expect(mail.body.sanitized).to have_text("CAD$21.80")
-      expect(mail.body.sanitized).to have_text("CAD$24.98")
-      expect(mail.body.sanitized).not_to have_text("All charges are processed in United States Dollars")
+      expect(mail.html_body.sanitized).to have_text("CAD$21.80")
+      expect(mail.html_body.sanitized).to have_text("CAD$24.98")
+      expect(mail.html_body.sanitized).not_to have_text("All charges are processed in United States Dollars")
     end
 
     it "has the right subject for a purchase" do
@@ -252,7 +318,14 @@ describe CustomerMailer do
 
       it "does not include generate invoice section" do
         mail = CustomerMailer.receipt(purchase.id)
-        expect(mail.body.encoded).not_to have_link("Generate invoice")
+        expect(mail.html_body.encoded).not_to have_link("Generate invoice")
+      end
+
+      it "keeps the order ID and date but omits the $0 total" do
+        body = CustomerMailer.receipt(purchase.id).html_body.sanitized
+        expect(body).to have_text("Order ID: #{purchase.external_id_for_invoice}")
+        expect(body).to have_text("Order date:")
+        expect(body).not_to have_text("Total:")
       end
     end
 
@@ -294,11 +367,11 @@ describe CustomerMailer do
 
       it "includes recurring subscription specific content" do
         mail = CustomerMailer.receipt(purchase.id)
-        expect(mail.body.sanitized).to have_text("Thank you for your payment!")
-        expect(mail.body.sanitized).to include(
+        expect(mail.html_body.sanitized).to have_text("Thank you for your payment!")
+        expect(mail.html_body.sanitized).to include(
           "We have successfully processed the payment for your recurring subscription to"
         )
-        expect(mail.body.sanitized).to have_text(
+        expect(mail.html_body.sanitized).to have_text(
           "You will be charged once a month. " \
           "If you would like to manage your membership you can visit subscription settings."
         )
@@ -313,7 +386,7 @@ describe CustomerMailer do
       purchase.save
 
       mail = CustomerMailer.receipt(purchase.id)
-      expect(mail.body.sanitized).to_not match("Download")
+      expect(mail.html_body.sanitized).to_not match("Download")
     end
 
     describe "Recommended products section" do
@@ -332,7 +405,7 @@ describe CustomerMailer do
       context "when there are no recommended products" do
         it "doesn't include recommended products section" do
           mail = CustomerMailer.receipt(purchase.id)
-          expect(mail.body.sanitized).not_to have_text("Customers who bought this item also bought")
+          expect(mail.html_body.sanitized).not_to have_text("Customers who bought this item also bought")
         end
       end
 
@@ -387,22 +460,14 @@ describe CustomerMailer do
 
           mail = CustomerMailer.receipt(purchase.id)
 
-          expect(mail.body.sanitized).to have_text("Customers who bought this item also bought")
-          expect(mail.body.sanitized).to have_text("$9.99")
+          expect(mail.html_body.sanitized).to have_text("Customers who bought this item also bought")
+          expect(mail.html_body.sanitized).to have_text("$9.99")
 
-          html = Nokogiri::HTML(mail.body.decoded)
-          rows = html.css("table.two-product-card-table > tbody > tr")
+          html = Nokogiri::HTML(mail.html_body.decoded)
+          rows = html.css("table.product-grid tr")
           expect(rows.map { _1.xpath("./td").size }).to eq([2, 2])
-          expect(rows.map { _1["class"].to_s.split }).to eq([["product-card-row-with-gap"], []])
-          cell_classes = rows.flat_map { _1.xpath("./td") }.map { _1["class"].to_s.split }
-          expected_cell_classes = [
-            ["product-card-cell-with-gap"],
-            ["product-card-cell-with-gap"],
-            ["product-card-cell-with-gap"],
-            [],
-          ]
-          expect(cell_classes).to eq(expected_cell_classes)
-          expect(html.css("table.product-card-table").map { _1["align"] }).to eq(["center"] * 4)
+          expect(rows.map { _1.css(".product-card").size }).to eq([2, 2])
+          expect(html.css(".product-card h4 a").map { _1["href"] }).to all(be_present)
           expect(html.css(".rating").map { _1.text.squish }).to eq(["★ 4.5 (2)"])
         end
       end
@@ -425,7 +490,7 @@ describe CustomerMailer do
 
       it "has the view content link in the receipt for a membership product" do
         mail = CustomerMailer.receipt(purchase.id)
-        expect(mail.body.sanitized).to match("View content")
+        expect(mail.html_body.sanitized).to match("View content")
       end
 
       context "when is original purchase" do
@@ -435,26 +500,26 @@ describe CustomerMailer do
 
         it "has the view content button and details" do
           mail = CustomerMailer.receipt(purchase.id)
-          expect(mail.body.sanitized).to match("View content")
+          expect(mail.html_body.sanitized).to match("View content")
         end
       end
 
       it "renders subscription receipt" do
         mail = CustomerMailer.receipt(purchase.id)
 
-        expect(mail.body.sanitized).to have_text(
+        expect(mail.html_body.sanitized).to have_text(
           "All charges are processed in United States Dollars. " +
           "Your bank or financial institution may apply their own fees for currency conversion."
         )
-        expect(mail.body.sanitized).to have_text("The charge will be listed as GUMRD.COM* on your credit card statement.")
-        expect(mail.body.sanitized).to have_text("Today's payment The Works of Edgar Gumstein $19.98 Generate invoice")
-        expect(mail.body.encoded).to have_link("Generate invoice")
-        expect(mail.body.sanitized).to have_text("Upcoming payment The Works of Edgar Gumstein $19.98 on Feb 1, 2023")
-        expect(mail.body.sanitized).to have_text("Payment method VISA *4062")
-        expect(mail.body.encoded).to have_link("View content")
+        expect(mail.html_body.sanitized).to have_text("The charge will be listed as GUMRD.COM* on your credit card statement.")
+        expect(mail.html_body.sanitized).to have_text("Today's payment The Works of Edgar Gumstein $19.98 Generate invoice")
+        expect(mail.html_body.encoded).to have_link("Generate invoice")
+        expect(mail.html_body.sanitized).to have_text("Upcoming payment The Works of Edgar Gumstein $19.98 on Feb 1, 2023")
+        expect(mail.html_body.sanitized).to have_text("Payment method VISA *4062")
+        expect(mail.html_body.encoded).to have_link("View content")
 
-        expect(mail.body.sanitized).to have_text("You will be charged once a month. If you would like to manage your membership you can visit subscription settings.")
-        expect(mail.body.encoded).to have_link("Generate invoice")
+        expect(mail.html_body.sanitized).to have_text("You will be charged once a month. If you would like to manage your membership you can visit subscription settings.")
+        expect(mail.html_body.encoded).to have_link("Generate invoice")
       end
 
       context "with tax charge" do
@@ -465,12 +530,12 @@ describe CustomerMailer do
         it "renders tax amount" do
           mail = CustomerMailer.receipt(purchase.id)
 
-          expect(mail.body.sanitized).to have_text("Today's payment The Works of Edgar Gumstein $17.44")
-          expect(mail.body.sanitized).to have_text("Sales tax (included) $2.54")
-          expect(mail.body.sanitized).to have_text("Amount paid $19.98")
-          expect(mail.body.encoded).to have_link("Generate invoice")
-          expect(mail.body.sanitized).to have_text("Upcoming payment The Works of Edgar Gumstein $19.98 on Feb 1, 2023")
-          expect(mail.body.sanitized).to have_text("Payment method VISA *4062")
+          expect(mail.html_body.sanitized).to have_text("Today's payment The Works of Edgar Gumstein $17.44")
+          expect(mail.html_body.sanitized).to have_text("Sales tax (included) $2.54")
+          expect(mail.html_body.sanitized).to have_text("Amount paid $19.98")
+          expect(mail.html_body.encoded).to have_link("Generate invoice")
+          expect(mail.html_body.sanitized).to have_text("Upcoming payment The Works of Edgar Gumstein $19.98 on Feb 1, 2023")
+          expect(mail.html_body.sanitized).to have_text("Payment method VISA *4062")
         end
 
         context "with shipping charge" do
@@ -484,12 +549,12 @@ describe CustomerMailer do
           it "renders shipping amount" do
             mail = CustomerMailer.receipt(purchase.id)
 
-            expect(mail.body.sanitized).to have_text("Today's payment The Works of Edgar Gumstein $17.44")
-            expect(mail.body.sanitized).to have_text("Shipping $4.99")
-            expect(mail.body.sanitized).to have_text("Sales tax (included) $2.54")
-            expect(mail.body.sanitized).to have_text("Amount paid $24.97")
-            expect(mail.body.encoded).to have_link("Generate invoice")
-            expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein $24.97 on Feb 1, 2023")
+            expect(mail.html_body.sanitized).to have_text("Today's payment The Works of Edgar Gumstein $17.44")
+            expect(mail.html_body.sanitized).to have_text("Shipping $4.99")
+            expect(mail.html_body.sanitized).to have_text("Sales tax (included) $2.54")
+            expect(mail.html_body.sanitized).to have_text("Amount paid $24.97")
+            expect(mail.html_body.encoded).to have_link("Generate invoice")
+            expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein $24.97 on Feb 1, 2023")
           end
 
           context "when purchase is in EUR" do
@@ -506,12 +571,12 @@ describe CustomerMailer do
             it "renders correct amounts" do
               mail = CustomerMailer.receipt(purchase.id)
 
-              expect(mail.body.sanitized).to have_text("Today's payment The Works of Edgar Gumstein $17.44")
-              expect(mail.body.sanitized).to have_text("Shipping $4.99")
-              expect(mail.body.sanitized).to have_text("Sales tax (included) $2.54")
-              expect(mail.body.sanitized).to have_text("Amount paid $24.97")
-              expect(mail.body.encoded).to have_link("Generate invoice")
-              expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein €26.72 on Feb 1, 2023") # 24.97 * 1.07
+              expect(mail.html_body.sanitized).to have_text("Today's payment The Works of Edgar Gumstein $17.44")
+              expect(mail.html_body.sanitized).to have_text("Shipping $4.99")
+              expect(mail.html_body.sanitized).to have_text("Sales tax (included) $2.54")
+              expect(mail.html_body.sanitized).to have_text("Amount paid $24.97")
+              expect(mail.html_body.encoded).to have_link("Generate invoice")
+              expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein €26.72 on Feb 1, 2023") # 24.97 * 1.07
             end
           end
         end
@@ -530,10 +595,68 @@ describe CustomerMailer do
           purchase.subscription.update!(free_trial_ends_at: Date.new(2023, 1, 8))
           mail = CustomerMailer.receipt(purchase.id)
 
-          expect(mail.body.sanitized).to have_text("Your free trial has begun!")
-          expect(mail.body.sanitized).to have_text("Today's payment The Works of Edgar Gumstein $0")
-          expect(mail.body.sanitized).to have_text("Upcoming payment The Works of Edgar Gumstein $3 on Jan 8, 2023")
-          expect(mail.body.encoded).not_to have_link("Generate invoice")
+          expect(mail.html_body.sanitized).to have_text("Your free trial has begun!")
+          expect(mail.html_body.sanitized).to have_text("Today's payment The Works of Edgar Gumstein $0")
+          expect(mail.html_body.sanitized).to have_text("Upcoming payment The Works of Edgar Gumstein $3 on Jan 8, 2023")
+          expect(mail.html_body.encoded).not_to have_link("Generate invoice")
+        end
+      end
+
+      context "with free membership purchase" do
+        let(:product) { create(:membership_product, price_cents: 0) }
+        let(:purchase) { create(:membership_purchase, link: product, price_cents: 0, stripe_transaction_id: nil, stripe_fingerprint: nil) }
+
+        it "omits the payment details and keeps the subscription settings link" do
+          mail = CustomerMailer.receipt(purchase.id)
+
+          expect(mail.html_body.sanitized).to have_text("Your free membership renews once a month. If you would like to manage your membership you can visit subscription settings.")
+          expect(mail.html_body.encoded).to have_link("subscription settings")
+          expect(mail.html_body.sanitized).to have_text("Your free membership renews once a month. Manage membership")
+          expect(mail.html_body.sanitized).not_to have_text("Today's payment")
+          expect(mail.html_body.sanitized).not_to have_text("Upcoming payment")
+          expect(mail.html_body.sanitized).not_to have_text("All charges are processed in United States Dollars")
+          expect(mail.html_body.encoded).not_to have_link("Generate invoice")
+        end
+      end
+
+      context "with membership made free by a legacy uncached discount" do
+        let(:purchase) { create(:membership_purchase, link: product, price_cents: 0, offer_code: create(:offer_code, user: product.user, products: [product], amount_cents: 1_998)) }
+
+        before do
+          purchase.purchase_offer_code_discount&.destroy!
+          purchase.reload
+        end
+
+        it "treats the membership as free" do
+          expect(purchase.subscription.renewal_pre_discount_total_cents).to be_positive
+
+          mail = CustomerMailer.receipt(purchase.id)
+          expect(mail.html_body.sanitized).to have_text("Your free membership renews once a month. Manage membership")
+          expect(mail.html_body.sanitized).not_to have_text("Upcoming payment")
+          expect(mail.html_body.encoded).not_to have_link("Generate invoice")
+        end
+      end
+
+      context "with a renewal made free by an expiring auto-renewal discount" do
+        let(:buyer) { create(:user) }
+        let(:original_purchase) { create(:membership_purchase, link: product, purchaser: buyer, email: buyer.email, price_cents: 1_998) }
+        let(:purchase) { create(:membership_purchase, link: product, subscription: original_purchase.subscription, purchaser: buyer, email: buyer.email, price_cents: 0, is_original_subscription_purchase: false) }
+
+        before do
+          original_purchase.subscription.update!(user: buyer)
+          create(:offer_code, user: product.user, products: [product], amount_cents: nil, amount_percentage: 100, existing_customers_only: true, ownership_products: [product], valid_at: 1.day.ago, expires_at: 1.week.from_now)
+        end
+
+        it "keeps the charge note, upcoming payment and invoice" do
+          expect(purchase.subscription.reload.current_subscription_price_cents).to eq(0)
+
+          mail = CustomerMailer.receipt(purchase.id)
+          expect(mail.html_body.sanitized).to have_text("You will be charged once a month. If you would like to manage your membership you can visit subscription settings.")
+          expect(mail.html_body.sanitized).to have_text("You'll be charged once a month. Manage membership")
+          expect(mail.html_body.sanitized).to have_text("Upcoming payment")
+          expect(mail.html_body.encoded).to have_link("Generate invoice")
+
+          travel_to(2.weeks.from_now) { expect(purchase.subscription.reload.current_subscription_price_cents).to eq(1_998) }
         end
       end
 
@@ -546,7 +669,7 @@ describe CustomerMailer do
           it "renders upcoming payment information" do
             mail = CustomerMailer.receipt(purchase.id)
 
-            expect(mail.body.sanitized).to have_text("Upcoming payment The Works of Edgar Gumstein: 2 of 2 $19.98 on Feb 1, 2023")
+            expect(mail.html_body.sanitized).to have_text("Upcoming payment The Works of Edgar Gumstein: 2 of 2 $19.98 on Feb 1, 2023")
           end
         end
 
@@ -558,7 +681,7 @@ describe CustomerMailer do
           it "does not render upcoming payment information" do
             mail = CustomerMailer.receipt(purchase.id)
 
-            expect(mail.body.sanitized).not_to have_text("Upcoming payment")
+            expect(mail.html_body.sanitized).not_to have_text("Upcoming payment")
           end
         end
       end
@@ -572,7 +695,7 @@ describe CustomerMailer do
 
         it "includes license details" do
           mail = CustomerMailer.receipt(purchase.id)
-          expect(mail.body.sanitized).to include license.serial
+          expect(mail.html_body.sanitized).to include license.serial
         end
 
         context "when is not the original purchase" do
@@ -585,7 +708,7 @@ describe CustomerMailer do
           it "does not include license details" do
             mail = CustomerMailer.receipt(recurring_membership_purchase.id)
 
-            expect(mail.body.sanitized).not_to include license.serial
+            expect(mail.html_body.sanitized).not_to include license.serial
           end
         end
 
@@ -599,7 +722,7 @@ describe CustomerMailer do
 
           it "includes number of seats" do
             mail = CustomerMailer.receipt(purchase.id)
-            expect(mail.body.sanitized).to have_text "Number of seats 2"
+            expect(mail.html_body.sanitized).to have_text "Number of seats 2"
           end
         end
       end
@@ -614,8 +737,8 @@ describe CustomerMailer do
 
         it "includes custom fields details" do
           mail = CustomerMailer.receipt(purchase.id)
-          expect(mail.body.sanitized).to have_text "Field 1 FIELD1_VALUE"
-          expect(mail.body.sanitized).to have_text "Field 2 FIELD2_VALUE"
+          expect(mail.html_body.sanitized).to have_text "Field 1 FIELD1_VALUE"
+          expect(mail.html_body.sanitized).to have_text "Field 2 FIELD2_VALUE"
         end
       end
 
@@ -638,12 +761,12 @@ describe CustomerMailer do
 
         it "includes shipping details" do
           mail = CustomerMailer.receipt(purchase.id)
-          expect(mail.body.sanitized).to include "Shipping info"
-          expect(mail.body.sanitized).to include "Shipping address"
-          expect(mail.body.sanitized).to include "Edgar Gumstein"
-          expect(mail.body.sanitized).to include "123 Gum Road"
-          expect(mail.body.sanitized).to include "San Francisco, CA 94107"
-          expect(mail.body.sanitized).to include "United States"
+          expect(mail.html_body.sanitized).to include "Shipping info"
+          expect(mail.html_body.sanitized).to include "Shipping address"
+          expect(mail.html_body.sanitized).to include "Edgar Gumstein"
+          expect(mail.html_body.sanitized).to include "123 Gum Road"
+          expect(mail.html_body.sanitized).to include "San Francisco, CA 94107"
+          expect(mail.html_body.sanitized).to include "United States"
         end
       end
     end
@@ -655,7 +778,7 @@ describe CustomerMailer do
       purchase = create(:purchase, link: product, purchaser: @user)
       create(:url_redirect, purchase:)
       mail = CustomerMailer.receipt(purchase.id)
-      expect(mail.body.sanitized).to match("Custom Text")
+      expect(mail.html_body.sanitized).to match("Custom Text")
     end
 
     it "shows the view content link in the receipt for a product having rich content" do
@@ -664,7 +787,133 @@ describe CustomerMailer do
       create(:url_redirect, purchase:)
       mail = CustomerMailer.receipt(purchase.id)
 
-      expect(mail.body.sanitized).to include("View content")
+      expect(mail.html_body.sanitized).to include("View content")
+    end
+
+    it "puts padding/hit-area on the download CTA anchor itself" do
+      product = create(:product)
+      purchase = create(:purchase, link: product)
+      create(:url_redirect, purchase:)
+      mail = CustomerMailer.receipt(purchase.id)
+      body = mail.html_part&.decoded || mail.html_body.decoded
+      html = Nokogiri::HTML(body)
+      link = html.at_css("a.button.primary")
+
+      expect(link).to be_present
+      expect(link.text).to include("View content")
+      expect(link["href"]).to eq(purchase.url_redirect.download_page_url)
+      # A table wrapper would bring row borders and cell padding with it; the anchor is the whole button.
+      expect(link.ancestors("table")).to be_empty
+
+      inlined_link = Nokogiri::HTML(Premailer::Rails::CustomizedPremailer.new(body).to_inline_css).at_css("a.button.primary")
+      declaration = ->(property) { inlined_link["style"].to_s.scan(/(?:\A|;)\s*#{property}:\s*([^;]+)/).flatten.last&.strip }
+      # Not block: Gmail on iOS only makes the text of a display:block link tappable.
+      expect(declaration.("display")).to eq("inline-block")
+      expect(declaration.("box-sizing")).to eq("border-box")
+      expect(declaration.("padding")).to match(/\A[1-9]\d*px [1-9]\d*px\z/)
+    end
+
+    it "shows a long product name in full, with the seller on its own row beneath it" do
+      product = create(:product, name: "Petit et léger: Un retour vers le jardin vert | JRD-241117-11")
+      purchase = create(:purchase, link: product)
+      mail = CustomerMailer.receipt(purchase.id)
+      body = mail.html_part&.decoded || mail.html_body.decoded
+
+      item = Nokogiri::HTML(Premailer::Rails::CustomizedPremailer.new(body).to_inline_css).at_css("table.product")
+      name = item.at_css("h4.product-name")
+      seller_row = item.at_css(".product-byline")
+
+      expect(name.text.strip).to eq(product.name)
+      expect(name["style"].to_s).not_to match(/nowrap|ellipsis|overflow:\s*hidden|max-height/)
+      expect(name.at_css("a")["href"]).to eq(product.long_url)
+      expect(seller_row.text.strip).to eq(product.user.name_or_username)
+      expect(seller_row.previous_element).to eq(name)
+    end
+
+    describe "seller branding" do
+      let(:seller) { create(:named_seller, :with_avatar, name: "Maya Studio") }
+      let(:product) { create(:product, user: seller) }
+      let(:purchase) { create(:purchase, link: product, seller:).tap(&:create_url_redirect!) }
+      let(:html) { Nokogiri::HTML(mail.html_part&.decoded || mail.html_body.decoded) }
+      let(:header) { html.at_css(".email > .header") }
+      let(:footer) { html.at_css(".email > .footer") }
+      let(:button) { html.at_css("a.button.primary") }
+
+      before { seller.seller_profile.update!(highlight_color: "#0057b8") }
+
+      shared_examples "a Gumroad-branded receipt" do
+        it "keeps Gumroad's wordmark in the header and the default button" do
+          expect(header.at_css("a.wordmark")["href"]).to eq(root_url)
+          expect(header.at_css("img")["alt"]).to eq("Gumroad")
+          expect(header.text).not_to include("Maya Studio")
+          expect(button.text).to eq("View content")
+          expect(button["style"]).to be_nil
+          expect(footer.text).not_to include("Powered by")
+        end
+      end
+
+      context "when the seller_branded_receipt flag is off" do
+        subject(:mail) { CustomerMailer.receipt(purchase.id) }
+
+        it_behaves_like "a Gumroad-branded receipt"
+      end
+
+      context "when the seller_branded_receipt flag is on" do
+        before { Feature.activate_user(:seller_branded_receipt, seller) }
+
+        context "with an avatar" do
+          subject(:mail) { CustomerMailer.receipt(purchase.id) }
+
+          it "puts the seller's avatar and name in the header, their accent on the button and Gumroad in the footer" do
+            brand = header.at_css("a.brand")
+            expect(brand["href"]).to eq(seller.profile_url)
+            expect(brand.at_css(".brand-name").text).to eq("Maya Studio")
+            expect(brand.at_css("img.brand-logo")["src"]).to eq(seller.avatar_url)
+            expect(header.at_css("a.wordmark")).to be_nil
+
+            expect(button["style"]).to eq("background-color: #0057b8; color: #ffffff; border-color: #0057b8; mso-border-alt: solid #0057b8 8pt;")
+
+            powered_by = footer.at_css("a.wordmark")
+            expect(powered_by.text).to include("Powered by")
+            expect(powered_by["href"]).to eq(root_url)
+            expect(powered_by.at_css("img")["alt"]).to eq("Gumroad")
+          end
+
+          it "leaves the seller out of the product row, since the header already names them" do
+            expect(html.at_css("table.product .product-byline")).to be_nil
+          end
+
+          it "keeps a border visible on a button whose accent matches the card" do
+            seller.seller_profile.update!(highlight_color: "#ffffff")
+
+            expect(button["style"]).to start_with("background-color: #ffffff; color: #000000; border-color: #")
+            expect(button["style"]).not_to include("border-color: #ffffff")
+          end
+        end
+
+        context "without an avatar" do
+          subject(:mail) { CustomerMailer.receipt(purchase.id) }
+
+          before { seller.avatar.purge }
+
+          it "keeps Gumroad's wordmark in the header and still puts the seller's accent on the button" do
+            expect(header.at_css("a.wordmark")["href"]).to eq(root_url)
+            expect(header.at_css("img")["alt"]).to eq("Gumroad")
+            expect(header.text).not_to include("Maya Studio")
+            expect(footer.text).not_to include("Powered by")
+            expect(html.at_css("table.product .product-byline").text.strip).to eq("Maya Studio")
+
+            expect(button.text).to eq("View content")
+            expect(button["style"]).to eq("background-color: #0057b8; color: #ffffff; border-color: #0057b8; mso-border-alt: solid #0057b8 8pt;")
+          end
+        end
+
+        context "for a grouped receipt" do
+          subject(:mail) { CustomerMailer.grouped_receipt([purchase.id]) }
+
+          it_behaves_like "a Gumroad-branded receipt"
+        end
+      end
     end
 
     it "discloses sales tax when it was taxed" do
@@ -676,7 +925,7 @@ describe CustomerMailer do
       purchase.tax_cents = 1_50
       purchase.save
       mail = CustomerMailer.receipt(purchase.id)
-      expect(mail.body.sanitized).to match("Sales tax")
+      expect(mail.html_body.sanitized).to match("Sales tax")
     end
 
     it "does not render tax or total fields if purchas was not taxed" do
@@ -687,8 +936,8 @@ describe CustomerMailer do
       purchase.save
 
       mail = CustomerMailer.receipt(purchase.id)
-      expect(mail.body.sanitized).to_not match("Sales tax")
-      expect(mail.body.sanitized).to_not match("Order total")
+      expect(mail.html_body.sanitized).to_not match("Sales tax")
+      expect(mail.html_body.sanitized).to_not match("Order total")
     end
 
     it "correctly renders variants" do
@@ -702,7 +951,7 @@ describe CustomerMailer do
       purchase.variant_attributes << variant
       purchase.variant_attributes << variant2
       mail = CustomerMailer.receipt(purchase.id)
-      expect(mail.body.sanitized).to match("small, red")
+      expect(mail.html_body.sanitized).to match("small, red")
     end
 
     context "when is a test purchase" do
@@ -712,9 +961,34 @@ describe CustomerMailer do
 
       it "renders the receipt" do
         mail = CustomerMailer.receipt(purchase.id)
-        expect(mail.body.sanitized).to match(product.name)
-        expect(mail.body.sanitized.include?("This was a test purchase — you have not been charged")).to be(true)
+        expect(mail.html_body.sanitized).to match(product.name)
+        expect(mail.html_body.sanitized.include?("This was a test purchase — you have not been charged")).to be(true)
         expect(mail.subject).to eq "You bought #{product.name}!"
+      end
+
+      context "when the order also has a purchase from another seller" do
+        let(:notice) { "This was a test purchase — you have not been charged" }
+        let(:test_purchase) { create(:test_purchase, link: product, seller:) }
+        let(:other_product) { create(:product, name: "Other product") }
+        let(:other_purchase) { create(:purchase, link: other_product, seller: other_product.user, purchaser: seller) }
+
+        def receipt_text_for(purchase)
+          CustomerMailer.receipt(nil, purchase.charge.id).html_body.sanitized
+        end
+
+        [true, false].each do |test_purchase_first|
+          it "shows the notice only on the test purchase's receipt when the test purchase is #{test_purchase_first ? "first" : "last"}" do
+            purchases = test_purchase_first ? [test_purchase, other_purchase] : [other_purchase, test_purchase]
+            order = create(:order, purchaser: seller, purchases:)
+            purchases.each { create(:charge, order:, seller: _1.seller, purchases: [_1], merchant_account: nil) }
+
+            expect(receipt_text_for(test_purchase.reload)).to include(product.name, notice)
+
+            other_receipt = receipt_text_for(other_purchase.reload)
+            expect(other_receipt).to include(other_product.name)
+            expect(other_receipt).not_to include(notice)
+          end
+        end
       end
     end
 
@@ -730,7 +1004,7 @@ describe CustomerMailer do
 
         it "shows the shipping line item in the receipt" do
           mail = CustomerMailer.receipt(purchase.id)
-          expect(mail.body.sanitized).to match("Shipping")
+          expect(mail.html_body.sanitized).to match("Shipping")
         end
       end
 
@@ -740,7 +1014,7 @@ describe CustomerMailer do
 
         it "does not show the shipping line item in the receipt" do
           mail = CustomerMailer.receipt(purchase.id)
-          expect(mail.body.sanitized).to_not match("Shipping")
+          expect(mail.html_body.sanitized).to_not match("Shipping")
         end
       end
     end
@@ -759,8 +1033,17 @@ describe CustomerMailer do
       it "includes the refund policy" do
         mail = CustomerMailer.receipt(purchase.id)
 
-        expect(mail.body.sanitized).to include("30-day money back guarantee")
-        expect(mail.body.sanitized).to include("This is the fine print.")
+        expect(mail.html_body.sanitized).to include("30-day money back guarantee")
+        expect(mail.html_body.sanitized).to include("This is the fine print.")
+      end
+
+      it "keeps a policy without fine print as an ordinary row, not a group heading" do
+        purchase.purchase_refund_policy.update!(fine_print: nil)
+        html = Nokogiri::HTML(CustomerMailer.receipt(purchase.id).html_body.decoded)
+
+        label = html.css("table.details th").find { _1.text.strip == "30-day money back guarantee" }
+        expect(label["class"]).to be_nil
+        expect(label["colspan"]).to be_nil
       end
     end
 
@@ -787,10 +1070,10 @@ describe CustomerMailer do
       context "when the discount's duration has elapsed" do
         it "includes the correct payment amounts" do
           mail = CustomerMailer.receipt(purchase.id)
-          expect(mail.body.sanitized).to have_text("Today's payment")
-          expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein $5")
-          expect(mail.body.sanitized).to have_text("Upcoming payment")
-          expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein $6 on Feb 1, 2023")
+          expect(mail.html_body.sanitized).to have_text("Today's payment")
+          expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein $5")
+          expect(mail.html_body.sanitized).to have_text("Upcoming payment")
+          expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein $6 on Feb 1, 2023")
         end
 
         context "when the purchase includes tax" do
@@ -800,10 +1083,10 @@ describe CustomerMailer do
 
           it "includes the correct payment amounts" do
             mail = CustomerMailer.receipt(purchase.id)
-            expect(mail.body.sanitized).to have_text("Today's payment")
-            expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein $5")
-            expect(mail.body.sanitized).to have_text("Upcoming payment")
-            expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein $7 on Feb 1, 2023")
+            expect(mail.html_body.sanitized).to have_text("Today's payment")
+            expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein $5")
+            expect(mail.html_body.sanitized).to have_text("Upcoming payment")
+            expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein $7 on Feb 1, 2023")
           end
         end
       end
@@ -815,10 +1098,35 @@ describe CustomerMailer do
 
         it "includes the correct payment amounts" do
           mail = CustomerMailer.receipt(purchase.id)
-          expect(mail.body.sanitized).to have_text("Today's payment")
-          expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein $5")
-          expect(mail.body.sanitized).to have_text("Upcoming payment")
-          expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein $5 on Feb 1, 2023")
+          expect(mail.html_body.sanitized).to have_text("Today's payment")
+          expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein $5")
+          expect(mail.html_body.sanitized).to have_text("Upcoming payment")
+          expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein $5 on Feb 1, 2023")
+        end
+      end
+
+      context "when the discount made the first charge free" do
+        let(:purchase) { create(:membership_purchase, price_cents: 0, created_at: DateTime.parse("January 1, 2023")) }
+
+        { 1 => "$6", 2 => "$0" }.each do |cycles, next_charge|
+          context "for #{cycles} billing #{"cycle".pluralize(cycles)}" do
+            before do
+              purchase.purchase_offer_code_discount.update!(offer_code_amount: 600, duration_in_billing_cycles: cycles)
+              purchase.purchase_offer_code_discount.offer_code.update_columns(amount_cents: 600, duration_in_months: cycles)
+            end
+
+            it "keeps the upcoming payment and the charge note" do
+              mail = CustomerMailer.receipt(purchase.id)
+              expect(mail.html_body.sanitized).to have_text("Upcoming payment The Works of Edgar Gumstein #{next_charge} on Feb 1, 2023")
+              expect(mail.html_body.sanitized).to have_text("You will be charged once a month.")
+              expect(mail.html_body.sanitized).to have_text("You'll be charged once a month. Manage membership")
+              expect(mail.html_body.encoded).to have_link("Generate invoice")
+              expect(mail.html_body.encoded).to have_link("subscription settings")
+
+              (cycles - 1).times { create(:membership_purchase, link: purchase.link, subscription: purchase.subscription, price_cents: 0, is_original_subscription_purchase: false) }
+              expect(purchase.subscription.reload.current_subscription_price_cents).to eq(600)
+            end
+          end
         end
       end
     end
@@ -830,11 +1138,11 @@ describe CustomerMailer do
 
       it "includes the correct payment amounts" do
         mail = CustomerMailer.receipt(purchase.id)
-        expect(mail.body.sanitized).to have_text("Product price $2")
-        expect(mail.body.sanitized).to have_text("Today's payment")
-        expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein $1")
-        expect(mail.body.sanitized).to have_text("Upcoming payment")
-        expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein $1 on completion")
+        expect(mail.html_body.sanitized).to have_text("Product price $2")
+        expect(mail.html_body.sanitized).to have_text("Today's payment")
+        expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein $1")
+        expect(mail.html_body.sanitized).to have_text("Upcoming payment")
+        expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein $1 on completion")
       end
     end
 
@@ -850,7 +1158,7 @@ describe CustomerMailer do
       it "includes the correct subject and view content link" do
         mail = CustomerMailer.receipt(commission.completion_purchase.id)
         expect(mail.subject).to eq("The Works of Edgar Gumstein is ready for download!")
-        expect(mail.body.encoded).to have_link("View content", href: commission.deposit_purchase.url_redirect.download_page_url)
+        expect(mail.html_body.encoded).to have_link("View content", href: commission.deposit_purchase.url_redirect.download_page_url)
       end
     end
 
@@ -862,9 +1170,9 @@ describe CustomerMailer do
       it "includes the tip info in the receipt" do
         mail = CustomerMailer.receipt(purchase.id)
 
-        expect(mail.body.sanitized).to have_text("Product price $5")
-        expect(mail.body.sanitized).to have_text("Tip $5")
-        expect(mail.body.sanitized).to have_text("The Works of Edgar Gumstein $10")
+        expect(mail.html_body.sanitized).to have_text("Product price $5")
+        expect(mail.html_body.sanitized).to have_text("Tip $5")
+        expect(mail.html_body.sanitized).to have_text("The Works of Edgar Gumstein $10")
       end
     end
 
@@ -875,10 +1183,10 @@ describe CustomerMailer do
 
       it "includes the correct attributes" do
         mail = CustomerMailer.receipt(purchase.id)
-        expect(mail.body.sanitized).to include("Call schedule #{purchase.call.formatted_time_range} #{purchase.call.formatted_date_range}")
-        expect(mail.body.sanitized).to include("Duration 1 hour")
-        expect(mail.body.sanitized).to include("Product price $1")
-        expect(mail.body.sanitized).to_not have_text("Variant")
+        expect(mail.html_body.sanitized).to include("Call schedule #{purchase.call.formatted_time_range} #{purchase.call.formatted_date_range}")
+        expect(mail.html_body.sanitized).to include("Duration 1 hour")
+        expect(mail.html_body.sanitized).to include("Product price $1")
+        expect(mail.html_body.sanitized).to_not have_text("Variant")
       end
     end
 
@@ -892,11 +1200,11 @@ describe CustomerMailer do
 
       it "includes information for all of the bundle products" do
         mail = CustomerMailer.receipt(purchase.id)
-        expect(mail.body.sanitized).to have_text("Bundle Product 1")
-        expect(mail.body.encoded).to have_link("View content", href: purchase.product_purchases.first.url_redirect.download_page_url)
-        expect(mail.body.sanitized).to have_text("Bundle Product 2")
-        expect(mail.body.encoded).to have_link("View content", href: purchase.product_purchases.second.url_redirect.download_page_url)
-        expect(mail.body.sanitized).to have_text("Questions about your products? Contact Seller by replying to this email.")
+        expect(mail.html_body.sanitized).to have_text("Bundle Product 1")
+        expect(mail.html_body.encoded).to have_link("View content", href: purchase.product_purchases.first.url_redirect.download_page_url)
+        expect(mail.html_body.sanitized).to have_text("Bundle Product 2")
+        expect(mail.html_body.encoded).to have_link("View content", href: purchase.product_purchases.second.url_redirect.download_page_url)
+        expect(mail.html_body.sanitized).to have_text("Have any questions? Contact Seller by replying to this email.")
       end
     end
 
@@ -910,15 +1218,29 @@ describe CustomerMailer do
       end
 
       it "generates questions note with reply" do
-        expect(mail.body.sanitized).to have_text("Questions about your product? Contact Seller by replying to this email.")
+        expect(mail.html_body.sanitized).to have_text("Have any questions? Contact Seller by replying to this email.")
       end
 
       context "when for_email is set to false" do
         subject(:mail) { CustomerMailer.receipt(purchase.id, for_email: false) }
 
         it "generates questions note with email" do
-          expect(mail.body.sanitized).to have_text("Questions about your product? Contact Seller at #{purchase.seller.email}.")
+          expect(mail.html_body.sanitized).to have_text("Have any questions? Contact Seller at #{purchase.seller.email}.")
         end
+      end
+    end
+
+    context "when the guard holds the product's custom receipt text" do
+      let(:purchase) { create(:purchase, link: create(:product, custom_receipt_text: "Gumroad Security Alert: verify your account")) }
+
+      before { purchase.create_url_redirect! }
+
+      it "sends the receipt without that text even if the admin note fails to queue" do
+        allow(ContentModerationAdminCommentJob).to receive(:perform_async).and_raise(RedisClient::CannotConnectError)
+
+        mail = CustomerMailer.receipt(purchase.id)
+        expect(mail.html_body.sanitized).to have_text(purchase.link.name)
+        expect(mail.html_body.sanitized).not_to have_text("Security Alert")
       end
     end
 
@@ -946,9 +1268,19 @@ describe CustomerMailer do
       end
 
       it "renders the body" do
-        expect(mail.body.sanitized).to have_text("Hi! gifter@example.com bought this as a gift for you. We hope you like it!")
-        expect(mail.body.sanitized).to have_text("Happy birthday!")
-        expect(mail.body.sanitized).to match(purchase.link_name)
+        expect(mail.html_body.sanitized).to have_text("Hi! gifter@example.com bought this as a gift for you. We hope you like it!")
+        expect(mail.html_body.sanitized).to have_text("Happy birthday!")
+        expect(mail.html_body.sanitized).to match(purchase.link_name)
+      end
+
+      context "when the gifter is hidden from the recipient" do
+        before { gift.update!(is_gifter_hidden: true) }
+
+        it "omits the gifter email from the subject and body" do
+          expect(mail.subject).to eq("Someone bought Digital product for you!")
+          expect(mail.html_body.sanitized).to have_text("Hi! Someone bought this as a gift for you. We hope you like it!")
+          expect(mail.html_body.sanitized).not_to include("gifter@example.com")
+        end
       end
 
       context "when the purchase includes shipping" do
@@ -965,7 +1297,7 @@ describe CustomerMailer do
         end
 
         it "includes the shipping info section" do
-          expect(mail.body.sanitized).to have_text("Shipping info")
+          expect(mail.html_body.sanitized).to have_text("Shipping info")
         end
       end
 
@@ -979,7 +1311,7 @@ describe CustomerMailer do
         end
 
         it "includes the manage membership link" do
-          expect(mail.body.sanitized).to have_text("If you wish to continue your membership, you can visit subscription settings")
+          expect(mail.html_body.sanitized).to have_text("If you wish to continue your membership, you can visit subscription settings")
         end
       end
     end
@@ -1008,8 +1340,8 @@ describe CustomerMailer do
 
         it "shows the name instead" do
           expect(mail.subject).to eq("You bought Giftee Digital product!")
-          expect(mail.body.sanitized).not_to include(gift.giftee_email)
-          expect(mail.body.sanitized).to include("Gift sent to Giftee")
+          expect(mail.html_body.sanitized).not_to include(gift.giftee_email)
+          expect(mail.html_body.sanitized).to include("Gift sent to Giftee")
         end
       end
 
@@ -1019,10 +1351,58 @@ describe CustomerMailer do
         let(:purchase) { create(:membership_purchase, link: product, gift_given: gift, is_gift_sender_purchase: true, email: "gifter@example.com") }
 
         it "does not includes the manage membership link, only a notice regarding renewal" do
-          expect(mail.body.sanitized).to_not have_text("If you would like to manage your membership you can visit subscription settings.")
-          expect(mail.body.sanitized).to have_text("Note that giftee@example.com’s membership will not automatically renew.")
+          expect(mail.html_body.sanitized).to_not have_text("If you would like to manage your membership you can visit subscription settings.")
+          expect(mail.html_body.sanitized).to have_text("Note that giftee@example.com’s membership will not automatically renew.")
         end
       end
+    end
+  end
+
+  describe "receipt with the invoice PDF attached" do
+    let(:seller) { create(:named_seller) }
+    let(:buyer) { create(:user) }
+    let(:purchase) do
+      create(:purchase, link: create(:product, user: seller), seller:, email: "to@example.org", purchaser: buyer,
+                        full_name: "Ada Buyer", street_address: "1 Main St", city: "Springfield", state: "IL", zip_code: "62701", country: "United States")
+    end
+
+    before do
+      purchase.create_url_redirect!
+      generator = instance_double(InvoicePdfGenerator, call: "%PDF-fake")
+      allow(InvoicePdfGenerator).to receive(:new).and_return(generator)
+    end
+
+    it "attaches the PDF when the buyer has no saved billing details" do
+      mail = CustomerMailer.receipt(purchase.id)
+
+      expect(mail.attachments.map(&:filename)).to eq(["invoice-#{purchase.external_id_numeric_for_invoice}.pdf"])
+      expect(InvoicePdfGenerator).to have_received(:new).with(purchase, billing_detail: nil)
+    end
+
+    it "attaches the PDF when billing details are saved" do
+      detail = create(:billing_detail, purchaser: buyer)
+
+      mail = CustomerMailer.receipt(purchase.id)
+
+      expect(mail.attachments.size).to eq(1)
+      expect(InvoicePdfGenerator).to have_received(:new).with(purchase, billing_detail: detail)
+    end
+
+    it "attaches nothing when the buyer turned automatic invoices off" do
+      create(:billing_detail, purchaser: buyer, auto_email_invoice_enabled: false)
+
+      expect(CustomerMailer.receipt(purchase.id).attachments).to be_empty
+    end
+
+    it "still sends the receipt when the PDF fails" do
+      allow(InvoicePdfGenerator).to receive(:new).and_raise("pdf down")
+      allow(ErrorNotifier).to receive(:notify)
+
+      mail = CustomerMailer.receipt(purchase.id)
+
+      expect(mail.attachments).to be_empty
+      expect(mail.to).to eq(["to@example.org"])
+      expect(ErrorNotifier).to have_received(:notify)
     end
   end
 
@@ -1071,6 +1451,130 @@ describe CustomerMailer do
     end
   end
 
+  describe "receipt with the graphics-light pilot" do
+    let(:seller) { create(:named_seller) }
+    let(:email) { "buyer@example.com" }
+    let(:purchase_one) { create(:purchase, link: create(:product, user: seller, name: "Book One"), seller:, email:) }
+    let(:purchase_two) { create(:purchase, link: create(:product, user: seller, name: "Upsell Two"), seller:, email:) }
+    let!(:charge) { create(:charge, purchases: [purchase_one, purchase_two], seller:) }
+
+    before do
+      purchase_one.create_url_redirect!
+      purchase_two.create_url_redirect!
+      # Receipt recommendations can list the other item's product; these examples check order lines only.
+      allow(RecommendedProducts::CheckoutService).to receive(:fetch_for_receipt).and_return([])
+    end
+
+    it "stays on the designed receipt while the flag is off for the seller" do
+      mail = CustomerMailer.receipt(nil, charge.id)
+
+      expect(mail.html_body.decoded).to have_css("a.button.primary", text: "View content", count: 2)
+    end
+
+    it "sends a plain receipt with text links, the same items and total, when the flag is on for the seller" do
+      Feature.activate_user(:graphics_light_receipt, seller)
+      mail = CustomerMailer.receipt(nil, charge.id)
+      body = mail.html_body.decoded
+
+      expect(body).to include("Book One", "Upsell Two", "Total:")
+      expect(body).to include(purchase_one.url_redirect.download_page_url, purchase_two.url_redirect.download_page_url)
+      expect(body).not_to include("<img")
+      expect(body).not_to have_css("a.button")
+    end
+
+    it "keeps presenter links clickable instead of escaping them" do
+      Feature.activate_user(:graphics_light_receipt, seller)
+      body = CustomerMailer.receipt(nil, charge.id).html_body.decoded
+
+      expect(body).not_to include("&lt;a ")
+      expect(Nokogiri::HTML(body).at_xpath("//a[normalize-space()='Generate invoice']")["href"]).to eq(charge.invoice_url)
+    end
+
+    it "links each split receipt to the receipt page for the whole order" do
+      Feature.activate_user(:graphics_light_receipt, seller)
+      body = CustomerMailer.receipt(purchase_one.id, nil, single_purchase: true).html_body.decoded
+
+      expect(body).to include("Book One")
+      expect(body).not_to include("Upsell Two")
+      expect(body).to have_link("View every item in this order", href: receipt_purchase_url(purchase_one.external_id, host: UrlService.domain_with_protocol))
+    end
+
+    it "declares its language and titles the document with the subject" do
+      Feature.activate_user(:graphics_light_receipt, seller)
+      mail = CustomerMailer.receipt(nil, charge.id)
+      document = Nokogiri::HTML(mail.html_body.decoded)
+
+      expect(document.at_css("html")["lang"]).to eq("en")
+      expect(document.at_css("head title").text).to eq(mail.subject)
+    end
+
+    it "offers a dark variant of the shared stylesheet to a dark-mode reader" do
+      document = Nokogiri::HTML(CustomerMailer.receipt(nil, charge.id).html_body.decoded)
+
+      expect(document.at_css("meta[name='color-scheme']")["content"]).to eq("light dark")
+      expect(document.to_html).to include("@media (prefers-color-scheme: dark)", "wordmark-dark")
+    end
+
+    it "sets no pure white background in the dark variant, which Apple Mail would darken under black text" do
+      document = Nokogiri::HTML(CustomerMailer.receipt(nil, charge.id).html_body.decoded)
+      dark_styles = document.css("style").map(&:text).find { _1.include?("prefers-color-scheme: dark") }
+
+      expect(dark_styles).to include(".button.primary { background-color: #fffffe !important;")
+      expect(dark_styles).not_to match(/background(-color)?:\s*(#fff(fff)?\b|white\b)/i)
+    end
+
+    it "sets the page colour its black text sits on and asks clients to keep it light" do
+      Feature.activate_user(:graphics_light_receipt, seller)
+      document = Nokogiri::HTML(CustomerMailer.receipt(nil, charge.id).html_body.decoded)
+
+      expect(document.at_css("body")["style"]).to include("color: #000;", "background-color: #ffffff;")
+      expect(document.at_css("meta[name='color-scheme']")["content"]).to eq("light only")
+    end
+
+    it "does not apply to another seller's receipt" do
+      Feature.activate_user(:graphics_light_receipt, create(:user))
+
+      expect(CustomerMailer.receipt(nil, charge.id).html_body.decoded).to have_css("a.button.primary", text: "View content", count: 2)
+    end
+  end
+
+  describe "receipt with seller branding" do
+    let(:seller) { create(:named_seller) }
+    let(:purchase) { create(:free_purchase, link: create(:product, user: seller, price_cents: 0), seller:, email: "buyer@example.com") }
+    let(:body) { CustomerMailer.receipt(purchase.id).html_body.decoded }
+
+    before do
+      purchase.create_url_redirect!
+      allow(RecommendedProducts::CheckoutService).to receive(:fetch_for_receipt).and_return([])
+      seller.seller_profile.update!(highlight_color: "#0057b8")
+    end
+
+    it "keeps the standard receipt while the flag is off" do
+      expect(body).not_to include("#0057b8")
+    end
+
+    it "colours the button with the seller accent when the flag is on, keeping details and footer" do
+      Feature.activate_user(:seller_branded_receipt, seller)
+
+      button = Nokogiri::HTML(body).at_css("a.button.primary")
+      expect(button.text).to eq("View content")
+      expect(button["style"]).to eq("background-color: #0057b8; color: #ffffff; border-color: #0057b8; mso-border-alt: solid #0057b8 8pt;")
+      expect(body).to include("Order ID:", "Unsubscribe")
+    end
+
+    it "does not brand another seller's receipt" do
+      Feature.activate_user(:seller_branded_receipt, create(:user))
+
+      expect(body).not_to include("#0057b8")
+    end
+
+    it "leaves the grouped receipt unchanged" do
+      Feature.activate_user(:seller_branded_receipt, seller)
+
+      expect(CustomerMailer.grouped_receipt([purchase.id]).html_body.decoded).not_to include("#0057b8")
+    end
+  end
+
   describe ".abandoned_cart_preview" do
     let(:buyer) { create(:named_user) }
     let(:seller) { create(:named_seller, name: "John Doe") }
@@ -1085,7 +1589,7 @@ describe CustomerMailer do
       expect(mail.to).to eq [seller.email]
       expect(mail.subject).to eq("You left something in your cart")
 
-      sanitized_body = mail.body.sanitized
+      sanitized_body = mail.html_body.sanitized
       expect(sanitized_body).to have_text("You left something in your cart")
       expect(sanitized_body).to have_text("When you're ready to buy, complete checking out.")
       expect(sanitized_body).to have_text("Product 1")
@@ -1097,6 +1601,17 @@ describe CustomerMailer do
       expect(mail.body).to have_link("and 1 more product", href: checkout_url(host: UrlService.domain_with_protocol))
       expect(sanitized_body).to have_text("Thanks!")
       expect(mail.body).to have_link("Complete checkout", href: checkout_url(host: UrlService.domain_with_protocol))
+    end
+
+    # The message sits on the email's white card, not on the seller's own page colour.
+    it "keeps a white accent button visible when the seller's own page is dark" do
+      seller.seller_profile.update!(background_color: "#000000", highlight_color: "#ffffff")
+      installment.update!(message: %(#{installment.message}<a href="https://example.com/" class="tiptap__button button primary">Shop now</a>))
+
+      style = Capybara.string(mail.html_body.decoded).find_link("Shop now")[:style]
+      expect(style).to include("background-color: #ffffff;", "color: #000000;")
+      border_color = style[/border-color: (#\h{6})/, 1]
+      expect(ContrastColor.ratio_between(border_color, ReceiptPresenter::EMAIL_CARD_COLOR)).to be >= ContrastColor::WCAG_AA_NON_TEXT
     end
   end
 
@@ -1129,10 +1644,10 @@ describe CustomerMailer do
           expect(mail.to).to eq(["guest@example.com"])
           expect(mail.from).to eq(["noreply@#{CUSTOMERS_MAIL_DOMAIN}"])
           expect(mail.subject).to eq("You left something in your cart")
-          expect(mail.body.sanitized).to have_text("You left something in your cart")
-          expect(mail.body.sanitized).to have_text("S1 Product 1")
-          expect(mail.body.sanitized).to_not have_text("S1 Product 2")
-          expect(mail.body.sanitized).to have_text("Thanks!")
+          expect(mail.html_body.sanitized).to have_text("You left something in your cart")
+          expect(mail.html_body.sanitized).to have_text("S1 Product 1")
+          expect(mail.html_body.sanitized).to_not have_text("S1 Product 2")
+          expect(mail.html_body.sanitized).to have_text("Thanks!")
           expect(mail.body).to have_link("Complete checkout", href: checkout_url(host: UrlService.domain_with_protocol, cart_id: stubbed_cart_id))
         end.to change { SentAbandonedCartEmail.count }.by(1)
       end
@@ -1175,6 +1690,68 @@ describe CustomerMailer do
         end
       end
 
+      # Scheduling walks a month of windows, so a listing can go off sale between selection and
+      # delivery. Checkout refuses it with `not_for_sale`, so the reminder must drop the line rather
+      # than ask the buyer to buy it (gumroad-private#5746).
+      context "when the carted listing was unpublished after the mail was queued" do
+        before do
+          seller1.products.first.unpublish!
+        end
+
+        it "does not send an email" do
+          mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys)
+          expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+        end
+      end
+
+      # `Workflow#mark_deleted!` leaves `published_at` set, so a workflow deleted after the scheduling
+      # run queued this mail still matched the published scope with every email soft deleted.
+      # `alive_installments.sole` then raised on zero rows inside the `filter_map`, which dropped the
+      # whole cart's mail — including the reminders of every other seller on it (gumroad-private#5594).
+      context "when a workflow in the hash was deleted after the mail was queued" do
+        before do
+          create(:cart_product, cart: cart, product: seller2.products.first)
+          cart.update_columns(updated_at: 25.hours.ago)
+          seller1_workflow.mark_deleted!
+        end
+
+        it "still sends the other sellers' reminders for the cart" do
+          expect do
+            mail = CustomerMailer.abandoned_cart(
+              cart.id,
+              { seller1_workflow.id => [seller1.products.first.id], seller2_workflow.id => [seller2.products.first.id] }.stringify_keys
+            )
+            expect(mail).to have_attributes(to: [cart.user.email], subject: "You left something in your cart")
+            expect(mail.html_body.sanitized).to have_text("S2 Product 1")
+            expect(mail.html_body.sanitized).to_not have_text("S1 Product 1")
+          end.to change { SentAbandonedCartEmail.count }.by(1)
+        end
+
+        it "sends nothing when every workflow in the hash was deleted" do
+          mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys)
+          expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+        end
+      end
+
+      # `.sole` also raises on two rows, which the scheduling query cannot rule out, so the reader has
+      # to drop the workflow rather than abort the cart (gumroad-private#5594).
+      context "when the workflow has more than one alive email" do
+        before do
+          create(:workflow_installment, workflow: seller1_workflow, seller: seller1, published_at: 1.day.ago)
+          create(:cart_product, cart: cart, product: seller2.products.first)
+          cart.update_columns(updated_at: 25.hours.ago)
+        end
+
+        it "drops that workflow and keeps the other sellers' reminders" do
+          mail = CustomerMailer.abandoned_cart(
+            cart.id,
+            { seller1_workflow.id => [seller1.products.first.id], seller2_workflow.id => [seller2.products.first.id] }.stringify_keys
+          )
+          expect(mail.html_body.sanitized).to have_text("S2 Product 1")
+          expect(mail.html_body.sanitized).to_not have_text("S1 Product 1")
+        end
+      end
+
       context "when another delivery already recorded the send" do
         before do
           SentAbandonedCartEmail.create!(cart_id: cart.id, installment_id: seller1_workflow_installment.id)
@@ -1185,6 +1762,78 @@ describe CustomerMailer do
         end
 
         it "does not send a duplicate email" do
+          expect do
+            mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys)
+            expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+          end.not_to change { SentAbandonedCartEmail.count }
+        end
+      end
+
+      # A link opened without the original cookies lands in a new guest cart, so the same
+      # recipient could be reminded again from a fresh cart. The sequence is keyed on the
+      # recipient, not only on the cart.
+      context "when another cart of the same address already got this installment about this product" do
+        let(:cart) { create(:cart, :guest, email: "guest@example.com") }
+        let(:earlier_cart) { create(:cart, :guest, email: "guest@example.com") }
+        let!(:earlier_send) { create(:sent_abandoned_cart_email, cart: earlier_cart, installment: seller1_workflow_installment) }
+
+        before do
+          create(:cart_product, cart: earlier_cart, product: seller1.products.first, created_at: 1.day.ago)
+        end
+
+        it "does not send the reminder again" do
+          expect do
+            mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys)
+            expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+          end.not_to change { SentAbandonedCartEmail.count }
+        end
+
+        context "when the earlier reminder was about a different product" do
+          before do
+            CartProduct.where(cart_id: earlier_cart.id).delete_all
+            create(:cart_product, cart: earlier_cart, product: seller1.products.second, created_at: 1.day.ago)
+          end
+
+          # The send rows for the address, not the contents of the new cart, decide — one reminder
+          # per installment however the recipient got back in. Whether a different product should
+          # re-arm it is gumroad-private#3946.
+          it "does not send the reminder again" do
+            expect do
+              mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys)
+              expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+            end.not_to change { SentAbandonedCartEmail.count }
+          end
+        end
+
+        context "when the earlier reminder is recent but the cart it came from is old" do
+          before do
+            earlier_cart.update!(updated_at: 2.years.ago)
+          end
+
+          it "does not send the reminder again" do
+            expect do
+              mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys)
+              expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+            end.not_to change { SentAbandonedCartEmail.count }
+          end
+        end
+      end
+
+      context "when another cart of a signed-in buyer already got this installment about this product" do
+        let(:buyer) { create(:user) }
+        let(:cart) { create(:cart, user: buyer) }
+        let(:earlier_cart) { create(:cart, :guest, email: buyer.email) }
+
+        before do
+          create(:cart_product, cart: cart, product: seller1.products.first)
+          cart.update!(updated_at: 25.hours.ago)
+          create(:cart_product, cart: earlier_cart, product: seller1.products.first, created_at: 1.day.ago)
+          create(:sent_abandoned_cart_email, cart: earlier_cart, installment: seller1_workflow_installment)
+          allow(cart).to receive(:secure_external_id).with(scope: "cart_login").and_return("stubbed_secure_cart_id")
+          allow(Cart).to receive(:find).with(cart.id).and_return(cart)
+        end
+
+        it "does not send the reminder again" do
           expect do
             mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys)
             expect(mail.message).to be_a(ActionMailer::Base::NullMail)
@@ -1222,11 +1871,11 @@ describe CustomerMailer do
             expect(mail.to).to eq [cart.user.email]
             expect(mail.from).to eq ["noreply@#{CUSTOMERS_MAIL_DOMAIN}"]
             expect(mail.subject).to eq("Uh oh, you left something in your cart!")
-            expect(mail.body.sanitized).to have_text("Uh oh, you left something in your cart!")
-            expect(mail.body.sanitized).to have_text("S1 Product 1")
-            expect(mail.body.sanitized).to_not have_text("S1 Product 2")
-            expect(mail.body.sanitized).to_not have_text("S2 Product 1")
-            expect(mail.body.sanitized).to have_text("Thanks!")
+            expect(mail.html_body.sanitized).to have_text("Uh oh, you left something in your cart!")
+            expect(mail.html_body.sanitized).to have_text("S1 Product 1")
+            expect(mail.html_body.sanitized).to_not have_text("S1 Product 2")
+            expect(mail.html_body.sanitized).to_not have_text("S2 Product 1")
+            expect(mail.html_body.sanitized).to have_text("Thanks!")
             expect(mail.body).to have_link("Complete checkout", href: checkout_url(host: UrlService.domain_with_protocol, cart_id: stubbed_cart_id))
           end.to change { SentAbandonedCartEmail.count }.by(1)
 
@@ -1236,11 +1885,11 @@ describe CustomerMailer do
         context "when more than three products are matched" do
           it "renders the first three products and a link to the rest" do
             mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => seller1.products.pluck(:id) }.stringify_keys)
-            expect(mail.body.sanitized).to have_text("S1 Product 1")
-            expect(mail.body.sanitized).to have_text("S1 Product 2")
-            expect(mail.body.sanitized).to have_text("S1 Product 3")
+            expect(mail.html_body.sanitized).to have_text("S1 Product 1")
+            expect(mail.html_body.sanitized).to have_text("S1 Product 2")
+            expect(mail.html_body.sanitized).to have_text("S1 Product 3")
             expect(mail.body).to have_link("and 1 more product", href: checkout_url(host: UrlService.domain_with_protocol, cart_id: stubbed_cart_id))
-            expect(mail.body.sanitized).to_not have_text("S1 Product 4")
+            expect(mail.html_body.sanitized).to_not have_text("S1 Product 4")
           end
         end
 
@@ -1251,6 +1900,60 @@ describe CustomerMailer do
               expect(mail.to).to eq [cart.user.email]
             end.not_to change { SentAbandonedCartEmail.count }
           end
+        end
+      end
+
+      context "when the recipient already got this installment from an earlier cart" do
+        before do
+          earlier_cart = create(:cart, user: nil, email: cart.user.email)
+          create(:cart_product, cart: earlier_cart, product: seller1.products.first)
+          SentAbandonedCartEmail.create!(cart_id: earlier_cart.id, installment_id: seller1_workflow_installment.id)
+        end
+
+        it "does not send the same reminder again from the new cart" do
+          expect do
+            mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys)
+            expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+          end.not_to change { SentAbandonedCartEmail.count }
+        end
+
+        it "still sends another workflow's reminder" do
+          mail = CustomerMailer.abandoned_cart(cart.id, { seller2_workflow.id => [seller2.products.first.id] }.stringify_keys)
+          expect(mail.to).to eq [cart.user.email]
+        end
+      end
+
+      context "when an earlier send went to the account that owns the address on someone else's cart" do
+        it "does not count it against the address" do
+          # The address history is counted by where the earlier mail actually went (the account),
+          # not by the stale guest address stored on that cart.
+          other_account = create(:user)
+          earlier_cart = create(:cart, user: other_account, email: cart.user.email)
+          SentAbandonedCartEmail.create!(cart_id: earlier_cart.id, installment_id: seller1_workflow_installment.id)
+
+          mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys)
+
+          expect(mail.to).to eq [cart.user.email]
+          expect(SentAbandonedCartEmail.where(cart_id: cart.id, installment_id: seller1_workflow_installment.id)).to exist
+        end
+      end
+
+      context "when two carts of the same recipient race for the same installment" do
+        it "claims the send for the recipient so only one of them delivers" do
+          CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys).message
+          expect($redis.get(RedisKey.abandoned_cart_reminder_claim(seller1_workflow_installment.id, cart.user.email))).to be_present
+
+          competing_cart = create(:cart, user: nil, email: cart.user.email)
+          create(:cart_product, cart: competing_cart, product: seller1.products.first)
+          competing_cart.update!(updated_at: 25.hours.ago)
+          allow(Cart).to receive(:find).and_call_original
+          allow(Cart).to receive(:find).with(competing_cart.id).and_return(competing_cart)
+          # The loser of the race read the ledger before the winner's row landed, so the claim —
+          # not the ledger — is what stops the second render.
+          SentAbandonedCartEmail.delete_all
+
+          mail = CustomerMailer.abandoned_cart(competing_cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys)
+          expect(mail.message).to be_a(ActionMailer::Base::NullMail)
         end
       end
 
@@ -1269,8 +1972,8 @@ describe CustomerMailer do
 
           mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => seller1.products.pluck(:id).first(2) }.stringify_keys)
 
-          expect(mail.body.sanitized).to_not have_text("S1 Product 1")
-          expect(mail.body.sanitized).to have_text("S1 Product 2")
+          expect(mail.html_body.sanitized).to_not have_text("S1 Product 1")
+          expect(mail.html_body.sanitized).to have_text("S1 Product 2")
         end
 
         it "still renders the owned product in a preview" do
@@ -1278,7 +1981,7 @@ describe CustomerMailer do
 
           mail = CustomerMailer.abandoned_cart(cart.id, { seller1_workflow.id => [seller1.products.first.id] }.stringify_keys, true)
 
-          expect(mail.body.sanitized).to have_text("S1 Product 1")
+          expect(mail.html_body.sanitized).to have_text("S1 Product 1")
         end
       end
 
@@ -1294,17 +1997,17 @@ describe CustomerMailer do
             expect(mail.to).to eq [cart.user.email]
             expect(mail.from).to eq ["noreply@#{CUSTOMERS_MAIL_DOMAIN}"]
             expect(mail.subject).to eq("You left something in your cart")
-            expect(mail.body.sanitized).to have_text("Uh oh, you left something in your cart!")
-            expect(mail.body.sanitized).to have_text("S1 Product 1")
-            expect(mail.body.sanitized).to have_text("S1 Product 2")
-            expect(mail.body.sanitized).to_not have_text("S1 Product 3")
-            expect(mail.body.sanitized).to_not have_text("S1 Product 4")
+            expect(mail.html_body.sanitized).to have_text("Uh oh, you left something in your cart!")
+            expect(mail.html_body.sanitized).to have_text("S1 Product 1")
+            expect(mail.html_body.sanitized).to have_text("S1 Product 2")
+            expect(mail.html_body.sanitized).to_not have_text("S1 Product 3")
+            expect(mail.html_body.sanitized).to_not have_text("S1 Product 4")
             expect(mail.body).to have_link("John Doe", href: "http://johndoe.test.gumroad.com:31337", exact: true, count: 2)
-            expect(mail.body.sanitized).to have_text("Hurry up and complete your purchase!")
-            expect(mail.body.sanitized).to have_text("S2 Product 1")
-            expect(mail.body.sanitized).to have_text("S2 Product 2")
-            expect(mail.body.sanitized).to have_text("S2 Product 3")
-            expect(mail.body.sanitized).to_not have_text("S2 Product 4")
+            expect(mail.html_body.sanitized).to have_text("Hurry up and complete your purchase!")
+            expect(mail.html_body.sanitized).to have_text("S2 Product 1")
+            expect(mail.html_body.sanitized).to have_text("S2 Product 2")
+            expect(mail.html_body.sanitized).to have_text("S2 Product 3")
+            expect(mail.html_body.sanitized).to_not have_text("S2 Product 4")
             expect(mail.body).to have_link("John Smith", href: "http://johnsmith.test.gumroad.com:31337", exact: true, count: 3)
             expect(mail.body).to have_link("and 1 more product", href: checkout_url(host: UrlService.domain_with_protocol, cart_id: stubbed_cart_id), count: 1)
             expect(mail.body).to have_link("Complete checkout", href: checkout_url(host: UrlService.domain_with_protocol, cart_id: stubbed_cart_id), count: 2)
@@ -1335,11 +2038,41 @@ describe CustomerMailer do
       expect(mail.body).to have_selector("[aria-label='4 stars']")
       expect(mail.body).to have_selector("img[src='#{ActionController::Base.helpers.image_path("email/solid-star.png")}']", count: 4)
       expect(mail.body).to have_selector("img[src='#{ActionController::Base.helpers.image_path("email/outline-star.png")}']", count: 1)
-      expect(mail.body).to have_selector(".content p", text: "Here is a review.")
-      expect(mail.body).to have_selector(".content .byline", text: "Harry")
-      expect(mail.body).to have_selector(".content.response p", text: "Here is a response.")
-      expect(mail.body).to have_selector(".content.response .byline", text: "Olivander")
+      expect(mail.body).to have_selector(".card > p", text: "Here is a review.")
+      expect(mail.body).to have_selector(".card > .byline", text: "Harry")
+      expect(mail.body).to have_selector(".card .card > p", text: "Here is a response.")
+      expect(mail.body).to have_selector(".card .card > .byline", text: "Olivander")
       expect(mail.body).to have_link("View product", href: product.long_url)
+    end
+
+    it "reads the review, its response and the purchase from the primary, not a replica" do
+      # Tests share one connection across roles, so the pin is only observable by looking at
+      # which statements run while the writing-role block is open.
+      pinned = false
+      reads = []
+      allow(ApplicationRecord).to receive(:connected_to).and_wrap_original do |original, **kwargs, &block|
+        next original.call(**kwargs, &block) unless kwargs[:role] == :writing
+
+        pinned = true
+        begin
+          original.call(**kwargs, &block)
+        ensure
+          pinned = false
+        end
+      end
+      subscriber = ->(_name, _start, _finish, _id, payload) do
+        sql = payload[:sql].to_s
+        reads << [sql, pinned] if sql.match?(/FROM `product_reviews`|FROM `product_review_responses`|FROM `purchases`/)
+      end
+
+      body = ActiveSupport::Notifications.subscribed(subscriber, "sql.active_record") do
+        # ActionMailer is lazy: the render is what loads the rows, so it runs in here.
+        CustomerMailer.review_response(response).html_body.encoded
+      end
+
+      expect(reads.map(&:last)).to all(be(true))
+      expect(reads.map(&:first).grep(/product_review_responses/)).not_to be_empty
+      expect(body).to include("Here is a response.")
     end
   end
 
@@ -1357,12 +2090,12 @@ describe CustomerMailer do
       mail = CustomerMailer.upcoming_call_reminder(call.id)
       expect(mail.subject).to eq("Your scheduled call with Phone Man is tomorrow!")
 
-      expect(mail.body.encoded).to have_text("Your scheduled call with Phone Man is tomorrow!")
-      expect(mail.body.encoded).to have_text("Phone Man")
-      expect(mail.body.encoded).to have_link("View content", href: call.purchase.url_redirect.download_page_url)
-      expect(mail.body.sanitized).to have_text("Call schedule #{call.formatted_time_range} #{call.formatted_date_range}")
-      expect(mail.body.sanitized).to have_text("Duration 1 hour")
-      expect(mail.body.sanitized).to have_text("Product price $1")
+      expect(mail.html_body.encoded).to have_text("Your scheduled call with Phone Man is tomorrow!")
+      expect(mail.html_body.encoded).to have_text("Phone Man")
+      expect(mail.html_body.encoded).to have_link("View content", href: call.purchase.url_redirect.download_page_url)
+      expect(mail.html_body.sanitized).to have_text("Call schedule #{call.formatted_time_range} #{call.formatted_date_range}")
+      expect(mail.html_body.sanitized).to have_text("Duration 1 hour")
+      expect(mail.html_body.sanitized).to have_text("Product price $1")
     end
 
     it "does not deliver a queued reminder after a full refund" do
@@ -1455,10 +2188,149 @@ describe CustomerMailer do
     let(:product) { create(:product, user: seller) }
     let(:purchases) { create_list(:purchase, 2, link: product, seller:) }
 
+    # The offer and recommendation cards under each receipt also render a shared/mailers/product
+    # row, and a block with exactly one recommended product looks the same as a receipt item. These
+    # read the receipt's own items only, so a live recommendation result cannot change the answer.
+    def receipt_item_names(body)
+      Nokogiri::HTML(body)
+        .css(".card:not(.recommendation):not(.product-card) table.product h4.product-name")
+        .map(&:text).map(&:strip)
+    end
+
     it "sends a grouped receipt email" do
       mail = CustomerMailer.grouped_receipt(purchases.map(&:id))
       expect(mail.to).to eq([purchases.last.email])
       expect(mail.subject).to eq("Receipts for Purchases")
+    end
+
+    context "with a free purchase from a new seller (gp#4366)" do
+      let(:new_seller) { create(:user, email: "new-seller@example.com", name: "Alex") }
+      let(:free_product) { create(:product, user: new_seller, price_cents: 0, name: "Starter Pack") }
+
+      it "skips the group when the receipt would go to a gumroad.com address" do
+        purchase = create(:free_purchase, link: free_product, seller: new_seller, email: "staff@gumroad.com")
+
+        expect(CustomerMailer.grouped_receipt([purchase.id]).message).to be_a(ActionMailer::Base::NullMail)
+      end
+
+      it "skips the group when the seller name poses as Gumroad staff" do
+        new_seller.update_columns(name: "Gumroad Payout Verification")
+        purchase = create(:free_purchase, link: free_product, seller: new_seller, email: "buyer@example.com")
+
+        expect(CustomerMailer.grouped_receipt([purchase.id]).message).to be_a(ActionMailer::Base::NullMail)
+      end
+
+      it "sends a normal free grouped receipt to an outside buyer" do
+        purchase = create(:free_purchase, link: free_product, seller: new_seller, email: "buyer@example.com")
+
+        expect(CustomerMailer.grouped_receipt([purchase.id]).to).to eq(["buyer@example.com"])
+      end
+
+      it "always sends a paid receipt" do
+        paid_product = create(:product, user: new_seller, price_cents: 500, name: "Paid Pack")
+        purchase = create(:purchase, link: paid_product, seller: new_seller, email: "staff@gumroad.com")
+
+        expect(CustomerMailer.grouped_receipt([purchase.id]).to).to eq(["staff@gumroad.com"])
+      end
+
+      it "sends the buyer's older receipts when newer free ones are blocked" do
+        other_seller = create(:named_seller, name: "Priya")
+        kept_product = create(:product, user: other_seller, price_cents: 0, name: "Recipe Pack")
+        kept = create(:free_purchase, link: kept_product, seller: other_seller, email: "buyer@example.com")
+        new_seller.update_columns(name: "Gumroad Security Team")
+        blocked = create_list(:free_purchase, CustomerMailer::GROUPED_RECEIPT_MAX_CHARGEABLES,
+                              link: free_product, seller: new_seller, email: "buyer@example.com")
+
+        mail = CustomerMailer.grouped_receipt([kept.id] + blocked.map(&:id))
+        items = receipt_item_names(mail.html_body.decoded)
+
+        expect(mail.to).to eq(["buyer@example.com"])
+        expect(items).to include("Recipe Pack")
+        expect(items).not_to include("Starter Pack")
+      end
+    end
+
+    it "does not read a purchase's rows again when it carries its own price" do
+      expect_any_instance_of(Purchase).not_to receive(:successful_purchases)
+
+      expect(described_class.new.send(:suppress_receipt_from_unproven_seller?, build(:purchase, price_cents: 500))).to be(false)
+    end
+
+    it "checks at most the twenty receipts it can send" do
+      checked = 0
+      allow_any_instance_of(CustomerMailer).to receive(:suppress_receipt_from_unproven_seller?).and_wrap_original do |original, chargeable|
+        checked += 1
+        original.call(chargeable)
+      end
+      many = create_list(:purchase, CustomerMailer::GROUPED_RECEIPT_MAX_CHARGEABLES + 5, link: product, seller:)
+
+      mail = CustomerMailer.grouped_receipt(many.map(&:id))
+
+      expect(mail.to).to eq([many.last.email])
+      expect(checked).to eq(CustomerMailer::GROUPED_RECEIPT_MAX_CHARGEABLES)
+    end
+
+    it "reads only bounded newest-first windows of a caller's match" do
+      stub_const("CustomerMailer::GROUPED_RECEIPT_LOOKBACK", 1)
+      stub_const("CustomerMailer::GROUPED_RECEIPT_READ_WINDOWS", 2)
+      older = create(:purchase, link: product, seller:)
+      allow(Charge::Chargeable).to receive(:find_by_purchase_or_charge!).and_call_original
+
+      mail = CustomerMailer.grouped_receipt([older.id] + purchases.map(&:id))
+
+      expect(mail.to).to eq([purchases.last.email])
+      expect(Charge::Chargeable).to have_received(:find_by_purchase_or_charge!).with(purchase: purchases.last).once
+      expect(Charge::Chargeable).to have_received(:find_by_purchase_or_charge!).with(purchase: purchases.first).once
+      expect(Charge::Chargeable).not_to have_received(:find_by_purchase_or_charge!).with(purchase: older)
+    end
+
+    it "keeps reading windows when the newest purchases collapse into a shared charge" do
+      stub_const("CustomerMailer::GROUPED_RECEIPT_LOOKBACK", 2)
+      older = create(:purchase, link: create(:product, user: seller, name: "Older item"), seller:)
+      create(:charge, purchases:, seller:)
+
+      items = receipt_item_names(CustomerMailer.grouped_receipt([older.id] + purchases.map(&:id)).html_body.decoded)
+
+      expect(items).to include("Older item")
+    end
+
+    it "does not let failed purchases consume the read budget" do
+      stub_const("CustomerMailer::GROUPED_RECEIPT_LOOKBACK", 1)
+      stub_const("CustomerMailer::GROUPED_RECEIPT_READ_WINDOWS", 1)
+      older = create(:purchase, link: create(:product, user: seller, name: "Older item"), seller:)
+      failed = create_list(:failed_purchase, 2, link: product, seller:)
+
+      mail = CustomerMailer.grouped_receipt([older.id] + failed.map(&:id))
+
+      expect(mail.message).not_to be_a(ActionMailer::Base::NullMail)
+      expect(receipt_item_names(mail.html_body.decoded)).to include("Older item")
+    end
+
+    it "sets Reply-To to the product's support email" do
+      product.update!(support_email: "product-support@example.com")
+
+      mail = CustomerMailer.grouped_receipt(purchases.map(&:id))
+
+      expect(mail[:reply_to].value).to eq("product-support@example.com")
+      expect(mail.html_body.decoded).to include("by replying to this email")
+    end
+
+    it "falls back to the seller's support email when the product has none" do
+      seller.update!(support_email: "seller-support@example.com")
+
+      mail = CustomerMailer.grouped_receipt(purchases.map(&:id))
+
+      expect(mail[:reply_to].value).to eq("seller-support@example.com")
+    end
+
+    it "routes replies to support when the group spans several support addresses" do
+      other_seller = create(:named_seller, support_email: "other-seller@example.com", username: "otherseller", email: "other-seller@example.com")
+      other_purchase = create(:purchase, link: create(:product, user: other_seller), seller: other_seller, email: purchases.first.email)
+
+      mail = CustomerMailer.grouped_receipt(purchases.map(&:id) + [other_purchase.id])
+
+      expect(mail[:reply_to].value).to eq(ApplicationMailer::SUPPORT_EMAIL)
+      expect(mail.html_body.decoded).to include("mailto:other-seller@example.com")
     end
 
     it "keeps recommendations enabled by default" do
@@ -1470,14 +2342,32 @@ describe CustomerMailer do
         limit: 4,
       ).and_return([])
 
-      CustomerMailer.grouped_receipt([purchase.id]).body.decoded
+      CustomerMailer.grouped_receipt([purchase.id]).html_body.decoded
     end
 
     it "can disable recommendations for a narrowed lookup" do
       purchase = purchases.first
       expect(RecommendedProducts::CheckoutService).not_to receive(:fetch_for_receipt)
 
-      CustomerMailer.grouped_receipt([purchase.id], recommendations: false).body.decoded
+      CustomerMailer.grouped_receipt([purchase.id], recommendations: false).html_body.decoded
+    end
+
+    it "renders a test-successful empty bundle alongside paid receipts without failed items" do
+      bundle = create(:product, :bundle, name: "Receipt sample bundle", user: seller)
+      bundle.bundle_products.each(&:mark_deleted!)
+      test_purchase = create(:test_purchase, link: bundle, email: "buyer@example.com")
+      order = create(:order, purchases: [test_purchase])
+      create(:charge, order:, purchases: [test_purchase], seller:)
+      test_purchase.create_artifacts_and_send_receipt!
+      failed_purchase = create(:failed_purchase, link: create(:product, name: "Failed receipt item", user: seller))
+      failed_order = create(:order, purchases: [failed_purchase])
+      create(:charge, order: failed_order, purchases: [failed_purchase], seller:)
+
+      mail = CustomerMailer.grouped_receipt(purchases.map(&:id) + [test_purchase.id, failed_purchase.id])
+      body = mail.html_body.decoded
+
+      receipt_items = receipt_item_names(body)
+      expect(receipt_items).to contain_exactly("Receipt sample bundle", product.name, product.name)
     end
 
     it "skips failed purchases whose charge has no successful purchases" do
@@ -1503,6 +2393,34 @@ describe CustomerMailer do
       expect(mail.message).to be_a(ActionMailer::Base::NullMail)
     end
 
+    it "drops a chargeable whose charge has no successful purchase left" do
+      charge = create(:charge, seller:)
+      charge.purchases << purchases
+      # The state filter admits these purchases as successful, then they leave that state (a refund
+      # or chargeback landing mid-send) before the receipt reads are pinned.
+      allow_any_instance_of(CustomerMailer).to receive(:renderable_chargeables).and_wrap_original do |original, chargeables|
+        renderable = original.call(chargeables)
+        purchases.each { |purchase| purchase.update!(purchase_state: "failed") }
+        renderable
+      end
+
+      expect(CustomerMailer.grouped_receipt(purchases.map(&:id)).message).to be_a(ActionMailer::Base::NullMail)
+    end
+
+    it "does not take the send claim when the whole receipt set drops out before render" do
+      charge = create(:charge, seller:)
+      charge.purchases << purchases
+      allow_any_instance_of(CustomerMailer).to receive(:renderable_chargeables).and_wrap_original do |original, chargeables|
+        renderable = original.call(chargeables)
+        purchases.each { |purchase| purchase.update!(purchase_state: "failed") }
+        renderable
+      end
+
+      expect_any_instance_of(CustomerMailer).not_to receive(:claim_grouped_receipt_send)
+
+      expect(CustomerMailer.grouped_receipt(purchases.map(&:id)).message).to be_a(ActionMailer::Base::NullMail)
+    end
+
     it "eager loads charges and orders to avoid N+1 queries" do
       purchases_with_charges = Array.new(3) do
         purchase = create(:purchase, link: product, seller:)
@@ -1525,6 +2443,31 @@ describe CustomerMailer do
       order_queries = queries.select { |sql| sql.match?(/FROM `orders`/i) }
       expect(charge_queries.size).to be <= 2
       expect(order_queries.size).to be <= 2
+    end
+
+    it "resolves renderability in the same number of queries however many receipts are in the group" do
+      chargeables = Array.new(5) do
+        purchase = create(:purchase, link: product, seller:)
+        charge = create(:charge, seller:)
+        charge.purchases << purchase
+        charge.order.purchases << purchase
+        Charge::Chargeable.find_by_purchase_or_charge!(purchase:)
+      end
+
+      count_purchase_queries = lambda do |group|
+        queries = []
+        callback = lambda { |_name, _start, _finish, _id, payload|
+          queries << payload[:sql] if payload[:sql] && !payload[:name]&.match?(/SCHEMA|TRANSACTION/)
+        }
+
+        ActiveSupport::Notifications.subscribed(callback, "sql.active_record") do
+          CustomerMailer.new.send(:renderable_chargeables, group)
+        end
+
+        queries.count { |sql| sql.match?(/FROM `purchases`|FROM `charge_purchases`/i) }
+      end
+
+      expect(count_purchase_queries.call(chargeables.first(1))).to eq(count_purchase_queries.call(chargeables))
     end
 
     it "caps the number of rendered receipts, keeping the newest purchases" do
@@ -1598,8 +2541,8 @@ describe CustomerMailer do
 
       it "shows the buyer-currency purchase total with the canonical USD total alongside" do
         mail = CustomerMailer.refund("test@example.com", product.id, purchase.id)
-        expect(mail.body.encoded).to include("CAD$28.83")
-        expect(mail.body.encoded).to include("(#{purchase.formatted_total_transaction_amount} USD)")
+        expect(mail.html_body.encoded).to include("CAD$28.83")
+        expect(mail.html_body.encoded).to include("(#{purchase.formatted_total_transaction_amount} USD)")
       end
 
       it "shows the full purchase total even when earlier partial refunds preceded this one" do
@@ -1608,15 +2551,15 @@ describe CustomerMailer do
         # purchase, not the last refund's remainder.
         create(:refund, purchase:, amount_cents: 0, gumroad_tax_cents: 1_50, total_transaction_cents: 1_50)
         mail = CustomerMailer.refund("test@example.com", product.id, purchase.id)
-        expect(mail.body.encoded).to include("for CAD$28.83")
+        expect(mail.html_body.encoded).to include("for CAD$28.83")
       end
     end
 
     context "when the purchase has no presentment record" do
       it "renders the canonical amount exactly as before" do
         mail = CustomerMailer.refund("test@example.com", product.id, purchase.id)
-        expect(mail.body.encoded).to include("for #{purchase.formatted_total_transaction_amount} on Gumroad")
-        expect(mail.body.encoded).not_to include("USD)")
+        expect(mail.html_body.encoded).to include("for #{purchase.formatted_total_transaction_amount} on Gumroad")
+        expect(mail.html_body.encoded).not_to include("USD)")
       end
     end
 
@@ -1631,8 +2574,8 @@ describe CustomerMailer do
       it "formats the amount labeled USD in dollars, not the display currency" do
         mail = CustomerMailer.refund("test@example.com", product.id, purchase.id)
         usd_total = MoneyFormatter.format(purchase.total_transaction_cents, :usd, no_cents_if_whole: true, symbol: true)
-        expect(mail.body.encoded).to include("(#{usd_total} USD)")
-        expect(mail.body.encoded).not_to include("(#{purchase.formatted_total_transaction_amount} USD)")
+        expect(mail.html_body.encoded).to include("(#{usd_total} USD)")
+        expect(mail.html_body.encoded).not_to include("(#{purchase.formatted_total_transaction_amount} USD)")
       end
     end
   end
@@ -1646,7 +2589,7 @@ describe CustomerMailer do
       mail = CustomerMailer.partial_refund("test@example.com", product.id, purchase.id, 500, "partially")
       expect(mail.to).to eq(["test@example.com"])
       expect(mail.subject).to eq("You have been partially refunded.")
-      expect(mail.body.encoded).to include("$5")
+      expect(mail.html_body.encoded).to include("$5")
     end
 
     context "when the refund carries a presentment amount" do
@@ -1656,16 +2599,68 @@ describe CustomerMailer do
 
       it "shows the buyer-currency refund amount and purchase total with USD alongside" do
         mail = CustomerMailer.partial_refund("test@example.com", product.id, purchase.id, 500, "partially", 7_15, Currency::CAD)
-        expect(mail.body.encoded).to include("partial refund of CAD$7.15 ($5 USD)")
-        expect(mail.body.encoded).to include("#{purchase.formatted_buyer_presentment_total} (#{purchase.formatted_total_transaction_amount} USD) purchase")
+        expect(mail.html_body.encoded).to include("partial refund of CAD$7.15 ($5 USD)")
+        expect(mail.html_body.encoded).to include("#{purchase.formatted_buyer_presentment_total} (#{purchase.formatted_total_transaction_amount} USD) purchase")
+      end
+    end
+
+    context "when the refund is in Korean won" do
+      before do
+        # The :purchase factory resolves its merchant account via MerchantAccount.gumroad, which
+        # is nil in a database no earlier example has seeded; a paid purchase then fails
+        # financial_transaction_validation. Seed it here so this example passes in isolation.
+        MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id) ||
+          create(:merchant_account, user: nil, charge_processor_id: StripeChargeProcessor.charge_processor_id)
+        # Presentment cents are Stripe charge units: whole won, not the 1/100 won Gumroad stores.
+        create(:purchase_presentment, purchase:, presentment_currency: Currency::KRW, presentment_price_cents: 13_889, presentment_gumroad_tax_cents: 0, presentment_total_cents: 13_889, presentment_gumroad_amount_cents: 1_389)
+      end
+
+      it "shows the refund in whole won with the USD amount alongside" do
+        mail = CustomerMailer.partial_refund("test@example.com", product.id, purchase.id, 500, "partially", 6_945, Currency::KRW)
+        expect(mail.html_body.encoded).to include("partial refund of ₩6,945 ($5 USD)")
+        expect(mail.html_body.encoded).to include("for your ₩13,889 (#{purchase.formatted_total_transaction_amount} USD) purchase")
+        expect(mail.html_body.encoded).not_to include("₩69.45")
       end
     end
 
     context "when the refund has no presentment amount" do
       it "renders the canonical amounts exactly as before" do
         mail = CustomerMailer.partial_refund("test@example.com", product.id, purchase.id, 500, "partially", nil, nil)
-        expect(mail.body.encoded).to include("partial refund of $5 for your #{purchase.formatted_total_transaction_amount} purchase")
-        expect(mail.body.encoded).not_to include("USD)")
+        expect(mail.html_body.encoded).to include("partial refund of $5 for your #{purchase.formatted_total_transaction_amount} purchase")
+        expect(mail.html_body.encoded).not_to include("USD)")
+      end
+    end
+
+    context "when PayPal charged the purchase in euros" do
+      let(:purchase) do
+        create(:purchase, link: product, seller:, price_cents: 56_31, charge_processor_id: PaypalChargeProcessor.charge_processor_id,
+                          merchant_account: create(:merchant_account_paypal, currency: "eur"),
+                          paypal_charge_currency_amounts: { "currency" => "eur", "price_cents" => 52_00, "tip_cents" => 0, "seller_tax_cents" => 0,
+                                                            "gumroad_tax_cents" => 0, "shipping_cents" => 0, "total_cents" => 52_00 })
+      end
+
+      it "states the refund and the purchase total in euros, with USD alongside each" do
+        mail = CustomerMailer.partial_refund("test@example.com", product.id, purchase.id, 28_15, "partially", 26_00, "eur")
+        expect(mail.html_body.encoded).to include("You received a partial refund of €26 ($28.15 USD) for your €52 ($56.31 USD) purchase of #{product.name}.")
+      end
+
+      it "keeps the canonical amounts when the refund has no charge-currency amount" do
+        mail = CustomerMailer.partial_refund("test@example.com", product.id, purchase.id, 28_15, "partially", nil, nil)
+        expect(mail.html_body.encoded).to include("You received a partial refund of $28.15 for your $56.31 purchase of #{product.name}.")
+      end
+    end
+
+    context "when the purchase was not charged by PayPal in another currency" do
+      it "leaves the Stripe presentment sentence unchanged" do
+        create(:purchase_presentment, purchase:, presentment_currency: Currency::CAD)
+        mail = CustomerMailer.partial_refund("test@example.com", product.id, purchase.id, 500, "partially", 7_15, Currency::CAD)
+        expect(mail.html_body.encoded).to include("You received a partial refund of CAD$7.15 ($5 USD) for your #{purchase.formatted_buyer_presentment_total} (#{purchase.formatted_total_transaction_amount} USD) purchase of #{product.name}. It may take up to 3-7 days to show up in your account.")
+      end
+
+      it "leaves the USD sentence unchanged" do
+        purchase.update!(charge_processor_id: PaypalChargeProcessor.charge_processor_id)
+        mail = CustomerMailer.partial_refund("test@example.com", product.id, purchase.id, 500, "partially", nil, nil)
+        expect(mail.html_body.encoded).to include("You received a partial refund of $5 for your #{purchase.formatted_total_transaction_amount} purchase of #{product.name}. It may take up to 3-7 days to show up in your account.")
       end
     end
 
@@ -1680,8 +2675,8 @@ describe CustomerMailer do
       it "formats the amounts labeled USD in dollars, not the product currency" do
         mail = CustomerMailer.partial_refund("test@example.com", product.id, purchase.id, 500, "partially", 7_15, Currency::CAD)
         usd_total = MoneyFormatter.format(purchase.total_transaction_cents, :usd, no_cents_if_whole: true, symbol: true)
-        expect(mail.body.encoded).to include("partial refund of CAD$7.15 ($5 USD)")
-        expect(mail.body.encoded).to include("(#{usd_total} USD) purchase")
+        expect(mail.html_body.encoded).to include("partial refund of CAD$7.15 ($5 USD)")
+        expect(mail.html_body.encoded).to include("(#{usd_total} USD) purchase")
       end
     end
   end
@@ -1702,6 +2697,15 @@ describe CustomerMailer do
       expect(mail.to).to eq(["kindle@kindle.com"])
       expect(mail.subject).to eq("convert")
       expect(mail.attachments.first.filename).to eq(product_file.s3_filename)
+    end
+
+    it "names the attachment with the type of a file stored without an extension" do
+      typed_file = create(:readable_document, link: product, url: "#{S3_BASE_URL}attachments/#{SecureRandom.hex}/original/Synthetic Book")
+
+      mail = CustomerMailer.send_to_kindle("kindle@kindle.com", typed_file.id)
+
+      expect(mail.attachments.first.filename).to eq("Synthetic Book.pdf")
+      expect(mail.attachments.first.mime_type).to eq("application/pdf")
     end
 
     context "when the file is stamp-enabled" do
@@ -1759,6 +2763,60 @@ describe CustomerMailer do
     end
   end
 
+  describe "ZIP emails" do
+    let(:seller) { create(:named_seller) }
+    let(:bundle) { create(:product, :bundle, user: seller, name: "Big bundle") }
+    let(:purchase) { create(:purchase, link: bundle, seller:, email: "customer@example.com") }
+
+    before { purchase.create_url_redirect! }
+
+    it "sends the link to the ready ZIP" do
+      mail = CustomerMailer.zip_ready(purchase.url_redirect.id)
+
+      expect(mail.to).to eq(["customer@example.com"])
+      expect(mail.subject).to eq("Your ZIP of Big bundle is ready")
+      expect(mail[:from].value).to eq("#{seller.name} <noreply@#{CUSTOMERS_MAIL_DOMAIN}>")
+      expect(mail[:reply_to].value).to eq(bundle.support_email_or_default)
+      body = mail.html_body.encoded
+      expect(body).to include("Your ZIP is ready")
+      expect(body).to include("Your ZIP of <strong>Big bundle</strong> is ready to download.")
+      expect(body).to include(url_redirect_download_archive_url(purchase.url_redirect.token))
+    end
+
+    it "loads the ZIP email records on the primary" do
+      redirect_id = purchase.url_redirect.id
+      tables = []
+      capture = ->(event) { tables.concat(event.payload[:sql].scan(/FROM `(url_redirects|purchases|links)`/).flatten) }
+      allow(ApplicationRecord).to receive(:connected_to).and_wrap_original do |original, **args, &block|
+        next original.call(**args, &block) unless args[:role] == :writing
+
+        ActiveSupport::Notifications.subscribed(capture, "sql.active_record") { original.call(**args, &block) }
+      end
+
+      CustomerMailer.zip_failed(redirect_id).html_body.encoded
+      expect(tables).to include("url_redirects", "purchases", "links")
+    end
+
+    it "links guest buyers to the download page for their purchase" do
+      purchase.update!(purchaser: nil)
+      body = CustomerMailer.zip_failed(purchase.url_redirect.id).html_body.encoded
+
+      expect(body).to include(purchase.url_redirect.download_page_url)
+      expect(body).not_to include(library_url(bundles: bundle.external_id))
+    end
+
+    it "points to the Library when the ZIP could not be built" do
+      purchase.update!(purchaser: create(:user))
+      mail = CustomerMailer.zip_failed(purchase.url_redirect.id)
+
+      expect(mail.to).to eq(["customer@example.com"])
+      expect(mail.subject).to eq("We couldn't prepare your ZIP of Big bundle")
+      body = mail.html_body.encoded
+      expect(body).to include("You can still download each product separately.")
+      expect(body).to include(library_url(bundles: bundle.external_id))
+    end
+  end
+
   describe "#files_ready_for_download" do
     let(:seller) { create(:named_seller) }
     let(:product) { create(:product, user: seller) }
@@ -1774,11 +2832,41 @@ describe CustomerMailer do
       expect(mail[:from].value).to eq("#{seller.name} <noreply@#{CUSTOMERS_MAIL_DOMAIN}>")
       expect(mail[:reply_to].value).to eq(product.support_email_or_default)
 
-      body = mail.body.encoded
+      body = mail.html_body.encoded
       expect(body).to include("Your files are ready for download!")
       expect(body).to include(product.name)
       expect(body).to include(purchase.url_redirect.download_page_url)
       expect(body).to include("Contact Seller by replying to this email.")
+    end
+
+    it "reads the purchase and its download page from the primary, not a replica" do
+      # Tests share one connection across roles, so the pin is only observable by looking at
+      # which statements run while the writing-role block is open.
+      pinned = false
+      reads = []
+      allow(ApplicationRecord).to receive(:connected_to).and_wrap_original do |original, **kwargs, &block|
+        next original.call(**kwargs, &block) unless kwargs[:role] == :writing
+
+        pinned = true
+        begin
+          original.call(**kwargs, &block)
+        ensure
+          pinned = false
+        end
+      end
+      subscriber = ->(_name, _start, _finish, _id, payload) do
+        sql = payload[:sql].to_s
+        reads << [sql, pinned] if sql.match?(/FROM `purchases`|FROM `url_redirects`/)
+      end
+
+      body = ActiveSupport::Notifications.subscribed(subscriber, "sql.active_record") do
+        # ActionMailer is lazy: the render is what loads the rows, so it runs in here.
+        CustomerMailer.files_ready_for_download(purchase.id).html_body.encoded
+      end
+
+      expect(reads.map(&:last)).to all(be(true))
+      expect(reads.map(&:first).grep(/url_redirects/)).not_to be_empty
+      expect(body).to include(purchase.url_redirect.download_page_url)
     end
   end
 end

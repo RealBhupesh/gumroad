@@ -5,8 +5,41 @@ module Product::Validations
 
   MAX_VIEW_CONTENT_BUTTON_TEXT_LENGTH = 26
   MAX_CUSTOM_RECEIPT_TEXT_LENGTH = 500
+  MAX_RECEIPT_UPSELL_TEXT_LENGTH = 200
+  MAX_CUSTOM_FAILED_PAYMENT_TEXT_LENGTH = 500
+  NON_PLAIN_TEXT_PATTERN = %r{[<>]|https?:|www\.|\b[a-z0-9-]+\.[a-z]{2,}\b}i
 
   private
+    # The offered product must be another live product of the same seller. Checked only when the
+    # choice itself is written: the offered product can be unpublished or deleted later, and the
+    # product that carries the offer must still save, unpublish and archive then. The receipt
+    # re-checks the offer at render time, so a stale choice shows nothing instead of blocking a save.
+    def receipt_upsell_product_is_valid
+      return if receipt_upsell_product_id.blank?
+      return if receipt_upsell_product_id_unchanged?
+
+      offered = Link.find_by_external_id(receipt_upsell_product_id)
+      if offered.nil? || offered.user_id != user_id || offered.id == id || !offered.alive? || !offered.published?
+        errors.add(:base, "Receipt offer: choose another published product of yours.")
+      end
+    end
+
+    # json_data holds every one of these settings, so a save that does not touch the upsell writes the
+    # same id back; only a value that actually differs from what the row holds is a new choice.
+    def receipt_upsell_product_id_unchanged?
+      return false if new_record?
+
+      was = json_data_was
+      was = was.is_a?(Hash) ? was.deep_stringify_keys : {}
+      was["receipt_upsell_product_id"].presence == receipt_upsell_product_id.presence
+    end
+
+    def custom_failed_payment_text_is_plain_text
+      return unless custom_failed_payment_text.to_s.match?(NON_PLAIN_TEXT_PATTERN)
+
+      errors.add(:base, "Failed payment message: links and HTML are not allowed. We add the payment update link for you.")
+    end
+
     def max_purchase_count_is_greater_than_or_equal_to_inventory_sold
       return unless max_purchase_count_changed?
       return if max_purchase_count.nil?
@@ -37,6 +70,13 @@ module Product::Validations
       errors.add(:base, "Button: #{pluralize(over_limit, 'character')} over limit (max: #{MAX_VIEW_CONTENT_BUTTON_TEXT_LENGTH})")
     end
 
+    def name_does_not_impersonate_gumroad
+      return unless ContentModeration::GumroadImpersonation.impersonates?(name)
+      return unless ContentModeration::GumroadImpersonation.unproven_seller?(user)
+
+      errors.add(:name, ContentModeration::GumroadImpersonation::MESSAGE)
+    end
+
     def content_has_no_adult_keywords
       [description, name].each do |content|
         if AdultKeywordDetector.adult?(content)
@@ -46,8 +86,10 @@ module Product::Validations
       end
     end
 
+    # A deleted bundle keeps its memberships and its editor is unreachable, so those rows must not
+    # block the conversion: scope the guard to memberships of a bundle that is still visible.
     def bundle_is_not_in_bundle
-      return unless BundleProduct.alive.where(product: self).exists?
+      return unless BundleProduct.alive.where(product: self).joins(:bundle).merge(Link.visible).exists?
 
       errors.add(:base, "This product cannot be converted to a bundle because it is already part of a bundle.")
     end

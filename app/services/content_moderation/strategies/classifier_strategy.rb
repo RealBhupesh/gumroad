@@ -38,6 +38,16 @@ class ContentModeration::Strategies::ClassifierStrategy
   # caller like nil/UNREACHED, but must not read as transient: the input is
   # static, so "try again later" can never come true.
   UNSUPPORTED = :unsupported
+  # A URL OpenAI asked for and could not download. Separate from UNSUPPORTED
+  # (where the payload reached it and was refused) because the reason has to
+  # send the seller at the URL, not at the image's format or size.
+  UNFETCHABLE = :unfetchable
+  # The endpoint answered, and failed, on every attempt for one image, while it
+  # served the rest of the same save. Stored content re-sends the same bytes next
+  # save, so for that image "try again later" can never come true. Separate from
+  # UNSUPPORTED, where the endpoint returned a verdict on the payload, so its
+  # format or size is a fact rather than a guess.
+  ENDPOINT_FAILURE = :endpoint_failure
   PERMANENT_REJECTION_CODES = %w[invalid_data_url invalid_image_format file_too_large].freeze
   # Private-bucket URLs 403 to OpenAI unconditionally (not a signed-URL
   # expiry), so unlike the same error code on a product/post URL, retrying
@@ -47,6 +57,8 @@ class ContentModeration::Strategies::ClassifierStrategy
   # Not "inline": `file_too_large` reaches here for a remote URL OpenAI
   # downloaded and refused, not only for a `data:` payload we refused locally.
   UNSUPPORTED_IMAGE_REASON = "The content contains an image the moderation endpoint cannot review (unsupported format or too large)."
+  UNFETCHABLE_IMAGE_REASON = "The content contains an image we could not download from its URL."
+  ENDPOINT_FAILURE_IMAGE_REASON = "The content contains an image the moderation endpoint could not review."
 
   DEFAULT_THRESHOLDS = {
     "harassment" => 0.8,
@@ -64,14 +76,14 @@ class ContentModeration::Strategies::ClassifierStrategy
     "violence/graphic" => 0.9,
   }.freeze
 
-  # `max_images:` is how many images this content is allowed to spend moderation
-  # attempts on. `:all` means every image — used by pages, where the images are
-  # arbitrary URLs the seller wrote into a public document and approving the page
-  # on a subset would approve whatever the rest displays.
-  def initialize(text:, image_urls: [], max_images: MAX_IMAGES_TO_MODERATE)
+  # `max_images: :all` (pages) spends an attempt on every image: a page is arbitrary seller
+  # HTML, so approving it on a subset approves whatever the rest displays. `image_urls_are_stored:`
+  # marks URLs no later save re-mints, so an expired grant inside one never comes back.
+  def initialize(text:, image_urls: [], max_images: MAX_IMAGES_TO_MODERATE, image_urls_are_stored: false)
     @text = text
     @image_urls = image_urls
     @max_images = max_images
+    @image_urls_are_stored = image_urls_are_stored
   end
 
   def perform
@@ -100,7 +112,9 @@ class ContentModeration::Strategies::ClassifierStrategy
     moderated_count = 0
     skipped_urls = []
     unreached_urls = []
+    unfetchable_urls = []
     unsupported_urls = []
+    endpoint_failure_urls = []
     # See ContentModeration::ImageSelection for why this order, not a shuffle.
     # Walking it (rather than taking the first MAX) means an image OpenAI refuses
     # to fetch falls through to the next instead of costing a slot.
@@ -123,8 +137,18 @@ class ContentModeration::Strategies::ClassifierStrategy
           next
         end
 
+        if scores == UNFETCHABLE
+          unfetchable_urls << url
+          next
+        end
+
         if scores == UNSUPPORTED
           unsupported_urls << url
+          next
+        end
+
+        if scores == ENDPOINT_FAILURE
+          endpoint_failure_urls << url
           next
         end
 
@@ -153,18 +177,23 @@ class ContentModeration::Strategies::ClassifierStrategy
     # not moderate blocks rather than degrading to a text-only pass — otherwise a
     # single image on a host that serves browsers and refuses OpenAI publishes
     # unreviewed, which is the bypass the budget rejection exists to close.
-    if @max_images == :all && (skipped_urls.any? || unreached_urls.any? || unsupported_urls.any?)
+    unmoderated = skipped_urls.any? || unreached_urls.any? || unfetchable_urls.any? ||
+      unsupported_urls.any? || endpoint_failure_urls.any?
+    if @max_images == :all && unmoderated
       Rails.logger.warn(
         "ContentModeration::ClassifierStrategy blocking full-coverage content: " \
-        "#{skipped_urls.size} image(s) rejected by OpenAI, #{unsupported_urls.size} with an unreviewable payload, " \
+        "#{skipped_urls.size} image(s) rejected by OpenAI, #{unfetchable_urls.size} not downloadable, " \
+        "#{unsupported_urls.size} with an unreviewable payload, " \
+        "#{endpoint_failure_urls.size} the endpoint kept failing on, " \
         "#{unreached_urls.size} not reached within #{IMAGE_PHASE_DEADLINE_IN_SECONDS}s, of #{@image_urls.size}"
       )
-      # "Try again later" only when a retry could plausibly change the outcome.
-      # When every unmoderated image was a deterministic payload rejection, the
-      # block is permanent and the reason has to send the seller at the image,
-      # not at the clock.
-      reason = skipped_urls.none? && unreached_urls.none? ? UNSUPPORTED_IMAGE_REASON : UNAVAILABLE_REASON
-      return Result.new(status: "flagged", reasoning: [reason])
+      return Result.new(
+        status: "flagged",
+        reasoning: [blocking_reason(
+          skipped_urls:, unreached_urls:, unfetchable_urls:, unsupported_urls:,
+          endpoint_failure_urls:, moderated_count:
+        )]
+      )
     end
 
     if @image_urls.any? && moderated_count == 0
@@ -177,7 +206,7 @@ class ContentModeration::Strategies::ClassifierStrategy
         # producing hundreds of noise events a month with no action to take.
         Rails.logger.warn(
           "ContentModeration::ClassifierStrategy could not moderate any image " \
-          "(#{skipped_urls.size + unsupported_urls.size}/#{@image_urls.size} rejected by OpenAI); text was moderated, continuing with text-only result"
+          "(#{skipped_urls.size + unfetchable_urls.size + unsupported_urls.size + endpoint_failure_urls.size}/#{@image_urls.size} rejected by OpenAI); text was moderated, continuing with text-only result"
         )
       else
         # No text and no image could be moderated — the content got zero
@@ -186,10 +215,15 @@ class ContentModeration::Strategies::ClassifierStrategy
         ErrorNotifier.notify(
           "ContentModeration::ClassifierStrategy could not moderate any image",
           image_url_count: @image_urls.size,
-          skipped_urls: (skipped_urls + unsupported_urls).map { |url| loggable_url(url) },
+          skipped_urls: (skipped_urls + unfetchable_urls + unsupported_urls + endpoint_failure_urls).map { |url| loggable_url(url) },
         )
-        reason = skipped_urls.none? && unreached_urls.none? && unsupported_urls.any? ? UNSUPPORTED_IMAGE_REASON : UNAVAILABLE_REASON
-        return Result.new(status: "flagged", reasoning: [reason])
+        return Result.new(
+          status: "flagged",
+          reasoning: [blocking_reason(
+            skipped_urls:, unreached_urls:, unfetchable_urls:, unsupported_urls:,
+            endpoint_failure_urls:, moderated_count:
+          )]
+        )
       end
     end
 
@@ -200,6 +234,21 @@ class ContentModeration::Strategies::ClassifierStrategy
   end
 
   private
+    # The single reason to report for a blocked verdict. A retry can still
+    # resolve an expiry or a timeout, so a transient cause outranks a permanent
+    # one: the seller acts on that first.
+    def blocking_reason(skipped_urls:, unreached_urls:, unfetchable_urls:, unsupported_urls:,
+                        endpoint_failure_urls:, moderated_count:)
+      return UNAVAILABLE_REASON if skipped_urls.any? || unreached_urls.any?
+      return UNFETCHABLE_IMAGE_REASON if unfetchable_urls.any?
+      return UNSUPPORTED_IMAGE_REASON if unsupported_urls.any?
+      # Only with a verdict from elsewhere in the same save: with none anywhere,
+      # the failure was the service, and the retry copy is the true one.
+      return ENDPOINT_FAILURE_IMAGE_REASON if endpoint_failure_urls.any? && moderated_count.positive?
+
+      UNAVAILABLE_REASON
+    end
+
     # One request per batch of image URLs, returning `[url, scores_or_nil]` pairs
     # in the order given. The endpoint answers an array of inputs with one result
     # per input, positionally.
@@ -265,6 +314,12 @@ class ContentModeration::Strategies::ClassifierStrategy
       "#{url.to_s[0, 30]}…(#{url.to_s.bytesize} bytes inline)"
     end
 
+    # Whether no later save could make this URL fetchable: a stored URL (the
+    # document holds the string, so nothing re-signs it) or a private-bucket one.
+    def unfetchable_url?(url)
+      @image_urls_are_stored || url.to_s.start_with?(UNFETCHABLE_PRIVATE_BUCKET_URL_PREFIX)
+    end
+
     def moderate_one_image(url)
       moderate([{ type: "image_url", image_url: { url: url } }],
                skip_url: url,
@@ -285,8 +340,11 @@ class ContentModeration::Strategies::ClassifierStrategy
       # unreviewed image, and it would also count towards moderated_count and so
       # suppress the no-image-moderated safety net below.
       results.map { |result| result.is_a?(Hash) ? result["category_scores"] : nil }
+    # Faraday::SSLError descends from Faraday::Error, NOT from ConnectionFailed
+    # or TimeoutError, so a TLS handshake failure has to be named explicitly or
+    # it escapes the strategy.
     rescue Faraday::BadRequestError, Faraday::TimeoutError, Faraday::ConnectionFailed,
-           Faraday::ParsingError, Faraday::ServerError => e
+           Faraday::ParsingError, Faraday::ServerError, Faraday::SSLError => e
       Rails.logger.warn(
         "ContentModeration::ClassifierStrategy image batch of #{input.size} failed " \
         "(#{e.class.name.demodulize}), retrying images individually: #{e.message[0, 300]}"
@@ -306,7 +364,7 @@ class ContentModeration::Strategies::ClassifierStrategy
         return nil unless scores.is_a?(Hash)
 
         scores
-      rescue Faraday::TimeoutError, Faraday::ConnectionFailed, Faraday::ParsingError, Faraday::ServerError => e
+      rescue Faraday::TimeoutError, Faraday::ConnectionFailed, Faraday::ParsingError, Faraday::ServerError, Faraday::SSLError => e
         # Retrying past the phase deadline is the same overrun one level down: the
         # image is going to count as unmoderated either way, so spend nothing more
         # on it.
@@ -318,6 +376,11 @@ class ContentModeration::Strategies::ClassifierStrategy
         reason = stopped_by_deadline ? "image phase deadline expired" : "exhausted attempts"
         Rails.logger.warn("ContentModeration::ClassifierStrategy giving up after #{attempts}/#{MAX_MODERATION_ATTEMPTS} attempts (#{reason}): #{e.class} - #{e.message}")
         ErrorNotifier.notify(e, attempts: attempts, input_type: input.first[:type], skip_url: loggable_url(skip_url))
+        # Retry-later by default — the service is usually what failed. On stored
+        # content the same bytes go back next save, so the seller has to change
+        # the image instead; a nil `skip_url` is the text call, with no image.
+        return ENDPOINT_FAILURE if skip_url.present? && !stopped_by_deadline && @image_urls_are_stored
+
         nil
       rescue Faraday::BadRequestError => e
         raise if skip_url.nil?
@@ -327,7 +390,9 @@ class ContentModeration::Strategies::ClassifierStrategy
         # perform) reproduces on every save of the same content, so it must not
         # be reported as a passing failure.
         code = body.is_a?(Hash) ? body.dig("error", "code") : nil
-        return UNSUPPORTED if code == "image_url_unavailable" && skip_url.to_s.start_with?(UNFETCHABLE_PRIVATE_BUCKET_URL_PREFIX)
+        # A stored or private-bucket URL is never fetchable by a later save, so
+        # its failure must not read as one a retry would clear.
+        return UNFETCHABLE if code == "image_url_unavailable" && unfetchable_url?(skip_url)
 
         PERMANENT_REJECTION_CODES.include?(code) ? UNSUPPORTED : nil
       end

@@ -7,26 +7,40 @@ import { useCurrentSeller } from "$app/components/CurrentSeller";
 import { useDiscoverUrl } from "$app/components/DomainSettings";
 import { Layout, useProductUrl } from "$app/components/ProductEdit/Layout";
 import { ProductPreview } from "$app/components/ProductEdit/ProductPreview";
+import { CartRecoveryCard } from "$app/components/ProductEdit/ShareTab/CartRecoveryCard";
+import { DiscoverEligibilityChecklist } from "$app/components/ProductEdit/ShareTab/DiscoverEligibilityChecklist";
+import { DiscoverEligibilityPromo } from "$app/components/ProductEdit/ShareTab/DiscoverEligibilityPromo";
 import { LandingPageEditor } from "$app/components/ProductEdit/ShareTab/LandingPageEditor";
 import { ProfileSectionsEditor } from "$app/components/ProductEdit/ShareTab/ProfileSectionsEditor";
+import { ShareYourLaunchCard } from "$app/components/ProductEdit/ShareTab/ShareYourLaunchCard";
 import { TagSelector } from "$app/components/ProductEdit/ShareTab/TagSelector";
 import { TaxonomyAttributesEditor } from "$app/components/ProductEdit/ShareTab/TaxonomyAttributesEditor";
 import { TaxonomyEditor } from "$app/components/ProductEdit/ShareTab/TaxonomyEditor";
+import { WaitlistCard } from "$app/components/ProductEdit/ShareTab/WaitlistCard";
 import { useProductEditContext } from "$app/components/ProductEdit/state";
 import { ShareButtons } from "$app/components/ShareButtons";
 import { Alert } from "$app/components/ui/Alert";
 import { Fieldset } from "$app/components/ui/Fieldset";
-import { LinkButton } from "$app/components/ui/LinkButton";
 import { Switch } from "$app/components/ui/Switch";
-import { useRunOnce } from "$app/components/useRunOnce";
-
-import hands from "$assets/images/illustrations/hands.png";
 
 export const ShareTab = () => {
   const currentSeller = useCurrentSeller();
 
-  const { product, updateProduct, profileSections, taxonomies, taxonomyAttributes, isListedOnDiscover } =
-    useProductEditContext();
+  const {
+    product,
+    uniquePermalink,
+    updateProduct,
+    customHtmlPagesEnabled,
+    profileSections,
+    taxonomies,
+    taxonomyAttributes,
+    isListedOnDiscover,
+    discoverReasons,
+    accountUnderReview,
+    riskReviewReason,
+    autoMarketingEnabled,
+    waitlist,
+  } = useProductEditContext();
 
   const url = useProductUrl();
   const checkoutUrl = useProductUrl({ wanted: true });
@@ -41,27 +55,65 @@ export const ShareTab = () => {
       <div className="squished">
         <form>
           <section className="grid gap-8 p-4! md:p-8!">
-            <DiscoverEligibilityPromo />
-            <header>
-              <h2>Share</h2>
-            </header>
-            <ShareButtons url={url} twitterText={`Buy ${product.name} on @Gumroad`} facebookText={product.name}>
-              {/* The header used to carry a "Copy checkout link" button; it lives here now so the
-                  header stays at just Unpublish + Save changes. */}
-              <CopyToClipboard text={checkoutUrl} copyTooltip="Copy checkout URL" tooltipPosition="top">
-                <Button>
-                  <CartPlus className="size-5" />
-                  Copy checkout URL
-                </Button>
-              </CopyToClipboard>
-            </ShareButtons>
+            <DiscoverEligibilityPromo rememberDismissal={product.is_published} />
+            {product.is_published ? (
+              <>
+                <header>
+                  <h2>Share</h2>
+                </header>
+                <ShareButtons url={url} twitterText={`Buy ${product.name} on @Gumroad`} facebookText={product.name}>
+                  <CopyToClipboard text={checkoutUrl} copyTooltip="Copy checkout URL" tooltipPosition="top">
+                    <Button>
+                      <CartPlus className="size-5" />
+                      Copy checkout URL
+                    </Button>
+                  </CopyToClipboard>
+                </ShareButtons>
+              </>
+            ) : (
+              <Alert role="status" variant="info">
+                Share links appear here once you publish. Unpublished products don't appear on your profile.
+              </Alert>
+            )}
+            {waitlist && product.is_published ? (
+              <WaitlistCard waitlist={waitlist} productName={product.name} productPermalink={uniquePermalink} />
+            ) : null}
+            {autoMarketingEnabled && product.is_published ? (
+              <>
+                <ShareYourLaunchCard productPermalink={uniquePermalink} />
+                <CartRecoveryCard productPermalink={uniquePermalink} />
+              </>
+            ) : null}
           </section>
-          <LandingPageEditor />
+          {customHtmlPagesEnabled ? (
+            <LandingPageEditor
+              uniquePermalink={uniquePermalink}
+              url={url}
+              hasLandingPage={!!product.custom_html?.trim()}
+              onRemoved={() => updateProduct({ custom_html: null })}
+            />
+          ) : null}
           <ProfileSectionsEditor
             sectionIds={product.section_ids}
             onChange={(sectionIds) => updateProduct({ section_ids: sectionIds })}
             profileSections={profileSections}
           />
+          <section className="grid gap-8 border-t border-border p-4 md:p-8">
+            <header>
+              <h2>Search engines</h2>
+            </header>
+            <Fieldset>
+              <Switch
+                checked={product.exclude_from_search}
+                onChange={(e) => updateProduct({ exclude_from_search: e.target.checked })}
+                label="Keep this product out of Google and other search results"
+              />
+            </Fieldset>
+            <p>
+              Buyers who have the link can still open and buy the product. Google may take a few weeks to drop a page it
+              has already indexed.
+            </p>
+          </section>
           <section className="grid gap-8 border-t border-border p-4 md:p-8">
             <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <h2>Gumroad Discover</h2>
@@ -77,6 +129,12 @@ export const ShareTab = () => {
                 </div>
               </Alert>
             ) : null}
+            <DiscoverEligibilityChecklist
+              reasons={discoverReasons}
+              isPublished={product.is_published}
+              accountUnderReview={accountUnderReview}
+              riskReviewReason={riskReviewReason}
+            />
             <div className="flex flex-col gap-4">
               <p>
                 Gumroad Discover recommends your products to prospective customers for a flat 30% fee on each sale,
@@ -120,46 +178,5 @@ export const ShareTab = () => {
         </form>
       </div>
     </Layout>
-  );
-};
-
-const DiscoverEligibilityPromo = () => {
-  const [show, setShow] = React.useState(false);
-
-  useRunOnce(() => {
-    if (localStorage.getItem("showDiscoverEligibilityPromo") !== "false") setShow(true);
-  });
-
-  if (!show) return null;
-
-  return (
-    <Alert role="status">
-      <div className="flex items-center gap-2">
-        <img src={hands} alt="" className="size-12" />
-        <div className="flex flex-1 flex-col gap-2">
-          <div>
-            To appear on Gumroad Discover, make sure to meet all the{" "}
-            <a href="/help/article/79-gumroad-discover" target="_blank" rel="noreferrer">
-              eligibility criteria
-            </a>
-            , which includes making at least one successful sale and completing the Risk Review process explained in
-            detail{" "}
-            <a href="/help/article/13-getting-paid" target="_blank" rel="noreferrer">
-              here
-            </a>
-            .
-          </div>
-          <LinkButton
-            className="w-max"
-            onClick={() => {
-              localStorage.setItem("showDiscoverEligibilityPromo", "false");
-              setShow(false);
-            }}
-          >
-            Close
-          </LinkButton>
-        </div>
-      </div>
-    </Alert>
   );
 };

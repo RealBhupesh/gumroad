@@ -153,6 +153,61 @@ describe Settings::MainController, type: :controller, inertia: true do
         end
       end
 
+      describe "the address already awaiting confirmation is saved again" do
+        before do
+          seller.update_columns(email: "test@example.com", unconfirmed_email: "new@example.com", confirmation_token: "existing-token")
+        end
+
+        it "keeps the confirmation token so the link already sent stays valid" do
+          expect do
+            put :update, params: { user: user_params.merge(email: "new@example.com") }
+          end.to_not change { seller.reload.confirmation_token }.from("existing-token")
+          expect(seller.reload.unconfirmed_email).to eq("new@example.com")
+          expect(response).to redirect_to(settings_main_path)
+          expect(response).to have_http_status :see_other
+          expect(flash[:notice]).to eq("Your account has been updated!")
+        end
+
+        it "does not send another confirmation email" do
+          expect do
+            put :update, params: { user: user_params.merge(email: "new@example.com") }
+          end.to_not have_enqueued_mail(UserSignupMailer, :confirmation_instructions)
+        end
+
+        it "still rotates the confirmation token when a different address is submitted" do
+          expect do
+            put :update, params: { user: user_params.merge(email: "another@example.com") }
+          end.to change { seller.reload.confirmation_token }.from("existing-token")
+          expect(seller.reload.unconfirmed_email).to eq("another@example.com")
+        end
+
+        it "keeps the confirmation token when the pending address comes back with surrounding whitespace" do
+          expect do
+            put :update, params: { user: user_params.merge(email: "  new@example.com  ") }
+          end.to_not change { seller.reload.confirmation_token }.from("existing-token")
+        end
+
+        it "still saves the other submitted settings" do
+          put :update, params: { user: user_params.merge(email: "new@example.com", username: "gum") }
+
+          expect(seller.reload.username).to eq("gum")
+          expect(response).to have_http_status :see_other
+        end
+
+        it "decides on the pending address inside the lock, not from a pre-lock read" do
+          allow_any_instance_of(User).to receive(:with_lock).and_wrap_original do |method, *args, &block|
+            # A second Settings save lands after this request started but before
+            # it takes the lock, so the pre-lock read is already stale.
+            User.where(id: seller.id).update_all(unconfirmed_email: "second@example.com")
+            method.call(*args, &block)
+          end
+
+          put :update, params: { user: user_params.merge(email: "new@example.com") }
+
+          expect(seller.reload.unconfirmed_email).to eq("new@example.com")
+        end
+      end
+
       describe "email is changed back to a confirmed email" do
         before(:each) do
           seller.update_columns(email: "test@gumroad.com", unconfirmed_email: "new@gumroad.com")
@@ -352,6 +407,21 @@ describe Settings::MainController, type: :controller, inertia: true do
       }.from(true).to(false)
     end
 
+    it "saves the review reminder message, stripped, and clears it when blank" do
+      put :update, params: { user: user_params.merge(review_reminder_message: "  Thanks for buying!  ") }
+      expect(flash[:notice]).to eq("Your account has been updated!")
+      expect(seller.reload.review_reminder_message).to eq("Thanks for buying!")
+
+      put :update, params: { user: user_params.merge(review_reminder_message: " ") }
+      expect(seller.reload.review_reminder_message).to be_nil
+    end
+
+    it "refuses a review reminder message over the limit" do
+      put :update, params: { user: user_params.merge(review_reminder_message: "a" * 501) }
+      expect(flash[:alert]).to eq("Personal message is too long. Keep it to 500 characters or fewer.")
+      expect(seller.reload.review_reminder_message).to be_nil
+    end
+
     it "updates the show_nsfw_products flag correctly" do
       expect do
         put :update, params: { user: user_params.merge(show_nsfw_products: true) }
@@ -543,6 +613,65 @@ describe Settings::MainController, type: :controller, inertia: true do
         end
       end
     end
+
+    describe "feature announcements" do
+      def state
+        FeatureAnnouncementSubscription.state_for(seller)
+      end
+
+      it "subscribes from the form's rendered version" do
+        put :update, params: { user: user_params.merge(feature_announcements_subscribed: true, feature_announcements_version: 0) }
+
+        expect(flash[:notice]).to eq("Your account has been updated!")
+        expect(state).to eq(subscribed: true, version: 1)
+      end
+
+      it "does not let a form rendered before an unsubscribe link was used turn the emails back on" do
+        FeatureAnnouncementSubscription.update_from_settings!(seller, subscribed: true, rendered_version: 0)
+        FeatureAnnouncementSubscription.unsubscribe!(seller, source: "unsubscribe_link")
+
+        put :update, params: { user: user_params.merge(feature_announcements_subscribed: true, feature_announcements_version: 1, username: "freshname") }
+
+        expect(response).to redirect_to(settings_main_path)
+        expect(flash[:notice]).to eq("Your account has been updated, but Feature announcements changed elsewhere, so that setting was not saved.")
+        expect(state).to eq(subscribed: false, version: 2)
+        expect(seller.reload.username).to eq("freshname")
+      end
+
+      it "fails closed when the version is missing" do
+        put :update, params: { user: user_params.merge(feature_announcements_subscribed: true) }
+
+        expect(state).to eq(subscribed: false, version: 0)
+      end
+
+      it "changes nothing for clients that don't send the field" do
+        FeatureAnnouncementSubscription.unsubscribe!(seller, source: "unsubscribe_link")
+
+        put :update, params: { user: user_params.merge(username: "othername") }
+
+        expect(flash[:notice]).to eq("Your account has been updated!")
+        expect(state).to eq(subscribed: false, version: 1)
+      end
+
+      it "keeps it separate from the personalized product announcements preference" do
+        put :update, params: { user: user_params.merge(announcement_notification_enabled: false, feature_announcements_subscribed: true, feature_announcements_version: 0) }
+
+        expect(seller.reload.announcement_notification_enabled).to be(false)
+        expect(state[:subscribed]).to be(true)
+
+        put :update, params: { user: user_params.merge(announcement_notification_enabled: true, feature_announcements_subscribed: false, feature_announcements_version: 1) }
+
+        expect(seller.reload.announcement_notification_enabled).to be(true)
+        expect(state).to eq(subscribed: false, version: 2)
+      end
+
+      it "rolls the change back when the rest of the form fails to save" do
+        put :update, params: { user: user_params.merge(username: "ab", feature_announcements_subscribed: true, feature_announcements_version: 0) }
+
+        expect(flash[:alert]).to be_present
+        expect(state).to eq(subscribed: false, version: 0)
+      end
+    end
   end
 
   describe "POST resend_confirmation_email" do
@@ -605,6 +734,31 @@ describe Settings::MainController, type: :controller, inertia: true do
       end
 
       it_behaves_like "doesn't resend email confirmation"
+    end
+
+    context "when signed in as an admin team member" do
+      include_context "with user signed in as admin for seller"
+
+      before do
+        seller.update_columns(confirmed_at: nil)
+      end
+
+      it_behaves_like "resends email confirmation"
+    end
+
+    context "when signed in as a marketing team member" do
+      include_context "with user signed in as marketing for seller"
+
+      before do
+        seller.update_columns(confirmed_at: nil)
+      end
+
+      it "doesn't resend email confirmation" do
+        expect { post :resend_confirmation_email }
+          .not_to change { ResendConfirmationEmailJob.jobs.size }
+
+        expect(response).to redirect_to(dashboard_url)
+      end
     end
 
     # The dashboard's confirm-your-email banner posts as JSON so the seller isn't

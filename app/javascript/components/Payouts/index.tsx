@@ -155,12 +155,15 @@ export type PaypalAccount = { payout_method_type: "paypal"; paypal_address: stri
 
 type CurrentPayoutsDataWithUserNotPayable = {
   status: "not_payable";
+  is_current_period: boolean;
   should_be_shown_currencies_always: boolean;
   minimum_payout_amount_cents: number;
+  formatted_minimum_payout_amount?: string;
   balance_cents?: number | null;
+  settled_balance_cents?: number | null;
   skipped_payout_date?: string | null;
   payout_note?: string | null;
-  has_stripe_connect: boolean;
+  stripe_connect_routing_active: boolean;
 };
 
 type CurrentPayoutStatus = "paused" | "payable" | "processing" | "completed";
@@ -170,7 +173,8 @@ type CurrentPeriodPayoutData = (
   | { status: "processing"; payment_external_id: string; arrival_date: string | null; type: PayoutType }
   | { status: Exclude<CurrentPayoutStatus, "processing" | "completed"> }
 ) & {
-  has_stripe_connect: boolean;
+  stripe_connect_routing_active: boolean;
+  is_current_period: boolean;
   should_be_shown_currencies_always: boolean;
   displayable_payout_period_range: string;
   payout_currency: string;
@@ -194,11 +198,16 @@ type CurrentPeriodPayoutData = (
   loan_repayment_cents: number;
   payout_reserve_cents?: number | null;
   payout_reserve_percent?: number | null;
+  payout_waiting_cents?: number | null;
+  pause_checked_on?: string | null;
+  minimum_payout_amount_cents: number;
+  formatted_minimum_payout_amount?: string;
   payout_note?: string | null;
 };
 
 type PastPeriodPayoutsData = {
   status: "completed";
+  is_current_period: boolean;
   should_be_shown_currencies_always: boolean;
   displayable_payout_period_range: string;
   payout_currency: string;
@@ -226,6 +235,15 @@ type PastPeriodPayoutsData = {
   type: PayoutType;
 };
 
+export type AutomaticPayoutHold =
+  | {
+      reason: "chargeback_rate";
+      limit_percent: number;
+      reserve_percent: number | null;
+      progress?: { volume: string | null; window_days: number } | null;
+    }
+  | { reason: "failed_payout"; bank_update_received?: boolean };
+
 export type PayoutsProps = {
   next_payout_period_data:
     | CurrentPayoutsDataWithUserNotPayable
@@ -234,10 +252,13 @@ export type PayoutsProps = {
   processing_payout_periods_data: PayoutPeriodData[];
   payouts_status: "paused" | "payable";
   payouts_paused_by: "stripe" | "admin" | "system" | "user" | null;
-  payout_reserve_percent?: number | null;
+  automatic_payout_hold: AutomaticPayoutHold | null;
+  payouts_paused_by_user: boolean;
   past_payout_period_data: PayoutPeriodData[];
   instant_payout: {
     instant_payout_fee_percent: number;
+    payout_frequency: "daily" | "weekly" | "monthly" | "quarterly";
+    standard_payout_frequency: "weekly" | "monthly" | "quarterly";
     payable_amount_cents: number;
     unpaid_amount_cents: number;
     payable_balances: {

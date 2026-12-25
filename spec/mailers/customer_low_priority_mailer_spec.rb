@@ -217,7 +217,7 @@ describe CustomerLowPriorityMailer do
         expect(mail.subject).to eq "Upcoming automatic membership renewal"
         expect(mail.body.encoded).to include "This is a reminder that your membership to \"#{purchase.link.name}\" will automatically renew on"
         expect(mail.body.encoded).to include "You're paying"
-        expect(mail.body.encoded).to include "Questions about your product?"
+        expect(mail.body.encoded).to include "Have any questions?"
         expect(mail.reply_to).to eq [purchase.link.user.email]
       end
 
@@ -225,15 +225,24 @@ describe CustomerLowPriorityMailer do
         purchase = create(:membership_purchase)
         subscription = purchase.subscription
         allow(Subscription).to receive(:find).with(subscription.id).and_return(subscription)
-        allow(subscription).to receive(:current_subscription_price_cents).and_return(5_00)
+        allow(subscription).to receive(:next_charge_price_cents).and_return(5_00)
         allow(subscription).to receive(:original_purchase).and_return(purchase)
-        allow(purchase).to receive(:format_price_in_currency).with(5_00).and_return("$5")
+        allow(purchase).to receive(:format_displayed_price_cents).with(5_00).and_return("$5")
         allow(purchase).to receive(:formatted_total_price).and_return("$10")
 
         mail = CustomerLowPriorityMailer.subscription_renewal_reminder(subscription.id)
 
         expect(mail.body.encoded).to include "You're paying $5."
         expect(mail.body.encoded).not_to include "You're paying $10."
+      end
+
+      it "shows a non-USD renewal price in the display currency without converting it again" do
+        purchase = create(:membership_purchase)
+        purchase.update!(displayed_price_currency_type: "twd", displayed_price_cents: 297_00, rate_converted_to_usd: "31.555814")
+
+        mail = CustomerLowPriorityMailer.subscription_renewal_reminder(purchase.subscription.id)
+
+        expect(mail.body.encoded).to include "You're paying NT$297 a month."
       end
     end
 
@@ -271,6 +280,15 @@ describe CustomerLowPriorityMailer do
       expect(mail.body.encoded).to include "$9.99 a month"
       expect(mail.body.encoded).to include subscription.end_time_of_subscription.strftime("%B %e, %Y")
       expect(mail.body.encoded).not_to include "plus taxes"
+    end
+
+    it "shows both prices in the display currency without converting them again" do
+      purchase.update!(displayed_price_currency_type: "twd", displayed_price_cents: 297_00, rate_converted_to_usd: "31.555814")
+
+      mail = CustomerLowPriorityMailer.subscription_price_change_notification(subscription_id: subscription.id, new_price: 397_00)
+
+      expect(mail.body.encoded).to include "NT$297 a month"
+      expect(mail.body.encoded).to include "NT$397 a month"
     end
 
     it "includes tax details if applicable" do
@@ -379,6 +397,26 @@ describe CustomerLowPriorityMailer do
         mail = CustomerLowPriorityMailer.subscription_charge_failed(subscription.id)
         expect(mail.subject).to eq "Your recurring charge failed."
         expect(mail.body.encoded).to include subscription.link.name
+        expect(mail.body.encoded).not_to include "update your payment method"
+      end
+
+      it "shows the seller's message escaped, with a system-inserted payment update link" do
+        subscription = create(:subscription, link: create(:product))
+        build(:purchase, is_original_subscription_purchase: true, link: subscription.link, subscription:).save!(validate: false)
+        subscription.link.update!(custom_failed_payment_text: "Please fix your card & reply to me.")
+        mail = CustomerLowPriorityMailer.subscription_charge_failed(subscription.id)
+        body = mail.body.encoded
+        expect(body).to include "Please fix your card &amp; reply to me."
+        expect(body).to include "update your payment method"
+        expect(body).to include "/subscriptions/#{subscription.external_id}/manage?token="
+      end
+
+      it "keeps blank lines between paragraphs of the seller's message" do
+        subscription = create(:subscription, link: create(:product))
+        build(:purchase, is_original_subscription_purchase: true, link: subscription.link, subscription:).save!(validate: false)
+        subscription.link.update!(custom_failed_payment_text: "First paragraph.\n\nSecond paragraph.")
+        body = CustomerLowPriorityMailer.subscription_charge_failed(subscription.id).body.encoded
+        expect(body).to match(%r{<p>First paragraph\.</p>\s*<p>Second paragraph\.</p>})
       end
     end
 
@@ -527,7 +565,11 @@ describe CustomerLowPriorityMailer do
     let(:gift) { create(:gift, gift_note: "Gift note", giftee_email: "giftee@example.com") }
     let(:product) { create(:membership_product) }
     let(:subscription) { create(:subscription, link: product, user: nil, credit_card: create(:credit_card)) }
-    let!(:original_purchase) { create(:membership_purchase, gift_given: gift, is_gift_sender_purchase: true, is_original_subscription_purchase: true, subscription:) }
+    # A gift membership that is worth paying for: the giftee adds a card because the
+    # renewals will be charged, so the receipt keeps the "you will be charged" note.
+    # The membership_product factory defaults to a $0 product, which would make this
+    # a free membership and switch the wording.
+    let!(:original_purchase) { create(:membership_purchase, gift_given: gift, price_cents: 1_499, total_transaction_cents: 1_499, is_gift_sender_purchase: true, is_original_subscription_purchase: true, subscription:) }
     let!(:purchase) { create(:membership_purchase, gift_received: gift, is_gift_receiver_purchase: true, is_original_subscription_purchase: false, subscription:) }
 
     it "notifies the giftee" do
@@ -752,6 +794,19 @@ describe CustomerLowPriorityMailer do
         expect(mail.body.encoded).to have_link("Unsubscribe")
       end
 
+      context "seller has written a review reminder message" do
+        before { purchase.seller.update!(review_reminder_message: "レビューをお願いします！\n<b>Thanks</b> <a href=\"https://evil.example\">click</a>") }
+
+        it "shows the message, escaped, above the review button" do
+          body = CustomerLowPriorityMailer.purchase_review_reminder(purchase.id).body.decoded
+          expect(body).to include("A note from #{purchase.seller.name_or_username}:")
+          expect(body).to include("レビューをお願いします！")
+          expect(body).to include("&lt;b&gt;Thanks&lt;/b&gt;")
+          expect(body).not_to include("evil.example\">click</a>")
+          expect(body.index("レビューをお願いします！")).to be < body.index("Leave a review")
+        end
+      end
+
       it "gives a guest buyer a purchase-scoped unsubscribe link that resolves without a session" do
         body = CustomerLowPriorityMailer.purchase_review_reminder(purchase.id).body.encoded
 
@@ -905,6 +960,21 @@ describe CustomerLowPriorityMailer do
       expect(User.find_by_secure_external_id(unsubscribe_token, scope: Users::ReviewRemindersController::TOKEN_SCOPE)).to eq(order.purchaser)
     end
 
+    context "seller has written a review reminder message" do
+      before { purchase.seller.update!(review_reminder_message: "Merci for buying!") }
+
+      it "shows the message when every reviewed purchase is from that seller" do
+        expect(CustomerLowPriorityMailer.order_review_reminder(order.id).body.decoded).to include("Merci for buying!")
+      end
+
+      it "leaves it out when the order mixes sellers" do
+        other = create(:purchase, full_name: "Buyer", email: purchase.email)
+        mixed = create(:order, purchaser: order.purchaser, purchases: [purchase, other])
+
+        expect(CustomerLowPriorityMailer.order_review_reminder(mixed.id).body.decoded).not_to include("Merci for buying!")
+      end
+    end
+
     context "order has no purchaser account" do
       it "falls back to a purchase-scoped unsubscribe link" do
         order.update!(purchaser: nil)
@@ -1052,6 +1122,16 @@ describe CustomerLowPriorityMailer do
         expect(mail.subject).to eq "It's pay day!"
         expect(mail.body.encoded).to include product.name
         expect(mail.body.encoded).to include Money.new(1_000, "USD").format(symbol: true)
+      end
+
+      # Someone moving through the email by heading should hear what it is, not a bare amount.
+      it "makes the title the email's heading, with the amount as text under it" do
+        mail = CustomerLowPriorityMailer.deposit(payment.id)
+
+        expect(Nokogiri::HTML(mail.body.encoded).css("h1, h2, h3, h4").map { _1.text.squish }).to eq(["It's pay day!"])
+        expect(mail.body.sanitized).to include("It's pay day! #{payment.displayed_amount} has been deposited in your account")
+        # The phone rules resize every <h1>, so the title and the amount each need their own there.
+        expect(mail.body.encoded).to include(".email .hero .eyebrow { font-size: 16px !important;", ".email .hero .figure { font-size: 28px !important;")
       end
     end
   end

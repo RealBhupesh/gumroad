@@ -20,28 +20,22 @@ import { FirstProductIcon } from "$app/components/icons/getting-started/FirstPro
 import { FirstSaleIcon } from "$app/components/icons/getting-started/FirstSaleIcon";
 import { GettingStartedIconProps } from "$app/components/icons/getting-started/GettingStartedIconProps";
 import { MakeAccountIcon } from "$app/components/icons/getting-started/MakeAccountIcon";
-import { useLoggedInUser } from "$app/components/LoggedInUser";
+import { useDashboardTrial, useLoggedInUser } from "$app/components/LoggedInUser";
 import { Modal } from "$app/components/Modal";
 import { PasskeySetupPrompt } from "$app/components/PasskeySetupPrompt";
 import { ProductIconCell } from "$app/components/ProductsPage/ProductIconCell";
-import { showAlert } from "$app/components/server-components/Alert";
 import { DownloadTaxFormsPopover } from "$app/components/server-components/DashboardPage/DownloadTaxFormsPopover";
+import { SetupGuide, type SetupGuideStep } from "$app/components/SetupGuide";
 import { Stats } from "$app/components/Stats";
 import { Alert } from "$app/components/ui/Alert";
 import { Card, CardContent } from "$app/components/ui/Card";
-import { PageHeader } from "$app/components/ui/PageHeader";
-import { Pill } from "$app/components/ui/Pill";
+import { InHeaderNav, PageHeader } from "$app/components/ui/PageHeader";
 import { Placeholder, PlaceholderImage } from "$app/components/ui/Placeholder";
 import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from "$app/components/ui/Table";
 import { useUserAgentInfo } from "$app/components/UserAgent";
 import { useRunOnce } from "$app/components/useRunOnce";
 import { useClientSortingTableDriver } from "$app/components/useSortingTableDriver";
 
-import gumheadBlink from "$assets/images/gumhead-blink.png";
-import gumheadLand from "$assets/images/gumhead-land.png";
-import gumheadLift from "$assets/images/gumhead-lift.png";
-import gumheadPeek from "$assets/images/gumhead-peek.png";
-import gumheadRebound from "$assets/images/gumhead-rebound.png";
 import placeholderImage from "$assets/images/placeholders/dashboard.png";
 
 type ProductRow = {
@@ -59,6 +53,9 @@ type ProductRow = {
 export type DashboardPageProps = {
   name: string;
   has_sale: boolean;
+  new_seller_path?: {
+    steps: { key: string; title: string; description: string; link: string; done: boolean; locked: boolean }[];
+  } | null;
   getting_started_stats: {
     customized_profile?: boolean;
     first_follower?: boolean;
@@ -67,8 +64,11 @@ export type DashboardPageProps = {
     first_payout?: boolean;
     first_email?: boolean;
     used_cli?: boolean;
+    connected_ai?: boolean;
   };
   getting_started_dismissed: boolean;
+  setup_guide?: { steps: SetupGuideStep[] } | null;
+  social_connections?: { name: string; connected: boolean }[];
   sales: ProductRow[];
   balances: {
     balance: string;
@@ -82,8 +82,12 @@ export type DashboardPageProps = {
   tax_forms: Record<number, string>;
   show_1099_download_notice: boolean;
   tax_center_enabled: boolean;
-  gumhead?: {
-    download_url: string;
+  // Present only for a seller the nightly lifecycle pass calls dormant or lapsed, whose audience we
+  // can still reach, and whom the Relaunch flag (and its frozen holdout coin) reaches (gp#5666).
+  relaunch_card?: {
+    audience_count: number;
+    last_sale_at: string | null;
+    composer_path: string;
   } | null;
 };
 type TableProps = { sales: ProductRow[] };
@@ -149,11 +153,11 @@ const GETTING_STARTED_ITEMS: GettingStartedItemType[] = [
     description: "Send out your first email blast.",
   },
   {
-    name: "Command line",
-    getCompleted: (stats) => !!stats.used_cli,
-    link: "/api#api-cli",
+    name: "Bring your AI",
+    getCompleted: (stats) => !!stats.connected_ai || !!stats.used_cli,
+    link: Routes.mcp_path(),
     IconComponent: CliIcon,
-    description: "Use Gumroad via the command line interface.",
+    description: "Connect Claude or ChatGPT.",
   },
 ];
 
@@ -319,6 +323,9 @@ const GETTING_STARTED_MINIMIZED_KEY = "dashboardGettingStartedMinimized";
 export const DashboardPage = ({
   getting_started_stats,
   getting_started_dismissed,
+  new_seller_path,
+  setup_guide,
+  social_connections,
   sales,
   activity_items,
   balances,
@@ -327,22 +334,41 @@ export const DashboardPage = ({
   tax_forms,
   show_1099_download_notice,
   tax_center_enabled,
-  gumhead,
+  relaunch_card,
 }: DashboardPageProps) => {
   const loggedInUser = useLoggedInUser();
   const currentSeller = useCurrentSeller();
+  const dashboardTrial = useDashboardTrial();
+  const needsFirstProduct = !getting_started_stats.first_product && !!loggedInUser?.policies.product.create;
+  const connectedSocialNames = (social_connections ?? []).filter((c) => c.connected).map((c) => c.name);
   const [gettingStartedMinimized, setGettingStartedMinimized] = React.useState<boolean>(false);
   const [gettingStartedDismissed, setGettingStartedDismissed] = React.useState<boolean>(getting_started_dismissed);
   const [showDismissConfirmation, setShowDismissConfirmation] = React.useState<boolean>(false);
 
+  // The trial replaces the path after a first sale, the checklist and the social card with one guide.
+  const showSetupGuide = dashboardTrial && !!setup_guide && !gettingStartedDismissed;
+  const showGettingStarted =
+    !dashboardTrial &&
+    loggedInUser?.policies.settings_payments_user.show &&
+    !gettingStartedDismissed &&
+    Object.values(getting_started_stats).some((value) => !value);
+
   useRunOnce(() => {
-    setGettingStartedMinimized(window.localStorage.getItem(GETTING_STARTED_MINIMIZED_KEY) === "true");
+    try {
+      setGettingStartedMinimized(window.localStorage.getItem(GETTING_STARTED_MINIMIZED_KEY) === "true");
+    } catch {
+      // Keep the default if the browser blocks preference storage.
+    }
   });
 
   const toggleGettingStarted = () => {
     const newState = !gettingStartedMinimized;
-    window.localStorage.setItem(GETTING_STARTED_MINIMIZED_KEY, JSON.stringify(newState));
     setGettingStartedMinimized(newState);
+    try {
+      window.localStorage.setItem(GETTING_STARTED_MINIMIZED_KEY, JSON.stringify(newState));
+    } catch {
+      // The checklist still toggles for the current visit.
+    }
   };
 
   const dismissGettingStarted = async () => {
@@ -352,22 +378,6 @@ export const DashboardPage = ({
       url: Routes.dashboard_dismiss_getting_started_checklist_path(),
       accept: "json",
     });
-  };
-
-  const [gumheadDismissed, setGumheadDismissed] = React.useState<boolean>(false);
-  const dismissGumhead = async () => {
-    setGumheadDismissed(true);
-    try {
-      const response = await request({
-        method: "POST",
-        url: Routes.dashboard_dismiss_gumhead_promo_path(),
-        accept: "json",
-      });
-      if (!response.ok) throw new Error();
-    } catch {
-      setGumheadDismissed(false);
-      showAlert("The banner could not be hidden. Check your connection and try again.", "error");
-    }
   };
 
   return (
@@ -381,11 +391,14 @@ export const DashboardPage = ({
               : Object.keys(tax_forms).length > 0 && <DownloadTaxFormsPopover taxForms={tax_forms} />}
             {/* "accent" is the design system's highlight color (Gumroad pink by default) — the
                 same style as the New product button on the Products page. Hidden for team
-                members whose role can't create products. */}
+                members whose role can't create products, and on wide screens where the header
+                nav has its own. */}
             {loggedInUser?.policies.product.create ? (
-              <NavigationButton href={Routes.new_product_path()} color="accent">
-                New product
-              </NavigationButton>
+              <InHeaderNav>
+                <NavigationButton href={Routes.new_product_path()} color="accent">
+                  New product
+                </NavigationButton>
+              </InHeaderNav>
             ) : null}
           </>
         }
@@ -419,8 +432,18 @@ export const DashboardPage = ({
           currentSeller.can_publish_products &&
           !currentSeller.legalGuardianRequirementMet ? (
             <Alert variant="warning">
-              You're under 18, so a parent or guardian needs to be added to your account before your payouts can go
-              through. <a href={Routes.settings_payments_path()}>Add a guardian</a>
+              {currentSeller.legalGuardianUnsupported ? (
+                <>
+                  Our payment partner cannot verify a seller under 18 in your country, even with a legal guardian on the
+                  account. Payouts will start once you turn 18.{" "}
+                  <a href={Routes.settings_payments_path()}>Review your payout setup</a>
+                </>
+              ) : (
+                <>
+                  You're under 18, so a parent or guardian needs to be added to your account before your payouts can go
+                  through. <a href={Routes.settings_payments_path()}>Add a guardian</a>
+                </>
+              )}
             </Alert>
           ) : null}
           {stripe_verification_message ? (
@@ -444,164 +467,158 @@ export const DashboardPage = ({
         </div>
       ) : null}
 
-      {gumhead && !gumheadDismissed ? (
-        <div className="grid gap-4 p-4 md:px-8 md:pt-0 md:pb-8">
-          <div className="group relative mt-16 md:pointer-coarse:mt-20">
-            {/* Painted before the card so the mascot peeks from behind its top edge. The 42px
-                rise leaves the feet resting on the card border (the hidden portion is 44px, and
-                the sprite has ~1px of transparent bottom margin at this size). Touch devices
-                have no hover, so coarse pointers get the raised, blinking state outright. */}
-            <div
-              aria-hidden
-              className="absolute -top-9 left-8 transition-transform duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] motion-safe:group-hover:-translate-y-[42px] pointer-coarse:-translate-y-[42px]"
-            >
-              <img
-                src={gumheadPeek}
-                alt=""
-                width={250}
-                height={240}
-                className="h-20 w-auto motion-safe:group-hover:animate-gumhead-settle"
-              />
-              <img
-                src={gumheadBlink}
-                alt=""
-                width={250}
-                height={240}
-                className="absolute inset-0 h-20 w-auto opacity-0 motion-safe:group-hover:animate-gumhead-blink pointer-coarse:motion-safe:animate-gumhead-blink"
-              />
-              {/* Drag frames from the Gumhead app, shown once in sequence during the hover
-                  entrance. The drag art fills its canvas more than the idle art, so 72px
-                  here carries the same visual mass as the 80px base. */}
-              <img
-                src={gumheadLift}
-                alt=""
-                width={232}
-                height={230}
-                className="absolute bottom-0 left-1 h-18 w-auto opacity-0 motion-safe:group-hover:animate-gumhead-lift"
-              />
-              <img
-                src={gumheadLand}
-                alt=""
-                width={232}
-                height={230}
-                className="absolute bottom-0 left-1 h-18 w-auto opacity-0 motion-safe:group-hover:animate-gumhead-land"
-              />
-              <img
-                src={gumheadRebound}
-                alt=""
-                width={232}
-                height={230}
-                className="absolute bottom-0 left-1 h-18 w-auto opacity-0 motion-safe:group-hover:animate-gumhead-rebound"
-              />
-            </div>
-            <Card className="relative shadow-[0.25rem_0.25rem_0_var(--color-pink)]">
-              <CardContent className="pr-14 md:p-6 md:pr-14">
-                <button
-                  type="button"
-                  aria-label="Dismiss"
-                  onClick={() => void dismissGumhead()}
-                  className="absolute top-2 right-2 flex size-10 cursor-pointer items-center justify-center rounded border-0 bg-transparent p-0 text-muted transition-colors hover:text-foreground"
-                >
-                  <X className="size-4" />
-                </button>
-                <div className="grid min-w-0 flex-1 gap-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-xl">Meet Gumhead</h2>
-                    <Pill size="small" className="border-black bg-yellow text-black">
-                      Beta
-                    </Pill>
-                  </div>
-                  <p className="max-w-prose text-muted">
-                    A desktop companion for your Mac. Drop a folder on it. Gumhead looks inside, tells you what could
-                    sell, drafts a product, and asks before anything goes live.
-                  </p>
-                  <div className="mt-1 flex flex-wrap items-center gap-3">
-                    {/* The ZIP is arm64-only. Leaving the requirement out of the caption is a
-                        deliberate owner call (2026-08); revisit if failed installs show up. */}
-                    <NavigationButton href={gumhead.download_url} color="primary" target="_blank" rel="noreferrer">
-                      Download for Mac
-                    </NavigationButton>
-                    <span className="text-sm text-muted">Windows coming soon</span>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-          </div>
+      {relaunch_card ? (
+        <div className="p-4 md:p-8" data-testid="relaunch-card">
+          <Card>
+            <CardContent className="grid gap-3">
+              <h2>Your audience is still here</h2>
+              <p>
+                {relaunch_card.audience_count > 0
+                  ? `${relaunch_card.audience_count.toLocaleString()} ${relaunch_card.audience_count === 1 ? "person has bought from you or follows you." : "people have bought from you or follow you."}`
+                  : "Your customers and followers are on your list."}
+                {relaunch_card.last_sale_at
+                  ? ` Your last sale was ${new Date(relaunch_card.last_sale_at).toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" })}.`
+                  : null}
+              </p>
+              <p>
+                A relaunch is one email to the people who already know your work. Nothing goes out until you press send.
+              </p>
+              <div>
+                <NavigationButton href={relaunch_card.composer_path} color="accent">
+                  Write your relaunch email
+                </NavigationButton>
+              </div>
+            </CardContent>
+          </Card>
         </div>
       ) : null}
 
-      {loggedInUser?.policies.settings_payments_user.show
-        ? !gettingStartedDismissed &&
-          Object.values(getting_started_stats).some((v) => !v) && (
-            <div className="grid gap-4 p-4 md:p-8">
-              <div className="flex items-center justify-between">
-                <h2>Getting started</h2>
-                <div className="flex items-center gap-2">
-                  <a
-                    href="#"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      toggleGettingStarted();
-                    }}
-                    aria-label={gettingStartedMinimized ? "Expand getting started" : "Minimize getting started"}
-                    className="flex items-center gap-1"
-                  >
-                    <span>{gettingStartedMinimized ? "Show more" : "Show less"}</span>
-                    {gettingStartedMinimized ? (
-                      <ChevronsUpDown className="size-5" />
-                    ) : (
-                      <ChevronsDownUp className="size-5" />
-                    )}
-                  </a>
-                  <a
-                    href="#"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      setShowDismissConfirmation(true);
-                    }}
-                    aria-label="Dismiss getting started"
-                    className="flex items-center"
-                  >
-                    <X className="size-5" />
-                  </a>
-                </div>
-              </div>
-              <div className="grid w-full grid-cols-1 gap-4 min-[2000px]:grid-cols-8 sm:grid-cols-2 xl:grid-cols-4">
-                {GETTING_STARTED_ITEMS.map((item) => (
-                  <GettingStartedItem
-                    key={item.name}
-                    {...item}
-                    completed={item.getCompleted(getting_started_stats)}
-                    minimized={gettingStartedMinimized}
-                  />
-                ))}
-              </div>
-              <Modal
-                open={showDismissConfirmation}
-                onClose={() => setShowDismissConfirmation(false)}
-                title="Hide getting started checklist?"
-                footer={
-                  <>
-                    <Button onClick={() => setShowDismissConfirmation(false)}>Cancel</Button>
-                    <Button
-                      color="danger"
-                      onClick={() => {
-                        setShowDismissConfirmation(false);
-                        void dismissGettingStarted();
-                      }}
-                    >
-                      Yes, hide it
-                    </Button>
-                  </>
-                }
-              >
-                <p>The checklist will be permanently hidden and cannot be brought back.</p>
-              </Modal>
-            </div>
-          )
-        : null}
+      {showSetupGuide ? (
+        <div className="p-4 md:p-8">
+          <SetupGuide steps={setup_guide.steps} onDismiss={() => void dismissGettingStarted()} />
+        </div>
+      ) : null}
 
-      {!getting_started_stats.first_product && loggedInUser?.policies.product.create ? (
+      {new_seller_path && !dashboardTrial ? (
+        <div className="grid gap-4 p-4 md:p-8" data-testid="new-seller-path">
+          <h2>Your next steps after the first sale</h2>
+          <ol className="grid gap-2">
+            {new_seller_path.steps.map((step) => (
+              <li key={step.key} className="flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <strong>
+                    {step.done ? "✓ " : ""}
+                    {step.title}
+                  </strong>
+                  <div>{step.description}</div>
+                </div>
+                {step.done ? null : step.locked ? (
+                  // A locked step keeps its button in place, disabled, with the reason in the row.
+                  // Rendered as a real <button>: `disabled`/`inert` on a NavigationButton's anchor
+                  // is not enforced by the browser, so the link would still navigate.
+                  <Button color="accent" disabled className="shrink-0 whitespace-nowrap">
+                    Start
+                  </Button>
+                ) : (
+                  <NavigationButton href={step.link} color="accent" className="shrink-0 whitespace-nowrap">
+                    Start
+                  </NavigationButton>
+                )}
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
+
+      {showGettingStarted ? (
+        <div className="grid gap-4 p-4 md:p-8">
+          <div className="flex items-center justify-between">
+            <h2>Getting started</h2>
+            <div className="flex items-center gap-2">
+              <a
+                href="#"
+                onClick={(e) => {
+                  e.preventDefault();
+                  toggleGettingStarted();
+                }}
+                aria-label={gettingStartedMinimized ? "Expand getting started" : "Minimize getting started"}
+                className="flex items-center gap-1"
+              >
+                <span>{gettingStartedMinimized ? "Show more" : "Show less"}</span>
+                {gettingStartedMinimized ? (
+                  <ChevronsUpDown className="size-5" />
+                ) : (
+                  <ChevronsDownUp className="size-5" />
+                )}
+              </a>
+              <a
+                href="#"
+                onClick={(e) => {
+                  e.preventDefault();
+                  setShowDismissConfirmation(true);
+                }}
+                aria-label="Dismiss getting started"
+                className="flex items-center"
+              >
+                <X className="size-5" />
+              </a>
+            </div>
+          </div>
+          <div className="grid w-full grid-cols-1 gap-4 min-[2000px]:grid-cols-8 sm:grid-cols-2 xl:grid-cols-4">
+            {GETTING_STARTED_ITEMS.map((item) => (
+              <GettingStartedItem
+                key={item.name}
+                {...item}
+                completed={item.getCompleted(getting_started_stats)}
+                minimized={gettingStartedMinimized}
+              />
+            ))}
+          </div>
+          {!gettingStartedMinimized && social_connections?.length ? (
+            <Card>
+              <CardContent className="grid gap-3">
+                <h3>Connect a social account (optional)</h3>
+                <p>
+                  If we ever review your account, a connected social account other than Instagram gives us more to go
+                  on. Connecting is not identity verification, and it does not guarantee approval or a payout date. We
+                  read only your public profile and never post without your approval.
+                </p>
+                {connectedSocialNames.length ? <p>Connected: {connectedSocialNames.join(", ")}</p> : null}
+                <div>
+                  <NavigationButton
+                    href={Routes.settings_social_connections_path({ social_connect_origin: "onboarding" })}
+                  >
+                    {connectedSocialNames.length ? "Manage connections" : "Connect an account"}
+                  </NavigationButton>
+                </div>
+              </CardContent>
+            </Card>
+          ) : null}
+          <Modal
+            open={showDismissConfirmation}
+            onClose={() => setShowDismissConfirmation(false)}
+            title="Hide getting started checklist?"
+            footer={
+              <>
+                <Button onClick={() => setShowDismissConfirmation(false)}>Cancel</Button>
+                <Button
+                  color="danger"
+                  onClick={() => {
+                    setShowDismissConfirmation(false);
+                    void dismissGettingStarted();
+                  }}
+                >
+                  Yes, hide it
+                </Button>
+              </>
+            }
+          >
+            <p>The checklist will be permanently hidden and cannot be brought back.</p>
+          </Modal>
+        </div>
+      ) : null}
+
+      {needsFirstProduct && !showSetupGuide ? (
         <div className="p-4 md:p-8">
           <Greeter />
         </div>
@@ -617,7 +634,11 @@ export const DashboardPage = ({
         <h2>Activity</h2>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <Stats title="Balance" description="Your current balance available for payout" value={balances.balance} />
+          <Stats
+            title="Balance"
+            description="Your current balance available for payout. Sales paid through your connected PayPal account are sent to PayPal at the time of sale and are not part of this balance."
+            value={balances.balance}
+          />
           <Stats
             title="Last 7 days"
             description="Your total sales in the last 7 days"

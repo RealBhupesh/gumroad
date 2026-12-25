@@ -29,7 +29,11 @@ module PayoutsHelper
 
   def payout_period_data(user, payment = nil)
     payout_period_data = {
-      should_be_shown_currencies_always: user.should_be_shown_currencies_always?
+      should_be_shown_currencies_always: user.should_be_shown_currencies_always?,
+      # A period's status can't say whether its payout has gone out: while payouts are paused the
+      # current period reports "paused" too, so the destination line would claim the unpaid balance
+      # was already sent.
+      is_current_period: payment.nil?
     }
     if payment.nil?
       # Current payout period
@@ -55,7 +59,16 @@ module PayoutsHelper
     payout_period_data = {}
     minimum_payout_amount_cents = user.minimum_payout_amount_cents
     payout_period_data[:minimum_payout_amount_cents] = minimum_payout_amount_cents
-    payout_period_data[:is_user_payable] = user.unpaid_balance_cents >= payout_period_data[:minimum_payout_amount_cents]
+    payout_period_data[:formatted_minimum_payout_amount] = user.formatted_payout_minimum(minimum_payout_amount_cents) if user.local_payout_minimum
+    # Same settled-balance check as Payouts.is_user_payable, so the page never announces a payout the run will skip.
+    # Without a payout date there is no cut-off to apply.
+    if user.unpaid_balance_cents >= minimum_payout_amount_cents && user.next_payout_date
+      payout_period_end_date = current_payout_end_date(user)
+      payable_cents = user.unpaid_balance_cents_up_to_date(payout_period_end_date) + user.paid_payments_cents_for_date(payout_period_end_date)
+      payout_period_data[:is_user_payable] = payable_cents >= minimum_payout_amount_cents
+    else
+      payout_period_data[:is_user_payable] = user.unpaid_balance_cents >= minimum_payout_amount_cents
+    end
 
     if payout_period_data[:is_user_payable]
       payout_period_data[:status] = user.payouts_status
@@ -66,7 +79,6 @@ module PayoutsHelper
                              .first
 
       payout_period_end_date = current_payout_end_date(user)
-
       payout_period_data[:displayable_payout_period_range] = displayable_payout_period_range(previous_payment, payout_period_end_date)
       unpaid_balances = user.unpaid_balances_up_to_date(payout_period_end_date)
       if user.chargeback_rate_payout_reserve_active?
@@ -74,9 +86,11 @@ module PayoutsHelper
         payout_period_data[:payout_cents] = Payouts.payable_cents_after_chargeback_rate_reserve(
           user, unpaid_balances, minimum_cents: user.minimum_payout_amount_cents
         )
-        # Dollars not going out this cycle under the reserve (25% policy + whole-row leftovers).
-        # unpaid - payable so the breakdown reconciles with the amount shown as the payout.
-        payout_period_data[:payout_reserve_cents] = unpaid_cents - payout_period_data[:payout_cents]
+        # Only the 25% policy reserve belongs under the reserve label. The rest of the unpaid
+        # balance waits for a later payout (whole-row selection stops under the cap; a prefix
+        # below the minimum pays nothing). unpaid - payable made it the whole balance on a $0 cycle.
+        payout_period_data[:payout_reserve_cents] = Payouts.chargeback_rate_reserve_cents_for_run(user, unpaid_cents)
+        payout_period_data[:payout_waiting_cents] = unpaid_cents - payout_period_data[:payout_reserve_cents] - payout_period_data[:payout_cents]
         payout_period_data[:payout_reserve_percent] = User::CHARGEBACK_RATE_PAYOUT_RESERVE_PERCENT
       else
         payout_period_data[:payout_cents] = user.unpaid_balance_cents_up_to_date(payout_period_end_date)
@@ -99,6 +113,16 @@ module PayoutsHelper
     else
       payout_period_data[:status] = "not_payable"
       payout_period_data[:balance_cents] = user.unpaid_balance_cents
+      # The page explains a below-minimum balance from `balance_cents`, but the whole balance can
+      # clear the minimum while the amount settled by the run's cut-off does not. Those sellers
+      # were told to reach $100 they already had, so hand the page the settled figure as well.
+      if user.next_payout_date
+        payout_period_end_date = current_payout_end_date(user)
+        settled_cents = user.unpaid_balance_cents_up_to_date(payout_period_end_date) + user.paid_payments_cents_for_date(payout_period_end_date)
+        if settled_cents < minimum_payout_amount_cents && user.unpaid_balance_cents >= minimum_payout_amount_cents
+          payout_period_data[:settled_balance_cents] = settled_cents
+        end
+      end
     end
 
     # Only notes written for the seller may be rendered here. Notes that record internal state
@@ -112,12 +136,32 @@ module PayoutsHelper
         nil
       end
 
-    below_minimum_note_match = payout_note&.match(BELOW_MINIMUM_PAYOUT_NOTE_REGEX)
-    if payout_period_data[:status] == "not_payable" && below_minimum_note_match
-      # The below-minimum skip is folded into the not-payable notice (with the
-      # current balance) instead of rendering the stored note verbatim.
-      payout_period_data[:skipped_payout_date] = below_minimum_note_match[:date]
-      payout_note = nil
+    if (below_minimum = payout_note&.match(BELOW_MINIMUM_PAYOUT_NOTE_REGEX))
+      # The current notice has the live minimum. Keep the original note only
+      # when it explains a shortfall in settled funds at that same minimum.
+      if payout_period_data[:settled_balance_cents]
+        minimum = user.formatted_payout_minimum(minimum_payout_amount_cents)
+        payout_note = nil unless payout_note.include?("below the #{minimum} minimum") || payout_note.include?("minimum payout amount of #{minimum} USD")
+      else
+        payout_period_data[:skipped_payout_date] = below_minimum[:date] if payout_period_data[:status] == "not_payable"
+        payout_note = nil
+      end
+    elsif (pause = payout_note&.match(Payouts::PAUSED_PAYOUT_NOTE_REGEX))
+      active = case pause[:source]
+               when nil # The reserve note names both the seller switch and the hold.
+                 user.payouts_paused_by_user? && user.chargeback_rate_payout_reserve_available?
+               when User::PAYOUT_PAUSE_SOURCE_USER
+                 user.payouts_paused_by_user?
+               when "payout processor"
+                 user.payouts_paused_by_source == User::PAYOUT_PAUSE_SOURCE_STRIPE
+               else
+                 user.payouts_paused_by_source == pause[:source]
+      end
+      if !active
+        payout_note = nil
+      elsif pause[:source].nil? && payout_period_data[:status] == "paused"
+        payout_period_data[:pause_checked_on] = pause[:date]
+      end
     elsif payout_period_data[:status] == "not_payable" && user.not_reviewed? && payout_note&.match?(UNDER_REVIEW_PAYOUT_NOTE_REGEX)
       # A stale "under review" note on a not-reviewed account blames a review
       # that doesn't exist, so we hide it and let the below-minimum notice

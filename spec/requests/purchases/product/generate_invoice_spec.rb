@@ -9,16 +9,15 @@ describe("Generate invoice for purchase", type: :system, js: true) do
       @product2 = create(:product)
     end
 
-    it "shows a link to generate invoice" do
+    it "shows a button to generate invoice" do
       visit @product.long_url
       add_to_cart(@product)
       visit @product2.long_url
       add_to_cart(@product2)
       @product2.update(price_cents: 600)
       check_out(@product2, error: "The price just changed! Refresh the page for the updated price.")
-      expect(page).to have_content("Need an invoice for this? Generate")
       purchase = Purchase.last
-      expect(page).to have_link "Generate", href: new_purchase_invoice_path(purchase.external_id, email: purchase.email)
+      expect(page).to have_link "Generate invoice", href: new_purchase_invoice_path(purchase.external_id, email: purchase.email)
     end
   end
 
@@ -29,7 +28,7 @@ describe("Generate invoice for purchase", type: :system, js: true) do
       @product2 = create(:product, user: @creator, unique_permalink: "bb")
     end
 
-    it "shows a link to generate invoice" do
+    it "shows a button to generate invoice" do
       expect do
         visit @product.long_url
         add_to_cart(@product)
@@ -39,7 +38,7 @@ describe("Generate invoice for purchase", type: :system, js: true) do
         check_out(@product2, error: "The price just changed! Refresh the page for the updated price.")
 
         purchase = Purchase.last
-        expect(page).to have_link "Generate", href: new_purchase_invoice_path(purchase.external_id, email: purchase.email)
+        expect(page).to have_link "Generate invoice", href: new_purchase_invoice_path(purchase.external_id, email: purchase.email)
       end.to change { Purchase.successful.count }.by(1)
     end
   end
@@ -158,7 +157,7 @@ describe("Generate invoice for purchase", type: :system, js: true) do
       fill_in("ZIP code", with: "12345")
 
       within find("h5", text: "Supplier").first(:xpath, ".//..//..") do
-        expect(page).to have_content("Australian Business Number")
+        expect(page).to have_content("ATO reference number (GST)")
         expect(page).to have_content(GUMROAD_AUSTRALIAN_BUSINESS_NUMBER)
       end
 
@@ -177,7 +176,7 @@ describe("Generate invoice for purchase", type: :system, js: true) do
       expect(pdf_text).to include(purchase.link.name)
       expect(pdf_text).to include(purchase.formatted_non_refunded_total_transaction_amount)
       expect(pdf_text).to include(purchase.quantity.to_s)
-      expect(pdf_text).to include("Australian Business Number")
+      expect(pdf_text).to include("ATO reference number (GST)")
       expect(pdf_text).to include(GUMROAD_AUSTRALIAN_BUSINESS_NUMBER)
     end
 

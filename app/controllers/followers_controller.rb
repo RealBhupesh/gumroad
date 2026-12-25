@@ -6,6 +6,7 @@ class FollowersController < ApplicationController
   include Pagy::Backend
   include PageMeta::Post
   include ValidateRecaptcha
+  include OptOutRetry
 
   PUBLIC_ACTIONS = %i[new create from_embed_form confirm cancel].freeze
   before_action :authenticate_user!, except: PUBLIC_ACTIONS
@@ -19,7 +20,8 @@ class FollowersController < ApplicationController
   def index
     authorize [:audience, Follower]
 
-    create_user_event("followers_view")
+    # Load more and search are partial reloads of a page the seller already viewed.
+    create_user_event("followers_view") unless request.inertia_partial?
 
     set_meta_tag(title: "Subscribers")
     set_meta_tag(property: "og:title", content: "Posts")
@@ -30,15 +32,18 @@ class FollowersController < ApplicationController
     searched_followers = all_followers
     searched_followers = searched_followers.where("email LIKE ?", "%#{email}%") if email.present?
 
-    pagination, paginated_followers = pagy(
+    pagination, paginated_followers = pagy_countless(
       searched_followers,
-      page: params[:page],
-      limit: FOLLOWERS_PER_PAGE
+      page: [string_param(:page).to_i, 1].max,
+      limit: FOLLOWERS_PER_PAGE,
+      # Countless accepts only :empty_page here (no :last_page), and a stale or hand-edited page
+      # link must not 500.
+      overflow: :empty_page
     )
 
     render inertia: "Followers/Index", props: {
       followers: InertiaRails.merge { paginated_followers.as_json(pundit_user:) },
-      total_count: all_followers.count,
+      total_count: -> { all_followers.count },
       page: pagination.page,
       has_more: pagination.next.present?,
       email:,
@@ -104,16 +109,24 @@ class FollowersController < ApplicationController
       # external id when the column is empty, so a seller with no name and no
       # claimed profile URL still names themselves by id here.
       message = "Please subscribe from #{followed_user.name_or_username}'s subscribe page so we can confirm you're not a bot."
+      waitlist_product = waitlist_product_from_params(followed_user)
+      if waitlist_product
+        # The native waitlist page runs the challenge; the custom page cannot.
+        native_url = waitlist_product.long_url
+        waitlist_url = "#{native_url}#{native_url.include?("?") ? "&" : "?"}native=true"
+        message = "Please join the waitlist from the product page so we can confirm you're not a bot."
+      end
       # The JSON callers render the message as plain text with no link element:
       # the custom-HTML follow bridge relays it into a sandboxed page that can't
       # be handed markup. Put the destination in the sentence for them, or the
       # visitor is told to go somewhere without being told where.
       if request.format.json?
-        message = "#{message} #{subscribe_url}" if subscribe_url.present?
+        destination = waitlist_url || subscribe_url
+        message = "#{message} #{destination}" if destination.present?
         return render json: { success: false, message: }, status: :unprocessable_entity
       end
 
-      return render inertia: "Followers/FromEmbedForm", props: { success: false, message:, subscribe_url: }
+      return render inertia: "Followers/FromEmbedForm", props: { success: false, message:, subscribe_url:, waitlist_url: }
     end
 
     @follower = create_follower(params, source: Follower::From::EMBED_FORM)
@@ -132,29 +145,39 @@ class FollowersController < ApplicationController
 
     message = follow_confirmation_message(@follower)
     return render json: { success: true, message: } if request.format.json?
-    render inertia: "Followers/FromEmbedForm", props: { success: true, message: }
+    render inertia: "Followers/FromEmbedForm", props: { success: true, message:, confirmed: @follower.confirmed? }
   end
 
   def confirm
     e404 unless @follower.user.account_active?
+    if @follower.newsletter_retired?
+      return redirect_to @follower.user.profile_url, alert: Follower::RETIRED_NEWSLETTER_MESSAGE, allow_other_host: true
+    end
 
     @follower.confirm!
 
     # Redirect to the followed user's profile
     redirect_to @follower.user.profile_url, notice: "Thanks for the follow!", allow_other_host: true
+  rescue ActiveRecord::RecordInvalid
+    # The newsletter can retire while this confirmation waits on its cutover row.
+    raise unless @follower.errors.added?(:base, Follower::RETIRED_NEWSLETTER_MESSAGE)
+
+    redirect_to @follower.user.profile_url, alert: Follower::RETIRED_NEWSLETTER_MESSAGE, allow_other_host: true
   end
 
   def destroy
     authorize [:audience, @follower]
 
-    @follower.mark_deleted!
+    Follower.with_opt_out_lock_wait { @follower.mark_deleted! }
 
     redirect_to followers_path, notice: "Follower removed!", status: :see_other
+  rescue ActiveRecord::LockWaitTimeout
+    retry_opt_out_later
   end
 
   def cancel
     follower_id = @follower.external_id
-    @follower.mark_deleted!
+    Follower.with_opt_out_lock_wait { @follower.mark_deleted! }
     respond_to do |format|
       format.html { render inertia: "Followers/Cancel" }
       format.json do
@@ -164,9 +187,18 @@ class FollowersController < ApplicationController
         }
       end
     end
+  rescue ActiveRecord::LockWaitTimeout
+    retry_opt_out_later(retry_page: true)
   end
 
   private
+    # A page number is a scalar in the URLs the page builds. An array- or hash-shaped param is not
+    # one to honour, and reaches Integer-only code if passed on.
+    def string_param(name)
+      value = params[name]
+      value.is_a?(String) ? value : ""
+    end
+
     # True when this follow submission had to pass a CAPTCHA and didn't.
     #
     # Both public entry points check it, because a challenge on only one of them
@@ -193,9 +225,15 @@ class FollowersController < ApplicationController
     # #from_embed_form so the subscribe page, the third-party embed form, and
     # the custom-page follow bridge can never drift apart.
     def follow_confirmation_message(follower)
+      if @waitlist_product
+        return follower.confirmed? ?
+          "You're on the list. #{follower.user.name_or_username} will email you when it launches." :
+          "You're on the list for #{follower.user.name_or_username}'s launch. Check your inbox to confirm."
+      end
+
       follower.confirmed? ?
         "You are now following #{follower.user.name_or_username}!" :
-        "Check your inbox to confirm your follow request."
+        "Check your inbox to confirm your follow request to #{follower.user.name_or_username}."
     end
 
     # Reuses the memoized lookup rather than re-querying: both actions have
@@ -223,8 +261,21 @@ class FollowersController < ApplicationController
         follower_email,
         follower_user_id:,
         logged_in_user:,
-        source:
+        source:,
+        waitlist_product: waitlist_product_from_params(followed_user)
       )
+    end
+
+    # The product a visitor joined the waitlist from, resolved among the followed seller's own
+    # products so a posted id can never attach a follow to someone else's product. Only a product
+    # whose page shows the waitlist takes entries; any other id is ignored, and the follow itself is
+    # still valid.
+    def waitlist_product_from_params(followed_user)
+      product_id = params[:product_id]
+      return if product_id.blank?
+
+      product = followed_user.products.find_by_external_id(product_id)
+      @waitlist_product = product if product&.accepts_waitlist_signups?
     end
 
     def fetch_follower

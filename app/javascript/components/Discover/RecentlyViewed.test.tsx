@@ -24,6 +24,8 @@ const asUser = (id: string): LoggedInUser => ({
   teamMemberships: [],
   canCreateBrandAccount: false,
   hasPayoutSetupToPort: false,
+  canPortBankPayoutSetup: true,
+  willCopyBankPayout: false,
   policies: {
     affiliate_requests_onboarding_form: { update: false },
     direct_affiliate: { create: false, update: false },
@@ -44,10 +46,10 @@ const asUser = (id: string): LoggedInUser => ({
     community: { index: false },
     churn: { show: false },
     page: { index: false, create: false },
-    user: { view_store_agent: false, use_store_agent: false },
   },
   promotedNavItems: [],
   lazyLoadOffscreenDiscoverImages: false,
+  headerNav: false,
 });
 
 const renderRow = (data: RecentlyViewedProps | null, user: LoggedInUser | null = null) =>

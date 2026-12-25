@@ -76,6 +76,39 @@ describe OrdersController, :vcr do
       )
     end
 
+    it "rejects a line_items payload that is not an array" do
+      expect(Order::CreateService).not_to receive(:new)
+
+      expect do
+        post :create, params: { line_items: "not-an-array" }.merge(common_purchase_params_without_payment)
+      end.to raise_error(ActionController::BadRequest)
+    end
+
+    it "rejects a line_items payload whose entries are not objects" do
+      expect(Order::CreateService).not_to receive(:new)
+
+      expect do
+        post :create, params: { line_items: ["unique-id-0"] }
+      end.to raise_error(ActionController::BadRequest)
+    end
+
+    it "still answers a bot that sends a malformed line_items with the usual fake success" do
+      @request.env["HTTP_USER_AGENT"] = "EventMachine HttpClient"
+
+      post :create, params: { line_items: "not-an-array" }
+
+      expect(response.parsed_body["success"]).to be(true)
+    end
+
+    it "treats a blank line_items as no cart instead of raising" do
+      allow(controller).to receive(:skip_recaptcha?).and_return(true)
+
+      post :create, params: { line_items: "" }.merge(common_purchase_params_without_payment)
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body["success"]).to be(true)
+    end
+
     context "single purchase" do
       let(:single_purchase_params) do
         {
@@ -111,6 +144,35 @@ describe OrdersController, :vcr do
         expect(purchase.charge.amount_cents).to eq(purchase.total_transaction_cents)
         expect(purchase.charge.gumroad_amount_cents).to eq(purchase.fee_cents)
         expect(SendChargeReceiptJob).to have_enqueued_sidekiq_job(charge.id)
+      end
+
+      context "when the seller has the Meta conversion sender on" do
+        before do
+          Feature.activate_user(:meta_conversions_api, seller_1)
+          seller_1.update!(facebook_pixel_id: "1056510450054835")
+          seller_1.create_meta_conversions_setting!(access_token: "seller-token")
+        end
+
+        it "saves the buyer user agent and the checkout host for the created purchase" do
+          @request.headers["User-Agent"] = "Mozilla/5.0 (Macintosh)"
+
+          post :create, params: single_purchase_params
+
+          context = MetaConversions::PurchaseContext.fetch(Purchase.last.id)
+          expect(context[:user_agent]).to eq("Mozilla/5.0 (Macintosh)")
+          expect(context[:base_url]).to eq("http://#{@request.host_with_port}")
+        end
+
+        it "creates the purchase when the context cannot be saved" do
+          allow(MetaConversions::PurchaseContext).to receive(:save_for).and_raise(Redis::CannotConnectError)
+          allow(Rails.logger).to receive(:error)
+
+          post :create, params: single_purchase_params
+
+          expect(response.parsed_body["success"]).to be(true)
+          expect(Purchase.last).to be_successful
+          expect(Rails.logger).to have_received(:error).with(/Failed to save the Meta conversions purchase context/)
+        end
       end
 
       context "when purchase fails" do
@@ -352,6 +414,20 @@ describe OrdersController, :vcr do
           expect(utm_link_driven_sale.utm_link_visit).to eq(utm_link_visit)
         end
 
+        it "keeps the checkout successful when the attribution enqueue cannot reach Redis" do
+          utm_link = create(:utm_link, seller: product_1.user)
+          create(:utm_link_visit, utm_link:, browser_guid:)
+          allow(UtmLinkSaleAttributionJob).to receive(:perform_async)
+            .and_raise(RedisClient::CannotConnectError, "Waited 3 seconds (redis://production-redis-2)")
+          allow(ErrorNotifier).to receive(:notify)
+
+          expect { post :create, params: single_purchase_params }.to change { Order.count }.by(1)
+
+          expect(Order.last.purchases.successful).to be_present
+          expect(ErrorNotifier).to have_received(:notify)
+            .with(instance_of(RedisClient::CannotConnectError), hash_including(source: "utm_sale_attribution_enqueue"))
+        end
+
         it "does not attribute purchase when there is no matching UTM link visit" do
           utm_link = create(:utm_link, seller: product_1.user)
 
@@ -534,6 +610,26 @@ describe OrdersController, :vcr do
             expect(Order.last.purchases.count).to eq(2)
             expect(Order.last.purchases.to_a).to eq(Purchase.failed.last(2))
           end
+
+          # The cart is decided while the paid line is still being charged, so a decline afterwards
+          # leaves every line failed with no cart to go back to.
+          it "does not offer a refused new-customer code's way back once a declined sibling cleared the cart" do
+            create(:offer_code, :for_new_customers, user: seller_1, products: [product_1], code: "firstorder", amount_cents: nil, amount_percentage: 100)
+            create(:purchase, link: product_2, purchaser: nil, email: "repeat.buyer@example.com")
+            cart = create(:cart, user: nil, browser_guid: cookies[:_gumroad_guid])
+            line_items = [
+              { uid: "unique-id-0", permalink: product_1.unique_permalink, perceived_price_cents: 0, quantity: 1, discount_code: "firstorder" },
+              { uid: "unique-id-1", permalink: product_2.unique_permalink, perceived_price_cents: product_2.price_cents, quantity: 1 },
+            ]
+
+            post :create, params: { line_items: }.merge(common_purchase_params).merge(email: "repeat.buyer@example.com")
+
+            responses = response.parsed_body["line_items"]
+            expect(responses.values.map { _1["success"] }).to eq([false, false])
+            expect(responses["unique-id-0"]).to include("new_customer_offer_code_refused" => true)
+            expect(responses["unique-id-0"]).not_to have_key("cart_retained")
+            expect(cart.reload).to be_deleted
+          end
         end
 
         context "when some purchases fail and some succeed" do
@@ -590,6 +686,87 @@ describe OrdersController, :vcr do
           expect(response.parsed_body["line_items"]["unique-id-1"]["error_message"]).to eq("Product not found")
           expect(response.parsed_body["can_buyer_sign_up"]).to eq(true)
           expect(SendChargeReceiptJob).to have_enqueued_sidekiq_job(charge.id)
+        end
+      end
+
+      context "when the saved cart holds a line for a cancelled membership", vcr: { cassette_name: "OrdersController/POST_create/multiple_purchases/when_the_saved_cart_holds_a_line_for_a_cancelled_membership" } do
+        let(:buyer) { create(:user) }
+        let(:membership) { create(:membership_product, user: seller_1, price_cents: 20_00) }
+        let!(:subscription) do
+          sub = create(:subscription, link: membership, user: buyer)
+          create(:purchase, link: membership, purchaser: buyer, email: buyer.email, subscription: sub,
+                            is_original_subscription_purchase: true, price_cents: membership.price_cents,
+                            variant_attributes: membership.tiers.to_a)
+          sub.update!(cancelled_at: 1.day.ago, cancelled_by_buyer: true, deactivated_at: 1.day.ago)
+          sub
+        end
+        let(:membership_line) do
+          { uid: "membership-line", permalink: membership.unique_permalink, perceived_price_cents: membership.price_cents,
+            quantity: 1, price_id: membership.prices.alive.first.external_id }
+        end
+        let(:product_line) do
+          { uid: "product-line", permalink: product_2.unique_permalink, perceived_price_cents: product_2.price_cents, quantity: 1 }
+        end
+
+        before do
+          sign_in buyer
+          cart = create(:cart, user: buyer, browser_guid: cookies[:_gumroad_guid])
+          create(:cart_product, cart:, product: membership, created_at: 1.year.ago)
+          create(:cart_product, cart:, product: product_2)
+        end
+
+        it "charges only the unrelated product and leaves the cancelled membership alone" do
+          expect(Subscription::UpdaterService).not_to receive(:new)
+          membership_purchases = Purchase.where(link: membership).count
+
+          expect do
+            post :create, params: { line_items: [membership_line, product_line] }.merge(common_purchase_params)
+          end.to change(Charge, :count).by(1)
+
+          expect(response.parsed_body["line_items"]["product-line"]["success"]).to be(true)
+          expect(response.parsed_body["line_items"]["membership-line"]).to include(
+            "success" => false,
+            "error_message" => Purchase::CreateService.restart_not_requested_message(membership)
+          )
+          charge = Charge.last
+          expect(charge.purchases.map(&:link)).to eq([product_2])
+          expect(charge.amount_cents).to eq(product_2.price_cents)
+          expect(Purchase.where(link: membership).count).to eq(membership_purchases)
+          expect(Subscription.where(link: membership).count).to eq(1)
+          expect(subscription.reload).not_to be_alive
+          expect(subscription.deactivated_at).to be_present
+        end
+
+        it "charges only the unrelated product when the stale line is an ended membership" do
+          subscription.update!(ended_at: 1.day.ago)
+          expect(Subscription::UpdaterService).not_to receive(:new)
+          membership_purchases = Purchase.where(link: membership).count
+
+          expect do
+            post :create, params: { line_items: [membership_line, product_line] }.merge(common_purchase_params)
+          end.to change(Charge, :count).by(1)
+
+          expect(response.parsed_body["line_items"]["membership-line"]).to include("success" => false, "error_message" => Purchase::CreateService.restart_not_requested_message(membership))
+          expect(Charge.last.purchases.map(&:link)).to eq([product_2])
+          expect(Purchase.where(link: membership).count).to eq(membership_purchases)
+          expect(Subscription.where(link: membership).count).to eq(1)
+        end
+
+        it "restarts the membership when its line carries the intent signed on checkout arrival" do
+          updater_service = instance_double(Subscription::UpdaterService)
+          allow(Subscription::UpdaterService).to receive(:new).and_return(updater_service)
+          allow(updater_service).to receive(:perform) do
+            subscription.reload.resubscribe!
+            { success: true, success_message: "Membership restarted" }
+          end
+          intent = Checkout::RestartIntentToken.issue(product: membership, buyer:)
+
+          post :create, params: { line_items: [membership_line.merge(restart_intent: intent), product_line] }.merge(common_purchase_params)
+
+          expect(response.parsed_body["line_items"]["membership-line"]["success"]).to be(true)
+          expect(response.parsed_body["line_items"]["product-line"]["success"]).to be(true)
+          expect(subscription.reload).to be_alive
+          expect(Subscription.where(link: membership).count).to eq(1)
         end
       end
 
@@ -743,6 +920,237 @@ describe OrdersController, :vcr do
           create(:merchant_account_paypal, user: product_1.user, charge_processor_merchant_id: "B66YJBBNCRW6L")
         end
 
+        context "with a buyer-approved order" do
+          let(:order_id) { "APPROVED-ORDER" }
+          let(:api) { instance_double(PaypalRestApi) }
+          let(:fee) { { "amount" => { "currency_code" => "USD", "value" => "1.00" }, "payee" => { "merchant_id" => "PLATFORM" } } }
+          let(:unit) do
+            {
+              "amount" => { "currency_code" => "USD", "value" => "5.00" },
+              "payee" => { "merchant_id" => "B66YJBBNCRW6L" },
+              "items" => [{ "sku" => product_1.unique_permalink, "quantity" => "1" }],
+              "payment_instruction" => { "platform_fees" => [fee] }
+            }
+          end
+          let(:order) { { "id" => order_id, "status" => "APPROVED", "purchase_units" => [unit] } }
+          let(:capture_status) { "COMPLETED" }
+          let(:capture) do
+            {
+              "id" => "CHECKOUT-CAPTURE", "status" => capture_status, "amount" => unit.fetch("amount"),
+              "status_details" => { "reason" => "PENDING_REVIEW" },
+              "seller_receivable_breakdown" => { "platform_fees" => [fee] }
+            }
+          end
+          let(:params) do
+            multiple_purchase_params_with_pp_native.except(:billing_agreement_id).merge(
+              paypal_order_id: order_id, visual: "buyer@example.com", card_country: "US",
+              purchase: { country: "US", state: "OR", zip_code: "97201" }
+            )
+          end
+
+          before do
+            stub_const("PAYPAL_PARTNER_ID", "PLATFORM")
+            allow(PaypalRestApi).to receive(:new).and_return(api)
+            allow(api).to receive(:successful_response?).and_return(true)
+            allow(api).to receive(:fetch_order).with(order_id:) do
+              OpenStruct.new(result: JSON.parse(order.to_json, object_class: OpenStruct))
+            end
+            allow(api).to receive(:update_invoice_id).with(order_id:, invoice_id: a_string_starting_with("CH-"), platform_fee: anything) do |args|
+              unit["invoice_id"] = args.fetch(:invoice_id)
+              OpenStruct.new(status_code: 204)
+            end
+            allow(api).to receive(:capture).with(order_id:, billing_agreement_id: nil) do
+              unit["payments"] = { "captures" => [capture] }
+              OpenStruct.new(result: JSON.parse(order.to_json, object_class: OpenStruct))
+            end
+          end
+
+          it "captures the approved order for the checkout charge and its purchase" do
+            post :create, params: params
+
+            expect(response.parsed_body.dig("line_items", "unique-id-0", "success")).to be(true)
+            purchase = Purchase.successful.sole
+            expect(purchase).to have_attributes(paypal_order_id: order_id, stripe_transaction_id: "CHECKOUT-CAPTURE")
+            expect(purchase.charge).to have_attributes(paypal_order_id: order_id, processor_transaction_id: "CHECKOUT-CAPTURE")
+          end
+
+          it "updates the platform fee if the seller's rate changes after approval" do
+            unit["payment_instruction"]["platform_fees"] = [fee.deep_merge("amount" => { "value" => "0.50" })]
+
+            post :create, params: params
+
+            expect(api).to have_received(:update_invoice_id).with(order_id:, invoice_id: a_string_starting_with("CH-"),
+                                                                  platform_fee: { currency: "usd", fee: BigDecimal("1.00") })
+            expect(Purchase.successful.sole.fee_cents).to eq(100)
+          end
+
+          it "recovers a capture after the response times out without a webhook" do
+            allow(api).to receive(:capture).and_raise(Net::ReadTimeout)
+            post :create, params: params
+
+            purchase = Purchase.in_progress.sole
+            charge_id = purchase.charge.id
+            expect(ReconcilePaypalOrderJob).to have_enqueued_sidekiq_job(charge_id)
+            ReconcilePaypalOrderJob.new.perform(charge_id)
+            expect(purchase.reload).to be_in_progress
+            expect(ReconcilePaypalOrderJob).to have_enqueued_sidekiq_job(charge_id, 1)
+
+            expect(purchase.sync_status_with_charge_processor(mark_as_failed: true)).to be(false)
+            expect(purchase.reload).to be_in_progress
+
+            unit["payments"] = { "captures" => [capture] }
+            ReconcilePaypalOrderJob.new.perform(charge_id, 1)
+            expect(purchase.reload).to be_successful
+            expect(purchase.stripe_transaction_id).to eq("CHECKOUT-CAPTURE")
+            expect(api).to have_received(:capture).twice
+          end
+
+          context "when the capture call never reached PayPal" do
+            let(:paypal_error) do
+              lambda do |status_code, name, issue = nil|
+                details = issue ? [OpenStruct.new(issue:)] : nil
+                OpenStruct.new(status_code:, result: OpenStruct.new(name:, details:, message: name))
+              end
+            end
+
+            before do
+              allow(api).to receive(:successful_response?) { |response| response.status_code.nil? || response.status_code.between?(200, 299) }
+              allow(api).to receive(:capture).and_raise(Net::ReadTimeout)
+              post :create, params: params
+              @purchase = Purchase.payment_settling.sole
+              @charge_id = @purchase.charge.id
+            end
+
+            it "captures the approved order again and completes the purchase" do
+              allow(api).to receive(:capture).with(order_id:, billing_agreement_id: nil) do
+                unit["payments"] = { "captures" => [capture] }
+                OpenStruct.new(result: JSON.parse(order.to_json, object_class: OpenStruct))
+              end
+
+              ReconcilePaypalOrderJob.new.perform(@charge_id)
+
+              expect(@purchase.reload).to be_successful
+              expect(@purchase.stripe_transaction_id).to eq("CHECKOUT-CAPTURE")
+            end
+
+            it "reads the existing capture when PayPal says the order is already captured" do
+              allow(api).to receive(:capture).and_return(paypal_error.call(422, "UNPROCESSABLE_ENTITY", "ORDER_ALREADY_CAPTURED"))
+              unit["payments"] = { "captures" => [capture] }
+
+              ReconcilePaypalOrderJob.new.perform(@charge_id)
+
+              expect(@purchase.reload).to be_successful
+              expect(@purchase.stripe_transaction_id).to eq("CHECKOUT-CAPTURE")
+            end
+
+            it "fails the purchase when PayPal no longer has the order" do
+              allow(api).to receive(:fetch_order).with(order_id:).and_return(paypal_error.call(404, "RESOURCE_NOT_FOUND"))
+
+              ReconcilePaypalOrderJob.new.perform(@charge_id)
+
+              expect(@purchase.reload).to be_failed
+              expect(@purchase.stripe_status).to eq("order_not_found")
+            end
+
+            it "leaves the purchase in_progress when PayPal answers 404 without RESOURCE_NOT_FOUND" do
+              allow(api).to receive(:fetch_order).with(order_id:).and_return(paypal_error.call(404, "SOMETHING_ELSE"))
+
+              ReconcilePaypalOrderJob.new.perform(@charge_id)
+
+              expect(@purchase.reload).to be_in_progress
+            end
+
+            it "leaves the purchase in_progress when reading the order fails" do
+              allow(api).to receive(:fetch_order).with(order_id:).and_return(paypal_error.call(500, "INTERNAL_SERVER_ERROR"))
+
+              ReconcilePaypalOrderJob.new.perform(@charge_id)
+
+              expect(@purchase.reload).to be_in_progress
+              expect(ReconcilePaypalOrderJob).to have_enqueued_sidekiq_job(@charge_id, 1)
+            end
+
+            it "still reconciles a purchase whose stripe_status is nil" do
+              @purchase.update_column(:stripe_status, nil)
+              allow(api).to receive(:capture).with(order_id:, billing_agreement_id: nil) do
+                unit["payments"] = { "captures" => [capture] }
+                OpenStruct.new(result: JSON.parse(order.to_json, object_class: OpenStruct))
+              end
+
+              ReconcilePaypalOrderJob.new.perform(@charge_id)
+
+              expect(@purchase.reload).to be_successful
+            end
+          end
+
+          it "releases a timed-out checkout after PayPal voids its uncaptured order" do
+            allow(api).to receive(:capture).and_raise(Net::ReadTimeout)
+            post :create, params: params
+            purchase = Purchase.payment_settling.sole
+
+            order["status"] = "VOIDED"
+            ReconcilePaypalOrderJob.new.perform(purchase.charge.id)
+
+            expect(purchase.reload).to be_failed
+            expect(purchase.stripe_status).to eq("voided")
+          end
+
+          it "rejects an order for another item before capture" do
+            unit.fetch("items").first["sku"] = "another-product"
+            post :create, params: params
+
+            expect(response.parsed_body.dig("line_items", "unique-id-0", "success")).to be(false)
+            expect(api).not_to have_received(:update_invoice_id)
+            expect(api).not_to have_received(:capture)
+          end
+
+          context "when PayPal reviews the payment" do
+            let(:capture_status) { "PENDING" }
+
+            %i[job webhook].each do |source|
+              it "releases the purchase when the #{source} confirms PayPal denied the pending capture" do
+                post :create, params: params
+                purchase = Purchase.payment_settling.sole
+                capture["status"] = "DENIED"
+
+                if source == :job
+                  ReconcilePaypalOrderJob.new.perform(purchase.charge.id)
+                  expect(ReconcilePaypalOrderJob).not_to have_enqueued_sidekiq_job(purchase.charge.id, 1)
+                else
+                  PaypalChargeProcessor.handle_order_events(
+                    "event_type" => PaypalEventType::PAYMENT_CAPTURE_DENIED, "resource" => { "id" => capture.fetch("id") }
+                  )
+                end
+
+                expect(purchase.reload).to be_failed
+                expect(Purchase.payment_settling).to be_empty
+                expect(purchase.balance_transactions).to be_empty
+              end
+            end
+
+            it "waits for verified settlement before fulfilling the purchase" do
+              capture.delete("seller_receivable_breakdown")
+              post :create, params: params
+              expect(response.parsed_body.dig("line_items", "unique-id-0", "processing")).to be(true)
+              purchase = Purchase.in_progress.sole
+              expect(purchase.charge).not_to be_client_confirmed
+
+              expect(purchase.sync_status_with_charge_processor(mark_as_failed: true)).to be(false)
+              expect(purchase.reload).to be_in_progress
+              capture["status"] = "COMPLETED"
+              capture["seller_receivable_breakdown"] = { "platform_fees" => [fee], "paypal_fee" => { "currency_code" => "USD", "value" => "0.42" } }
+              completed_event = {
+                "event_type" => PaypalEventType::PAYMENT_CAPTURE_COMPLETED,
+                "resource" => { "id" => capture.fetch("id"), "supplementary_data" => { "related_ids" => { "order_id" => order_id } } }
+              }
+              2.times { PaypalChargeProcessor.handle_order_events(completed_event) }
+              expect(purchase.reload).to be_successful
+              expect(purchase.stripe_status).to eq(PaypalApiPaymentStatus::COMPLETED)
+              expect(purchase).to have_attributes(processor_fee_cents: 42, processor_fee_cents_currency: "USD")
+              expect(purchase.charge).to have_attributes(processor_transaction_id: "CHECKOUT-CAPTURE", processor_fee_cents: 42)
+            end
+          end
+        end
+
         it "preserves paypal_order_id for correct charging" do
           expect do
             post :create, params: multiple_purchase_params_with_pp_native
@@ -768,7 +1176,8 @@ describe OrdersController, :vcr do
               stripe_customer_id: "cus_123",
               stripe_setup_intent_id: "seti_123",
               line_items: contain_exactly(hash_including(uid: "unique-id-0"))
-            )
+            ),
+            manage_cookie_verifier: anything
           ).and_return(create_service)
           allow(Order::ChargeService).to receive(:new).and_return(charge_service)
 
@@ -802,6 +1211,27 @@ describe OrdersController, :vcr do
         expect(response.parsed_body["success"]).to be(true)
       end
 
+      it "lets a checkout restart check the membership's manage cookie" do
+        allow(controller).to receive(:skip_recaptcha?).and_return(true)
+        subscription = create(:subscription)
+        other_subscription = create(:subscription)
+        cookies.encrypted[subscription.cookie_key] = subscription.external_id
+        order_purchases = double("order_purchases", successful: [])
+        allow(order_purchases).to receive(:each).and_return([])
+        order = double("order", persisted?: false, purchases: order_purchases, send_charge_receipts: nil)
+        verifier = nil
+        allow(Order::CreateService).to receive(:new) do |**kwargs|
+          verifier = kwargs[:manage_cookie_verifier]
+          instance_double(Order::CreateService, perform: [order, {}, []])
+        end
+        allow(Order::ChargeService).to receive(:new).and_return(instance_double(Order::ChargeService, perform: {}))
+
+        post :create
+
+        expect(verifier.call(subscription)).to be(true)
+        expect(verifier.call(other_subscription)).to be(false)
+      end
+
       it "returns once-per-cart codes when charging fails after order creation" do
         purchases = double("order_purchases", successful: [])
         allow(purchases).to receive(:each).and_return([])
@@ -817,6 +1247,22 @@ describe OrdersController, :vcr do
         post :create, params: { line_items: multiple_purchase_line_items }
 
         expect(response.parsed_body["offer_codes"]).to eq(JSON.parse(recovered.to_json))
+      end
+
+      it "returns a declined line's discount code so the retry keeps its discount" do
+        offer_code = create(:percentage_offer_code, user: product_1.user, products: [product_1, product_2], amount_percentage: 50)
+        purchases = double("order_purchases", successful: [])
+        allow(purchases).to receive(:each).and_return([])
+        order = double("order", persisted?: true, purchases:, send_charge_receipts: nil)
+        charge_responses = { "unique-id-0" => { success: false }, "unique-id-1" => { success: true } }
+        allow(Order::CreateService).to receive(:new).and_return(instance_double(Order::CreateService, perform: [order, {}, []]))
+        allow(Order::ChargeService).to receive(:new).and_return(instance_double(Order::ChargeService, perform: charge_responses))
+        allow(Order::OfferCodeRecoveryService).to receive(:for_order).with(order).and_return([])
+
+        post :create, params: { line_items: multiple_purchase_line_items.map { _1.merge(discount_code: offer_code.code) } }
+
+        discount = hash_including("type" => "percent", "percents" => 50)
+        expect(response.parsed_body["offer_codes"]).to match([{ "code" => offer_code.code, "products" => { product_1.unique_permalink => discount } }])
       end
 
       it "removes a capped once-per-cart code after another line consumes its last use" do
@@ -1097,6 +1543,104 @@ describe OrdersController, :vcr do
           post :create, params: multiple_purchase_params
           expect(response.parsed_body["success"]).to be(false)
         end.not_to change(Purchase, :count)
+      end
+
+      describe "free downloads held by the product and ip_address block" do
+        let(:free_product) { create(:product, user: seller_1, price_cents: 0) }
+        let(:free_download_params) do
+          {
+            line_items: [{ uid: "free-download", permalink: free_product.unique_permalink, perceived_price_cents: "0", quantity: 1 }],
+          }.merge(common_purchase_params_without_payment)
+        end
+
+        before do
+          allow_any_instance_of(Link).to receive(:require_captcha?).and_return(false)
+          PlatformBlock.add!(
+            object_type: PlatformBlock::TYPES[:product_ip_address],
+            object_value: "#{free_product.id}:#{request.remote_ip}",
+            expires_in: 24.hours,
+          )
+        end
+
+        it "tells a guest refused by the block that the seller's own sign-in lifts it, keeping the generic message" do
+          expect do
+            post :create, params: free_download_params
+          end.not_to change(Purchase.successful, :count)
+
+          line_item = response.parsed_body["line_items"]["free-download"]
+          expect(line_item).to include(
+            "success" => false,
+            "error_message" => "The transaction could not complete.",
+            "error_code" => PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT,
+            "owner_sign_in_remedy" => true,
+          )
+        end
+
+        it "sends the same response to a guest who types the seller's email, which discloses nothing" do
+          post :create, params: free_download_params.merge(email: seller_1.email)
+
+          line_item = response.parsed_body["line_items"]["free-download"]
+          expect(line_item).to include("error_code" => PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT, "owner_sign_in_remedy" => true)
+          expect(line_item["error_message"]).to eq("The transaction could not complete.")
+        end
+
+        it "sends the same response to a guest who types an existing non-seller account's email" do
+          other_user = create(:user)
+
+          post :create, params: free_download_params.merge(email: other_user.email)
+
+          expect(Purchase.last.purchaser).to eq other_user
+          line_item = response.parsed_body["line_items"]["free-download"]
+          expect(line_item).to include(
+            "success" => false,
+            "error_message" => "The transaction could not complete.",
+            "error_code" => PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT,
+            "owner_sign_in_remedy" => true,
+          )
+        end
+
+        it "sends the same response to a guest who types a fresh email" do
+          post :create, params: free_download_params.merge(email: "fresh-guest@example.com")
+
+          line_item = response.parsed_body["line_items"]["free-download"]
+          expect(line_item).to include("error_code" => PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT, "owner_sign_in_remedy" => true)
+          expect(line_item["error_message"]).to eq("The transaction could not complete.")
+        end
+
+        it "does not offer the remedy to a signed-in buyer who is not the seller" do
+          sign_in create(:user)
+
+          post :create, params: free_download_params
+
+          line_item = response.parsed_body["line_items"]["free-download"]
+          expect(line_item).to include(
+            "success" => false,
+            "error_message" => "The transaction could not complete.",
+            "error_code" => PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT,
+          )
+          expect(line_item).not_to have_key("owner_sign_in_remedy")
+        end
+
+        it "lets the signed-in seller download their own product" do
+          sign_in seller_1
+
+          expect do
+            post :create, params: free_download_params
+          end.to change { free_product.sales.count }.by(1)
+
+          expect(response.parsed_body["line_items"]["free-download"]).to include("success" => true)
+          expect(free_product.sales.sole.purchaser).to eq seller_1
+        end
+
+        it "does not offer the remedy on a refusal unrelated to the block" do
+          PlatformBlock.add!(object_type: PlatformBlock::TYPES[:email_domain], object_value: "gumroad.com")
+
+          post :create, params: free_download_params.merge(email: "guest@gumroad.com")
+
+          line_item = response.parsed_body["line_items"]["free-download"]
+          expect(line_item).to include("success" => false, "error_code" => PurchaseErrorCode::BLOCKED_EMAIL_DOMAIN)
+          expect(line_item).not_to have_key("owner_sign_in_remedy")
+        end
       end
 
       describe "reCAPTCHA skipping behavior" do
@@ -1728,6 +2272,22 @@ describe OrdersController, :vcr do
           expect(product_2.user.unpaid_balance_cents).to eq(1503) # product 1 and 2 sellers are same
         end
 
+        it "completes the order with no affiliate when a cookie names a collaborator" do
+          # The outer before sets the direct affiliate's cookie too; this example is about the
+          # collaborator cookie alone.
+          cookies.delete("#{Affiliate::AFFILIATE_COOKIE_NAME_PREFIX}#{direct_affiliate.external_id}")
+          collaborator = create(:collaborator, seller: product_1.user)
+          cookies["#{Affiliate::AFFILIATE_COOKIE_NAME_PREFIX}#{collaborator.external_id}"] = Time.current.to_i + 10
+
+          expect do
+            post :create, params: multiple_purchase_params
+          end.to change(Purchase.successful, :count).by(2)
+
+          purchase_1 = Purchase.second_to_last
+          expect(purchase_1.affiliate).to be_nil
+          expect(purchase_1.affiliate_credit_cents).to eq(0)
+        end
+
         context "when multiple affiliates have referred the buyer" do
           let(:affiliate_user_1) { create(:affiliate_user) }
           let(:affiliate_user_2) { create(:affiliate_user) }
@@ -2090,7 +2650,8 @@ describe OrdersController, :vcr do
                     gift: { gift_note: "Happy birthday!", giftee_email: "giftee@gumroad.com" },
                     is_gift: "true"
                   ),
-                  buyer: anything
+                  buyer: anything,
+                  manage_cookie_verifier: anything
                 ).and_call_original
                 expect(Purchase::CreateService).to receive(:new).with(
                   product: product_2,
@@ -2098,7 +2659,8 @@ describe OrdersController, :vcr do
                     gift: { gift_note: "Happy birthday!", giftee_email: "giftee@gumroad.com" },
                     is_gift: "true"
                   ),
-                  buyer: anything
+                  buyer: anything,
+                  manage_cookie_verifier: anything
                 ).and_call_original
 
                 post :create, params: multiple_purchase_params
@@ -2155,7 +2717,8 @@ describe OrdersController, :vcr do
               gift: { gift_note: "Happy birthday!", giftee_email: "giftee@gumroad.com" },
               is_gift: "true"
             ),
-            buyer: anything
+            buyer: anything,
+            manage_cookie_verifier: anything
           ).and_call_original
           expect(Purchase::CreateService).to receive(:new).with(
             product: product_2,
@@ -2163,7 +2726,8 @@ describe OrdersController, :vcr do
               gift: { gift_note: "Happy birthday!", giftee_email: "giftee@gumroad.com" },
               is_gift: "true"
             ),
-            buyer: anything
+            buyer: anything,
+            manage_cookie_verifier: anything
           ).and_call_original
 
           post :create, params: multiple_purchase_params
@@ -2183,7 +2747,8 @@ describe OrdersController, :vcr do
               gift: { gift_note: "Happy birthday!", giftee_id: user.external_id },
               is_gift: "true"
             ),
-            buyer: anything
+            buyer: anything,
+            manage_cookie_verifier: anything
           ).and_call_original
           expect(Purchase::CreateService).to receive(:new).with(
             product: product_2,
@@ -2191,10 +2756,19 @@ describe OrdersController, :vcr do
               gift: { gift_note: "Happy birthday!", giftee_id: user.external_id },
               is_gift: "true"
             ),
-            buyer: anything
+            buyer: anything,
+            manage_cookie_verifier: anything
           ).and_call_original
 
           post :create, params: multiple_purchase_params
+        end
+
+        it "hides the gifter from the recipient when hide_gifter is set" do
+          multiple_purchase_params.merge!(hide_gifter: true)
+
+          post :create, params: multiple_purchase_params
+
+          expect(Gift.successful.map(&:is_gifter_hidden).uniq).to eq([true])
         end
       end
 
@@ -2762,6 +3336,60 @@ describe OrdersController, :vcr do
       expect(Event.purchase.where(purchase_id: Purchase.last.id)).to be_empty
     end
 
+    context "when the seller has the Meta conversion sender on" do
+      let(:purchases) { double("order_purchases") }
+      let(:order) { double("order", persisted?: true, purchases:) }
+
+      before do
+        allow(purchases).to receive(:each).and_return([])
+        allow(Order::CreateService).to receive(:new)
+          .and_return(instance_double(Order::CreateService, perform: [order, {}, []]))
+        allow(Order::PreparePaymentIntentService).to receive(:new)
+          .and_return(instance_double(Order::PreparePaymentIntentService, perform: { "unique-id-0" => { success: false } }))
+        allow(Order::OfferCodeRecoveryService).to receive(:for_order).with(order).and_return([])
+
+        Feature.activate_user(:meta_conversions_api, seller)
+        seller.update!(facebook_pixel_id: "1056510450054835")
+        seller.create_meta_conversions_setting!(access_token: "seller-token")
+      end
+
+      it "saves the buyer user agent and the checkout host, since the purchase succeeds later" do
+        @request.headers["User-Agent"] = "Mozilla/5.0 (Macintosh)"
+
+        expect(MetaConversions::PurchaseContext).to receive(:save_for).with(
+          purchases,
+          user_agent: "Mozilla/5.0 (Macintosh)",
+          base_url: "http://#{@request.host_with_port}"
+        )
+
+        post :prepare, params: { line_items:, confirmation_token: "ctoken-test" }.merge(common_params)
+
+        expect(response.parsed_body["success"]).to be(true)
+      end
+    end
+
+    it "lets a checkout restart check the membership's manage cookie" do
+      subscription = create(:subscription)
+      other_subscription = create(:subscription)
+      cookies.encrypted[subscription.cookie_key] = subscription.external_id
+      purchases = double("order_purchases")
+      allow(purchases).to receive(:each).and_return([])
+      order = double("order", persisted?: true, purchases:)
+      verifier = nil
+      allow(Order::CreateService).to receive(:new) do |**kwargs|
+        verifier = kwargs[:manage_cookie_verifier]
+        instance_double(Order::CreateService, perform: [order, {}, []])
+      end
+      allow(Order::PreparePaymentIntentService).to receive(:new)
+        .and_return(instance_double(Order::PreparePaymentIntentService, perform: { "unique-id-0" => { success: false } }))
+      allow(Order::OfferCodeRecoveryService).to receive(:for_order).with(order).and_return([])
+
+      post :prepare, params: { line_items:, confirmation_token: "ctoken-test" }.merge(common_params)
+
+      expect(verifier.call(subscription)).to be(true)
+      expect(verifier.call(other_subscription)).to be(false)
+    end
+
     it "returns once-per-cart codes when preparing the payment fails after order creation" do
       purchases = double("order_purchases")
       allow(purchases).to receive(:each).and_return([])
@@ -3004,7 +3632,7 @@ describe OrdersController, :vcr do
           stripe_error_message: "Bad state.",
         )
       )
-      expect(ActiveRecord::Base.connection).to receive(:stick_to_primary!).and_call_original
+      expect(ApplicationRecord).to receive(:connected_to).with(role: :writing).and_call_original
 
       post :confirm_error, params: {
         id: order.secure_external_id(scope: "confirm"),

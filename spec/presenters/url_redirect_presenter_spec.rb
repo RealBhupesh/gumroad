@@ -29,6 +29,7 @@ describe UrlRedirectPresenter do
                                                                      extension: "PDF",
                                                                      file_name: "Display Name",
                                                                      description: "Description",
+                                                                     web_build: nil,
                                                                      file_size: 50,
                                                                      isbn: nil,
                                                                      id: folder_file.external_id,
@@ -36,6 +37,8 @@ describe UrlRedirectPresenter do
                                                                      duration: nil,
                                                                      subtitle_files: [],
                                                                      download_url: url_redirect_download_product_files_path(url_redirect.token, { product_file_ids: [folder_file.external_id] }),
+                                                                     archivable: true,
+                                                                     view_url: nil,
                                                                      stream_url: nil,
                                                                      kindle_data: { email: user.kindle_email, icon_url: ActionController::Base.helpers.image_path("white-15.png") },
                                                                      read_url: url_redirect_read_for_product_file_path(url_redirect.token, folder_file.external_id),
@@ -54,6 +57,7 @@ describe UrlRedirectPresenter do
                                                                    extension: "MOV",
                                                                    file_name: "ScreenRecording",
                                                                    description: nil,
+                                                                   web_build: nil,
                                                                    file_size: nil,
                                                                    id: file.external_id,
                                                                    pagelength: nil,
@@ -70,6 +74,8 @@ describe UrlRedirectPresenter do
                                                                      vtt_url: url_redirect_subtitle_file_vtt_path(url_redirect.token, file.external_id, subtitle_file.external_id),
                                                                    ],
                                                                    download_url: url_redirect_download_product_files_path(url_redirect.token, { product_file_ids: [file.external_id] }),
+                                                                   archivable: true,
+                                                                   view_url: nil,
                                                                    stream_url: url_redirect_stream_page_for_product_file_path(url_redirect.token, file.external_id),
                                                                    kindle_data: nil,
                                                                    read_url: nil,
@@ -96,6 +102,33 @@ describe UrlRedirectPresenter do
       expect(file_item[:kindle_data]).to be_nil
       expect(file_item[:read_url]).to be_nil
       expect(file_item[:download_url]).to be_present
+    end
+
+    it "keeps the reader and drops the download link for a document with downloads disabled" do
+      product = create(:product)
+      file = create(:readable_document, link: product, display_name: "Readable PDF", stream_only: true, hide_kindle_and_read_buttons: true)
+      purchase = create(:purchase, link: product)
+      url_redirect = create(:url_redirect, purchase:)
+      instance = described_class.new(url_redirect:, logged_in_user: create(:user))
+
+      file_item = instance.download_attributes[:content_items].sole
+      expect(file_item[:download_url]).to be_nil
+      expect(file_item[:kindle_data]).to be_nil
+      expect(file_item[:read_url]).to eq(url_redirect_read_for_product_file_path(url_redirect.token, file.external_id))
+    end
+
+    it "gives a granted buyer the download link and marks the file as left out of the folder ZIP" do
+      product = create(:product)
+      file = create(:readable_document, link: product, stream_only: true)
+      url_redirect = create(:url_redirect, purchase: create(:purchase, link: product))
+      other_redirect = create(:url_redirect, purchase: create(:purchase, link: product))
+      create(:product_file_download_grant, url_redirect:, product_file: file)
+
+      granted_item = described_class.new(url_redirect:, logged_in_user: nil).download_attributes[:content_items].sole
+      other_item = described_class.new(url_redirect: other_redirect, logged_in_user: nil).download_attributes[:content_items].sole
+
+      expect(granted_item).to include(download_url: url_redirect_download_product_files_path(url_redirect.token, { product_file_ids: [file.external_id] }), archivable: false)
+      expect(other_item).to include(download_url: nil, archivable: false)
     end
 
     it "omits empty folders" do
@@ -168,6 +201,27 @@ describe UrlRedirectPresenter do
       expect(oversized_props&.fetch(:read_url)).to be_nil
       expect(oversized_props&.fetch(:download_url)).to be_present
     end
+
+    it "leaves out a subtitle file whose S3 object is missing instead of failing the page" do
+      product = create(:product)
+      file = create(:streamable_video, link: product)
+      present = create(:subtitle_file, product_file: file, language: "English")
+      missing = create(:subtitle_file, product_file: file, language: "Spanish")
+      purchase = create(:free_purchase, link: product)
+      url_redirect = create(:url_redirect, purchase:)
+
+      allow_any_instance_of(SignedUrlHelper).to receive(:signed_download_url_for_s3_key_and_filename).and_return("https://example.com/present.srt")
+      allow_any_instance_of(SignedUrlHelper).to(
+        receive(:signed_download_url_for_s3_key_and_filename)
+          .with(missing.s3_key, missing.s3_filename, is_video: true)
+          .and_raise(Aws::S3::Errors::NotFound.new(nil, "Not Found")))
+
+      content_items = described_class.new(url_redirect:, logged_in_user: purchase.purchaser).download_attributes[:content_items]
+      subtitles = content_items.find { _1[:id] == file.external_id }.fetch(:subtitle_files)
+
+      expect(subtitles.map { _1[:language] }).to eq([present.language])
+      expect(subtitles.sole[:signed_url]).to eq("https://example.com/present.srt")
+    end
   end
 
   describe "#download_page_with_content_props" do
@@ -200,11 +254,14 @@ describe UrlRedirectPresenter do
         redirect_id: @url_redirect.external_id,
         product_has_third_party_analytics: false,
         seller_analytics: nil,
+        video_casting_enabled: false,
         purchase: {
           id: @purchase.external_id,
           receipt_purchase_id: @purchase.bundle_purchase.external_id,
           created_at: @purchase.created_at,
           email: @purchase.email,
+          free: false,
+          seller_name: @purchase.seller.name_or_username,
           email_digest: @purchase.email_digest,
           is_archived: false,
           has_invoice: true,
@@ -217,6 +274,7 @@ describe UrlRedirectPresenter do
           product_available: true,
           disable_reviews_after_year: false,
           review: nil,
+          review_account_name: nil,
           membership: nil,
           purchase_custom_fields: [],
           call: nil,
@@ -511,7 +569,7 @@ describe UrlRedirectPresenter do
       expect(instance.download_page_with_content_props[:content][:discord]).to eq(connected: true)
     end
 
-    it "includes 'download_all_button' in props for installments with files" do
+    it "includes 'download_all_button' in props for installments with files, before any ZIP exists" do
       freeze_time do
         installment = create(:installment, link: @product)
 
@@ -527,20 +585,19 @@ describe UrlRedirectPresenter do
         url_redirect = create(:url_redirect, installment:)
         instance = described_class.new(url_redirect:, logged_in_user: @user)
 
-        expect(instance.download_page_with_content_props[:content][:download_all_button]).to be_nil
-
-        installment.product_files_archives.create!(product_files: installment.product_files, product_files_archive_state: "ready")
-
-        url_redirect = create(:url_redirect, installment:)
-        instance = described_class.new(url_redirect:, logged_in_user: @user)
-
+        expect(installment.product_files_archives).to be_empty
         expect(instance.download_page_with_content_props[:content][:download_all_button]).to eq(
-          files: [
-            { "filename" => file1.s3_filename, "url" => url_redirect.signed_location_for_file(file1) },
-            { "filename" => file2.s3_filename, "url" => url_redirect.signed_location_for_file(file2) }
-          ]
+          name: installment.name,
         )
       end
+    end
+
+    it "returns nil for `download_all_button` when an installment's files cannot be zipped" do
+      installment = create(:installment, link: @product)
+      create(:streamable_video, link: nil, installment:, stream_only: true)
+
+      instance = described_class.new(url_redirect: create(:url_redirect, installment:), logged_in_user: @user)
+      expect(instance.download_page_with_content_props[:content][:download_all_button]).to be_nil
     end
 
     it "returns nil for `download_all_button` when the URL redirect is not for an installment" do
@@ -579,6 +636,18 @@ describe UrlRedirectPresenter do
 
       @props[:content][:rich_content_pages] = [{ id: rich_content.external_id, page_id: rich_content.external_id, variant_id: nil, title: "Page title", description: { content: product_content, type: "doc" }, updated_at: rich_content.updated_at }]
       expect(instance.download_page_with_content_props).to eq(@props)
+    end
+
+    it "tells the download page which content pages are grids" do
+      create(:rich_content, entity: @product, title: "Files", layout: "grid", position: 0)
+      create(:rich_content, entity: @product, title: "Notes", position: 1)
+      instance = described_class.new(url_redirect: @url_redirect, logged_in_user: @user)
+
+      grid_page, list_page = instance.download_page_with_content_props[:content][:rich_content_pages]
+
+      expect(grid_page).to include(title: "Files", layout: "grid")
+      expect(list_page).to include(title: "Notes")
+      expect(list_page).not_to have_key(:layout)
     end
 
     describe "'posts' in props" do
@@ -667,6 +736,13 @@ describe UrlRedirectPresenter do
           create(:rich_content, entity: @product, description: product_content)
         end
 
+        it "hides the download notice from a guest for a product without a seller" do
+          @product.update_column(:user_id, nil)
+
+          props = described_class.new(url_redirect: @url_redirect.reload, logged_in_user: nil).download_page_with_content_props
+          expect(props[:content][:video_transcoding_info]).to be_nil
+        end
+
         context "when logged in user is not the seller" do
           let(:logged_in_user) { create(:user) }
 
@@ -732,6 +808,7 @@ describe UrlRedirectPresenter do
             duration: nil,
             id: commission.files.first.signed_id,
             download_url: commission.files.first.blob.url,
+            view_url: nil,
             stream_url: nil,
             kindle_data: nil,
             latest_media_location: nil,
@@ -755,6 +832,7 @@ describe UrlRedirectPresenter do
             duration: nil,
             id: commission.files.second.signed_id,
             download_url: commission.files.second.blob.url,
+            view_url: nil,
             stream_url: nil,
             kindle_data: nil,
             latest_media_location: nil,
@@ -771,11 +849,18 @@ describe UrlRedirectPresenter do
         )
       end
 
+      it "exposes the deliverables separately for the first-page Downloads section" do
+        content = presenter.download_page_with_content_props[:content]
+
+        expect(content[:commission_deliverables].map { |f| f[:id] }).to eq(commission.files.map(&:signed_id))
+      end
+
       context "when the commission is not completed" do
         before { commission.update(status: Commission::STATUS_IN_PROGRESS) }
 
         it "does not include commission files" do
           expect(presenter.download_page_with_content_props[:content][:content_items]).to eq([])
+          expect(presenter.download_page_with_content_props[:content]).not_to have_key(:commission_deliverables)
         end
       end
     end
@@ -847,7 +932,7 @@ describe UrlRedirectPresenter do
       @user = create(:user, name: "John Doe", disable_reviews_after_year: true)
       @product = create(:membership_product, user: @user)
       @subscription = create(:subscription, link: @product)
-      @purchase = create(:purchase, link: @product, email: @subscription.user.email, is_original_subscription_purchase: true, subscription: @subscription, created_at: 2.days.ago)
+      @purchase = create(:purchase, link: @product, price_cents: 1_499, email: @subscription.user.email, is_original_subscription_purchase: true, subscription: @subscription, created_at: 2.days.ago)
       @url_redirect = create(:url_redirect, purchase: @purchase, link: @product)
       @custom_field = create(:custom_field, products: [@product], field_type: CustomField::TYPE_TEXT, is_post_purchase: true)
       @file_custom_field = create(:custom_field, products: [@product], field_type: CustomField::TYPE_FILE, is_post_purchase: true)
@@ -868,6 +953,8 @@ describe UrlRedirectPresenter do
           receipt_purchase_id: @purchase.external_id,
           created_at: @purchase.created_at,
           email: @purchase.email,
+          free: false,
+          seller_name: @purchase.seller.name_or_username,
           email_digest: @purchase.email_digest,
           is_archived: false,
           has_invoice: true,
@@ -880,6 +967,7 @@ describe UrlRedirectPresenter do
           product_available: true,
           disable_reviews_after_year: true,
           review: nil,
+          review_account_name: nil,
           membership: {
             has_active_subscription: true,
             subscription_id: @subscription.external_id,
@@ -1000,6 +1088,15 @@ describe UrlRedirectPresenter do
       stub_const("UrlRedirect::GUID_GETTER_FROM_S3_URL_REGEX", /(specs)/)
     end
 
+    it "hides the seller notice from a guest for a product without a seller" do
+      video_file
+      url_redirect
+      product.update_column(:user_id, nil)
+
+      props = described_class.new(url_redirect: url_redirect.reload, logged_in_user: nil).stream_page_props(product_file: video_file)
+      expect(props[:should_show_transcoding_notice]).to eq(false)
+    end
+
     it "returns props for the stream page" do
       presenter = described_class.new(url_redirect:, logged_in_user: nil)
       props = presenter.stream_page_props(product_file: video_file)
@@ -1011,6 +1108,14 @@ describe UrlRedirectPresenter do
       expect(props[:purchase_id]).to eq(purchase.external_id)
       expect(props[:should_show_transcoding_notice]).to eq(false)
       expect(props[:transcode_on_first_sale]).to eq(false)
+    end
+
+    it "says whether the seller lets videos be cast, with the token the cast source route takes" do
+      presenter = described_class.new(url_redirect:, logged_in_user: nil)
+
+      expect(presenter.stream_page_props(product_file: video_file)).to include(video_casting_enabled: false, token: url_redirect.token)
+      Feature.activate_user(:video_casting, product.user)
+      expect(presenter.stream_page_props(product_file: video_file)[:video_casting_enabled]).to eq(true)
     end
 
     it "returns nil for purchase_id when purchase is not present" do

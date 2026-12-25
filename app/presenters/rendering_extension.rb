@@ -3,10 +3,15 @@
 module RenderingExtension
   extend self
 
+  # InertiaRendering shares each of these as its own lazy prop, so keep it in sync with the hash below.
+  CUSTOM_CONTEXT_KEYS = %i[
+    design_settings domain_settings user_agent_info logged_in_user current_seller csp_nonce locale feature_flags
+  ].freeze
+
   def custom_context(view_context)
     pundit_user = view_context.pundit_user
     {
-      design_settings: { font: { name: "ABC Favorit", url: view_context.font_url("ABCFavorit-Regular.woff2") } },
+      design_settings: design_settings(view_context),
       domain_settings: {
         scheme: PROTOCOL,
         app_domain: DOMAIN,
@@ -16,9 +21,7 @@ module RenderingExtension
         third_party_analytics_domain: THIRD_PARTY_ANALYTICS_DOMAIN,
         api_domain: API_DOMAIN,
       },
-      user_agent_info: {
-        is_mobile: view_context.controller.is_mobile?,
-      },
+      user_agent_info: user_agent_info(view_context),
       logged_in_user: logged_in_user_props(pundit_user),
       current_seller: current_seller_props(pundit_user),
       csp_nonce: SecureHeaders.content_security_policy_script_nonce(view_context.request),
@@ -27,6 +30,15 @@ module RenderingExtension
         disable_stripe_signup: Feature.active?(:disable_stripe_signup),
       }
     }
+  end
+
+  # The layouts read these two on every HTML page, so they must not build the rest of the context.
+  def design_settings(view_context)
+    { font: { name: "ABC Favorit", url: view_context.font_url("ABCFavorit-Regular.woff2") } }
+  end
+
+  def user_agent_info(view_context)
+    { is_mobile: view_context.controller.is_mobile? }
   end
 
   private
@@ -45,20 +57,36 @@ module RenderingExtension
         # this too) — checking it here hides the menu item instead of letting an
         # unconfirmed creator fill in the form and get rejected on submit.
         can_create_brand_account: user.confirmed? && Feature.active?(:brand_accounts, user),
-        # Whether the user has any payout configuration worth carrying over to a
-        # new brand account (compliance info, a bank account, or a PayPal
-        # address). The create-brand-account modal only offers the "use my
-        # existing payout setup" option when there is something to port. Debit
-        # card payout accounts are excluded here because the create service
-        # skips them when copying — offering the option to a card-only creator
-        # would port nothing but the payout currency.
-        has_payout_setup_to_port: user.alive_user_compliance_info.present? ||
-          (user.active_bank_account.present? && !user.active_bank_account.is_a?(CardBankAccount)) ||
-          user.payment_address.present?,
+        # The create-brand-account modal only offers "use my existing payout
+        # setup" when payout_setup_portable? is true. will_copy_bank_payout is
+        # separate so the description does not promise a bank that will not be copied.
+        has_payout_setup_to_port: User::CreateBrandAccountService.payout_setup_portable?(user),
+        can_port_bank_payout_setup: User::CreateBrandAccountService.bank_account_portable?(user),
+        will_copy_bank_payout: User::CreateBrandAccountService.bank_details_will_be_copied?(user),
         policies: policies_props(pundit_user),
         promoted_nav_items: user.promoted_nav_item_keys,
         lazy_load_offscreen_discover_images: Feature.active?(:lazy_load_offscreen_discover_images, user),
+        # The dashboard's horizontal header, on trial beside the sidebar.
+        header_nav: Feature.active?(:dashboard_header_nav, user),
+        ask_agents: Feature.active?(:dashboard_header_nav, user) ? ask_agents(user) : [],
+        # What is kept of the top bar trial, for its sellers: the phone bar (the wordmark, search, a
+        # create menu and the menu button) and the one-step "Getting started" guide on Home.
+        dashboard_trial: Feature.active?(:dashboard_omnibar, user),
       }
+    end
+
+    # AI assistants whose chat can be opened with a question already typed, matched on the name
+    # the assistant registered its Gumroad connector under.
+    ASK_AGENT_NAMES = { "claude" => /claude|anthropic/i, "chatgpt" => /chatgpt|openai/i }.freeze
+    private_constant :ASK_AGENT_NAMES
+
+    # The ones this user has connected to Gumroad, for the search bar's "Ask" rows.
+    def ask_agents(user)
+      names = OauthApplication.where(mcp_dynamic_client: true)
+                              .joins(:access_tokens)
+                              .where(oauth_access_tokens: { resource_owner_id: user.id, revoked_at: nil })
+                              .distinct.pluck(:name)
+      ASK_AGENT_NAMES.filter_map { |agent, pattern| agent if names.any? { |name| pattern.match?(name) } }
     end
 
     # Policies accessible via loggedInUser
@@ -132,10 +160,6 @@ module RenderingExtension
           index: Pundit.policy!(pundit_user, :page).index?,
           create: Pundit.policy!(pundit_user, :page).create?,
         },
-        user: {
-          view_store_agent: Pundit.policy!(pundit_user, pundit_user.seller).view_store_agent?,
-          use_store_agent: Pundit.policy!(pundit_user, pundit_user.seller).use_store_agent?,
-        }
       }
     end
 

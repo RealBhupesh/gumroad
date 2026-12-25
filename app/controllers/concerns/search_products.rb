@@ -75,11 +75,30 @@ module SearchProducts
       end
 
       # These reach ES as `terms` clauses (or a curated boost) that reject a nested structure
-      # with a 400, or a NoMethodError at the call site.
+      # with a 400, or a NoMethodError at the call site. A keyed hash has no list reading, so
+      # drop it.
       %i[tags filetypes ids exclude_ids taxonomy_attribute_filters curated_product_ids].each do |key|
-        next unless search_params[key].is_a?(Array)
+        value = search_params[key]
+        if value.is_a?(ActionController::Parameters) || value.is_a?(Hash)
+          search_params.delete(key)
+        elsif value.is_a?(Array)
+          search_params[key] = value.filter_map { |element| scalar_search_value(element)&.to_s }
+        end
+      end
 
-        search_params[key] = search_params[key].filter_map { |element| scalar_search_value(element)&.to_s }
+      # ES boolean `term` 400s on anything but true/false, so drop a value with no boolean
+      # reading.
+      %i[is_subscription is_bundle is_call is_alive is_alive_on_profile].each do |key|
+        next unless search_params.key?(key)
+
+        value = search_params[key]
+        value = value.first if value.is_a?(Array)
+        value = { "true" => true, "false" => false }.fetch(value, value) if value.is_a?(String)
+        if value == true || value == false
+          search_params[key] = value
+        else
+          search_params.delete(key)
+        end
       end
 
       if search_params[:taxonomy_attribute_filters].is_a?(Array)
@@ -95,9 +114,22 @@ module SearchProducts
 
       # search_options coerces each of these unconditionally (`.to_i`, `.to_f`) or hands it to ES
       # as a scalar; a crafted `?query[][]=x` would otherwise 500 a public profile URL.
-      %i[query rating min_price max_price sort recommended_by from size].each do |key|
+      # `taxonomy_id` and `user_id` are wrapped into a `terms` list by search_options, so an array
+      # there nests the value and 400s the whole query, and a nested hash raises on `.to_i`.
+      %i[query rating min_price max_price sort recommended_by from size taxonomy_id user_id min_reviews_count].each do |key|
         search_params[key] = scalar_search_value(search_params[key]) if search_params.key?(key)
       end
+
+      # `taxonomy_id` is a `long` in the products index, and search_options passes the value
+      # straight into a `terms` clause. A non-numeric value (including the empty string a
+      # section link sends when no category is chosen) makes Elasticsearch reject the whole
+      # query with 400 → public 500. Drop it so the search runs unfiltered by category.
+      if search_params.key?(:taxonomy_id) && !search_params[:taxonomy_id].to_s.match?(/\A\d+\z/)
+        search_params[:taxonomy_id] = nil
+      end
+
+      # Discover and product search split this on "/"; `?taxonomy[]=x` would otherwise 500.
+      search_params[:taxonomy] = scalar_search_value(search_params[:taxonomy])&.to_s if search_params.key?(:taxonomy)
 
       search_params[:from] = search_params[:from].to_i if search_params[:from].present?
       # search_options computes MAX_RESULT_WINDOW - size and clamps against it, so an oversized

@@ -68,10 +68,15 @@ DENYLIST = %w[ a about account activate add admin administrator api app apps
                staging-static-2 static-1 static-2 static-2-direct test-custom-domain
                transactions v3he4xy3rbwt].freeze
 
+# A name resolution that fails is a fetch that failed, whatever the reason: `Resolv` raises
+# `Resolv::ResolvError` for a name it cannot resolve and for one the DNS wire format cannot carry
+# (a label over 63 bytes), and SsrfFilter resolves through it for the URL and for every redirect
+# it follows, so a caller's own host check cannot be the only guard. `Resolv::ResolvTimeout`
+# already arrives as a `Timeout::Error`; `ArgumentError` is a caller mistake and stays out.
 INTERNET_EXCEPTIONS = [SocketError, Errno::ECONNREFUSED, Errno::ECONNRESET, Errno::ENETUNREACH, Errno::EHOSTUNREACH,
                        Errno::EADDRNOTAVAIL, EOFError, URI::InvalidURIError, Addressable::URI::InvalidURIError,
-                       Timeout::Error, Net::HTTPBadResponse, Net::OpenTimeout, Net::ReadTimeout, OpenURI::HTTPError,
-                       OpenSSL::SSL::SSLError, Faraday::ConnectionFailed, SsrfFilter::Error,
+                       Timeout::Error, Resolv::ResolvError, Net::HTTPBadResponse, Net::OpenTimeout, Net::ReadTimeout,
+                       OpenURI::HTTPError, OpenSSL::SSL::SSLError, Faraday::ConnectionFailed, SsrfFilter::Error,
                        HTTP::ConnectionError, HTTP::TimeoutError].freeze
 
 FILE_REGEX = {
@@ -88,9 +93,14 @@ FILE_REGEX = {
   word_document: /doc/i
 }.stringify_keys
 
-REPLICAS_HOSTS = 1.upto(3).map do |i|
+# Lag monitoring (ReplicaLagWatcher) and pt-osc's lag throttle (config/initializers/alterity.rb)
+# both read this, so it stays deliberately wider than what database.yml connects to. Dropping
+# DATABASE_WORKER_REPLICA2 as a *connection* costs no read capacity — it resolves to the same
+# instance as replica 1 — but a host missing from here is a host pt-osc will not wait for, and
+# over-inclusion is free: anything resolving to the primary is subtracted below.
+REPLICAS_HOSTS = 1.upto(3).flat_map do |i|
   [ENV["DATABASE_REPLICA#{i}_HOST"], ENV["DATABASE_WORKER_REPLICA#{i}_HOST"]]
-end.flatten.keep_if(&:present?).uniq - [ENV["DATABASE_HOST"]]
+end.keep_if(&:present?).uniq - [ENV["DATABASE_HOST"]]
 
 MAX_FILE_NAME_BYTESIZE = 255
 

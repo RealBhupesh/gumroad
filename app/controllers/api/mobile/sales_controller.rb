@@ -110,15 +110,18 @@ class Api::Mobile::SalesController < Api::Mobile::BaseController
   end
 
   def refund
-    process_refund(seller: current_resource_owner, user: current_resource_owner,
+    process_refund(seller: current_resource_owner, user: acting_user,
                    purchase_external_id: params[:id], amount: params[:amount])
   end
 
   def resend_receipt
     return fetch_error("Could not find receipt") if receipt_orderable_missing?(@purchase)
 
-    @purchase.resend_receipt
+    ReceiptResendThrottle.with_slot(@purchase.seller_id) { @purchase.resend_receipt }
     render json: { success: true }
+  rescue ReceiptResendThrottle::Exceeded => e
+    response.set_header("Retry-After", e.retry_after.to_s)
+    render json: { success: false, message: e.message, retry_after: e.retry_after }, status: :too_many_requests
   end
 
   def change_can_contact
@@ -130,14 +133,14 @@ class Api::Mobile::SalesController < Api::Mobile::BaseController
   def revoke_access
     return fetch_error("Not authorized", status: :unauthorized) unless purchase_policy.revoke_access?
 
-    @purchase.update!(is_access_revoked: true)
+    @purchase.revoke_access!
     render json: { success: true }
   end
 
   def undo_revoke_access
     return fetch_error("Not authorized", status: :unauthorized) unless purchase_policy.undo_revoke_access?
 
-    @purchase.update!(is_access_revoked: false)
+    @purchase.restore_access!
     render json: { success: true }
   end
 
@@ -235,7 +238,7 @@ class Api::Mobile::SalesController < Api::Mobile::BaseController
     return fetch_error("Could not find review") if review.nil?
 
     review_response = review.response || review.build_response
-    if review_response.update(message: params[:message], user: current_resource_owner)
+    if review_response.update(message: params[:message], user: acting_user)
       render json: { success: true }
     else
       render json: { success: false, message: review_response.errors.full_messages.to_sentence }, status: :unprocessable_entity
@@ -261,6 +264,11 @@ class Api::Mobile::SalesController < Api::Mobile::BaseController
   end
 
   private
+    # The brand stays the seller; the audit trail names whoever is signed in, as the website does.
+    def acting_user
+      impersonated_user || account_holder
+    end
+
     def fetch_purchase
       @purchase = current_resource_owner.sales.find_by_external_id(params[:id])
       fetch_error("Could not find purchase") if @purchase.nil?
@@ -315,7 +323,7 @@ class Api::Mobile::SalesController < Api::Mobile::BaseController
           name: receipt_email_info&.email_name&.humanize || "Receipt",
           id: purchase.external_id,
           state: receipt_email_info&.state&.humanize || "Delivered",
-          state_at: receipt_email_info.present? ? receipt_email_info.most_recent_state_at.in_time_zone(current_resource_owner.timezone) : purchase.created_at.in_time_zone(current_resource_owner.timezone),
+          state_at: (receipt_email_info&.most_recent_state_at || purchase.created_at).in_time_zone(current_resource_owner.timezone),
           url: receipt_purchase_url(purchase.external_id, email: purchase.email),
           date: purchase.created_at
         }
@@ -336,7 +344,7 @@ class Api::Mobile::SalesController < Api::Mobile::BaseController
           name: post.name,
           id: post.external_id,
           state: email_info.state.humanize,
-          state_at: email_info.most_recent_state_at.in_time_zone(current_resource_owner.timezone),
+          state_at: (email_info.most_recent_state_at || post.published_at || post.created_at).in_time_zone(current_resource_owner.timezone),
           date: post.published_at
         }
       end

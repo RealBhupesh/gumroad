@@ -16,6 +16,11 @@ class ContactingCreatorMailer < ApplicationMailer
 
   default from: ApplicationMailer::SUPPORT_EMAIL_WITH_NAME
 
+  MAX_API_CHANGES_LISTED = 20
+
+  # Registered above `after_action :deliver_email` on purpose: the template renders inside that
+  # callback, and an around filter only encloses the callbacks declared after it.
+  around_action :read_notify_from_primary, only: :notify
   after_action :deliver_email
   after_action :send_push_notification!, only: :notify
   # `around` rather than `after`, because the notice claimed at render has to be given back on every
@@ -23,6 +28,7 @@ class ContactingCreatorMailer < ApplicationMailer
   # It runs for every action on this mailer, and the ivar check inside is what scopes it: an `only:`
   # here would be accepted and silently ignored, since deliver callbacks take `:if`/`:unless` only.
   around_deliver :settle_undeliverable_ping_subscription_notice
+  around_deliver :settle_failed_ping_delivery_notice
   around_deliver :settle_undelivered_receipts_notice
   around_deliver :settle_review_notification
 
@@ -83,21 +89,51 @@ class ContactingCreatorMailer < ApplicationMailer
 
     @buyer_name = @purchase.try(:full_name)
     @seller = @product.user
-    @unsub_link = user_unsubscribe_url(id: @seller.secure_external_id(scope: "email_unsubscribe"), email_type: :notify)
+    @unsub_link = user_unsubscribe_url(id: @seller.secure_external_id(scope: "email_unsubscribe"), email_type: @purchase&.price_cents == 0 ? :free_downloads : :notify)
     @reply_to = @purchase.try(:email)
 
     set_notify_of_sale_headers(is_preorder:)
 
     @referrer_name = @purchase&.display_referrer
+    @buyer_receipt_link = buyer_receipt_link(@purchase)
 
     do_not_send unless should_send_email?
   end
+
+  DISPUTE_REASON_COPY = {
+    Dispute::REASON_FRAUDULENT => "the cardholder says they did not authorize this charge",
+    Dispute::REASON_UNRECOGNIZED => "the cardholder says they do not recognize this charge",
+    Dispute::REASON_PRODUCT_NOT_RECEIVED => "the cardholder says they did not receive the product",
+    Dispute::REASON_PRODUCT_UNACCEPTABLE => "the cardholder says the product was defective or not as described",
+    Dispute::REASON_DUPLICATE => "the cardholder says they were charged more than once for the same purchase",
+    Dispute::REASON_SUBSCRIPTION_CANCELED => "the cardholder says they were charged after canceling their subscription",
+    Dispute::REASON_CREDIT_NOT_PROCESSED => "the cardholder says they are owed a refund or credit they have not received",
+    Dispute::REASON_DEBIT_NOT_AUTHORIZED => "the account holder says they did not authorize this bank debit",
+  }.freeze
+  private_constant :DISPUTE_REASON_COPY
+
+  SMALL_DISPUTE_REASON_COPY = "For a dispute this small, our payment processor's fee to respond is more than we would usually recover"
+  SMALL_DISPUTE_CONDITION_COPY = "so we respond only if you send us information about the sale"
+  SMALL_DISPUTE_CANCELED_COPY = "If your customer tells you they canceled the dispute, upload their message with your response: a canceled dispute is still lost unless we respond."
+  private_constant :SMALL_DISPUTE_REASON_COPY, :SMALL_DISPUTE_CONDITION_COPY, :SMALL_DISPUTE_CANCELED_COPY
 
   def chargeback_notice(dispute_id)
     dispute = Dispute.find(dispute_id)
     @disputable = dispute.disputable
     @is_paypal = @disputable.charge_processor == PaypalChargeProcessor.charge_processor_id
     @seller = @disputable.seller
+    @dispute_reason_copy = DISPUTE_REASON_COPY[dispute.reason]
+    # The "they don't recognize Gumroad" paragraph guesses a reason of its own, so it only
+    # belongs when the email names no reason, or one that reads the same way.
+    @explain_unrecognized_charge = @dispute_reason_copy.nil? || dispute.reason.in?([Dispute::REASON_FRAUDULENT, Dispute::REASON_UNRECOGNIZED])
+    @disputed_amounts_copy = disputed_amounts_copy(@disputable)
+    @balance_debit = chargeback_balance_debit(@disputable)
+    @win_credit = chargeback_win_credit(@disputable, @balance_debit)
+    # Mirrors the guard on ContactingCreatorMailer.chargeback_won in handle_event_dispute_won!.
+    @won_notification = !@disputable.disputed_purchases.all?(&:refunded?)
+    # PayPal-through-Braintree disputes have no evidence form, so the copy would ask for something
+    # the seller cannot send.
+    small_dispute = @disputable.eligible_for_dispute_evidence? && FightDisputeJob.below_contest_minimum?(@disputable)
 
     dispute_evidence = dispute.dispute_evidence
     # Recomputed at delivery, not at enqueue: a notice queued with an hour left can be delivered with
@@ -108,12 +144,24 @@ class ContactingCreatorMailer < ApplicationMailer
     # so the two calls can straddle the window's end and quote "the next 0 hours" past the gate.
     hours_left = dispute_evidence&.hours_left_to_submit_evidence
     asking_for_evidence = dispute_evidence&.accepting_evidence? && hours_left&.positive?
+    seller_submitted = dispute_evidence&.seller_submitted?
+    small_ask = small_dispute && asking_for_evidence && !seller_submitted
+    if small_dispute
+      @small_dispute_reason_copy = small_dispute_reason_copy(asked: small_ask, seller_submitted:)
+      @small_dispute_canceled_copy = SMALL_DISPUTE_CANCELED_COPY if asking_for_evidence
+    end
     @dispute_evidence_content = \
       if asking_for_evidence
         due_at = format_dispute_evidence_due_at(dispute_evidence.seller_response_due_at)
+        ask = \
+          if small_ask
+            "Send us information about the sale by #{due_at} (in the next #{pluralize(hours_left, "hour")}) if you want us to respond to this dispute."
+          else
+            "Any additional information you can provide by #{due_at} (in the next #{pluralize(hours_left, "hour")}) will help us win on your behalf."
+          end
         safe_join(
           [
-            tag.p(tag.b("Any additional information you can provide by #{due_at} (in the next #{pluralize(hours_left, "hour")}) will help us win on your behalf.")),
+            tag.p(tag.b(ask)),
             tag.p(
               link_to(
                 "Submit additional information",
@@ -144,6 +192,7 @@ class ContactingCreatorMailer < ApplicationMailer
     dispute = Dispute.find(dispute_id)
     @disputable = dispute.disputable
     @seller = @disputable.seller
+    @dispute_reason_copy = DISPUTE_REASON_COPY[dispute.reason]
     @dispute_evidence = dispute.dispute_evidence
     return do_not_send unless @dispute_evidence&.accepting_evidence?
 
@@ -151,6 +200,12 @@ class ContactingCreatorMailer < ApplicationMailer
     return do_not_send unless @hours_left.positive?
 
     @seller_response_due_at_formatted = format_dispute_evidence_due_at(@dispute_evidence.seller_response_due_at)
+    @disputed_amounts_copy = disputed_amounts_copy(@disputable)
+    if FightDisputeJob.below_contest_minimum?(@disputable)
+      @small_dispute_ask = !@dispute_evidence.seller_submitted?
+      @small_dispute_reason_copy = small_dispute_reason_copy(asked: @small_dispute_ask, seller_submitted: @dispute_evidence.seller_submitted?)
+      @small_dispute_canceled_copy = SMALL_DISPUTE_CANCELED_COPY
+    end
     @subject = "Reminder: Submit dispute evidence within 24 hours"
   end
 
@@ -175,6 +230,21 @@ class ContactingCreatorMailer < ApplicationMailer
     @seller = User.find(user_id)
     @unsub_link = user_unsubscribe_url(id: @seller.secure_external_id(scope: "email_unsubscribe"), email_type: :seller_update)
     @subject = "Your last week."
+  end
+
+  # The monthly variant SellerUpdatesWorker never sends: a seller whose week holds no sale and no
+  # new follower (gp#5666). It carries the numbers that are still true about their account and one
+  # link into the Relaunch composer. The unsubscribe link is the weekly update's own, because this
+  # mail replaces it; a seller who leaves the weekly update leaves this too.
+  def relaunch_dormant_update(user_id, now: Time.current)
+    @seller = User.find(user_id)
+    @lifecycle_row = SellerLifecycleDaily.find_by(user_id: @seller.id)
+    @unsub_link = user_unsubscribe_url(id: @seller.secure_external_id(scope: "email_unsubscribe"), email_type: :seller_update)
+    @composer_link = new_email_url
+    @audience_count = @lifecycle_row&.reachable_audience_count.to_i
+    @last_sale_at = @lifecycle_row&.last_sale_at
+    @now = now
+    @subject = "Your audience is still here."
   end
 
   # The three rejection kinds need opposite advice — correct the value, use a different account,
@@ -223,7 +293,7 @@ class ContactingCreatorMailer < ApplicationMailer
     @payment = Payment.find(payment_id)
     @seller = @payment.user
     @subject = "We were unable to pay you."
-    @amount = Money.new(@payment.amount_cents, @payment.currency).format(no_cents_if_whole: true, symbol: true)
+    @amount = @payment.amount_money.format(no_cents_if_whole: true, symbol: true)
   end
 
   # PayPal refused a payout for a reason about the seller's PayPal account rather than the attempt:
@@ -237,7 +307,7 @@ class ContactingCreatorMailer < ApplicationMailer
     @payment = Payment.find(payment_id)
     @seller = @payment.user
     @subject = "Your PayPal account can't receive your payout."
-    @amount = Money.new(@payment.amount_cents, @payment.currency).format(no_cents_if_whole: true, symbol: true)
+    @amount = @payment.amount_money.format(no_cents_if_whole: true, symbol: true)
     @reason = Payment::FailureReason::TERMINAL_PAYPAL_FAILURE_SELLER_REASONS.fetch(
       @payment.failure_reason,
       # Reached by the mailer preview, which renders against whatever payout rows the local
@@ -294,7 +364,7 @@ class ContactingCreatorMailer < ApplicationMailer
     @payment = Payment.find(payment_id)
     @seller = @payment.user
     @subject = "We were unable to pay you."
-    @amount = Money.new(@payment.amount_cents, @payment.currency).format(no_cents_if_whole: true, symbol: true)
+    @amount = @payment.amount_money.format(no_cents_if_whole: true, symbol: true)
     @limit = Money.new(StripePayoutProcessor::DEBIT_CARD_PAYOUT_MAX, Currency::USD).format(no_cents_if_whole: true, symbol: true)
   end
 
@@ -320,6 +390,39 @@ class ContactingCreatorMailer < ApplicationMailer
     @seller = User.find_by(id: user_id)
     @amount = Money.new(amount_cents * get_rate(@seller.currency_type).to_f, @seller.currency_type.to_sym).format(no_cents_if_whole: true, symbol: true)
     @subject = "You've received Gumroad credit!"
+  end
+
+  # Sent when the lower high-volume fee is switched on for the seller's account (gp#4931).
+  # No unsubscribe link: this is a one-off account notice about their own rate, not marketing.
+  def high_volume_fee_enabled(user_id)
+    @seller = User.find_by(id: user_id)
+    return do_not_send if @seller.nil?
+    return do_not_send unless @seller.account_active?
+    return do_not_send unless EmailFormatValidator.valid?(@seller.form_email)
+
+    @high_volume_rate = "#{User::HIGH_VOLUME_FEE_PER_THOUSAND / 10}% + $0.50"
+    @standard_rate = "#{Purchase::GUMROAD_FLAT_FEE_PER_THOUSAND / 10}% + $0.50"
+    @threshold = "$#{ActiveSupport::NumberHelper.number_to_delimited(User::HIGH_VOLUME_FEE_THRESHOLD_CENTS / 100)}"
+    @fees_article_url = "https://gumroad.com/help/article/66-gumroads-fees"
+    @subject = "Your Gumroad fee is now #{@high_volume_rate}"
+  end
+
+  # One-off note to a past high-volume seller who no longer sells here: the 5% + $0.50 rate is now
+  # automatic (gp#5381). Sent once per seller by Onetime::EmailPastHighVolumeSellers, which owns the
+  # audience and the once-only marker. `cc` is passed in by whoever runs the send, so no personal
+  # address lives in this repo.
+  def high_volume_fee_reactivation(user_id, cc = nil)
+    @seller = User.find_by(id: user_id)
+    return do_not_send if @seller.nil?
+    return do_not_send unless @seller.account_active?
+    return do_not_send unless EmailFormatValidator.valid?(@seller.form_email)
+
+    @high_volume_rate = "#{User::HIGH_VOLUME_FEE_PER_THOUSAND / 10}% + $0.50"
+    @standard_rate = "#{Purchase::GUMROAD_FLAT_FEE_PER_THOUSAND / 10}% + $0.50"
+    @threshold = "$#{ActiveSupport::NumberHelper.number_to_delimited(User::HIGH_VOLUME_FEE_THRESHOLD_CENTS / 100)}"
+    @fees_article_url = "https://gumroad.com/help/article/66-gumroads-fees"
+    @cc = Array(cc).select { |address| EmailFormatValidator.valid?(address) }
+    @subject = "Gumroad is now #{@high_volume_rate} once you pass #{@threshold} in a month"
   end
 
   def subscription_cancelled(subscription_id)
@@ -388,6 +491,18 @@ class ContactingCreatorMailer < ApplicationMailer
     @subject = "We were unable to remove a Discord member from your server"
   end
 
+  def account_pdf_stamping_failures(seller_id, run_id)
+    @seller = User.find_by(id: seller_id)
+    return do_not_send unless @seller&.account_active?
+
+    # A retry can finish while this email waits in the queue.
+    ids = Product::PdfStampingRun.new(seller_id, run_id).failed_ids
+    @products = @seller.products.visible.not_archived.where(id: ids).order(:id).to_a
+    return do_not_send if @products.empty?
+
+    @subject = "We couldn't stamp some of your PDFs"
+  end
+
   def unstampable_pdf_notification(link_id)
     @product = Link.find(link_id)
     @seller = @product.user
@@ -428,6 +543,20 @@ class ContactingCreatorMailer < ApplicationMailer
     @subject = "Your #{@resource_subscription.resource_name} webhook is not being sent"
   end
 
+  def failed_ping_delivery(delivery_id)
+    ApplicationRecord.connected_to(role: :writing) do
+      @failed_ping_delivery = PingDelivery.find_by(id: delivery_id)
+      return do_not_send unless FailedPingDeliveryNotifier.eligible?(@failed_ping_delivery)
+      return do_not_send if FailedPingDeliveryNotifier.recovered_since?(@failed_ping_delivery)
+
+      @seller = User.find_by(id: @failed_ping_delivery.user_id)
+      @failed_ping_delivery_claim_token = FailedPingDeliveryNotifier.claim_send(@failed_ping_delivery)
+      return do_not_send if @failed_ping_delivery_claim_token.nil?
+
+      @subject = "We couldn't send a recent sale to your ping endpoint"
+    end
+  end
+
   # `purchase_ids` is everything the sweep found for this seller, untruncated: the list is cut down
   # here, after the recheck, so that buyers who recovered cannot crowd out one who did not.
   def undelivered_receipts(seller_id, purchase_ids)
@@ -458,6 +587,17 @@ class ContactingCreatorMailer < ApplicationMailer
     @subject = "#{@total == 1 ? "A buyer" : "#{@total} buyers"} may not have received their receipt"
   end
 
+  def api_changes(seller_id, events)
+    @seller = User.alive.find_by(id: seller_id)
+    return do_not_send if @seller.nil?
+
+    changes = events.map { JSON.parse(_1) }
+    @total = changes.size
+    @changes_by_app = changes.first(MAX_API_CHANGES_LISTED).group_by { _1["app"].presence || "An application" }
+    @undisclosed_count = @total - changes.first(MAX_API_CHANGES_LISTED).size
+    @subject = "An application changed your Gumroad account"
+  end
+
   def chargeback_lost_no_refund_policy(dispute_id)
     dispute = Dispute.find(dispute_id)
     @disputable = dispute.disputable
@@ -469,10 +609,29 @@ class ContactingCreatorMailer < ApplicationMailer
     @subject = "A dispute has been lost"
   end
 
+  def chargeback_evidence_file_omitted(dispute_id)
+    dispute = Dispute.find(dispute_id)
+    @disputable = dispute.disputable
+    @seller = @disputable.seller
+    @max_pages = DisputeEvidence::STRIPE_MAX_FILE_PAGES
+    @subject = "Your dispute response was sent without your attached file"
+  end
+
+  def chargeback_not_contested(dispute_id)
+    dispute = Dispute.find(dispute_id)
+    @disputable = dispute.disputable
+    @seller = @disputable.seller
+    @disputed_amounts_copy = disputed_amounts_copy(@disputable)
+    @balance_debit = chargeback_balance_debit(@disputable)
+    @subject = "We did not respond to a small dispute"
+  end
+
   def chargeback_won(dispute_id)
     dispute = Dispute.find(dispute_id)
     @disputable = dispute.disputable
     @seller = @disputable.seller
+    @balance_debit = chargeback_balance_debit(@disputable)
+    @win_credit = chargeback_win_credit(@disputable, @balance_debit)
     @subject = "A dispute has been won"
   end
 
@@ -506,7 +665,12 @@ class ContactingCreatorMailer < ApplicationMailer
   end
 
   def purchase_refunded_for_fraud(purchase_id)
-    @purchase = Purchase.find_by(id: purchase_id)
+    # A worker's SELECTs read a replica (USE_DB_WORKER_REPLICAS), and a refund can be issued
+    # seconds after the purchase, so the purchase and its seller have to come from the primary —
+    # otherwise both loads can come back empty and the render dereferences nil.
+    @purchase = ApplicationRecord.connected_to(role: :writing) do
+      Purchase.includes(:seller).find_by(id: purchase_id)
+    end
     @seller = @purchase.seller
     @subject = "Fraud was detected on your Gumroad account."
   end
@@ -515,10 +679,35 @@ class ContactingCreatorMailer < ApplicationMailer
   # entered when refunding on the creator's behalf), the email shows it so the creator
   # knows why the sale was refunded without having to write in to support.
   def purchase_refunded(purchase_id, refund_id = nil)
-    @purchase = Purchase.find_by(id: purchase_id)
+    # Same primary read as #purchase_refunded_for_fraud: this mailer is delivered by MailDeliveryJob.
+    # The refund is the newest row in the render, so its note is read here too — a replica that has
+    # not caught up would otherwise drop the "Reason:" line without anyone noticing.
+    ApplicationRecord.connected_to(role: :writing) do
+      @purchase = Purchase.includes(:seller).find_by(id: purchase_id)
+      @refund_reason = Refund.find_by(id: refund_id)&.note
+    end
     @seller = @purchase.seller
-    @refund_reason = Refund.find_by(id: refund_id)&.note
     @subject = "A sale has been refunded"
+  end
+
+  def refund_requested(refund_request_id)
+    # Same primary read as #purchase_refunded: the row was created moments
+    # before this delivers, so a lagging replica could miss it.
+    ApplicationRecord.connected_to(role: :writing) do
+      @refund_request = PurchaseRefundRequest.find_by(id: refund_request_id)
+      return do_not_send if @refund_request.nil?
+
+      @purchase = @refund_request.purchase
+    end
+    # The flag can be turned off, or the purchase refunded, before this delivers. A send delayed
+    # past escalation still goes out: the seller is the one who can refund.
+    return do_not_send unless PurchaseRefundRequest.flow_enabled?(@purchase)
+    return do_not_send unless @refund_request.status.in?(%w[requested escalated])
+
+    @seller = @purchase.seller
+    @reason_copy = PurchaseRefundRequest::REASON_LABELS[@refund_request.reason]
+    @respond_by = @refund_request.escalation_deadline.strftime(PurchaseRefundRequest::DATE_FORMAT)
+    @subject = "Refund requested for #{@purchase.link.name} (#{@purchase.formatted_display_price})"
   end
 
   def payment_returned(payment_id)
@@ -531,6 +720,27 @@ class ContactingCreatorMailer < ApplicationMailer
     @seller = User.find(user_id)
     return do_not_send unless @seller.account_active?
     @subject = "We need more information from you."
+    compliance_info = @seller.alive_user_compliance_info
+    @fields_needed_tags = @seller.user_compliance_info_requests.requested.where.not("field_needed like 'interv_%'").pluck(:field_needed).uniq
+      .map { |field_needed| UserComplianceInfoFieldProperty.name_tag_for_field(field_needed, country: compliance_info&.country_code_for_field(field_needed)) }.compact.uniq
+    # The remediation endpoint tells sellers without a Stripe account that they're all set.
+    @complete_account_url = @seller.stripe_account.present? ? remediation_settings_payments_url : settings_payments_url
+  end
+
+  # Sent by FlagFollowHarvesterJob once per closure of Follower::ConfirmRateGate on a seller it does
+  # not flag. No thresholds and no counts: the mail must not tell a ring how to keep the form open.
+  def follow_form_paused(user_id)
+    @seller = User.find(user_id)
+    return do_not_send unless @seller.account_active?
+    @subject = "New follows on your Gumroad profile are paused"
+  end
+
+  # Sent by FollowFormPauseWarningJob once per window, before Follower::ConfirmRateGate closes the form
+  # of a seller it would not flag. No thresholds and no counts, for the same reason as above.
+  def follow_form_pause_warning(user_id)
+    @seller = User.find(user_id)
+    return do_not_send unless @seller.account_active?
+    @subject = "New follows on your Gumroad profile may be paused soon"
   end
 
   def payout_setup_retry_exhausted(user_id, marker_type)
@@ -544,8 +754,8 @@ class ContactingCreatorMailer < ApplicationMailer
     @seller = User.find(user_id)
     return do_not_send unless @seller.account_active?
     @subject = "We need more information from you."
-    country = @seller.compliance_country_code
-    @fields_needed_tags = fields_needed.map { |field_needed| UserComplianceInfoFieldProperty.name_tag_for_field(field_needed, country:) }.compact
+    compliance_info = @seller.alive_user_compliance_info
+    @fields_needed_tags = fields_needed.map { |field_needed| UserComplianceInfoFieldProperty.name_tag_for_field(field_needed, country: compliance_info&.country_code_for_field(field_needed)) }.compact
   end
 
   def stripe_document_verification_failed(user_id, error_message)
@@ -569,6 +779,13 @@ class ContactingCreatorMailer < ApplicationMailer
     return do_not_send unless @seller.account_active?
     @deadline = deadline.to_fs(:formatted_date_full_month)
     @subject = "[Action Required] Complete the identity verification to avoid account closure"
+  end
+
+  def serr_missing_info(user_id, missing)
+    @seller = User.find(user_id)
+    return do_not_send unless @seller.account_active?
+    @missing = missing
+    @subject = "Complete your payment settings for Australian tax reporting"
   end
 
   def stripe_remediation(user_id)
@@ -621,10 +838,12 @@ class ContactingCreatorMailer < ApplicationMailer
     @recipient = User.find(recipient_user_id)
     @subject = "Here's your payout data!"
 
+    # The attachment name is shared by every seller paid on that date, so it cannot double as
+    # the S3 key: a later export would overwrite the object behind an earlier seller's link.
     file_or_url = MailerAttachmentOrLinkService.new(
       file: tempfile,
-      filename: attachment_name,
-      extension:
+      extension:,
+      filename: "payout-data/Payouts_#{recipient_user_id}_#{Time.current.strftime("%s")}_#{SecureRandom.hex}.#{extension}"
     ).perform
 
     if file = file_or_url[:file]
@@ -706,7 +925,12 @@ class ContactingCreatorMailer < ApplicationMailer
   #
   # The claim is taken last, so an ordinary rejection does not have to give one back.
   def review_submitted(review_id)
-    @review = ProductReview.includes(:purchase, link: :user).find(review_id)
+    # A worker's SELECTs read a replica (USE_DB_WORKER_REPLICAS), and the purchase can be seconds
+    # old when this delayed render runs, so the preload can come back empty and the render would
+    # then dereference a nil purchase. TeamMailer#invite pins the same way.
+    @review = ApplicationRecord.connected_to(role: :writing) do
+      ProductReview.includes(:purchase, link: :user).find(review_id)
+    end
     return do_not_send if @review.deleted?
     return do_not_send if @review.seller_notified?
 
@@ -776,6 +1000,18 @@ class ContactingCreatorMailer < ApplicationMailer
   end
 
   private
+    # The buyer's receipt rather than its /d/<token> download link: an unseen download page lets its first visitor in
+    # without the buyer's email, while the receipt asks for it before showing the download link.
+    def buyer_receipt_link(purchase)
+      return if purchase.nil? || purchase.is_gift_sender_purchase || purchase.is_gift_receiver_purchase
+      return if purchase.is_preorder_authorization || purchase.is_test_purchase?
+      return unless purchase.successful_and_not_reversed? && purchase.has_content?
+      # Where the receipt has no button (coffee, a memberless bundle with nothing of its own) there is nothing to open.
+      return unless ReceiptPresenter::ItemInfo.new(purchase).show_download_button
+
+      receipt_purchase_url(purchase.external_id) unless purchase.url_redirect.is_rental?
+    end
+
     # Stripe's format-rejection messages end with the format it expects, for example:
     # "Invalid routing number for PK. The number must contain both the bank code and the branch
     # code, and should be in the format AAAAPKBB or AAAAPKBBXYZ." Pull out that sentence so the
@@ -806,12 +1042,63 @@ class ContactingCreatorMailer < ApplicationMailer
       sentence
     end
 
+    # Delivered by a worker 3 seconds after the sale commits, so a replica read can miss rows the
+    # template walks lazily — the tip, the affiliate credit — and drop their line without raising.
+    def read_notify_from_primary(&block)
+      ApplicationRecord.connected_to(role: :writing, &block)
+    end
+
     def do_not_send
       @do_not_send = true
     end
 
     def format_dispute_evidence_due_at(due_at)
       due_at.in_time_zone(@seller.timezone.presence || Time.zone).strftime("%B %-d, %Y at %-l:%M %p %Z")
+    end
+
+    # A partial or rolled-up dispute is for a different amount than the sale, and neither is what the
+    # seller's balance lost, so the two are named apart rather than as "X of Y".
+    def disputed_amounts_copy(disputable)
+      sale = disputable.formatted_disputed_amount
+      dispute_amount = disputable.formatted_processor_dispute_amount
+      dispute_amount ? ". The sale was #{sale}, and the amount in dispute is #{dispute_amount}." : " for #{sale}."
+    end
+
+    # The bold ask states the condition itself; without it the reason has to carry it.
+    def small_dispute_reason_copy(asked:, seller_submitted:)
+      if asked
+        "#{SMALL_DISPUTE_REASON_COPY}."
+      elsif seller_submitted
+        "#{SMALL_DISPUTE_REASON_COPY}, #{SMALL_DISPUTE_CONDITION_COPY}. You have sent us information, so we will respond."
+      else
+        "#{SMALL_DISPUTE_REASON_COPY}, #{SMALL_DISPUTE_CONDITION_COPY}."
+      end
+    end
+
+    # Reads what Purchase#decrement_balance_for_refund_or_chargeback! booked: nothing for a sale refunded
+    # in full or paid into Stripe Connect, only the unrefunded part of a partial refund. A cart's free
+    # items share the charge but carry no debit, so only a refund makes the deduction partial.
+    def chargeback_balance_debit(disputable)
+      purchases = disputable.disputed_purchases
+      debited = purchases.select(&:purchase_chargeback_balance_id?)
+
+      if debited.empty?
+        return :stripe_connect if disputable.charged_using_stripe_connect_account?
+        purchases.reject(&:free_purchase?).all?(&:refunded?) ? :refunded : :none
+      elsif debited.any?(&:stripe_partially_refunded?) || purchases.any? { _1.refunded? && !_1.purchase_chargeback_balance_id? }
+        :partial
+      else
+        :full
+      end
+    end
+
+    # handle_event_dispute_won! credits only purchases that aren't refunded, so a debit booked against a
+    # refunded sale (a refund that skipped the seller balance) is never credited back.
+    def chargeback_win_credit(disputable, balance_debit)
+      return unless balance_debit.in?([:full, :partial])
+      return if disputable.disputed_purchases.any? { _1.purchase_chargeback_balance_id? && _1.refunded? }
+
+      balance_debit
     end
 
     def should_send_email?
@@ -848,6 +1135,7 @@ class ContactingCreatorMailer < ApplicationMailer
       mailer_args = { to: email, subject: @subject }
       mailer_args[:reply_to] = @reply_to if @reply_to.present?
       mailer_args[:from] = @from if @from.present?
+      mailer_args[:cc] = @cc if @cc.present?
       mail(mailer_args)
     end
 
@@ -872,6 +1160,17 @@ class ContactingCreatorMailer < ApplicationMailer
           settle, @resource_subscription.id, @undeliverable_ping_subscription_reason,
           @undeliverable_ping_subscription_claim_token
         )
+      end
+    end
+
+    def settle_failed_ping_delivery_notice
+      delivered = false
+      yield
+      delivered = message.to.present? && message.perform_deliveries
+    ensure
+      if @failed_ping_delivery_claim_token.present?
+        settle = delivered ? :record_sent : :release_claim
+        FailedPingDeliveryNotifier.public_send(settle, @failed_ping_delivery, @failed_ping_delivery_claim_token)
       end
     end
 
@@ -915,11 +1214,11 @@ class ContactingCreatorMailer < ApplicationMailer
       return unless push_notification_enabled?
 
       if Feature.active?(:send_sales_notifications_to_creator_app)
-        PushNotificationWorker.perform_async(@seller.id, Device::APP_TYPES[:creator], @subject, nil, {}, Device::NOTIFICATION_SOUNDS[:sale])
+        PushNotificationWorker.perform_async(@seller.id, Device::APP_TYPES[:creator], @subject, nil, {}, Device::NOTIFICATION_SOUNDS[:sale], true)
       end
 
       if Feature.active?(:send_sales_notifications_to_consumer_app)
-        PushNotificationWorker.perform_async(@seller.id, Device::APP_TYPES[:consumer], @subject, nil, {}, Device::NOTIFICATION_SOUNDS[:sale])
+        PushNotificationWorker.perform_async(@seller.id, Device::APP_TYPES[:consumer], @subject, nil, {}, Device::NOTIFICATION_SOUNDS[:sale], true)
       end
     end
 end

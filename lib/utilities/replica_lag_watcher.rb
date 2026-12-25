@@ -28,10 +28,19 @@ class ReplicaLagWatcher
       return if REPLICAS_HOSTS.empty?
 
       options = options.nil? ? DEFAULT_OPTIONS : DEFAULT_OPTIONS.merge(options)
+      # The deadline bounds polling and sleeps; connection and query timeouts remain separate.
+      deadline = options[:deadline]
+      return if deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
       connect_to_replicas
 
-      while lagging?(options)
+      while (!deadline || Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline) && lagging?(options)
         sleep_duration = options.fetch(:sleep)
+        if deadline
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          break if remaining <= 0
+          sleep_duration = [sleep_duration, remaining].min
+        end
         puts("sleeping #{sleep_duration} #{"second".pluralize(sleep_duration)}") unless options[:silence]
         sleep sleep_duration
       end
@@ -43,14 +52,15 @@ class ReplicaLagWatcher
       self.last_checked_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
       connections.each do |connection|
-        status = connection.query("SHOW SLAVE STATUS").to_a[0]
+        # MySQL 8.4 removed SHOW SLAVE STATUS; the REPLICA form and its *_Source columns exist from 8.0.22.
+        status = connection.query("SHOW REPLICA STATUS").to_a[0]
         if status.nil?
           raise("#{connection.query_options[:host]} is in REPLICAS_HOSTS but is not replicating — it is likely the primary. " \
                 "This happens when the process boots with DATABASE_HOST set to a read replica (e.g. the read-only console): " \
                 "the replica is subtracted from REPLICAS_HOSTS, leaving the primary in the list. " \
                 "Run ReplicaLagWatcher from a process connected to the primary.")
         end
-        lag = status["Seconds_Behind_Master"]
+        lag = status["Seconds_Behind_Source"]
         raise("#{connection.query_options[:host]} lag = null. Is this replica available and replicating?") if lag.nil?
         if lag > options.fetch(:max_lag_allowed)
           puts("#{connection.query_options[:host]} lag = #{lag} #{"second".pluralize(lag)}") unless options[:silence]

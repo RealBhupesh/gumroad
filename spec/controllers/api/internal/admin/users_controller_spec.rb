@@ -82,6 +82,29 @@ describe Api::Internal::Admin::UsersController do
       expect(response.parsed_body["user"]["username"]).to eq("byusername")
     end
 
+    it "includes the seller's recent ping deliveries" do
+      user = create(:compliant_user, email: "pings@example.com")
+      purchase = create(:free_purchase, seller: user, link: create(:product, user:))
+      delivery = create(:ping_delivery, user:, purchase:, response_code: nil, error_class: "SocketError", succeeded: false)
+
+      get :info, params: { email: "pings@example.com" }
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body["user"]["recent_ping_deliveries"]).to eq([
+                                                                             {
+                                                                               "id" => delivery.id,
+                                                                               "resource_name" => "sale",
+                                                                               "sale_id" => purchase.external_id_numeric.to_s,
+                                                                               "subscription_id" => nil,
+                                                                               "post_url" => "https://example.com/hook",
+                                                                               "attempt" => 1,
+                                                                               "outcome" => "SocketError",
+                                                                               "succeeded" => false,
+                                                                               "created_at" => delivery.created_at.as_json,
+                                                                             },
+                                                                           ])
+    end
+
     it "resolves a hyphenated storefront handle to an underscored username" do
       user = create(:compliant_user, email: "legacyhandle@example.com")
       user.update_columns(username: "legacy_handle")
@@ -149,7 +172,8 @@ describe Api::Internal::Admin::UsersController do
       info = response.parsed_body["user"]
       expect(info).to include(
         "id" => user.external_id,
-        "email" => user.form_email,
+        "email" => user.email,
+        "unconfirmed_email" => nil,
         "name" => "Seller One",
         "username" => "sellerone",
         "deleted_at" => nil,
@@ -192,6 +216,24 @@ describe Api::Internal::Admin::UsersController do
         "unpaid_balance_formatted" => "$0.00",
         "comments_count" => 0
       )
+    end
+
+    it "reports the confirmed email and, separately, a pending unconfirmed one" do
+      user = create(:compliant_user, email: "confirmed@example.com", unconfirmed_email: "pending@example.com")
+
+      get :info, params: { user_id: user.external_id }
+
+      info = response.parsed_body["user"]
+      expect(info["email"]).to eq("confirmed@example.com")
+      expect(info["unconfirmed_email"]).to eq("pending@example.com")
+    end
+
+    it "reports the confirmed email when the account looks itself up by that address" do
+      user = create(:compliant_user, email: "confirmed@example.com", unconfirmed_email: "pending@example.com")
+
+      get :info, params: { email: user.email }
+
+      expect(response.parsed_body["user"]["email"]).to eq("confirmed@example.com")
     end
 
     it "includes populated social handles and OAuth provider" do
@@ -2126,6 +2168,7 @@ describe Api::Internal::Admin::UsersController do
       expect(response.parsed_body).to eq({
         success: true,
         user_id: user.external_id,
+        latest_shadow_evaluation: nil,
         social_connections: [
           {
             platform: "twitter",
@@ -2137,6 +2180,7 @@ describe Api::Internal::Admin::UsersController do
             post_count: verification.post_count,
             last_posted_at: verification.last_posted_at.iso8601,
             last_verified_at: verification.last_verified_at.iso8601,
+            superseded_at: nil,
             shared_identity_user_count: 1
           }
         ]
@@ -2158,6 +2202,25 @@ describe Api::Internal::Admin::UsersController do
 
       expect(response).to have_http_status(:ok)
       expect(response.parsed_body["social_connections"].sole).to include("uid" => "12345", "currently_linked" => false)
+    end
+
+    it "lists a superseded twitter identity after the current one, still counting its shared identity" do
+      user = create(:user, email: "seller@example.com", twitter_user_id: "new-uid")
+      superseded = create(:social_connect_verification, user:, platform: "twitter", uid: "old-uid", superseded_at: 1.day.ago, last_verified_at: 1.hour.ago)
+      create(:social_connect_verification, user:, platform: "twitter", uid: "new-uid", last_verified_at: 2.days.ago)
+      create(:social_connect_verification, platform: "twitter", uid: "old-uid")
+
+      # Batched lookup — do not call the per-row shared_identity_user_ids helper.
+      expect_any_instance_of(SocialConnectVerification).not_to receive(:shared_identity_user_ids)
+
+      get :social_connections, params: { email: user.email }
+
+      expect(response).to have_http_status(:ok)
+      connections = response.parsed_body["social_connections"].map { _1.slice("uid", "currently_linked", "superseded_at", "shared_identity_user_count") }
+      expect(connections).to eq([
+                                  { "uid" => "new-uid", "currently_linked" => true, "superseded_at" => nil, "shared_identity_user_count" => 0 },
+                                  { "uid" => "old-uid", "currently_linked" => false, "superseded_at" => superseded.superseded_at.iso8601, "shared_identity_user_count" => 1 },
+                                ])
     end
 
     it "reports currently_linked false when the user is linked to a different twitter account than the one verified" do
@@ -2185,20 +2248,110 @@ describe Api::Internal::Admin::UsersController do
       expect(response.parsed_body["social_connections"].sole).to include("uid" => "UC123", "currently_linked" => false)
     end
 
-    it "reports currently_linked from the user's live Instagram identity" do
+    it "leaves out Instagram, live or superseded, because reviews may not use it" do
       user = create(:user, email: "seller@example.com")
       create(:user_instagram_identity, user:, instagram_user_id: "17841400000000000")
       create(:social_connect_verification, user:, platform: "instagram", uid: "17841400000000000", handle: "gumroad")
+      create(:social_connect_verification, user:, platform: "instagram", uid: "17841400000000001", superseded_at: 1.day.ago)
+      create(:social_connect_verification, user:, platform: "twitter", uid: "123")
 
       get :social_connections, params: { email: user.email }
 
-      expect(response.parsed_body["social_connections"].sole).to include("uid" => "17841400000000000", "currently_linked" => true)
+      expect(response.parsed_body["social_connections"].map { _1["platform"] }).to eq(["twitter"])
+      expect(response.body).not_to include("17841400000000000")
+      expect(Event.where(user_id: user.id, event_name: "social_connect_reviewed").pluck(:parent_referrer)).not_to include("instagram")
+    end
 
-      user.instagram_identity.destroy!
+    it "reports currently_linked from the user's live TikTok identity" do
+      user = create(:user, email: "seller@example.com")
+      create(:user_tiktok_identity, user:, tiktok_open_id: "open-123")
+      create(:social_connect_verification, user:, platform: "tiktok", uid: "open-123", handle: "gumroad")
 
       get :social_connections, params: { email: user.email }
 
-      expect(response.parsed_body["social_connections"].sole).to include("uid" => "17841400000000000", "currently_linked" => false)
+      expect(response.parsed_body["social_connections"].sole).to include("uid" => "open-123", "currently_linked" => true)
+
+      user.tiktok_identity.destroy!
+
+      get :social_connections, params: { email: user.email }
+
+      expect(response.parsed_body["social_connections"].sole).to include("uid" => "open-123", "currently_linked" => false)
+    end
+
+    it "returns only the latest dated shadow evidence without evaluating or changing the seller" do
+      user = create(:user, email: "seller@example.com")
+      verification = create(:social_connect_verification, user:)
+      latest = create(:social_score_shadow_evaluation, user:, evaluated_on: Date.new(2026, 9, 2),
+                                                       created_at: Time.utc(2026, 9, 3, 12), score: 70, would_have_released: true,
+                                                       signals: { "platform" => "twitter", "components" => { "followers" => 25 } })
+      create(:social_score_shadow_evaluation, user:, evaluated_on: Date.new(2026, 9, 1), created_at: latest.created_at)
+      create(:social_score_shadow_evaluation, evaluated_on: Date.new(2026, 9, 4), score: 85)
+      original_attributes = user.attributes
+      original_evaluations = SocialScoreShadowEvaluation.order(:id).map(&:attributes)
+      expect(SocialScoreShadowEvaluationService).not_to receive(:new)
+
+      get :social_connections, params: { email: user.email }
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body["latest_shadow_evaluation"]).to eq({
+                                                                       "mode" => "historical_shadow",
+                                                                       "notice" => "Stored shadow evidence only; not current eligibility or payout authorization.",
+                                                                       "evaluated_on" => "2026-09-02",
+                                                                       "recorded_at" => "2026-09-03T12:00:00Z",
+                                                                       "score" => 70,
+                                                                       "unpaid_balance_cents" => latest.unpaid_balance_cents,
+                                                                       "would_have_released" => true,
+                                                                       "hold_source" => latest.hold_source,
+                                                                       "signals" => latest.signals,
+                                                                     })
+      expect(response.parsed_body["social_connections"].sole["uid"]).to eq(verification.uid)
+      expect(user.reload.attributes).to eq(original_attributes)
+      expect(SocialScoreShadowEvaluation.order(:id).map(&:attributes)).to eq(original_evaluations)
+    end
+
+    it "returns no shadow evidence when the only stored evaluation was scored from Instagram" do
+      user = create(:user, email: "seller@example.com")
+      create(:social_score_shadow_evaluation, user:, evaluated_on: Date.new(2026, 9, 2), score: 60, would_have_released: true,
+                                              signals: { "platform" => "instagram", "handle" => "gumroad", "components" => { "followers" => 25 } })
+
+      expect { get :social_connections, params: { email: user.email } }.not_to change(SocialScoreShadowEvaluation, :count)
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body["latest_shadow_evaluation"]).to be_nil
+      expect(response.body).not_to include("instagram")
+    end
+
+    it "returns the newest shadow evidence not scored from Instagram when a later one was" do
+      user = create(:user, email: "seller@example.com")
+      older = create(:social_score_shadow_evaluation, user:, evaluated_on: Date.new(2026, 9, 1), score: 70,
+                                                      signals: { "platform" => "twitter", "handle" => "gumroad" })
+      create(:social_score_shadow_evaluation, user:, evaluated_on: Date.new(2026, 8, 31), score: 40, signals: { "platform" => "youtube" })
+      create(:social_score_shadow_evaluation, user:, evaluated_on: Date.new(2026, 9, 2), score: 60,
+                                              signals: { "platform" => "instagram", "handle" => "gumroad" })
+
+      get :social_connections, params: { email: user.email }
+
+      expect(response.parsed_body["latest_shadow_evaluation"]).to include("evaluated_on" => "2026-09-01", "score" => 70, "signals" => older.signals)
+      expect(response.body).not_to include("instagram")
+    end
+
+    it "returns the latest shadow evidence when it recorded no scored account" do
+      user = create(:user, email: "seller@example.com")
+      create(:social_score_shadow_evaluation, user:, evaluated_on: Date.new(2026, 9, 2), signals: nil)
+
+      get :social_connections, params: { email: user.email }
+
+      expect(response.parsed_body["latest_shadow_evaluation"]).to include("evaluated_on" => "2026-09-02", "signals" => nil)
+    end
+
+    it "returns null without creating an evaluation when only another seller has evidence" do
+      user = create(:user, email: "seller@example.com")
+      create(:social_score_shadow_evaluation)
+      expect(SocialScoreShadowEvaluationService).not_to receive(:new)
+
+      expect { get :social_connections, params: { email: user.email } }.not_to change(SocialScoreShadowEvaluation, :count)
+
+      expect(response.parsed_body).to include("latest_shadow_evaluation" => nil, "social_connections" => [])
     end
 
     it "returns an empty list for a user with no connections" do
@@ -2207,7 +2360,7 @@ describe Api::Internal::Admin::UsersController do
       get :social_connections, params: { email: user.email }
 
       expect(response).to have_http_status(:ok)
-      expect(response.parsed_body).to eq({ success: true, user_id: user.external_id, social_connections: [] }.as_json)
+      expect(response.parsed_body).to eq({ success: true, user_id: user.external_id, social_connections: [], latest_shadow_evaluation: nil }.as_json)
     end
 
     it "returns not found when the user does not exist" do
@@ -3181,6 +3334,43 @@ describe Api::Internal::Admin::UsersController do
         expect(unsuspended.reload).to be_suspended_for_tos_violation
       end
     end
+
+    context "when the user's payouts are paused by an admin" do
+      let(:probated_user) { create(:user, user_risk_state: "on_probation", refunds_disabled: true) }
+
+      it "leaves the payout pause in place" do
+        probated_user.update!(payouts_paused_internally: true, payouts_paused_by: admin_user.id)
+
+        post :mark_compliant, params: { user_id: probated_user.external_id }
+
+        expect(response).to have_http_status(:ok)
+        probated_user.reload
+        expect(probated_user).to be_compliant
+        expect(probated_user.payouts_paused_internally?).to be(true)
+        expect(probated_user.payouts_paused_by).to eq(admin_user.id)
+      end
+
+      it "leaves a payout pause written after the request loaded the user in place" do
+        paused = false
+        allow_any_instance_of(User).to receive(:suspended?).and_wrap_original do |original, *args|
+          unless paused
+            paused = true
+            User.find(probated_user.id).update!(payouts_paused_internally: true, payouts_paused_by: admin_user.id)
+          end
+          original.call(*args)
+        end
+
+        post :mark_compliant, params: { user_id: probated_user.external_id }
+
+        expect(response).to have_http_status(:ok)
+        expect(paused).to be(true)
+        probated_user.reload
+        expect(probated_user).to be_compliant
+        expect(probated_user.refunds_disabled?).to be(false)
+        expect(probated_user.payouts_paused_internally?).to be(true)
+        expect(probated_user.payouts_paused_by).to eq(admin_user.id)
+      end
+    end
   end
 
   describe "POST suspend_for_fraud" do
@@ -3986,6 +4176,101 @@ describe Api::Internal::Admin::UsersController do
     include_examples "requires user_id for user mutation", :unwatch
     include_examples "supports user lookup by user_id", :unwatch, build_user: -> { user = create(:user); create(:watched_user, user:); user }
     include_examples "checks expected_email for user mutation", :unwatch, build_user: -> { user = create(:user); create(:watched_user, user:); user }
+  end
+
+  describe "POST restore_bank_payout_rail" do
+    let(:user) { create(:named_user) }
+    let(:merchant_account) { create(:merchant_account, user:, country: "IN") }
+
+    def strip_bank_rail!(user)
+      merchant_account = user.merchant_accounts.stripe.alive.first || create(:merchant_account, user:, country: "IN")
+      create(:user_compliance_info, user:, country: "India") if user.alive_user_compliance_info.nil?
+      create(:indian_bank_account, user:, stripe_connect_account_id: merchant_account.charge_processor_merchant_id)
+      params = ActionController::Parameters.new(payment_address: "paypal@example.com", confirm_bank_rail_loss: "true")
+      expect(UpdatePayoutMethod.new(user_params: params, seller: user.reload).process).to eq(success: true)
+      allow(Stripe::Account).to receive(:retrieve).with(merchant_account.charge_processor_merchant_id)
+        .and_return(Stripe::Account.construct_from(id: merchant_account.charge_processor_merchant_id, country: "IN", payouts_enabled: true))
+      user.reload
+    end
+
+    include_examples "admin api authorization required", :post, :restore_bank_payout_rail
+
+    it "returns bad request when user_id is missing" do
+      post :restore_bank_payout_rail
+
+      expect(response).to have_http_status(:bad_request)
+      expect(response.parsed_body["message"]).to eq(user_id_required_message)
+    end
+
+    it "restores the bank rail, clears the PayPal address and records the note" do
+      merchant_account
+      strip_bank_rail!(user)
+      expect(user.active_bank_account).to be_nil
+
+      expect do
+        post :restore_bank_payout_rail, params: { user_id: user.external_id, note: "Restored per support ticket" }
+      end.to change { user.comments.reload.count }.by(1)
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body).to include("success" => true, "status" => "bank_payout_rail_restored", "merchant_account_id" => merchant_account.charge_processor_merchant_id)
+      user.reload
+      expect(user.active_bank_account).to be_present
+      expect(user.stripe_account).to eq(merchant_account)
+      expect(user.payment_address).to be_blank
+    end
+
+    it "returns 422 without restoring a rail from a different country" do
+      merchant_account
+      strip_bank_rail!(user)
+      merchant_account.update!(country: "US")
+
+      post :restore_bank_payout_rail, params: { user_id: user.external_id }
+
+      expect(response).to have_http_status(:unprocessable_entity)
+      expect(response.parsed_body["message"]).to eq("The removed bank rail does not match the seller's current country")
+      expect(user.reload.active_bank_account).to be_nil
+      expect(merchant_account.reload).to be_deleted
+      expect(user.payment_address).to eq("paypal@example.com")
+    end
+
+    it "returns 422 without restoring a rail a Google or Apple takeover retired" do
+      merchant_account
+      strip_bank_rail!(user)
+      merchant_account.reload.mark_retired_by_adoption!
+
+      post :restore_bank_payout_rail, params: { user_id: user.external_id }
+
+      expect(response).to have_http_status(:unprocessable_entity)
+      expect(response.parsed_body["message"]).to eq("The bank rail was removed when a Google or Apple sign-in took over the account, so it cannot be restored")
+      expect(user.reload.active_bank_account).to be_nil
+      expect(merchant_account.reload).to be_deleted
+    end
+
+    it "returns 422 when the user still has an active bank account" do
+      create(:user_compliance_info, user:, country: "India")
+      create(:indian_bank_account, user:)
+
+      post :restore_bank_payout_rail, params: { user_id: user.external_id }
+
+      expect(response).to have_http_status(:unprocessable_entity)
+      expect(response.parsed_body["message"]).to eq("User already has an active bank account")
+    end
+
+    it "returns 422 for an invalid note without restoring anything" do
+      merchant_account
+      strip_bank_rail!(user)
+
+      post :restore_bank_payout_rail, params: { user_id: user.external_id, note: "x" * 10_001 }
+
+      expect(response).to have_http_status(:unprocessable_entity)
+      user.reload
+      expect(user.active_bank_account).to be_nil
+      expect(user.payment_address).to eq("paypal@example.com")
+    end
+
+    include_examples "requires user_id for user mutation", :restore_bank_payout_rail
+    include_examples "supports user lookup by user_id", :restore_bank_payout_rail, build_user: -> { user = create(:named_user); strip_bank_rail!(user) }
+    include_examples "checks expected_email for user mutation", :restore_bank_payout_rail, build_user: -> { user = create(:named_user); strip_bank_rail!(user) }
   end
 
   describe "POST update_watch" do

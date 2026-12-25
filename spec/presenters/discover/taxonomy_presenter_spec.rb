@@ -66,6 +66,39 @@ describe Discover::TaxonomyPresenter do
     end
   end
 
+  describe "testing and QA category" do
+    it "sits under Software Development with its subcategories" do
+      testing_and_qa = Taxonomy.find_by_path(["software-development", "testing-and-qa"])
+
+      expect(testing_and_qa).to be_present
+      expect(Taxonomy.where(parent: testing_and_qa).pluck(:slug)).to match_array(
+        %w[test-automation manual-testing]
+      )
+    end
+  end
+
+  describe "music categories" do
+    it "adds Music Theory and Composition under Music & Sound Design with labels" do
+      music = Taxonomy.find_by_path(["music-and-sound-design"])
+
+      expect(Taxonomy.where(parent: music).pluck(:slug)).to include("music-theory", "composition")
+      expect(Discover::TaxonomyPresenter::TAXONOMY_LABELS).to include("music-theory" => "Music Theory", "composition" => "Composition")
+    end
+
+    it "labels the vocal taxonomy Singing" do
+      expect(Discover::TaxonomyPresenter::TAXONOMY_LABELS["vocal"]).to eq("Singing")
+    end
+  end
+
+  describe "knitting category" do
+    it "adds Knitting under Crafts & DIY with a label" do
+      crafts = Taxonomy.find_by_path(%w[self-improvement crafts-and-dyi])
+
+      expect(Taxonomy.where(parent: crafts).pluck(:slug)).to include("knitting")
+      expect(Discover::TaxonomyPresenter::TAXONOMY_LABELS).to include("knitting" => "Knitting")
+    end
+  end
+
   describe "#taxonomies_for_category_picker" do
     it "sorts taxonomies alphabetically by breadcrumb so each root is followed by its descendants" do
       picker_taxonomies = presenter.taxonomies_for_category_picker

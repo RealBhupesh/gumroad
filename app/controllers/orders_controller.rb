@@ -11,13 +11,21 @@ class OrdersController < ApplicationController
   before_action :validate_order_request, only: [:create, :prepare]
   before_action :fetch_affiliates, only: [:create, :prepare]
 
+  # Each of these reads back an order a previous request from the same buyer just created —
+  # `prepare` for the client-confirm actions, `create` for #confirm — so a lagging replica can
+  # miss it entirely.
+  around_action :use_primary_database, only: %i[confirm finalize confirm_error]
+
   def create
     order_params = build_order_params
 
     order, purchase_responses, offer_codes = Order::CreateService.new(
       buyer: logged_in_user,
-      params: order_params
+      params: order_params,
+      manage_cookie_verifier:
     ).perform
+
+    save_meta_conversions_purchase_context(order)
 
     charge_responses = Order::ChargeService.new(order:, params: order_params).perform
 
@@ -33,8 +41,6 @@ class OrdersController < ApplicationController
   end
 
   def confirm
-    ActiveRecord::Base.connection.stick_to_primary!
-
     order = Order.find_by_secure_external_id(params[:id], scope: "confirm")
     e404 unless order
 
@@ -72,8 +78,13 @@ class OrdersController < ApplicationController
 
     order, purchase_responses, offer_codes = Order::CreateService.new(
       buyer: logged_in_user,
-      params: order_params
+      params: order_params,
+      manage_cookie_verifier:
     ).perform
+
+    # This is the only request in the client-confirm lane that holds the buyer's browser details,
+    # and the purchase succeeds later, from #finalize.
+    save_meta_conversions_purchase_context(order)
 
     prepare_responses = Order::PreparePaymentIntentService.new(
       order:,
@@ -91,8 +102,6 @@ class OrdersController < ApplicationController
 
   # Finalizes a client-confirm PaymentIntent without re-charging.
   def finalize
-    ActiveRecord::Base.connection.stick_to_primary!
-
     order = Order.find_by_secure_external_id(params[:id], scope: "confirm")
     e404 unless order
 
@@ -111,9 +120,6 @@ class OrdersController < ApplicationController
   CONFIRM_ERROR_CLEANUP_LIMIT_WINDOW = 5.minutes
 
   def confirm_error
-    # `prepare` just created this order, so the replica can be behind when Stripe returns an error.
-    ActiveRecord::Base.connection.stick_to_primary!
-
     order = Order.find_by_secure_external_id(params[:id], scope: "confirm")
     e404 unless order
 
@@ -154,6 +160,18 @@ class OrdersController < ApplicationController
   end
 
   private
+    # Best effort: the buyer's user agent and the checkout host are only needed if the seller has
+    # the Meta sender on, and a cache outage must never fail the order.
+    def save_meta_conversions_purchase_context(order)
+      MetaConversions::PurchaseContext.save_for(
+        order.purchases,
+        user_agent: request.user_agent,
+        base_url: request.base_url
+      )
+    rescue => e
+      Rails.logger.error("Failed to save the Meta conversions purchase context: #{e.class}: #{e.message}")
+    end
+
     def release_failed_client_confirmation(order, processor_intent_id:)
       checked_intent_id = nil
       purchase = order.purchases.active_once_per_cart_offer_code_reservations.find do
@@ -248,7 +266,7 @@ class OrdersController < ApplicationController
         end
         products = retry_line_items.filter_map do |line_item|
           next unless permalinks.include?(line_item[:permalink])
-          [line_item[:uid], line_item.slice(:permalink, :quantity, :price_cents, :tip_cents)]
+          [line_item[:uid], line_item.slice(:permalink, :quantity, :price_cents, :tip_cents).merge(variant_external_id: line_item[:variants]&.first)]
         end.to_h
         next if products.empty?
 
@@ -270,7 +288,27 @@ class OrdersController < ApplicationController
         { code: response[:code], products: discounts } if discounts.any?
       end
 
-      Order::OfferCodeRecoveryService.merge_responses(preserved, revalidated)
+      Order::OfferCodeRecoveryService.merge_responses(preserved, submitted_offer_codes_for_retry(retry_line_items), revalidated)
+    end
+
+    # A refused line comes back at the buyer's undiscounted price, so its per-item code must
+    # come back too, or the retry charges full price.
+    def submitted_offer_codes_for_retry(retry_line_items)
+      retry_line_items
+        .select { _1[:discount_code].present? }
+        .group_by { OfferCode.normalize_code(_1[:discount_code]) }
+        .filter_map do |code, line_items|
+          products = line_items.to_h do |line_item|
+            [line_item[:uid], { permalink: line_item[:permalink], quantity: line_item[:quantity], discount_code: code, variant_external_id: line_item[:variants]&.first }]
+          end
+          result = OfferCodeDiscountComputingService.new(code, products, buyer: logged_in_user, key_by_input: true).process
+          next if result[:error_code].present?
+
+          discounts = result[:products_data].filter_map do |line_item_uid, data|
+            [products.fetch(line_item_uid)[:permalink], data[:discount]] unless data.dig(:discount, :once_per_cart)
+          end.to_h
+          { code: line_items.first[:discount_code], products: discounts } if discounts.any?
+        end
     end
 
     # Methods that confirm in-page: a failed attempt transitions the intent, so
@@ -352,6 +390,13 @@ class OrdersController < ApplicationController
       count.nil? || count <= CONFIRM_ERROR_NOTIFY_LIMIT_PER_ORDER
     end
 
+    def manage_cookie_verifier
+      ->(subscription) do
+        cookie = cookies.encrypted[subscription.cookie_key]
+        cookie.present? && ActiveSupport::SecurityUtils.secure_compare(cookie, subscription.external_id)
+      end
+    end
+
     def build_order_params
       permitted_order_params.merge!(
         browser_guid: cookies[:_gumroad_guid],
@@ -365,11 +410,23 @@ class OrdersController < ApplicationController
       if params[:line_items].is_a?(ActionController::Parameters)
         params[:line_items] = params[:line_items].values
       end
+      # A blank non-array ("", null) means no cart; drop it so `fetch(:line_items, [])` defaults.
+      params.delete(:line_items) if params[:line_items].blank? && !params[:line_items].is_a?(Array)
+    end
+
+    # Blank is the legacy single-price shape.
+    def valid_line_items_shape?
+      line_items = params[:line_items]
+      line_items.blank? || (line_items.is_a?(Array) && line_items.all? { |item| item.is_a?(ActionController::Parameters) })
     end
 
     def validate_order_request
       # Don't allow the order to go through if the buyer is a bot. Pretend that the order succeeded instead.
       return render json: { success: true } if is_bot?
+
+      # A bare string or an array of scalars would make the any?/all?/each reads and the per-item
+      # lookups raise (GUMROAD-283, GUMROAD-284). Sentry ignores ActionController::BadRequest.
+      raise ActionController::BadRequest unless valid_line_items_shape?
 
       if params[:line_items].is_a?(Array) && params[:line_items].length > Cart::MAX_ALLOWED_CART_PRODUCTS
         return render_error("You cannot add more than #{Cart::MAX_ALLOWED_CART_PRODUCTS} products to the cart.")
@@ -481,7 +538,7 @@ class OrdersController < ApplicationController
         :save_shipping_address, :card_expiry_month, :card_expiry_year, :stripe_status, :visual,
         :billing_agreement_id, :paypal_order_id, :stripe_payment_method_id, :stripe_customer_id, :stripe_setup_intent_id,
         :braintree_transient_customer_store_key, :braintree_device_data, :use_existing_card, :paymentToken,
-        :url_parameters, :is_gift, :giftee_email, :giftee_id, :gift_note, :referrer, :buyer_currency_quote,
+        :url_parameters, :is_gift, :giftee_email, :giftee_id, :gift_note, :hide_gifter, :referrer, :buyer_currency_quote,
         # The browser reports a client-side tokenization/setup failure (e.g. a failed 3DS on the
         # setup-intent lane) as a hash; permitting it as a scalar silently dropped it and every
         # such failure surfaced as the generic CREDIT_CARD_NOT_PROVIDED decline copy.
@@ -491,7 +548,8 @@ class OrdersController < ApplicationController
         line_items: [:uid, :permalink, :perceived_price_cents, :price_range, :discount_code, :is_preorder, :quantity, :call_start_time,
                      :was_product_recommended, :recommended_by, :referrer, :is_rental, :is_multi_buy,
                      :was_discover_fee_charged, :price_cents, :tax_cents, :gumroad_tax_cents, :shipping_cents, :price_id, :affiliate_id, :url_parameters, :is_purchasing_power_parity_discounted, :accepts_purchasing_power_parity_discount,
-                     :recommender_model_name, :tip_cents, :pay_in_installments, :force_new_subscription, :confirmed_duplicate_purchase,
+                     :recommender_model_name, :tip_cents, :pay_in_installments, :force_new_subscription, :restart_intent, :confirmed_duplicate_purchase,
+                     :withdrawal_consent_version, :immediate_supply_consent, :loss_of_right_acknowledged,
                      custom_fields: [:id, :value], variants: [], perceived_free_trial_duration: [:unit, :amount], accepted_offer: [:id, :original_variant_id, :original_product_id],
                      bundle_products: [:product_id, :variant_id, :quantity, custom_fields: [:id, :value]]])
     end

@@ -26,7 +26,7 @@ class CustomerPresenter
   def customer(pundit_user:)
     offer_code = purchase.original_offer_code
     variant = purchase.variant_attributes.first
-    review = purchase.original_product_review
+    review = purchase.alive_original_product_review
     product = purchase.link
     call = purchase.call
     commission = purchase.commission
@@ -47,11 +47,13 @@ class CustomerPresenter
         {
           address: purchase.shipping_information,
           price: purchase.formatted_shipping_amount,
-          tracking: purchase.shipment.present? ?
-            {
-              shipped: purchase.shipment.shipped?,
-              url: purchase.shipment.calculated_tracking_url,
-            } : { shipped: false },
+          # Address collection can stay on; the clerk is physical-only.
+          tracking: purchase.link.is_physical? ?
+            purchase.shipment.present? ?
+              {
+                shipped: purchase.shipment.shipped?,
+                url: purchase.shipment.calculated_tracking_url,
+              } : { shipped: false } : nil,
         } : nil,
       is_bundle_purchase: purchase.is_bundle_purchase,
       is_existing_user: purchase.purchaser.present?,
@@ -64,12 +66,12 @@ class CustomerPresenter
       created_at: purchase.created_at.iso8601,
       price:
         {
-          cents: purchase.subscription&.current_subscription_price_cents || purchase.displayed_price_cents,
-          cents_before_offer_code: purchase.displayed_price_cents_before_offer_code(include_deleted: true) || purchase.displayed_price_cents,
+          cents: listed_price_cents,
+          cents_before_offer_code: listed_price_cents_before_offer_code,
           cents_refundable: purchase.amount_refundable_cents_in_currency,
           currency_type: purchase.displayed_price_currency_type.to_s,
           recurrence: (purchase.subscription || purchase.price)&.recurrence,
-          tip_cents: purchase.tip&.value_cents,
+          tip_cents: listed_tip_cents,
         },
       quantity: purchase.quantity,
       discount: offer_code.present? ?
@@ -93,7 +95,7 @@ class CustomerPresenter
       affiliate: purchase.affiliate.present? ?
         {
           email: purchase.affiliate.affiliate_user.form_email,
-          amount: Money.new(purchase.affiliate_credit_cents).format(no_cents_if_whole: true, symbol: true),
+          amount: Money.new(purchase.own_affiliate_credit_cents).format(no_cents_if_whole: true, symbol: true),
           type: purchase.affiliate.type,
         } : nil,
       license: purchase.linked_license.present? ?
@@ -125,11 +127,14 @@ class CustomerPresenter
         status: commission.status,
         files_are_editable: commission.files_are_editable?,
       } : nil,
-      custom_fields: purchase.purchase_custom_fields.map do |field|
+      custom_fields: purchase_custom_fields_with_current_labels.map do |field|
+        # `name` is the label snapshotted when the answer was saved; the field's current label keeps
+        # the panel readable when the seller renames it or fixes a mislabelled one after the sale.
+        attribute = field.custom_field&.name.presence || field.name
         if field[:type] == CustomField::TYPE_FILE
-          { attribute: field.name, type: "file", files: field.files.map { file_details(_1) } }
+          { attribute:, type: "file", files: field.files.map { file_details(_1) } }
         else
-          { attribute: field.name, type: "text", value: field.value.to_s }
+          { attribute:, type: "text", value: field.value.to_s }
         end
       end,
       transaction_url_for_seller: purchase.transaction_url_for_seller,
@@ -181,6 +186,49 @@ class CustomerPresenter
   end
 
   private
+    # Completions are excluded from the sales-list query so they don't get their own
+    # row; fold a charged completion into the deposit row so the list matches the
+    # detail charges. `!failed?` is not enough: create_completion_purchase! links the
+    # completion before it is successful, including in_progress rows that are still
+    # waiting on SCA. Pending presentment settlement is already charged.
+    def charged_commission_completion_purchase
+      return unless purchase.is_commission_deposit_purchase?
+
+      completion = purchase.commission&.completion_purchase
+      return unless completion
+      return unless completion.successful? || completion.pending_buyer_presentment_settlement?
+
+      completion
+    end
+
+    def listed_price_cents
+      (purchase.subscription&.current_subscription_price_cents || purchase.displayed_price_cents) +
+        charged_commission_completion_purchase&.displayed_price_cents.to_i
+    end
+
+    def listed_price_cents_before_offer_code
+      deposit = purchase.displayed_price_cents_before_offer_code(include_deleted: true) || purchase.displayed_price_cents
+      completion = charged_commission_completion_purchase
+      return deposit unless completion
+
+      deposit + (completion.displayed_price_cents_before_offer_code(include_deleted: true) || completion.displayed_price_cents)
+    end
+
+    def listed_tip_cents
+      deposit = purchase.tip&.value_cents
+      completion = charged_commission_completion_purchase&.tip&.value_cents
+      return deposit if completion.blank?
+
+      deposit.to_i + completion
+    end
+
+    # Bundle product purchases reach this presenter without the sales list's includes.
+    def purchase_custom_fields_with_current_labels
+      purchase.purchase_custom_fields.tap do |fields|
+        ActiveRecord::Associations::Preloader.new(records: fields.to_a, associations: :custom_field).call
+      end
+    end
+
     def file_details(file)
       {
         id: file.signed_id,

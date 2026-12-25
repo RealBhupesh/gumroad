@@ -74,7 +74,6 @@ describe("Email Editing Flow", :js, :elasticsearch_wait_for_refresh, type: :syst
       expect(page).to have_text "Original message"
     end
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Updated message")
-    sleep 0.5 # Wait for the message editor to update
     attach_file(file_fixture("test.jpg")) do
       click_on "Insert image"
     end
@@ -345,7 +344,6 @@ describe("Email Editing Flow", :js, :elasticsearch_wait_for_refresh, type: :syst
     # Try publishing the already published email
     fill_in "Title", with: "Hello - edit 3"
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Updated message")
-    sleep 0.5 # Wait for the message editor to update
     select_disclosure "Publish" do
       expect(page).to have_button("Schedule", disabled: true)
       click_on "Publish now"
@@ -366,6 +364,20 @@ describe("Email Editing Flow", :js, :elasticsearch_wait_for_refresh, type: :syst
     expect(page).to have_checked_field("Post to profile", disabled: false)
     expect(page).to have_field("Publish date", with: published_installment.published_at.to_date.to_s)
     expect(SendPostBlastEmailsJob).to have_enqueued_sidekiq_job(PostEmailBlast.last!.id)
+  end
+
+  it "leaves without an unsaved-changes prompt after saving a new publish date" do
+    published_installment = create(:published_installment, name: "Hello", seller:, published_at: "2024-01-01 12:00", installment_type: "audience")
+    visit "#{emails_path}/#{published_installment.external_id}/edit"
+
+    fill_in "Publish date", with: "01/01/2021"
+    click_on "Save"
+    wait_for_ajax
+    expect(page).to have_alert(text: "Changes saved!")
+    expect(published_installment.reload.published_at.to_date.to_s).to eq "2021-01-01"
+
+    click_on "Cancel"
+    expect(page).to have_current_path("#{emails_path}/published")
   end
 
   it "allows editing and previewing an email" do
@@ -402,7 +414,6 @@ describe("Email Editing Flow", :js, :elasticsearch_wait_for_refresh, type: :syst
 
     # Opens the post in a new window when the "Post to profile" channel is checked
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Updated message")
-    sleep 0.5 # Wait for the message editor to update
     expect(installment.reload.name).to eq("Updated original email")
     choose "Everyone"
     check "Post to profile"
@@ -435,7 +446,6 @@ describe("Email Editing Flow", :js, :elasticsearch_wait_for_refresh, type: :syst
     # Schedule the email
     fill_in "Title", with: "Updated original email - scheduled", fill_options: { clear: :backspace }
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Scheduled message")
-    sleep 0.5 # Wait for the title editor to update
     select_disclosure "Publish" do
       click_on "Schedule"
     end
@@ -462,7 +472,6 @@ describe("Email Editing Flow", :js, :elasticsearch_wait_for_refresh, type: :syst
     # Publish the email
     fill_in "Title", with: "Updated original email - published", fill_options: { clear: :backspace }
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Published message")
-    sleep 0.5 # Wait for the message editor to update
     select_disclosure "Publish" do
       click_on "Publish now"
     end
@@ -485,7 +494,6 @@ describe("Email Editing Flow", :js, :elasticsearch_wait_for_refresh, type: :syst
     expect(page).to have_field("Publish date", with: installment.published_at.to_date.to_s)
     fill_in "Title", with: "Updated original email - published - edit 2", fill_options: { clear: :backspace }
     set_rich_text_editor_input(find("[aria-label='Email message']"), to_text: "Published message 2")
-    sleep 0.5 # Wait for the message editor to update
     new_window = window_opened_by do
       select_disclosure "Preview" do
         click_on "Preview Post"
@@ -500,7 +508,7 @@ describe("Email Editing Flow", :js, :elasticsearch_wait_for_refresh, type: :syst
     new_window.close
   end
 
-  it "generates a new product files archive when the email name is changed" do
+  it "builds no ZIP on save, and names the one built on request after the post's new title" do
     follower_installment = create(:follower_installment, seller: seller, published_at: "2021-01-02 12:00")
     create(:active_follower, user: seller)
 
@@ -509,8 +517,12 @@ describe("Email Editing Flow", :js, :elasticsearch_wait_for_refresh, type: :syst
     expect(page).to have_radio_button("Followers only", checked: true)
     fill_in "Title", with: "Updated Follower Post", fill_options: { clear: :backspace }
     click_on "Save"
-    wait_until_true { follower_installment.reload.product_files_archives.alive.any? }
-    expect(follower_installment.reload.product_files_archives.alive.sole.url.split("/").last).to eq("Updated_Follower_Post.zip")
+    expect(page).to have_alert(text: "Changes saved!")
+    expect(follower_installment.reload.product_files_archives.alive).to be_empty
+
+    ProductFilesArchive.request_post_archive(follower_installment)
+    GeneratePostArchiveJob.drain
+    expect(follower_installment.product_files_archives.alive.sole.url.split("/").last).to eq("Updated_Follower_Post.zip")
   end
 
   it "allows choosing which profile post sections to show an audience post in" do
@@ -529,7 +541,10 @@ describe("Email Editing Flow", :js, :elasticsearch_wait_for_refresh, type: :syst
 
     section1 = create(:seller_profile_posts_section, seller:, header: "Posts section 1", shown_posts: [installment.id])
     section2 = create(:seller_profile_posts_section, seller:, shown_posts: [])
+    # The channel edits above are unsaved, so the browser asks before the reload discards them.
+    # The reload returns with that dialog still open, so it has to be accepted after it.
     refresh
+    accept_browser_dialog
 
     expect(page).to_not have_field("Posts section 1")
     expect(page).to_not have_field("Unnamed section")

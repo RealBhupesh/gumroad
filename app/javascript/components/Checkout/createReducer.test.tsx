@@ -2,7 +2,8 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { SurchargesResponse } from "$app/data/customer_surcharge";
+import type { GetSurchargesRequest, SurchargesResponse } from "$app/data/customer_surcharge";
+import { cast } from "$app/utils/cast";
 
 import { createReducer, type CheckoutPaymentConfig } from "$app/components/Checkout/payment";
 
@@ -10,7 +11,8 @@ const getSurcharges = vi.hoisted(() => vi.fn());
 vi.mock("$app/data/customer_surcharge", () => ({ getSurcharges }));
 
 const showAlert = vi.hoisted(() => vi.fn());
-vi.mock("$app/components/server-components/Alert", () => ({ showAlert }));
+const dismissAlert = vi.hoisted(() => vi.fn());
+vi.mock("$app/components/server-components/Alert", () => ({ showAlert, dismissAlert }));
 
 // payment.ts reads Routes.checkout_path() on mount to decide whether to rewrite the URL.
 vi.stubGlobal("Routes", { checkout_path: () => "/checkout" });
@@ -63,6 +65,7 @@ const initialArgs = {
       customFields: [],
       bundleProductCustomFields: [],
       supportsPaypal: null,
+      paypalCardFundingDisabled: false,
       testPurchase: false,
       requirePayment: true,
       hasFreeTrial: false,
@@ -146,8 +149,210 @@ describe("createReducer surcharge refetches", () => {
     },
   };
 
+  // Real FX checkout lane. Default createReducer checkoutPayment is card_element (Manage), which
+  // deliberately does not intercept expired quotes.
+  const buyerCurrencyPresentmentCheckoutPayment: CheckoutPaymentConfig = {
+    integration: "payment_element",
+    fallback_reason: null,
+    disable_wallets: true,
+    request_apple_pay_merchant_tokens: false,
+    payment_element_wallets: false,
+    flat_payment_methods: true,
+    elements_options: {
+      stripe_elements_mode: "payment",
+      currency: "usd",
+      buyer_currency_presentment: true,
+      payment_method_types: ["card"],
+      payment_method_creation: "manual",
+      stripe_link_enabled: true,
+    },
+  };
+
   const renderCheckout = (overrides: Partial<Parameters<typeof createReducer>[0]> = {}) =>
     renderHook(() => createReducer({ ...initialArgs, ...overrides }));
+
+  it.each(["focus", "visibilitychange"])(
+    "refreshes once on %s after a backgrounded tab expires, without resuming payment",
+    async (event) => {
+      const requests = stubSurchargeRequests();
+      const { result } = renderCheckout({ checkoutPayment: buyerCurrencyPresentmentCheckoutPayment });
+      const expired = {
+        ...quote("expired"),
+        expires_at: new Date(Date.now() + 1000).toISOString(),
+        line_allocations: [
+          { permalink: "abc", price_cents: 1400, tip_cents: 0, tax_cents: 0, shipping_cents: 0, total_cents: 1400 },
+        ],
+      };
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      await act(async () => requests[0]?.resolve(surchargesResponse({ buyer_currency_quote: expired })));
+      // Move wall time without running a timer: suspended tabs need no background polling.
+      vi.setSystemTime(Date.now() + 2000);
+      act(() => (event === "focus" ? window : document).dispatchEvent(new Event(event)));
+      expect(result.current[0].surcharges.type).toBe("pending");
+      expect(result.current[0].status.type).toBe("input");
+      expect(result.current[0].warning).toContain("review the updated total");
+      act(() => window.dispatchEvent(new Event("focus")));
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(requests).toHaveLength(2);
+      const fresh = {
+        ...expired,
+        token: "fresh",
+        expires_at: "2999-01-01T00:00:00Z",
+        presentment_total_cents: 1500,
+        line_allocations: [
+          { permalink: "abc", price_cents: 1500, tip_cents: 0, tax_cents: 0, shipping_cents: 0, total_cents: 1500 },
+        ],
+      };
+      await act(async () => requests[1]?.resolve(surchargesResponse({ buyer_currency_quote: fresh })));
+      expect(result.current[0].status.type).toBe("input");
+      expect(result.current[0].resumeSubmitAfterCheckoutPayment).toBe(false);
+      await act(() => vi.advanceTimersByTimeAsync(60000));
+      expect(requests).toHaveLength(2);
+    },
+  );
+
+  it("retries a failed expiry refresh only on buyer action and still requires re-review", async () => {
+    const requests = stubSurchargeRequests();
+    const { result } = renderCheckout({ checkoutPayment: buyerCurrencyPresentmentCheckoutPayment });
+    const expired = {
+      ...quote("expired"),
+      expires_at: "2000-01-01T00:00:00Z",
+      line_allocations: [
+        { permalink: "abc", price_cents: 1400, tip_cents: 0, tax_cents: 0, shipping_cents: 0, total_cents: 1400 },
+      ],
+    };
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    await act(async () => requests[0]?.resolve(surchargesResponse({ buyer_currency_quote: expired })));
+    act(() => result.current[1]({ type: "validate" }));
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    showAlert.mockClear();
+    dismissAlert.mockClear();
+    const { ResponseError } = await import("$app/utils/request");
+    await act(async () => requests[1]?.reject(new ResponseError()));
+    expect(result.current[0].surcharges.type).toBe("error");
+    expect(result.current[0].buyerCurrencyRemint).not.toBeNull();
+    expect(result.current[0].warning).toContain("review the updated total");
+    // TasteLint: yellow warning + Retry alone — no generic "Sorry, something went wrong" toast.
+    expect(showAlert).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(60000));
+    expect(requests).toHaveLength(2);
+    act(() => result.current[1]({ type: "refresh-expired-buyer-currency-quote" }));
+    expect(dismissAlert).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    expect(requests).toHaveLength(3);
+    await act(async () =>
+      requests[2]?.resolve(
+        surchargesResponse({
+          buyer_currency_quote: { ...expired, token: "fresh", expires_at: "2999-01-01T00:00:00Z" },
+        }),
+      ),
+    );
+    expect(result.current[0].status.type).toBe("input");
+    expect(result.current[0].resumeSubmitAfterCheckoutPayment).toBe(false);
+    expect(result.current[0].surcharges.type).toBe("loaded");
+    expect(dismissAlert).not.toHaveBeenCalled();
+  });
+
+  const listedToken = (expiresAt: string, amount = 1500) => ({
+    direct_listed_amount_token: `listed-${amount}`,
+    direct_listed_amount_token_expires_at: expiresAt,
+    direct_listed_line_allocations: [
+      { permalink: "abc", price_cents: amount, tip_cents: 0, tax_cents: 0, shipping_cents: 0, total_cents: amount },
+    ],
+  });
+
+  it.each(["focus", "visibilitychange"])(
+    "refreshes an expired listed amount token once on %s without resuming payment",
+    async (event) => {
+      const requests = stubSurchargeRequests();
+      const { result } = renderCheckout({ checkoutPayment: directListedCheckoutPayment });
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      await act(async () =>
+        requests[0]?.resolve(surchargesResponse(listedToken(new Date(Date.now() + 1000).toISOString()))),
+      );
+      vi.setSystemTime(Date.now() + 2000);
+      act(() => (event === "focus" ? window : document).dispatchEvent(new Event(event)));
+      expect(result.current[0].surcharges.type).toBe("pending");
+      expect(result.current[0].status.type).toBe("input");
+      expect(result.current[0].warning).toContain("review the updated total");
+      act(() => window.dispatchEvent(new Event("focus")));
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(requests).toHaveLength(2);
+      await act(async () => requests[1]?.resolve(surchargesResponse(listedToken("2999-01-01T00:00:00Z", 1600))));
+      expect(result.current[0].status.type).toBe("input");
+      expect(result.current[0].resumeSubmitAfterCheckoutPayment).toBe(false);
+      await act(() => vi.advanceTimersByTimeAsync(60000));
+      expect(requests).toHaveLength(2);
+    },
+  );
+
+  it("keeps a method-forced listed currency when a matching preference is persisted", async () => {
+    document.cookie = "gumroad_buyer_currency=eur; path=/";
+    const requests = stubSurchargeRequests();
+    const { result } = renderCheckout({
+      checkoutPayment: methodForcedCheckoutPayment,
+      address: { street: null, city: null, zip: "10001" },
+      products: initialArgs.products.map((product) => ({ ...product, listedChargePriceCents: 1_000 })),
+    });
+    const offered = [
+      { code: "usd", label: "$ (US Dollars)" },
+      { code: "eur", label: "€ (Euros)" },
+    ];
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    await act(async () =>
+      requests[0]?.resolve(
+        surchargesResponse({
+          ...listedToken(new Date(Date.now() + 1000).toISOString()),
+          available_buyer_currencies: offered,
+        }),
+      ),
+    );
+    expect(result.current[0].buyerCurrency).toBe("eur");
+    vi.setSystemTime(Date.now() + 2000);
+    act(() => result.current[1]({ type: "validate" }));
+    expect(result.current[0].surcharges.type).toBe("pending");
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    expect(requests).toHaveLength(2);
+    await act(async () =>
+      requests[1]?.resolve(
+        surchargesResponse({
+          ...listedToken("2999-01-01T00:00:00Z", 1600),
+          available_buyer_currencies: offered,
+        }),
+      ),
+    );
+    expect(result.current[0].buyerCurrency).toBe("eur");
+    expect(result.current[0].unavailableBuyerCurrency).toBeNull();
+    expect(result.current[0].surcharges.type).toBe("loaded");
+    expect(
+      result.current[0].surcharges.type === "loaded" && result.current[0].surcharges.result.direct_listed_amount_token,
+    ).toBe("listed-1600");
+    expect(result.current[0].status.type).toBe("input");
+    expect(result.current[0].resumeSubmitAfterCheckoutPayment).toBe(false);
+    expect(requests).toHaveLength(2);
+    act(() => result.current[1]({ type: "validate" }));
+    expect(result.current[0].status.type).toBe("validating");
+  });
+
+  it("does not dismiss unrelated alerts when refreshed cart data replaces a surcharge error", async () => {
+    const requests = stubSurchargeRequests();
+    const { result } = renderCheckout();
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    const { ResponseError } = await import("$app/utils/request");
+    await act(async () => requests[0]?.reject(new ResponseError()));
+    expect(result.current[0].surcharges.type).toBe("error");
+    expect(showAlert).toHaveBeenCalledWith("Sorry, something went wrong. Please try again.", "error");
+    showAlert("This discount code is invalid.", "error");
+    act(() =>
+      result.current[1]({
+        type: "update-products",
+        products: result.current[0].products,
+        surcharges: surchargesResponse(),
+      }),
+    );
+    expect(result.current[0].surcharges.type).toBe("loaded");
+    expect(dismissAlert).not.toHaveBeenCalled();
+  });
 
   it("passes an abort signal to getSurcharges and aborts it when a newer change invalidates", async () => {
     const requests = stubSurchargeRequests();
@@ -265,6 +470,39 @@ describe("createReducer surcharge refetches", () => {
       payment_element_mount_currency: "cad",
       payment_element_direct_listed_currency: "cad",
     });
+  });
+
+  it("sends a commission line's deposit tip, discount code and listed price", async () => {
+    const requests = stubSurchargeRequests();
+    const { result } = renderCheckout({
+      products: initialArgs.products.flatMap((ordinary) => [
+        {
+          ...ordinary,
+          permalink: "commission",
+          uid: "commission ",
+          price: 1_603,
+          listedChargePriceCents: 1_603,
+          discountCode: "oncepercart",
+          nativeType: "commission" as const,
+        },
+        { ...ordinary, listedChargePriceCents: 1_000 },
+      ]),
+    });
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    act(() => result.current[1]({ type: "set-value", tip: { type: "fixed", amount: 33 } }));
+    await act(() => vi.advanceTimersByTimeAsync(300));
+
+    // The order allocates the $0.33 tip over the $8.015 deposit and the $10 line: 11 cents to the
+    // deposit, against 20 cents of the full-price split the quote's tip_cents carries.
+    const [commission, product] = cast<GetSurchargesRequest>(requests.at(-1)?.payload).products;
+    expect(commission).toMatchObject({
+      tip_cents: 20,
+      deposit_tip_cents: 11,
+      discount_code: "oncepercart",
+      listed_price_cents: 1_603,
+    });
+    expect(product).not.toHaveProperty("deposit_tip_cents");
+    expect(product).not.toHaveProperty("discount_code");
   });
 
   it("requests per-line allocations for a method-forced listed mount", async () => {
@@ -610,5 +848,28 @@ describe("createReducer surcharge refetches", () => {
     await act(() => vi.advanceTimersByTimeAsync(300));
     expect(requests).toHaveLength(2);
     expect(requests[1]?.payload).toMatchObject({ buyer_currency: "gbp" });
+  });
+});
+
+describe("createReducer initial payment method", () => {
+  // Keeps the debounced surcharge fetch from firing after the hook unmounts.
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("starts a subscription that renews on PayPal on the PayPal lane", () => {
+    const { result } = renderHook(() =>
+      createReducer({ ...initialArgs, savedPayPal: { visual: "paypal-buyer@example.com" } }),
+    );
+
+    expect(result.current[0].paymentMethod).toBe("paypal");
+  });
+
+  it("starts on the card lane without a saved PayPal account", () => {
+    const { result } = renderHook(() => createReducer(initialArgs));
+
+    expect(result.current[0].paymentMethod).toBe("card");
   });
 });

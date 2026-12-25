@@ -60,9 +60,10 @@ class CustomersController < Sellers::BaseController
   }.freeze
 
   def paged
-    params[:page] = params[:page].to_i - 1
-    sort_field = SORT_KEY_TO_SEARCH_FIELD[params.dig(:sort, :key)]
-    sort_direction = params.dig(:sort, :direction) == "asc" ? "asc" : "desc"
+    params[:page] = scalar_page_param.to_i - 1
+    sort = scalar_sort_param
+    sort_field = SORT_KEY_TO_SEARCH_FIELD[sort&.dig(:key)]
+    sort_direction = sort&.dig(:direction) == "asc" ? "asc" : "desc"
     sales = fetch_sales(
       query: params[:query],
       sort: sort_field ? { sort_field => { order: sort_direction } } : nil,
@@ -72,11 +73,12 @@ class CustomersController < Sellers::BaseController
       excluded_variants: BaseVariant.by_external_ids(params[:excluded_variants]),
       minimum_amount_cents: params[:minimum_amount_cents],
       maximum_amount_cents: params[:maximum_amount_cents],
-      created_after: params[:created_after],
-      created_before: params[:created_before],
+      created_after: scalar_date_param(:created_after),
+      created_before: scalar_date_param(:created_before),
       country: params[:country],
       active_customers_only: ActiveModel::Type::Boolean.new.cast(params[:active_customers_only]),
-      minimum_license_uses: Feature.active?(:license_uses_sales_filter, current_seller) ? params[:minimum_license_uses] : nil,
+      failure_pending_only: ActiveModel::Type::Boolean.new.cast(params[:failure_pending_only]),
+      minimum_license_uses: Feature.active?(:license_uses_sales_filter, current_seller) ? scalar_param(:minimum_license_uses) : nil,
     )
     customers_presenter = CustomersPresenter.new(
       pundit_user:,
@@ -85,7 +87,7 @@ class CustomersController < Sellers::BaseController
       count: sales.results.total
     )
 
-    render json: customers_presenter.customers_props
+    render json: customers_presenter.paged_props
   end
 
   def customer_charges
@@ -133,14 +135,53 @@ class CustomersController < Sellers::BaseController
     # requests past it to that window so a deep page renders the last page rather than
     # an ES "Result window is too large" rejection.
     def page_offset
-      params[:page].to_i.clamp(0, MAX_RESULT_WINDOW / CUSTOMERS_PER_PAGE - 1) * CUSTOMERS_PER_PAGE
+      scalar_page_param.to_i.clamp(0, MAX_RESULT_WINDOW / CUSTOMERS_PER_PAGE - 1) * CUSTOMERS_PER_PAGE
+    end
+
+    # A page can arrive as a nested query (`?page[a]=1`), which strong params exposes as
+    # ActionController::Parameters; only a scalar carries a page number, so anything else
+    # is treated as no page and pagination falls back to the first page.
+    def scalar_page_param
+      page = params[:page]
+      page if page.is_a?(String) || page.is_a?(Integer)
+    end
+
+    # Date and number filters arrive as user-controlled strings; a nested or repeated query
+    # (`?created_after[]=x`, `?minimum_license_uses[]=5`) arrives as an Array or
+    # ActionController::Parameters, where `TimeZone#parse` and `#to_i` raise. Only a scalar
+    # carries a filter value, so anything else is treated as absent.
+    def scalar_param(key)
+      value = params[key]
+      value if value.is_a?(String) || value.is_a?(Integer)
+    end
+
+    def scalar_date_param(key)
+      value = params[key]
+      value if value.is_a?(String)
+    end
+
+    # `sort` is read as `{ key:, direction: }`; a string or array shape has no `dig`, so only a
+    # nested hash shape is read as a sort.
+    def scalar_sort_param
+      sort = params[:sort]
+      sort if sort.is_a?(ActionController::Parameters)
     end
 
     def total_pages(total)
       [(total / CUSTOMERS_PER_PAGE.to_f).ceil, MAX_RESULT_WINDOW / CUSTOMERS_PER_PAGE].min
     end
 
-    def fetch_sales(query: nil, sort: nil, products: nil, variants: nil, excluded_products: nil, excluded_variants: nil, minimum_amount_cents: nil, maximum_amount_cents: nil, created_after: nil, created_before: nil, country: nil, active_customers_only: false, minimum_license_uses: nil)
+    # Amount filters arrive as user-controlled strings; a non-numeric value must be ignored,
+    # not converted — BigDecimal() raises on arbitrary input and would 500 the page.
+    def numeric_amount?(value)
+      return false if value.blank?
+      BigDecimal(value)
+      true
+    rescue ArgumentError, TypeError
+      false
+    end
+
+    def fetch_sales(query: nil, sort: nil, products: nil, variants: nil, excluded_products: nil, excluded_variants: nil, minimum_amount_cents: nil, maximum_amount_cents: nil, created_after: nil, created_before: nil, country: nil, active_customers_only: false, failure_pending_only: false, minimum_license_uses: nil)
       search_options = {
         seller: current_seller,
         country: Compliance::Countries.historical_names(country || params[:bought_from]).presence,
@@ -169,15 +210,18 @@ class CustomersController < Sellers::BaseController
         search_options[:exclude_unreversed_chargedback] = true
       end
 
-      search_options[:price_greater_than] = get_usd_cents(current_seller.currency_type, minimum_amount_cents) if minimum_amount_cents.present?
-      search_options[:price_less_than] = get_usd_cents(current_seller.currency_type, maximum_amount_cents) if maximum_amount_cents.present?
+      search_options[:subscription_ids] = Subscription.pending_failure_ids_for(current_seller) if failure_pending_only
+
+      search_options[:price_greater_than] = get_usd_cents(current_seller.currency_type, minimum_amount_cents) if numeric_amount?(minimum_amount_cents)
+      search_options[:price_less_than] = get_usd_cents(current_seller.currency_type, maximum_amount_cents) if numeric_amount?(maximum_amount_cents)
 
       search_options[:license_uses_greater_than_or_equal_to] = minimum_license_uses.to_i if minimum_license_uses.present?
 
-      if created_after || created_before
+      if created_after.present? || created_before.present?
         timezone = ActiveSupport::TimeZone[current_seller.timezone]
-        search_options[:created_on_or_after] = timezone.parse(created_after) if created_after
-        search_options[:created_before] = timezone.parse(created_before).tomorrow if created_before
+        search_options[:created_on_or_after] = timezone.parse(created_after) if created_after.present?
+        # Blank or unparseable dates parse to nil, so the `tomorrow` bump must tolerate nil.
+        search_options[:created_before] = timezone.parse(created_before)&.tomorrow if created_before.present?
         if search_options[:created_on_or_after] && search_options[:created_before] && search_options[:created_on_or_after] > search_options[:created_before]
           search_options.except!(:created_before, :created_on_or_after)
         end
@@ -205,10 +249,13 @@ class CustomersController < Sellers::BaseController
           :url_redirect,
           :variant_attributes,
           affiliate: :affiliate_user,
-          commission_as_deposit: [:completion_purchase, { files_attachments: :blob }],
+          commission_as_deposit: [
+            { completion_purchase: [:tip, :purchase_offer_code_discount] },
+            { files_attachments: :blob },
+          ],
           link: :alive_variants,
           product_review: [:response, { alive_videos: [:video_file] }],
-          purchase_custom_fields: { files_attachments: :blob },
+          purchase_custom_fields: [:custom_field, { files_attachments: :blob }],
           purchase_offer_code_discount: :offer_code,
           # original_product_review goes through Subscription#true_original_purchase (a different
           # Purchase), so the top-level product_review preload never applies to memberships.
@@ -251,7 +298,7 @@ class CustomersController < Sellers::BaseController
           name: receipt_email_info&.email_name&.humanize || "Receipt",
           id: purchase.external_id,
           state: receipt_email_info&.state&.humanize || "Delivered",
-          state_at: receipt_email_info.present? ? receipt_email_info.most_recent_state_at.in_time_zone(current_seller.timezone) : purchase.created_at.in_time_zone(current_seller.timezone),
+          state_at: (receipt_email_info&.most_recent_state_at || purchase.created_at).in_time_zone(current_seller.timezone),
           url: receipt_purchase_url(purchase.external_id, email: purchase.email),
           date: purchase.created_at
         }
@@ -271,7 +318,7 @@ class CustomersController < Sellers::BaseController
           name: post.name,
           id: post.external_id,
           state: email_info.state.humanize,
-          state_at: email_info.most_recent_state_at.in_time_zone(current_seller.timezone),
+          state_at: (email_info.most_recent_state_at || post.published_at || post.created_at).in_time_zone(current_seller.timezone),
           date: post.published_at
         }
       end

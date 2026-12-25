@@ -374,6 +374,20 @@ describe "Product::Searchable - Search scenarios" do
         aggregations = Link.search(options).aggregations
         expect(aggregations["top_creators"]).to be_nil
       end
+
+      it "limits top creators to an integer top_creators_size" do
+        options = Link.search_options({ include_top_creators: true, top_creators_size: 2 })
+        buckets = Link.search(options).aggregations.dig("top_creators", "buckets")
+
+        expect(buckets.map { _1["key"] }).to eq([product_7.user_id, product_6.user_id])
+      end
+
+      it "ignores a top_creators_size from request params" do
+        options = Link.search_options({ include_top_creators: true, top_creators_size: ["2"] })
+        buckets = Link.search(options).aggregations.dig("top_creators", "buckets")
+
+        expect(buckets.size).to eq(Link::TOP_CREATORS_SIZE)
+      end
     end
 
     describe "on indexed products with tags" do
@@ -503,6 +517,35 @@ describe "Product::Searchable - Search scenarios" do
         records = Link.search(search_options).records
         expected = @products.map(&:unique_permalink)
         assert_equal expected, records.map(&:unique_permalink)
+      end
+
+      it "orders a section whose shown_products exceed the Elasticsearch bool clause limit" do
+        # Elasticsearch caps a bool query at indices.query.bool.max_clause_count (1024 on the local
+        # test cluster, 20000 in production). One `should` term per shown product 400s the whole
+        # section once it grows past that, which is how a profile section with 22783 shown products
+        # took a seller's storefront down.
+        padding = Array.new(1500) { |i| 999_000_000 + i }
+        section = build(:seller_profile_products_section, seller: @creator, shown_products: padding + @products.map(&:id))
+        search_options = Link.search_options({ user_id: @creator.id, section:, sort: "page_layout" })
+        records = Link.search(search_options).records
+
+        assert_equal @products.map(&:unique_permalink), records.map(&:unique_permalink)
+      end
+
+      it "does not add one bool should clause per shown product to the search options" do
+        section = build(:seller_profile_products_section, seller: @creator, shown_products: Array.new(1500) { |i| 888_000_000 + i })
+        options = Link.search_options({ user_id: @creator.id, section:, sort: "page_layout" }).to_hash
+
+        expect(options.dig(:query, :bool, :should)).to be_nil
+        expect(options.dig(:query, :function_score, :functions).size).to eq(1500)
+      end
+
+      it "keeps the filetype and taxonomy aggregations searchable for a large section" do
+        padding = Array.new(1500) { |i| 999_000_000 + i }
+        section = build(:seller_profile_products_section, seller: @creator, shown_products: padding + @products.map(&:id))
+
+        filetypes = Link.search(Link.filetype_options({ user_id: @creator.id, section:, sort: "page_layout" }))
+        expect(filetypes.aggregations["filetypes.keyword"]["buckets"]).to be_an(Array)
       end
     end
 

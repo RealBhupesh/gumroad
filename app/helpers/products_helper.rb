@@ -2,12 +2,11 @@
 
 module ProductsHelper
   include CdnUrlHelper
-  include Pagy::Backend
   include CustomDomainConfig
 
   def files_data(product)
     product.product_files.alive.in_order
-      .includes(:alive_subtitle_files, :transcoded_videos, thumbnail_attachment: :blob)
+      .includes(:alive_subtitle_files, :product_build, :transcoded_videos, thumbnail_attachment: :blob)
       .map(&:as_json)
   end
 
@@ -54,10 +53,22 @@ module ProductsHelper
     sentence
   end
 
+  # Who owns the host this request came in on. It's the same answer for every product link built
+  # during the request, but resolving it costs a DB lookup plus a public-suffix parse, and a
+  # storefront page builds hundreds of product links (gp#4844). Resolve it once per request.
+  def request_domain_user(request)
+    return user_by_domain(request.host) unless request.respond_to?(:env)
+
+    cache = (request.env["gumroad.request_domain_user"] ||= {})
+    return cache[request.host] if cache.key?(request.host)
+
+    cache[request.host] = user_by_domain(request.host)
+  end
+
   def url_for_product_page(product, request:, recommended_by: nil, recommender_model_name: nil, layout: nil, affiliate_id: nil, query: nil, offer_code: nil)
     options = {}
     options[:code] = offer_code if offer_code.present?
-    if request.present? && user_by_domain(request.host) == product.user
+    if request.present? && request_domain_user(request) == product.user
       options.merge!(host: request.host_with_port, protocol: request.protocol)
       options[:recommended_by] = recommended_by if recommended_by.present?
       options[:recommender_model_name] = recommender_model_name if recommender_model_name.present?
@@ -95,16 +106,5 @@ module ProductsHelper
       body: data
     }
     ElasticsearchIndexerWorker.perform_async("index", job_params.deep_stringify_keys)
-  end
-
-  def sort_and_paginate_products(collection:, user_id:, key: nil, direction: nil, page: 1, per_page: LinksController::PER_PAGE)
-    direction = direction == "desc" ? "desc" : "asc"
-    page = 1 if page.to_i <= 0
-    if collection.elasticsearch_key?(key)
-      collection.elasticsearch_sorted_and_paginated_by(key:, direction:, page:, per_page:, user_id:)
-    else
-      pagination, products = pagy(collection.sorted_by(key:, direction:, user_id:).order(created_at: :desc), limit: per_page, page:, overflow: :last_page)
-      [PagyPresenter.new(pagination).props, products]
-    end
   end
 end

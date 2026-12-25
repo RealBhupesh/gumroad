@@ -331,11 +331,40 @@ describe User, :vcr do
         @user = create(:user, :with_avatar)
       end
 
+      # The request serves the upload and leaves the resize to GenerateAvatarVariantJob,
+      # whose variant is served once the job has run.
+      def expect_upload_until_resized(missing_key: nil)
+        GenerateAvatarVariantJob.jobs.clear
+        expect(@user.reload.avatar_url).to eq(@user.avatar.url)
+        expect(GenerateAvatarVariantJob).to have_enqueued_sidekiq_job(@user.id)
+
+        GenerateAvatarVariantJob.drain
+
+        url = @user.reload.avatar_url
+        rebuilt_key = @user.reload.avatar_variant.key
+        expect(rebuilt_key).not_to eq(missing_key)
+        expect(url).to eq("https://public-files.gumroad.com/#{rebuilt_key}")
+        expect(@user.avatar.blob.service.exist?(rebuilt_key)).to be(true)
+      end
+
       it "returns CDN URL" do
-        expect(@user.avatar_url).to match("https://public-files.gumroad.com/#{@user.avatar_variant.key}")
+        variant_key = @user.avatar_variant.key
+
+        expect(@user.reload.avatar_url).to eq("https://public-files.gumroad.com/#{variant_key}")
+      end
+
+      it "serves the upload and queues the resize instead of resizing during the request" do
+        GenerateAvatarVariantJob.jobs.clear
+        expect(@user.avatar_url).to eq(@user.avatar.url)
+        expect(@user.avatar.blob.variant_records).to be_empty
+        # Nothing is cached until there is a variant to serve.
+        expect(Rails.cache.read("attachment_#{@user.avatar.id}_variant_url_v3")).to be_nil
+
+        expect_upload_until_resized
       end
 
       it "caches the variant URL under a versioned key so previously cached 128px URLs are not reused" do
+        @user.avatar_variant
         # The older cache keys hold URLs for the smaller 128x128 variants we
         # used to serve, and for variants written before we checked that the
         # resized file still existed. A stale value there must not leak into
@@ -355,7 +384,8 @@ describe User, :vcr do
         # the entry is written must not keep being handed out for the rest of
         # that day. The variant's storage key is cached next to the URL so
         # every cache hit can confirm the file is still there.
-        stale_url = @user.avatar_url
+        @user.avatar_variant
+        stale_url = @user.reload.avatar_url
         stale_key = @user.reload.avatar_variant.key
         expect(stale_url).to include(stale_key)
 
@@ -364,12 +394,7 @@ describe User, :vcr do
         # exactly the situation being tested.
         Rails.cache.delete("active_storage_variant_present_#{stale_key}")
 
-        url = @user.reload.avatar_url
-
-        expect(url).not_to include(stale_key)
-        rebuilt_key = @user.reload.avatar_variant.key
-        expect(url).to eq("https://public-files.gumroad.com/#{rebuilt_key}")
-        expect(@user.avatar.blob.service.exist?(rebuilt_key)).to be(true)
+        expect_upload_until_resized(missing_key: stale_key)
       end
 
       it "regenerates the resized avatar and serves a working URL when its file is gone from storage" do
@@ -381,23 +406,16 @@ describe User, :vcr do
         orphaned_record_id = orphaned.image.record.id
         @user.avatar.blob.service.delete(orphaned_key)
 
-        url = @user.reload.avatar_url
-
+        expect_upload_until_resized(missing_key: orphaned_key)
         expect(ActiveStorage::VariantRecord.where(id: orphaned_record_id)).not_to exist
-        expect(url).not_to include(orphaned_key)
-        rebuilt_key = @user.reload.avatar_variant.key
-        expect(url).to eq("https://public-files.gumroad.com/#{rebuilt_key}")
-        expect(@user.avatar.blob.service.exist?(rebuilt_key)).to be(true)
       end
 
-      it "does not cache a blank URL" do
-        # A blank URL means we could not work out where the variant lives right
-        # now. Caching it would leave the seller with no picture until the entry
-        # expired, so we fall back to the original upload and try again later.
-        allow(@user).to receive(:avatar_variant).and_return(nil)
+      it "rebuilds a variant whose image is gone" do
+        record = @user.avatar.variant(resize_to_limit: [400, 400]).processed.image.record
+        record.image.attachment.delete
 
-        expect(@user.avatar_url).to eq(@user.avatar.url)
-        expect(Rails.cache.read("attachment_#{@user.avatar.id}_variant_url_v3")).to be_nil
+        expect_upload_until_resized
+        expect(ActiveStorage::VariantRecord.where(id: record.id)).not_to exist
       end
 
       it "keeps serving the existing URL when the storage lookup itself fails" do
@@ -421,13 +439,9 @@ describe User, :vcr do
         Rails.cache.write("active_storage_variant_present_#{orphaned_key}", true)
         @user.avatar.blob.service.delete(orphaned_key)
 
-        url = @user.reload.avatar_url
-
-        expect(url).not_to include(orphaned_key)
+        expect(@user.reload.avatar_url).not_to include(orphaned_key)
         expect(Rails.cache.read("active_storage_variant_present_#{orphaned_key}")).to be_nil
-        rebuilt_key = @user.reload.avatar_variant.key
-        expect(url).to eq("https://public-files.gumroad.com/#{rebuilt_key}")
-        expect(@user.avatar.blob.service.exist?(rebuilt_key)).to be(true)
+        expect_upload_until_resized(missing_key: orphaned_key)
       end
 
       it "heals a variant that disappeared while it was cached as present, once that entry expires" do
@@ -437,7 +451,8 @@ describe User, :vcr do
         # pins how long that can last: once the confirmation expires the next
         # read notices the file is gone and rebuilds the avatar, without having
         # to wait for the much longer URL entry to expire.
-        stale_url = @user.avatar_url
+        @user.avatar_variant
+        stale_url = @user.reload.avatar_url
         stale_key = @user.reload.avatar_variant.key
         expect(stale_url).to include(stale_key)
 
@@ -447,12 +462,7 @@ describe User, :vcr do
         expect(@user.reload.avatar_url).to eq(stale_url)
 
         travel_to(User::AVATAR_VARIANT_PRESENCE_CACHE_TTL.from_now + 1.second) do
-          url = @user.reload.avatar_url
-
-          expect(url).not_to include(stale_key)
-          rebuilt_key = @user.reload.avatar_variant.key
-          expect(url).to eq("https://public-files.gumroad.com/#{rebuilt_key}")
-          expect(@user.avatar.blob.service.exist?(rebuilt_key)).to be(true)
+          expect_upload_until_resized(missing_key: stale_key)
         end
       end
 
@@ -471,7 +481,8 @@ describe User, :vcr do
         # would be pushed back on every read, so a frequently viewed seller's
         # entry would never expire and the storage key cached beside it would
         # be the only thing left catching a variant that had gone missing.
-        @user.avatar_url
+        @user.avatar_variant
+        @user.reload.avatar_url
         url_cache_key = "attachment_#{@user.avatar.id}_variant_url_v3"
         cached_entry = Rails.cache.read(url_cache_key)
         expect(cached_entry[:url]).to be_present
@@ -542,6 +553,55 @@ describe User, :vcr do
           end
         end
       end
+    end
+  end
+
+  describe "#resend_confirmation_wait" do
+    let(:user) { create(:user) }
+
+    it "is zero when no confirmation was ever sent" do
+      user.update_column(:confirmation_sent_at, nil)
+
+      expect(user.resend_confirmation_wait).to eq(0)
+    end
+
+    it "counts the seconds left in the one-minute floor" do
+      user.update_column(:confirmation_sent_at, 20.seconds.ago)
+
+      expect(user.resend_confirmation_wait).to be_between(39, 40)
+    end
+
+    it "is zero once the floor has passed" do
+      user.update_column(:confirmation_sent_at, 61.seconds.ago)
+
+      expect(user.resend_confirmation_wait).to eq(0)
+    end
+  end
+
+  describe "#resend_confirmation_instructions" do
+    let(:user) { create(:user) }
+
+    before { user.update_column(:confirmed_at, nil) }
+
+    it "queues one email and returns true" do
+      expect(user.resend_confirmation_instructions).to eq(true)
+      expect(ResendConfirmationEmailJob).to have_enqueued_sidekiq_job(user.id)
+      expect(user.reload.confirmation_sent_at).to be_within(5.seconds).of(Time.current)
+    end
+
+    it "returns false and queues nothing inside the one-minute floor" do
+      user.update_column(:confirmation_sent_at, 10.seconds.ago)
+
+      expect { expect(user.resend_confirmation_instructions).to eq(false) }
+        .not_to change { ResendConfirmationEmailJob.jobs.size }
+    end
+
+    it "queues only one email when two stale copies of the user resend at once" do
+      first = User.find(user.id)
+      second = User.find(user.id)
+
+      expect { first.resend_confirmation_instructions; second.resend_confirmation_instructions }
+        .to change { ResendConfirmationEmailJob.jobs.size }.by(1)
     end
   end
 
@@ -1042,6 +1102,130 @@ describe User, :vcr do
     end
   end
 
+  describe "staff privileges on account closure" do
+    let(:staff) { create(:user, is_team_member: true, announcement_notification_enabled: false) }
+    let(:gumroad) { create(:user, email: ApplicationMailer::ADMIN_EMAIL, is_team_member: true) }
+    let!(:membership) { create(:team_membership, seller: gumroad, user: staff) }
+
+    it "clears the closing user's staff flag and preserves memberships and other flags" do
+      other_membership = create(:team_membership, user: staff)
+      memberships = staff.user_memberships.reload.map(&:attributes)
+
+      expect(staff.deactivate!).to eq(true)
+
+      expect(staff.reload).not_to be_is_team_member
+      expect(staff.announcement_notification_enabled).to eq(false)
+      expect(staff.user_memberships.reload.map(&:attributes)).to eq(memberships)
+      expect(gumroad.reload).to be_is_team_member
+      expect(other_membership.reload).not_to be_deleted
+
+      staff.reactivate!
+      expect(staff.reload).to be_alive
+      expect(staff).not_to be_is_team_member
+      expect(staff.member_of?(gumroad)).to eq(true)
+    end
+
+    it "preserves flags changed after the member was loaded" do
+      allow_any_instance_of(TeamMembership).to receive(:user).and_wrap_original do |original, *args|
+        member = original.call(*args)
+        if member.id == staff.id
+          User.where(id: member.id).update_all(User.set_flag_sql(:announcement_notification_enabled, true))
+        end
+        member
+      end
+
+      expect(gumroad.deactivate!).to eq(true)
+      expect(staff.reload).not_to be_is_team_member
+      expect(staff.announcement_notification_enabled).to eq(true)
+    end
+
+    with_versioning do
+      it "rolls back staff removal when PaperTrail cannot persist the member audit" do
+        versions_count = PaperTrail::Version.count
+        allow_any_instance_of(PaperTrail::Version).to receive(:save!).and_wrap_original do |original, *args|
+          version = original.receiver
+          if version.item_type == "User" && version.item_id == staff.id
+            raise ActiveRecord::RecordInvalid, version
+          end
+          original.call(*args)
+        end
+
+        expect(gumroad.deactivate!).to eq(false)
+        expect(gumroad.reload).to be_alive
+        expect(staff.reload).to be_is_team_member
+        expect(PaperTrail::Version.count).to eq(versions_count)
+      end
+
+      it "audits staff removal when Gumroad closes without deleting memberships" do
+        other_member = create(:user, is_team_member: true)
+        create(:team_membership, seller: gumroad, user: other_member, role: TeamMembership::ROLE_SUPPORT)
+        unrelated_staff = create(:user, is_team_member: true)
+        create(:team_membership, seller: gumroad, user: unrelated_staff, deleted_at: 1.day.ago)
+        memberships = TeamMembership.order(:id).map(&:attributes)
+        old_flags = staff.flags
+
+        expect(gumroad.deactivate!).to eq(true)
+
+        expect(gumroad.reload).not_to be_is_team_member
+        expect(staff.reload).not_to be_is_team_member
+        expect(other_member.reload).not_to be_is_team_member
+        expect(unrelated_staff.reload).to be_is_team_member
+        expect(staff.flags).to eq(old_flags & ~User.flag_mapping["flags"][:is_team_member])
+        expect(staff.versions.last.changeset["flags"]).to eq([old_flags, staff.flags])
+        expect(TeamMembership.order(:id).map(&:attributes)).to eq(memberships)
+
+        gumroad.reactivate!
+        expect(staff.reload.member_of?(gumroad)).to eq(true)
+        expect(staff).not_to be_is_team_member
+      end
+
+      it "rolls back closure, staff changes, and their audit rows when cleanup before staff revocation fails" do
+        versions_count = PaperTrail::Version.count
+        allow(gumroad).to receive(:cancel_active_subscriptions!).and_raise("cleanup failed")
+
+        expect(gumroad.deactivate!).to eq(false)
+
+        expect(gumroad.reload).to be_alive
+        expect(gumroad).to be_is_team_member
+        expect(staff.reload).to be_is_team_member
+        expect(membership.reload).not_to be_deleted
+        expect(PaperTrail::Version.count).to eq(versions_count)
+      end
+
+      it "rolls back staff changes and audits when custom domain cleanup fails" do
+        domain = create(:custom_domain, user: gumroad)
+        versions_count = PaperTrail::Version.count
+        allow(gumroad).to receive(:custom_domain).and_return(domain)
+        allow(domain).to receive(:mark_deleted!).and_raise("domain cleanup failed")
+
+        expect(gumroad.deactivate!).to eq(false)
+        expect(gumroad.reload).to be_alive
+        expect(gumroad).to be_is_team_member
+        expect(staff.reload).to be_is_team_member
+        expect(domain.reload).not_to be_deleted
+        expect(PaperTrail::Version.count).to eq(versions_count)
+      end
+
+      it "rolls back earlier member changes if a staff update fails" do
+        failing_staff = create(:user, is_team_member: true)
+        create(:team_membership, seller: gumroad, user: failing_staff)
+        versions_count = PaperTrail::Version.count
+        allow(User).to receive(:_update_record).and_wrap_original do |original, *args|
+          raise ActiveRecord::StatementInvalid, "staff write failed" if args.last["id"] == failing_staff.id
+          original.call(*args)
+        end
+
+        expect(gumroad.deactivate!).to eq(false)
+
+        expect(gumroad.reload).to be_alive
+        expect(gumroad).to be_is_team_member
+        expect(staff.reload).to be_is_team_member
+        expect(failing_staff.reload).to be_is_team_member
+        expect(PaperTrail::Version.count).to eq(versions_count)
+      end
+    end
+  end
+
   describe "#deactivate!" do
     before do
       @user = create(:user)
@@ -1056,6 +1240,17 @@ describe User, :vcr do
     end
 
     context "when user can be deactivated" do
+      it "revokes the user's admin API tokens and leaves other actors' tokens alone" do
+        staff = create(:admin_user)
+        own_token = create(:admin_api_token, actor_user: @user)
+        other_token = create(:admin_api_token, actor_user: staff)
+
+        expect(@user.reload.deactivate!).to be_truthy
+
+        expect(own_token.reload.revoked_at).to be_present
+        expect(other_token.reload.revoked_at).to be_nil
+      end
+
       it "deactivates the user" do
         freeze_time do
           delete_at = Time.current
@@ -1075,12 +1270,72 @@ describe User, :vcr do
         end
       end
 
+      it "closes the piracy reports that never went out and keeps every other report" do
+        waiting_to_sign = create(:piracy_report, :awaiting_signature, seller: @user)
+        signed_not_sent = create(:piracy_report, :signed, seller: @user)
+        screening = create(:piracy_report, :screening, seller: @user)
+        declined = create(:piracy_report, :screening, seller: @user).tap(&:fail_screening!)
+        another_seller = create(:piracy_report, :awaiting_signature)
+
+        expect(@user.reload.deactivate!).to eq(true)
+
+        expect(waiting_to_sign.reload.state).to eq("cancelled")
+        expect(signed_not_sent.reload.state).to eq("cancelled")
+        expect(screening.reload.state).to eq("cancelled")
+        expect(declined.reload.state).to eq("declined")
+        expect(another_seller.reload.state).to eq("awaiting_signature")
+      end
+
+      it "does not overwrite a decision the agent made while the account was closing" do
+        report = create(:piracy_report, :screening, seller: @user)
+        # The agent declines the report after the closure pass has read it but before it saves.
+        allow_any_instance_of(PiracyReport).to receive(:with_lock).and_wrap_original do |original, *args, &block|
+          PiracyReport.where(id: report.id).update_all(state: "declined")
+          original.call(*args, &block)
+        end
+
+        expect(@user.reload.deactivate!).to eq(true)
+
+        expect(report.reload.state).to eq("declined")
+      end
+
+      it "removes a deleted product from invalid profile sections" do
+        products_section = create(:seller_profile_products_section, seller: @user, shown_products: [@product.id])
+        products_section.update_column(:json_data, products_section.json_data.merge("default_product_sort" => "obsolete"))
+        featured_section = create(:seller_profile_featured_product_section, seller: @user, featured_product_id: @product.id)
+        featured_section.update_column(:json_data, featured_section.json_data.merge("obsolete" => true))
+        expect(products_section.reload).not_to be_valid
+        expect(featured_section.reload).not_to be_valid
+
+        expect(@user.reload.deactivate!).to eq(true)
+        expect(products_section.reload.shown_products).not_to include(@product.id)
+        expect(featured_section.reload.featured_product_id).to be_nil
+      end
+
       it "invalidates all the active sessions" do
         travel_to(DateTime.current) do
           expect do
             @user.deactivate!
           end.to change { @user.reload.last_active_sessions_invalidated_at }.from(nil).to(DateTime.current)
         end
+      end
+
+      it "revokes the OAuth access of every application, not only the mobile one" do
+        oauth_application = create(:oauth_application)
+        access_token = create("doorkeeper/access_token", application: oauth_application, resource_owner_id: @user.id, scopes: "view_sales", use_refresh_token: true)
+        access_grant = Doorkeeper::AccessGrant.create!(application_id: oauth_application.id, resource_owner_id: @user.id, redirect_uri: oauth_application.redirect_uri,
+                                                       expires_in: 1.day.to_i, scopes: "view_sales")
+        device_authorization = create(:oauth_device_authorization, oauth_application:, resource_owner: @user, status: OauthDeviceAuthorization::STATUS_APPROVED)
+        resource_subscription = create(:resource_subscription, oauth_application:, user: @user)
+        other_user_access_token = create("doorkeeper/access_token", application: oauth_application, resource_owner_id: create(:user).id, scopes: "view_sales")
+
+        expect(@user.deactivate!).to eq(true)
+
+        expect(access_token.reload).to be_revoked
+        expect(access_grant.reload).to be_revoked
+        expect(device_authorization.reload.status).to eq(OauthDeviceAuthorization::STATUS_DENIED)
+        expect(resource_subscription.reload).to be_deleted
+        expect(other_user_access_token.reload).not_to be_revoked
       end
 
       it "deletes the account's public media files and purges their blobs from public storage" do
@@ -1170,6 +1425,102 @@ describe User, :vcr do
             expect(subscription.cancelled_by_buyer).to be_truthy
           end
         end
+      end
+
+      context "when the user is a Gumroad-team member" do
+        let(:gumroad_account) { create(:user, email: ApplicationMailer::ADMIN_EMAIL) }
+        let(:staff_user) { create(:admin_user) }
+
+        it "clears the flag when the member closes their own account" do
+          create(:team_membership, user: staff_user, seller: gumroad_account)
+
+          expect(staff_user.deactivate!).to eq(true)
+
+          expect(staff_user.reload).not_to be_is_team_member
+        end
+
+        it "clears the flag of the members when the Gumroad account itself is closed" do
+          create(:team_membership, user: staff_user, seller: gumroad_account)
+          gumroad_account.update!(is_team_member: true)
+
+          expect(gumroad_account.deactivate!).to eq(true)
+
+          expect(gumroad_account.reload).not_to be_is_team_member
+          expect(staff_user.reload).not_to be_is_team_member
+        end
+
+        it "leaves the flag set when the closed account is not the Gumroad account" do
+          create(:team_membership, user: staff_user, seller: @user)
+
+          expect(@user.deactivate!).to eq(true)
+
+          expect(staff_user.reload).to be_is_team_member
+        end
+
+        it "closes the account anyway when a member's after_update callback raises" do
+          create(:team_membership, user: staff_user, seller: gumroad_account)
+          # Any `flags` change fires clear_products_cache, which reaches for a cache/queue that can
+          # be down; a raise there must not roll back the closure transaction.
+          allow_any_instance_of(User).to receive(:clear_products_cache).and_wrap_original do |original, *args|
+            raise "cache backend down" if original.receiver.id == staff_user.id
+            original.call(*args)
+          end
+
+          expect(gumroad_account.deactivate!).to eq(true)
+
+          expect(staff_user.reload).not_to be_is_team_member
+        end
+      end
+    end
+
+    context "when a record the closure soft-deletes no longer validates" do
+      # A validation on a row the closure is deleting can only abort the closure.
+      it "closes the account when an alive draft installment's message is empty" do
+        @installment.update_columns(message: "<p><br></p>", published_at: nil)
+        expect(@installment.reload).to be_invalid
+
+        expect(@user.reload.deactivate!).to eq(true)
+
+        expect(@user.reload).to be_deleted
+        expect(@installment.reload).to be_deleted
+      end
+
+      it "closes the account when an alive product no longer validates" do
+        @product.update_columns(name: nil)
+        expect(@product.reload).to be_invalid
+
+        expect(@user.reload.deactivate!).to eq(true)
+
+        expect(@product.reload).to be_deleted
+      end
+
+      it "closes the account when an alive bank account no longer validates" do
+        @bank_account.update_columns(account_number_last_four: nil)
+        expect(@bank_account.reload).to be_invalid
+
+        expect(@user.reload.deactivate!).to eq(true)
+
+        expect(@bank_account.reload).to be_deleted
+      end
+
+      it "still raises for an invalid product when Link#delete! is called without validate: false" do
+        @product.update_columns(name: nil)
+
+        expect { @product.reload.delete! }.to raise_error(ActiveRecord::RecordInvalid)
+      end
+    end
+
+    context "when the account owns a product that is purchase-disabled or banned" do
+      it "soft-deletes the product and runs its delete! cleanup" do
+        disabled = create(:product, user: @user, purchase_disabled_at: Time.current)
+        banned = create(:product, user: @user, banned_at: Time.current)
+        domain = create(:custom_domain, product: disabled, user: nil)
+
+        expect(@user.reload.deactivate!).to eq(true)
+
+        expect(disabled.reload).to be_deleted
+        expect(banned.reload).to be_deleted
+        expect(domain.reload).to be_deleted
       end
     end
 
@@ -1303,6 +1654,35 @@ describe User, :vcr do
           user = build(:user, google_analytics_id: data[:id])
           expect(user.valid?).to eq(data[:valid])
         end
+      end
+    end
+
+    describe "facebook_pixel_id" do
+      [
+        { id: nil, valid: true },
+        { id: "1258008389687474", valid: true },
+        { id: "1", valid: true },
+        { id: "0", valid: false },
+        { id: "pixel-123", valid: false },
+        { id: "125800838968747412345678901", valid: false },
+      ].each do |data|
+        it "expects #{data[:id]} to be #{data[:valid] ? 'valid' : 'invalid'}" do
+          user = build(:user, facebook_pixel_id: data[:id])
+          expect(user.valid?).to eq(data[:valid])
+        end
+      end
+
+      # The strip must not run on a save that did not touch the id: doing so marks a legacy
+      # whitespace-padded value as changed, and the new validation then rejects an unrelated
+      # save (payout preferences, display name, ...) for an account that never touched it.
+      it "does not block an unrelated save for a legacy whitespace-padded, invalid id" do
+        user = create(:user)
+        user.update_columns(facebook_pixel_id: " pixel-123 ")
+        user.reload
+
+        user.name = "New Name"
+        expect(user.save).to eq(true), user.errors.full_messages.inspect
+        expect(user.reload.facebook_pixel_id).to eq(" pixel-123 ")
       end
     end
 
@@ -1734,7 +2114,9 @@ describe User, :vcr do
         end
 
         it "returns URL to user's avatar" do
-          expect(@user_with_avatar.avatar_url).to match("#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/#{@user_with_avatar.avatar_variant.key}")
+          variant_key = @user_with_avatar.avatar_variant.key
+
+          expect(@user_with_avatar.reload.avatar_url).to match("#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/#{variant_key}")
         end
       end
 
@@ -1781,10 +2163,9 @@ describe User, :vcr do
         blob = ActiveStorage::Blob.create_and_upload!(io: fixture_file_upload("smilie.png"), filename: "smilie.png")
         blob.analyze
         @user.avatar.attach(blob)
+        allow(@user.avatar).to receive(:variant).and_raise(MiniMagick::Error)
 
-        expect(@user).to receive(:avatar_variant).and_raise(MiniMagick::Error)
-
-        expect(@user.avatar_url).to match(@user.avatar.url)
+        expect(@user.avatar_url).to eq(@user.avatar.url)
       end
     end
 
@@ -1888,6 +2269,43 @@ describe User, :vcr do
         @user.save
         expect(@user).to be_invalid
         expect(@user.errors[:base]).to eq ["Please enter a valid meta tag"]
+      end
+    end
+
+    describe "google_meta_tag" do
+      it "allows google_meta_tag to be nil" do
+        @user.google_meta_tag = nil
+        expect(@user).to be_valid
+      end
+
+      it "accepts the tag Google Search Console hands out" do
+        @user.google_meta_tag = '<meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx" />'
+        expect(@user.google_meta_tag.length).to be <= 100
+        expect(@user).to be_valid
+      end
+
+      it "accepts a single-quoted tag" do
+        @user.google_meta_tag = "<meta name='google-site-verification' content='Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx' />"
+        expect(@user).to be_valid
+      end
+
+      it "fails the validation when the name is not google-site-verification" do
+        @user.google_meta_tag = '<meta name="facebook-domain-verification" content="y5fgkbh7x91y5tnt6yt3sttk" />'
+        expect(@user).not_to be_valid
+        expect(@user.errors[:base]).to eq ["Please enter a valid meta tag"]
+      end
+
+      it "fails the validation when markup is smuggled around the tag" do
+        @user.google_meta_tag = '<script>var x = 1</script><meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx" />'
+        expect(@user).not_to be_valid
+        expect(@user.errors[:base]).to eq ["Please enter a valid meta tag"]
+      end
+
+      it "validates google_meta_tag length is less than or equal to 100" do
+        @user.google_meta_tag = %(<meta name="google-site-verification" content="#{"A" * 60}" />)
+        expect(@user.google_meta_tag.length).to be > 100
+        expect(@user).not_to be_valid
+        expect(@user.errors[:google_meta_tag]).to eq ["is too long (maximum is 100 characters)"]
       end
     end
 
@@ -2078,6 +2496,29 @@ describe User, :vcr do
     it "queues product caching invalidation worker for all user products" do
       expect(InvalidateProductCacheWorker).to receive(:perform_bulk).with([[@product_1.id], [@product_2.id]])
       @user.clear_products_cache
+    end
+
+    it "reports instead of raising when Redis is unreachable" do
+      error = RedisClient::CannotConnectError.new("unreachable")
+      allow(InvalidateProductCacheWorker).to receive(:perform_bulk).and_raise(error)
+      expect(ErrorNotifier).to receive(:notify).with(error, user_id: @user.id)
+
+      expect { @user.clear_products_cache }.not_to raise_error
+    end
+
+    it "keeps the seller's save when the enqueue cannot reach Redis" do
+      allow(InvalidateProductCacheWorker).to receive(:perform_bulk).and_raise(Redis::CannotConnectError)
+      allow(ErrorNotifier).to receive(:notify)
+
+      @user.update!(name: "Renamed")
+
+      expect(@user.reload.name).to eq("Renamed")
+    end
+
+    it "still raises an unrelated error" do
+      allow(InvalidateProductCacheWorker).to receive(:perform_bulk).and_raise(NoMethodError)
+
+      expect { @user.clear_products_cache }.to raise_error(NoMethodError)
     end
   end
 
@@ -2897,6 +3338,11 @@ describe User, :vcr do
       expect(user.facebook_meta_tag).to eq '<meta name="facebook-domain-verification" content="d7h0sdcqc7pkv613s1zc6j0oel" />'
     end
 
+    it "strips google_meta_tag" do
+      user = create(:user, google_meta_tag: '  <meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx" />  ')
+      expect(user.google_meta_tag).to eq '<meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx" />'
+    end
+
     it "strips google_analytics_id" do
       user = create(:user, google_analytics_id: " G-12345678 ")
       expect(user.google_analytics_id).to eq "G-12345678"
@@ -2943,6 +3389,61 @@ describe User, :vcr do
       user.confirm
 
       expect(UpdatePurchaseEmailToMatchAccountWorker).to have_enqueued_sidekiq_job(user.id)
+    end
+  end
+
+  describe "#after_confirmation" do
+    it "attaches guest purchases made with the confirmed email" do
+      user = create(:unconfirmed_user)
+      guest_purchase = create(:purchase, email: user.email)
+      other_buyer_purchase = create(:purchase, email: user.email, purchaser: create(:user))
+
+      user.confirm
+      expect(AttachPastPurchasesToUserWorker).to have_enqueued_sidekiq_job(user.id, user.email)
+      AttachPastPurchasesToUserWorker.drain
+
+      expect(guest_purchase.reload.purchaser).to eq(user)
+      expect(other_buyer_purchase.reload.purchaser).not_to eq(user)
+    end
+
+    it "attaches guest purchases made with the new address only when a changed email is reconfirmed" do
+      user = create(:user, email: "old@example.com")
+      guest_purchase = create(:purchase, email: "new@example.com", purchaser: nil)
+
+      user.update!(email: "new@example.com")
+      expect(user.reload.unconfirmed_email).to eq("new@example.com")
+      expect(AttachPastPurchasesToUserWorker).not_to have_enqueued_sidekiq_job(user.id, "new@example.com")
+
+      user.confirm
+      expect(AttachPastPurchasesToUserWorker).to have_enqueued_sidekiq_job(user.id, "new@example.com")
+      AttachPastPurchasesToUserWorker.drain
+
+      expect(guest_purchase.reload.purchaser).to eq(user)
+    end
+
+    [false, true].each do |affiliate_requests_processed|
+      it "clears the reset token before queuing the attach job when the account's stored data no longer passes validation (affiliate requests processed: #{affiliate_requests_processed})" do
+        user = create(:unconfirmed_user, pre_signup_affiliate_request_processed: affiliate_requests_processed)
+        user.update_column(:payment_address, "not-an-email")
+        user.send_reset_password_instructions
+        expect(user.reload.reset_password_token).to be_present
+        guest_purchase = create(:purchase, email: user.email, purchaser: nil)
+        token_when_queued = :not_queued
+        allow(AttachPastPurchasesToUserWorker).to receive(:perform_async).and_wrap_original do |original, *args|
+          token_when_queued = User.find(user.id).reset_password_token
+          original.call(*args)
+        end
+
+        user.confirm
+
+        expect(user.reload).to be_confirmed
+        expect(user.pre_signup_affiliate_request_processed).to be(true)
+        expect(user.reset_password_token).to be_nil
+        expect(user.reset_password_sent_at).to be_nil
+        expect(token_when_queued).to be_nil
+        AttachPastPurchasesToUserWorker.drain
+        expect(guest_purchase.reload.purchaser).to eq(user)
+      end
     end
   end
 
@@ -3208,6 +3709,8 @@ describe User, :vcr do
     let!(:active_access_token_of_another_user) { create("doorkeeper/access_token", application: oauth_application, scopes: "mobile_api") }
 
     it "invalidates all active sessions of the user and revokes active access tokens that are used to authorize the user in the mobile application" do
+      expect(OauthApplication.where(uid: OauthApplication::LEGACY_MOBILE_API_OAUTH_APPLICATION_UID)).not_to exist
+
       travel_to(DateTime.current) do
         expect do
           user.invalidate_active_sessions!
@@ -3215,6 +3718,40 @@ describe User, :vcr do
          .and change { active_access_token_one.reload.revoked_at }.from(nil).to(DateTime.current)
          .and change { active_access_token_two.reload.revoked_at }.from(nil).to(DateTime.current)
 
+        expect(active_access_token_of_another_user.reload.revoked_at).to be_nil
+      end
+    end
+
+    context "when the user also signed in through the legacy mobile application" do
+      let(:legacy_oauth_application) { create(:oauth_application, uid: OauthApplication::LEGACY_MOBILE_API_OAUTH_APPLICATION_UID) }
+      let!(:legacy_access_token) { create("doorkeeper/access_token", application: legacy_oauth_application, resource_owner_id: user.id, scopes: "mobile_api creator_api") }
+      let!(:legacy_access_token_of_another_user) { create("doorkeeper/access_token", application: legacy_oauth_application, scopes: "mobile_api creator_api") }
+      let!(:third_party_access_token) { create("doorkeeper/access_token", application: create(:oauth_application, scopes: "mobile_api"), resource_owner_id: user.id, scopes: "mobile_api") }
+
+      it "revokes the user's tokens for both mobile applications and leaves other applications and users alone" do
+        travel_to(DateTime.current) do
+          expect do
+            user.invalidate_active_sessions!
+          end.to change { legacy_access_token.reload.revoked_at }.from(nil).to(DateTime.current)
+           .and change { active_access_token_one.reload.revoked_at }.from(nil).to(DateTime.current)
+
+          expect(legacy_access_token_of_another_user.reload.revoked_at).to be_nil
+          expect(active_access_token_of_another_user.reload.revoked_at).to be_nil
+          expect(third_party_access_token.reload.revoked_at).to be_nil
+        end
+      end
+    end
+
+    context "when only the legacy mobile application has a record" do
+      let(:oauth_application) { create(:oauth_application, uid: OauthApplication::LEGACY_MOBILE_API_OAUTH_APPLICATION_UID) }
+
+      it "revokes the user's legacy mobile application tokens" do
+        expect(OauthApplication.where(uid: OauthApplication::MOBILE_API_OAUTH_APPLICATION_UID)).not_to exist
+
+        user.invalidate_active_sessions!
+
+        expect(active_access_token_one.reload.revoked_at).to be_present
+        expect(active_access_token_two.reload.revoked_at).to be_present
         expect(active_access_token_of_another_user.reload.revoked_at).to be_nil
       end
     end
@@ -3248,6 +3785,16 @@ describe User, :vcr do
           user.invalidate_browser_sessions!
         end.to change { user.reload.last_active_sessions_invalidated_at }.from(nil).to(DateTime.current)
          .and not_change { active_access_token.reload.revoked_at }
+      end
+    end
+
+    it "updates the timestamp when the stored data no longer passes validation" do
+      user.update_column(:payment_address, "not-an-email")
+
+      freeze_time do
+        user.invalidate_browser_sessions!
+
+        expect(user.reload.last_active_sessions_invalidated_at).to eq(DateTime.current)
       end
     end
   end
@@ -3307,6 +3854,57 @@ describe User, :vcr do
     end
   end
 
+  describe "after_commit callback to enqueue GenerateAvatarVariantJob" do
+    let(:user) { create(:user) }
+
+    def attach_avatar
+      user.avatar.attach(io: fixture_file_upload("smilie.png"), filename: "smilie.png")
+    end
+
+    it "schedules GenerateAvatarVariantJob once a new avatar is committed" do
+      attach_avatar
+
+      expect(GenerateAvatarVariantJob.jobs.size).to eq(1)
+      expect(GenerateAvatarVariantJob).to have_enqueued_sidekiq_job(user.id)
+    end
+
+    it "schedules GenerateAvatarVariantJob only after the avatar file is uploaded" do
+      uploaded_when_enqueued = nil
+      allow(GenerateAvatarVariantJob).to receive(:perform_async) do
+        uploaded_when_enqueued = user.avatar.blob.service.exist?(user.avatar.key)
+      end
+
+      attach_avatar
+
+      expect(uploaded_when_enqueued).to be(true)
+    end
+
+    it "does not schedule GenerateAvatarVariantJob when something other than the avatar changes" do
+      attach_avatar
+      GenerateAvatarVariantJob.jobs.clear
+
+      user.update!(name: "Renamed")
+
+      expect(GenerateAvatarVariantJob.jobs.size).to eq(0)
+    end
+
+    it "does not schedule GenerateAvatarVariantJob when the avatar is removed" do
+      attach_avatar
+      GenerateAvatarVariantJob.jobs.clear
+
+      user.avatar = nil
+      user.save!
+
+      expect(GenerateAvatarVariantJob.jobs.size).to eq(0)
+    end
+
+    it "does not fail the save when Redis is unreachable" do
+      allow(GenerateAvatarVariantJob).to receive(:perform_async).and_raise(RedisClient::CannotConnectError)
+
+      expect { attach_avatar }.not_to raise_error
+    end
+  end
+
   describe "after_commit callback to enqueue GenerateSubscribePreviewJob" do
     before do
       allow_any_instance_of(User).to receive(:generate_subscribe_preview).and_call_original
@@ -3320,6 +3918,13 @@ describe User, :vcr do
       @user.seller_profile.save!
       @user.save!
       GenerateSubscribePreviewJob.jobs.clear
+    end
+
+    it "does not fail the save when Redis is unreachable" do
+      allow(GenerateSubscribePreviewJob).to receive(:perform_async).and_raise(RedisClient::CannotConnectError)
+      @user.update!(name: "Renamed")
+      @user.subscribe_preview.attach(io: File.open(Rails.root.join("spec", "support", "fixtures", "subscribe_preview.png")), filename: "b.png", content_type: "image/png")
+      expect { @user.save! }.not_to raise_error
     end
 
     it "does not schedule GenerateSubscribePreviewJob when email changes" do
@@ -3417,6 +4022,46 @@ describe User, :vcr do
       @user.save!
       expect(CreateStripeApplePayDomainWorker.jobs.size).to eq(0)
       expect(DeleteStripeApplePayDomainWorker.jobs.size).to eq(0)
+    end
+  end
+
+  describe "after_save callback to enqueue SyncStripeBusinessProfileUrlJob" do
+    let(:user) { create(:user, username: "oldusername") }
+
+    before { user }
+
+    it "enqueues the sync only after the rename commits" do
+      User.transaction do
+        user.update!(username: "newusername")
+
+        expect(SyncStripeBusinessProfileUrlJob.jobs.size).to eq(0)
+      end
+
+      expect(SyncStripeBusinessProfileUrlJob.jobs.size).to eq(1)
+      expect(SyncStripeBusinessProfileUrlJob).to have_enqueued_sidekiq_job(user.id)
+    end
+
+    it "does not enqueue the sync when the rename rolls back" do
+      User.transaction do
+        user.update!(username: "newusername")
+        raise ActiveRecord::Rollback
+      end
+
+      expect(SyncStripeBusinessProfileUrlJob.jobs.size).to eq(0)
+    end
+
+    it "does not enqueue the sync when the username is unchanged" do
+      user.update!(name: "New name")
+
+      expect(SyncStripeBusinessProfileUrlJob.jobs.size).to eq(0)
+    end
+
+    it "does not enqueue the sync when the first username is set" do
+      seller = create(:user, username: nil)
+
+      seller.update!(username: "firstusername")
+
+      expect(SyncStripeBusinessProfileUrlJob.jobs.size).to eq(0)
     end
   end
 
@@ -3737,10 +4382,67 @@ describe User, :vcr do
       expect(user.reload.eligible_for_instant_payouts?).to eq(false)
     end
 
-    it "returns false for a Stripe Connect seller, whose account #stripe_account never returns" do
-      merchant_account.update!(json_data: { meta: { stripe_connect: "true" } })
+    context "when the seller only has a connected Stripe account" do
+      before do
+        # A migrated seller: Connect routing is what makes their connected account the payout
+        # destination, and #stripe_account never returns for them again.
+        Feature.activate_user(:merchant_migration, user)
+      end
+      after { Feature.deactivate_user(:merchant_migration, user) }
 
-      expect(user.reload.eligible_for_instant_payouts?).to eq(false)
+      let!(:merchant_account) do
+        create(:merchant_account_stripe_connect, user:, created_at: 90.days.ago)
+      end
+
+      it "returns true when the connected account is seasoned" do
+        expect(user.stripe_account).to be_nil
+        expect(StripePayoutProcessor.get_payout_details(user, []).first).to eq(merchant_account)
+        expect(user.eligible_for_instant_payouts?).to eq(true)
+      end
+
+      it "returns false while the connected account is younger than 60 days" do
+        merchant_account.update!(created_at: 59.days.ago)
+
+        expect(user.reload.eligible_for_instant_payouts?).to eq(false)
+      end
+
+      it "returns false when Connect routing is disabled" do
+        allow(user).to receive(:has_stripe_account_connected?).and_return(false)
+
+        expect(StripePayoutProcessor.get_payout_details(user, []).first).to be_nil
+        expect(user.eligible_for_instant_payouts?).to eq(false)
+      end
+
+      [:deleted_at, :charge_processor_deleted_at].each do |retirement_attribute|
+        it "returns false when a Stripe-held balance routes to an account with #{retirement_attribute}" do
+          retired_account = create(:merchant_account, user:, created_at: 90.days.ago, retirement_attribute => Time.current)
+          balance = create(:balance, user:, merchant_account: retired_account)
+
+          expect(user.stripe_account).to be_nil
+          expect(retired_account.holder_of_funds).to eq(HolderOfFunds::STRIPE)
+          expect(StripePayoutProcessor.is_balance_payable(balance)).to eq(true)
+          expect(StripePayoutProcessor.get_payout_details(user, [balance]).first).to eq(retired_account)
+          expect(user.eligible_for_instant_payouts?).to eq(false)
+        end
+      end
+
+      # Read through the processor's filter: a balance it drops never names a destination, so the
+      # claim keeps nothing and the payout is created on the seasoned connected account.
+      it "does not gate on a Stripe-held balance the processor cannot pay out" do
+        retired_account = create(:merchant_account, user:, created_at: 90.days.ago, deleted_at: Time.current)
+        balance = create(:balance, user:, merchant_account: retired_account, holding_currency: Currency::EUR)
+        allow(StripePayoutProcessor).to receive(:pay_out_currencies).and_return([])
+
+        expect(StripePayoutProcessor.is_balance_payable(balance)).to eq(false)
+        expect(user.eligible_for_instant_payouts?).to eq(true)
+      end
+
+      it "does not block on a retired account whose balance was already paid" do
+        retired_account = create(:merchant_account, user:, created_at: 90.days.ago, deleted_at: Time.current)
+        create(:balance, user:, merchant_account: retired_account, state: "paid")
+
+        expect(user.eligible_for_instant_payouts?).to eq(true)
+      end
     end
 
     it "returns false for a seller paid through PayPal, with no Stripe account to season" do
@@ -3750,33 +4452,42 @@ describe User, :vcr do
       expect(user.reload.eligible_for_instant_payouts?).to eq(false)
     end
 
-    # The payout is created on whichever account StripePayoutProcessor.get_payout_details picks,
-    # which can be the connected account, so seasoning the managed one alone is not enough.
+    # Only the accounts StripePayoutProcessor.destination_merchant_account can return for this
+    # seller have to season: a connected account Connect routing cannot select is not a destination,
+    # so gating on it rejected a seller whose payout is created on the managed account.
     context "when the seller also holds a connected Stripe account" do
-      it "returns false while the connected account is younger than 60 days" do
-        create(:merchant_account_stripe_connect, user:, created_at: 10.days.ago)
+      let!(:connected_account) { create(:merchant_account_stripe_connect, user:, created_at: 1.day.ago) }
 
-        expect(user.reload.eligible_for_instant_payouts?).to eq(false)
-      end
+      after { Feature.deactivate_user(:merchant_migration, user) }
 
-      it "returns true once both accounts are seasoned" do
-        create(:merchant_account_stripe_connect, user:, created_at: 90.days.ago)
+      it "does not gate on the connected account while Connect routing cannot select it" do
+        expect(user.has_stripe_account_connected?).to eq(false)
+        expect(StripePayoutProcessor.destination_merchant_account(user, [])).to eq(merchant_account)
 
         expect(user.reload.eligible_for_instant_payouts?).to eq(true)
       end
 
-      # The seasoned managed account must not lend its age to a different rail: a fresh
-      # connected account is a new destination, not a replacement for the managed one.
-      it "returns false for a fresh connected account even though the managed one is seasoned" do
-        create(:merchant_account_stripe_connect, user:, created_at: 1.day.ago)
+      it "gates on the connected account once Connect routing selects it" do
+        Feature.activate_user(:merchant_migration, user)
+
+        expect(user.has_stripe_account_connected?).to eq(true)
+        expect(StripePayoutProcessor.destination_merchant_account(user, [])).to eq(connected_account)
 
         expect(user.reload.eligible_for_instant_payouts?).to eq(false)
       end
 
+      it "returns true once the connected account Connect routing selects is seasoned" do
+        Feature.activate_user(:merchant_migration, user)
+        connected_account.update!(created_at: 90.days.ago)
+
+        expect(user.reload.eligible_for_instant_payouts?).to eq(true)
+      end
+
       it "returns true when a fresh connected account replaced an older retired connected one" do
-        create(:merchant_account_stripe_connect, user:, created_at: 90.days.ago)
-          .delete_charge_processor_account!
+        connected_account.update!(created_at: 90.days.ago)
+        connected_account.delete_charge_processor_account!
         create(:merchant_account_stripe_connect, user:, created_at: 1.day.ago)
+        Feature.activate_user(:merchant_migration, user)
 
         expect(user.reload.eligible_for_instant_payouts?).to eq(true)
       end
@@ -3987,6 +4698,13 @@ describe User, :vcr do
 
     it "returns the payout threshold" do
       user.payout_threshold_cents = 20_000
+      expect(user.minimum_payout_amount_cents).to eq(20_000)
+    end
+
+    it "coerces a threshold stored as a string" do
+      # json_data stores whatever its writer was handed, and form-encoded settings
+      # requests hand it a string, so a stored threshold can be one.
+      user.payout_threshold_cents = "20000"
       expect(user.minimum_payout_amount_cents).to eq(20_000)
     end
 
@@ -4229,6 +4947,106 @@ describe User, :vcr do
         expect(user.eligible_to_send_emails?).to eq(false)
       end
 
+      it "returns false for a raw email_sending_override with no parent account" do
+        user.update!(email_sending_override: true)
+        expect(user.eligible_to_send_emails?).to eq(false)
+      end
+
+      context "with a granted email sending override" do
+        let(:admin_user) { create(:admin_user) }
+        let(:parent) { create(:user, verified: true) }
+        let!(:membership) { create(:team_membership, user: parent, seller: user, role: TeamMembership::ROLE_ADMIN) }
+
+        before do
+          create(:payment_completed, user: parent)
+          user.grant_email_sending_override!(parent:, author: admin_user)
+        end
+
+        it "returns true without sales or a completed payment" do
+          expect(user.sales_cents_total).to eq(0)
+          expect(user.eligible_to_send_emails?).to eq(true)
+        end
+
+        it "returns false when the user is suspended" do
+          user.flag_for_fraud(author_id: admin_user.id)
+          user.suspend_for_fraud(author_id: admin_user.id)
+          expect(user.eligible_to_send_emails?).to eq(false)
+          expect(user.email_sending_override_active?).to eq(false)
+        end
+
+        it "returns false when the user is flagged for fraud" do
+          user.flag_for_fraud(author_id: admin_user.id)
+          expect(user.eligible_to_send_emails?).to eq(false)
+          expect(user.email_sending_override_active?).to eq(false)
+        end
+
+        it "returns false when the user is flagged for a terms-of-service violation" do
+          user.flag_for_tos_violation(author_id: admin_user.id, product_id: create(:product, user:).id)
+          expect(user.reload).to be_flagged_for_tos_violation
+          expect(user.eligible_to_send_emails?).to eq(false)
+          expect(user.email_sending_override_active?).to eq(false)
+        end
+
+        it "returns false once the parent's admin membership is removed" do
+          membership.update_as_deleted!
+          expect(user.eligible_to_send_emails?).to eq(false)
+        end
+
+        it "returns false once the parent is no longer verified" do
+          parent.update!(verified: false)
+          expect(user.eligible_to_send_emails?).to eq(false)
+        end
+
+        it "returns false once the parent is flagged" do
+          # The state machine refuses to flag a verified user, so flag first and re-verify.
+          parent.update!(verified: false)
+          parent.flag_for_fraud(author_id: admin_user.id)
+          parent.update!(verified: true)
+          expect(parent.reload).to be_flagged_for_fraud
+          expect(user.eligible_to_send_emails?).to eq(false)
+        end
+
+        it "returns false once the parent is suspended" do
+          parent.update!(verified: false)
+          parent.flag_for_fraud(author_id: admin_user.id)
+          parent.suspend_for_fraud(author_id: admin_user.id)
+          parent.update!(verified: true)
+          expect(parent.reload).to be_suspended
+          expect(user.eligible_to_send_emails?).to eq(false)
+        end
+
+        it "returns false once the parent account is deleted" do
+          parent.mark_deleted!
+          expect(user.eligible_to_send_emails?).to eq(false)
+        end
+
+        %i[merchant_account_stripe_connect merchant_account_paypal].each do |merchant_account_factory|
+          it "returns false once the parent has no completed payout, despite a successful sale through #{merchant_account_factory}" do
+            merchant_account = create(merchant_account_factory, user: parent)
+            create(:purchase, seller: parent, link: create(:product, user: parent), merchant_account:)
+            parent.payments.update_all(state: "failed")
+
+            expect(parent.send(:has_completed_payouts?)).to eq(true)
+            expect(parent.payments.completed.exists?).to eq(false)
+            expect(user.email_sending_override_active?).to eq(false)
+            expect(user.eligible_to_send_emails?).to eq(false)
+          end
+        end
+
+        it "returns false when the override is switched off with a string or integer" do
+          ["false", "0", 0].each do |value|
+            user.update!(email_sending_override: value)
+            expect(user.reload.eligible_to_send_emails?).to eq(false)
+            user.update!(email_sending_override: true)
+          end
+        end
+
+        it "returns false after the override is revoked" do
+          user.revoke_email_sending_override!(author: admin_user)
+          expect(user.reload.eligible_to_send_emails?).to eq(false)
+        end
+      end
+
       it "returns false when user has no completed payment" do
         allow(user).to receive(:sales_cents_total).and_return(Installment::MINIMUM_SALES_CENTS_VALUE)
         expect(user.eligible_to_send_emails?).to eq(false)
@@ -4269,6 +5087,225 @@ describe User, :vcr do
         allow(user).to receive(:sales_cents_total).and_return(Installment::MINIMUM_SALES_CENTS_VALUE - 1)
         expect(user.eligible_to_send_emails?).to eq(false)
       end
+    end
+  end
+
+  describe "#grant_email_sending_override!" do
+    let(:brand) { create(:user) }
+    let(:parent) { create(:user, verified: true) }
+    let(:admin_user) { create(:admin_user) }
+    let!(:membership) { create(:team_membership, user: parent, seller: brand, role: TeamMembership::ROLE_ADMIN) }
+
+    before { create(:payment_completed, user: parent) }
+
+    def expect_grant_refused(message, author: admin_user, parent: self.parent)
+      expect do
+        expect { brand.grant_email_sending_override!(parent:, author:) }.to raise_error(ArgumentError, message)
+      end.not_to change { brand.comments.count }
+      expect(brand.reload.email_sending_override?).to eq(false)
+      expect(brand.email_sending_override_parent_id).to be_nil
+    end
+
+    it "turns the override on and records the grantor and parent account" do
+      expect do
+        brand.grant_email_sending_override!(parent:, author: admin_user)
+      end.to change { brand.comments.count }.by(1)
+
+      brand.reload
+      expect(brand.email_sending_override?).to eq(true)
+      expect(brand.email_sending_override_parent_id).to eq(parent.id)
+      expect(brand.email_sending_override_active?).to eq(true)
+      comment = brand.comments.last
+      expect(comment.author_id).to eq(admin_user.id)
+      expect(comment.comment_type).to eq(Comment::COMMENT_TYPE_NOTE)
+      expect(comment.content).to eq("Email sending override granted by #{admin_user.email} on the strength of parent account #{parent.id}.")
+    end
+
+    it "refuses an author who is not a Gumroad team member" do
+      expect_grant_refused("author must be a Gumroad team member", author: create(:user))
+      expect_grant_refused("author must be a Gumroad team member", author: nil)
+    end
+
+    it "refuses a parent that is not a user" do
+      expect_grant_refused("parent must be a User", parent: parent.id)
+    end
+
+    it "refuses a parent with no admin membership on the account" do
+      expect_grant_refused("parent must be an admin of this account", parent: create(:user, verified: true))
+    end
+
+    it "refuses a parent whose membership has a non-admin role" do
+      membership.update!(role: TeamMembership::ROLE_MARKETING)
+      expect_grant_refused("parent must be an admin of this account")
+    end
+
+    it "refuses a parent whose admin membership was removed" do
+      membership.update_as_deleted!
+      expect_grant_refused("parent must be an admin of this account")
+    end
+
+    it "refuses a parent that is not verified" do
+      parent.update!(verified: false)
+      expect_grant_refused(/parent must be verified/)
+    end
+
+    it "refuses a deleted parent" do
+      parent.mark_deleted!
+      expect_grant_refused(/parent must be verified/)
+    end
+
+    it "refuses a parent without a completed payout" do
+      parent.payments.update_all(state: "failed")
+      expect_grant_refused(/parent must be verified, have a completed payout/)
+    end
+
+    %i[merchant_account_stripe_connect merchant_account_paypal].each do |merchant_account_factory|
+      it "refuses a parent whose only payout signal is a successful sale through #{merchant_account_factory}" do
+        parent.payments.update_all(state: "failed")
+        merchant_account = create(merchant_account_factory, user: parent)
+        create(:purchase, seller: parent, link: create(:product, user: parent), merchant_account:)
+
+        # The ordinary seller check still counts that sale; the override requires a completed payout.
+        expect(parent.send(:has_completed_payouts?)).to eq(true)
+        expect(parent.payments.completed.exists?).to eq(false)
+        expect_grant_refused(/parent must be verified, have a completed payout/)
+      end
+    end
+
+    it "refuses a flagged parent" do
+      parent.update!(verified: false)
+      parent.flag_for_fraud(author_id: admin_user.id)
+      parent.update!(verified: true)
+      expect_grant_refused(/not be flagged or suspended/)
+    end
+
+    it "refuses a suspended parent" do
+      parent.update!(verified: false)
+      parent.flag_for_fraud(author_id: admin_user.id)
+      parent.suspend_for_fraud(author_id: admin_user.id)
+      parent.update!(verified: true)
+      expect_grant_refused(/not be flagged or suspended/)
+    end
+
+    it "refuses a flagged or suspended account" do
+      brand.flag_for_fraud(author_id: admin_user.id)
+      expect_grant_refused("account must not be flagged or suspended")
+      brand.suspend_for_fraud(author_id: admin_user.id)
+      expect_grant_refused("account must not be flagged or suspended")
+    end
+
+    it "leaves the override off when the audit comment cannot be saved" do
+      allow_any_instance_of(Comment).to receive(:save!).and_raise(ActiveRecord::RecordInvalid)
+
+      expect { brand.grant_email_sending_override!(parent:, author: admin_user) }.to raise_error(ActiveRecord::RecordInvalid)
+      expect(brand.reload.email_sending_override?).to eq(false)
+      expect(brand.email_sending_override_parent_id).to be_nil
+    end
+
+    it "grants on the current row when called on a stale instance" do
+      brand.grant_email_sending_override!(parent:, author: admin_user)
+      stale = User.find(brand.id)
+      User.find(brand.id).revoke_email_sending_override!(author: admin_user)
+
+      stale.grant_email_sending_override!(parent:, author: admin_user)
+
+      brand.reload
+      expect(brand.email_sending_override_parent_id).to eq(parent.id)
+      expect(brand.email_sending_override_active?).to eq(true)
+      expect(brand.comments.order(:id).last.content).to start_with("Email sending override granted")
+    end
+
+    it "checks the account's current risk state rather than a stale instance's" do
+      stale = User.find(brand.id)
+      User.find(brand.id).flag_for_fraud(author_id: admin_user.id)
+
+      expect do
+        expect { stale.grant_email_sending_override!(parent:, author: admin_user) }.to raise_error(ArgumentError, "account must not be flagged or suspended")
+      end.not_to change { brand.comments.count }
+      expect(brand.reload.email_sending_override?).to eq(false)
+    end
+
+    it "refuses an instance with unsaved changes without writing anything" do
+      brand.name = "Unsaved name"
+
+      expect do
+        expect { brand.grant_email_sending_override!(parent:, author: admin_user) }.to raise_error(RuntimeError, /unpersisted changes/)
+      end.not_to change { brand.comments.count }
+      expect(User.find(brand.id).email_sending_override?).to eq(false)
+    end
+  end
+
+  describe "#revoke_email_sending_override!" do
+    let(:brand) { create(:user) }
+    let(:parent) { create(:user, verified: true) }
+    let(:admin_user) { create(:admin_user) }
+
+    before do
+      create(:team_membership, user: parent, seller: brand, role: TeamMembership::ROLE_ADMIN)
+      create(:payment_completed, user: parent)
+      brand.grant_email_sending_override!(parent:, author: admin_user)
+    end
+
+    it "turns the override off, clears the parent and records who revoked it" do
+      revoker = create(:admin_user)
+      expect do
+        brand.revoke_email_sending_override!(author: revoker)
+      end.to change { brand.comments.count }.by(1)
+
+      brand.reload
+      expect(brand.email_sending_override?).to eq(false)
+      expect(brand.email_sending_override_parent_id).to be_nil
+      expect(brand.email_sending_override_active?).to eq(false)
+      comment = brand.comments.last
+      expect(comment.author_id).to eq(revoker.id)
+      expect(comment.comment_type).to eq(Comment::COMMENT_TYPE_NOTE)
+      expect(comment.content).to eq("Email sending override revoked by #{revoker.email} (parent account #{parent.id}).")
+    end
+
+    it "refuses an author who is not a Gumroad team member" do
+      expect do
+        expect { brand.revoke_email_sending_override!(author: create(:user)) }.to raise_error(ArgumentError, "author must be a Gumroad team member")
+      end.not_to change { brand.comments.count }
+      expect(brand.reload.email_sending_override_active?).to eq(true)
+    end
+
+    it "keeps the override when the audit comment cannot be saved" do
+      allow_any_instance_of(Comment).to receive(:save!).and_raise(ActiveRecord::RecordInvalid)
+
+      expect { brand.revoke_email_sending_override!(author: admin_user) }.to raise_error(ActiveRecord::RecordInvalid)
+      expect(brand.reload.email_sending_override_active?).to eq(true)
+    end
+
+    it "revokes the current row when called on a stale instance" do
+      brand.revoke_email_sending_override!(author: admin_user)
+      stale = User.find(brand.id)
+      User.find(brand.id).grant_email_sending_override!(parent:, author: admin_user)
+
+      stale.revoke_email_sending_override!(author: admin_user)
+
+      brand.reload
+      expect(brand.email_sending_override?).to eq(false)
+      expect(brand.email_sending_override_active?).to eq(false)
+      expect(brand.comments.order(:id).last.content).to eq("Email sending override revoked by #{admin_user.email} (parent account #{parent.id}).")
+    end
+  end
+
+  describe "#email_sending_override" do
+    let(:user) { create(:user) }
+
+    it "casts written values to a boolean" do
+      { true => true, "true" => true, "1" => true, 1 => true,
+        false => false, "false" => false, "0" => false, 0 => false, nil => false, "" => false }.each do |value, expected|
+        user.update!(email_sending_override: value)
+        expect(user.reload.email_sending_override).to be(expected), "#{value.inspect} was read back as #{user.email_sending_override.inspect}"
+        expect(user.email_sending_override?).to be(expected)
+        expect(user.json_data["email_sending_override"]).to be(expected)
+      end
+    end
+
+    it "casts a string already stored in json_data" do
+      user.json_data["email_sending_override"] = "false"
+      expect(user.email_sending_override?).to be(false)
     end
   end
 
@@ -4381,6 +5418,162 @@ describe User, :vcr do
     end
   end
 
+  describe "#has_accessible_communities?" do
+    let!(:user) { create(:user) }
+    let(:product) { create(:product, user:, community_chat_enabled: true) }
+    let(:other_product) { create(:product, community_chat_enabled: true) }
+
+    def expect_parity_with_accessible_communities_ids(expected)
+      expect(user.accessible_communities_ids.any?).to eq(expected)
+      expect(user.has_accessible_communities?).to eq(expected)
+    end
+
+    it "returns false when the user has no communities" do
+      create(:product, user:)
+      create(:purchase, purchaser: user, link: create(:product))
+
+      expect_parity_with_accessible_communities_ids(false)
+    end
+
+    shared_examples "a reachable community" do
+      it "returns true" do
+        expect_parity_with_accessible_communities_ids(true)
+      end
+
+      it "returns false when the product is deleted" do
+        community_product.mark_deleted!
+        expect_parity_with_accessible_communities_ids(false)
+      end
+
+      it "returns false when the product is banned" do
+        community_product.update!(banned_at: Time.current)
+        expect_parity_with_accessible_communities_ids(false)
+      end
+
+      it "returns false when the product is unpublished" do
+        community_product.update!(purchase_disabled_at: Time.current)
+        expect_parity_with_accessible_communities_ids(false)
+      end
+
+      it "returns false when community chat is disabled" do
+        community_product.update!(community_chat_enabled: false)
+        expect_parity_with_accessible_communities_ids(false)
+      end
+
+      it "returns false when the community is deleted" do
+        community.mark_deleted!
+        expect_parity_with_accessible_communities_ids(false)
+      end
+    end
+
+    shared_examples "a purchased community" do
+      include_examples "a reachable community"
+
+      it "returns false when the purchase is not successful" do
+        purchase.update!(purchase_state: "failed")
+        expect_parity_with_accessible_communities_ids(false)
+      end
+    end
+
+    context "when the user owns a community" do
+      let(:community_product) { product }
+      let!(:community) { create(:community, seller: user, resource: product) }
+
+      include_examples "a reachable community"
+
+      it "stops after one query" do
+        expect(count_queries { user.has_accessible_communities? }).to eq(1)
+      end
+    end
+
+    context "when the user bought a product with a community" do
+      let(:community_product) { other_product }
+      let!(:community) { create(:community, seller: other_product.user, resource: other_product) }
+
+      context "with their account" do
+        let!(:purchase) { create(:purchase, purchaser: user, link: other_product) }
+
+        include_examples "a purchased community"
+
+        it "stops after the seller and purchaser lookups" do
+          expect(count_queries { user.has_accessible_communities? }).to eq(2)
+        end
+      end
+
+      context "with their email from another account" do
+        let!(:purchase) { create(:purchase, purchaser: create(:user), email: user.email, link: other_product) }
+
+        include_examples "a purchased community"
+      end
+
+      context "with their email and no account" do
+        let!(:purchase) { create(:purchase, purchaser: nil, email: user.email, link: other_product) }
+
+        include_examples "a purchased community"
+      end
+    end
+
+    context "with a purchase in a given state" do
+      let(:community_product) { other_product }
+      let!(:community) { create(:community, seller: other_product.user, resource: other_product) }
+      let!(:purchase) { create(:purchase, purchaser: user, link: other_product) }
+
+      it "allows a gift receiver leg, by account" do
+        purchase.update!(is_gift_receiver_purchase: true)
+        purchase.update_columns(purchase_state: "gift_receiver_purchase_successful")
+        expect_parity_with_accessible_communities_ids(true)
+      end
+
+      it "allows a gift receiver leg, by email only" do
+        purchase.update!(is_gift_receiver_purchase: true)
+        purchase.update_columns(purchase_state: "gift_receiver_purchase_successful", purchaser_id: nil, email: user.email)
+        expect_parity_with_accessible_communities_ids(true)
+      end
+
+      it "allows a gift sender leg" do
+        purchase.update!(is_gift_sender_purchase: true)
+        expect_parity_with_accessible_communities_ids(true)
+      end
+
+      %w[not_charged preorder_authorization_successful].each do |state|
+        it "allows #{state}" do
+          purchase.update_columns(purchase_state: state)
+          expect_parity_with_accessible_communities_ids(true)
+        end
+      end
+
+      it "denies a refunded purchase" do
+        purchase.update_columns(stripe_refunded: true)
+        expect_parity_with_accessible_communities_ids(false)
+      end
+
+      it "denies a charged back purchase" do
+        purchase.update_columns(chargeback_date: Time.current)
+        expect_parity_with_accessible_communities_ids(false)
+      end
+
+      it "denies a purchase whose access was revoked" do
+        purchase.update!(is_access_revoked: true)
+        expect_parity_with_accessible_communities_ids(false)
+      end
+    end
+
+    it "does not match guest purchases without an email when the user has a nil email" do
+      create(:community, seller: other_product.user, resource: other_product)
+      create(:purchase, purchaser: nil, link: other_product).update_column(:email, nil)
+      user.update_column(:email, nil)
+
+      expect_parity_with_accessible_communities_ids(false)
+    end
+
+    it "runs three LIMIT 1 lookups when nothing matches" do
+      create(:community, seller: other_product.user, resource: other_product)
+
+      expect(count_queries { user.has_accessible_communities? }).to eq(3)
+      expect(count_queries(matching: /LIMIT 1\z/) { user.has_accessible_communities? }).to eq(3)
+    end
+  end
+
   describe "#purchased_small_bets?" do
     let(:user) { create(:user) }
     let(:small_bets_product) { create(:product) }
@@ -4454,6 +5647,94 @@ describe User, :vcr do
       allow(user).to receive(:sales_cents_total).and_return(0)
 
       expect(user.eligible_for_ai_product_generation?).to eq(true)
+    end
+  end
+
+  describe "#can_create_physical_products?" do
+    let(:user) { create(:user, created_at: 91.days.ago) }
+
+    before do
+      user.confirm
+      allow(user).to receive(:sales_cents_total).and_return(100_000)
+      create(:payment_completed, user:)
+    end
+
+    it "returns true for a 90+ day old, paid seller with $1,000+ in sales" do
+      expect(user.can_create_physical_products?).to eq(true)
+    end
+
+    it "returns false under $1,000 in sales" do
+      allow(user).to receive(:sales_cents_total).and_return(99_999)
+      expect(user.can_create_physical_products?).to eq(false)
+    end
+
+    it "returns false for an account younger than 90 days" do
+      user.update!(created_at: 89.days.ago)
+      expect(user.can_create_physical_products?).to eq(false)
+    end
+
+    it "returns false without a completed payout" do
+      user.payments.delete_all
+      expect(user.can_create_physical_products?).to eq(false)
+    end
+
+    it "returns false when not confirmed" do
+      user.update!(confirmed_at: nil)
+      expect(user.can_create_physical_products?).to eq(false)
+    end
+
+    it "returns false when suspended" do
+      user.update!(user_risk_state: :suspended_for_fraud)
+      expect(user.can_create_physical_products?).to eq(false)
+    end
+
+    it "does not query sales for a new account" do
+      user.update!(created_at: 1.day.ago)
+      expect(user).not_to receive(:sales_cents_total)
+      user.can_create_physical_products?
+    end
+
+    context "when the seller was approved under the old manual flag" do
+      let(:user) { create(:user, created_at: 1.day.ago) }
+
+      before do
+        user.payments.delete_all
+        allow(user).to receive(:sales_cents_total).and_return(0)
+        user.update!(DEPRECATED_can_create_physical_products: true)
+      end
+
+      it "keeps the ability without meeting the bar" do
+        expect(user.can_create_physical_products?).to eq(true)
+      end
+
+      it "still loses it on suspension" do
+        user.update!(user_risk_state: :suspended_for_fraud)
+        expect(user.can_create_physical_products?).to eq(false)
+      end
+    end
+
+    context "when the seller already lists a physical product" do
+      let(:user) { create(:user, created_at: 1.day.ago) }
+
+      before do
+        user.payments.delete_all
+        allow(user).to receive(:sales_cents_total).and_return(0)
+        create(:physical_product, user:)
+      end
+
+      it "keeps the ability regardless of the bar" do
+        expect(user.can_create_physical_products?).to eq(true)
+      end
+
+      it "still loses it on suspension" do
+        user.update!(user_risk_state: :suspended_for_fraud)
+        expect(user.can_create_physical_products?).to eq(false)
+      end
+
+      it "ignores deleted physical products" do
+        user.links.each { |l| l.update!(deleted_at: Time.current) }
+        expect(user.can_create_physical_products?).to eq(false)
+      end
     end
   end
 

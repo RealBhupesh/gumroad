@@ -7,10 +7,9 @@
 # renders broken there — this endpoint is how a file becomes displayable: upload it here, then
 # embed the returned `url` in the page HTML.
 #
-# This is also the store agent's image/media ingestion path (upload_media / list_media /
-# delete_media in Ai::StoreAgentApiCatalog). The agent can't do a multipart upload from a chat tool
-# call, so `create` accepts a remote `url` the server downloads itself — SSRF-guarded, magic-byte
-# type-checked, size-capped, and content-moderated in CreatePublicMediaService.
+# This is also an AI agent's image/media ingestion path. An agent can't do a multipart upload from
+# a chat tool call, so `create` accepts a remote `url` the server downloads itself — SSRF-guarded,
+# magic-byte type-checked, size-capped, and content-moderated in CreatePublicMediaService.
 #
 # Files are scoped to the creator (PublicFile with resource = the seller), distinct from the
 # per-product public files the product editor manages.
@@ -27,9 +26,22 @@ class Api::V2::MediaController < Api::V2::BaseController
   # suspended seller should still be able to take their files down.
   before_action(only: [:create]) { render_account_inactive unless current_resource_owner&.account_active? }
 
+  # Usage runs off-request so a large seller's content cannot time out the media list.
   def index
-    files = media_files.order(id: :desc).with_attached_file
-    render_response(true, media: files.map { |file| media_json(file) })
+    files = media_files.order(id: :desc).with_attached_file.to_a
+    report = PublicMediaUsageReport.new(seller: current_resource_owner, public_files: files).call if include_usage?
+    referenced_ids = report["ids"].to_set if report && report["status"] == "ready"
+    media = files.map do |file|
+      json = media_json(file)
+      json[:used] = referenced_ids.include?(file.id) if referenced_ids
+      json
+    end
+    response_data = { media:, limit: CreatePublicMediaService.file_limit_for(current_resource_owner) }
+    if report
+      response_data[:usage_status] = report["status"]
+      response_data[:usage_checked_at] = report["checked_at"] if referenced_ids
+    end
+    render_response(true, **response_data)
   end
 
   def create
@@ -59,6 +71,10 @@ class Api::V2::MediaController < Api::V2::BaseController
   end
 
   private
+    def include_usage?
+      ActiveModel::Type::Boolean.new.cast(params[:include_usage]) == true
+    end
+
     def media_files
       PublicFile.alive.where(seller: current_resource_owner, resource: current_resource_owner)
     end

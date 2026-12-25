@@ -57,6 +57,42 @@ describe FollowersController, inertia: true do
         expect(inertia.props[:has_more]).to be(false)
       end
 
+      it "returns an empty page instead of raising when the requested page is past the last one" do
+        create_list(:active_follower, 5, user: seller)
+
+        get :index, params: { page: "2" }
+
+        expect(response).to be_successful
+        expect(inertia.props[:page]).to eq(2)
+        expect(inertia.props[:followers]).to eq([])
+        expect(inertia.props[:has_more]).to be(false)
+      end
+
+      it "falls back to the first page when the page param is not a page number" do
+        create_list(:active_follower, 5, user: seller)
+
+        get :index, params: { page: "-1" }
+
+        expect(response).to be_successful
+        expect(inertia.props[:page]).to eq(1)
+        expect(inertia.props[:followers].length).to eq(5)
+
+        get :index, params: { page: "abc" }
+
+        expect(response).to be_successful
+        expect(inertia.props[:page]).to eq(1)
+      end
+
+      it "falls back to the first page when the page param is not a scalar" do
+        create_list(:active_follower, 5, user: seller)
+
+        get :index, params: { page: { a: "b" } }
+
+        expect(response).to be_successful
+        expect(inertia.props[:page]).to eq(1)
+        expect(inertia.props[:followers].length).to eq(5)
+      end
+
       it "combines search and pagination" do
         create_list(:follower, 25, user: seller) do |follower, index|
           follower.update!(email: "test#{index}@example.com", confirmed_at: Time.current)
@@ -66,6 +102,61 @@ describe FollowersController, inertia: true do
         expect(inertia.props[:email]).to eq("test")
         expect(inertia.props[:page]).to eq(2)
         expect(inertia.props[:total_count]).to eq(25)
+      end
+
+      context "with more than one page of matching followers" do
+        before do
+          create_list(:active_follower, 21, user: seller) do |follower, index|
+            follower.update!(email: "test#{index}@example.com")
+          end
+        end
+
+        def capture_follower_count_queries(&block)
+          queries = []
+          callback = ->(*, payload) { queries << payload[:sql] if payload[:sql].start_with?("SELECT COUNT(*) FROM `followers`") }
+          ActiveSupport::Notifications.subscribed(callback, "sql.active_record", &block)
+          queries
+        end
+
+        def simulate_partial_reload(only:, reset: nil)
+          request.headers["X-Inertia"] = "true"
+          request.headers["X-Inertia-Partial-Component"] = "Followers/Index"
+          request.headers["X-Inertia-Partial-Data"] = only
+          request.headers["X-Inertia-Reset"] = reset if reset
+        end
+
+        it "logs a page view and counts only the unfiltered total on a full visit" do
+          queries = capture_follower_count_queries do
+            expect { get :index, params: { email: "test" } }.to change { Event.where(event_name: "followers_view").count }.by(1)
+          end
+
+          expect(inertia.props).to include(total_count: 21, has_more: true)
+          expect(queries).to contain_exactly(satisfy { |sql| sql.exclude?("LIKE") })
+        end
+
+        it "skips the page view and every count on a Load more partial reload" do
+          simulate_partial_reload(only: "followers,has_more,page")
+
+          queries = capture_follower_count_queries do
+            expect { get :index, params: { email: "test", page: 2 } }.not_to change { Event.count }
+          end
+
+          expect(inertia.props).to include("followers", "has_more", "page" => 2)
+          expect(inertia.props).not_to have_key("total_count")
+          expect(queries).to be_empty
+        end
+
+        it "skips the page view and every count on a search partial reload" do
+          simulate_partial_reload(only: "followers,has_more,page,email", reset: "followers,has_more")
+
+          queries = capture_follower_count_queries do
+            expect { get :index, params: { email: "test", page: 1 } }.not_to change { Event.count }
+          end
+
+          expect(inertia.props).to include("followers", "has_more", "page" => 1, "email" => "test")
+          expect(inertia.props).not_to have_key("total_count")
+          expect(queries).to be_empty
+        end
       end
     end
 
@@ -102,11 +193,79 @@ describe FollowersController, inertia: true do
         post :create, params: { email: "follower@example.com", seller_id: seller.external_id }
         expect(response).to redirect_to(custom_domain_subscribe_path)
         expect(response).to have_http_status(:see_other)
-        expect(flash[:notice]).to eq("Check your inbox to confirm your follow request.")
+        expect(flash[:notice]).to eq("Check your inbox to confirm your follow request to #{seller.name_or_username}.")
 
         follower = Follower.last
         expect(follower.email).to eq "follower@example.com"
         expect(follower.user).to eq seller
+      end
+
+      it "records a waitlist entry for a product that shows the waitlist" do
+        product = create(:product, user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current)
+
+        expect do
+          post :create, params: { email: "follower@example.com", seller_id: seller.external_id, product_id: product.external_id }, format: :json
+        end.to change { WaitlistEntry.count }.by(1)
+
+        expect(WaitlistEntry.last.product).to eq product
+        expect(WaitlistEntry.last.follower.email).to eq "follower@example.com"
+        expect(response.parsed_body).to eq("success" => true, "message" => "You're on the list for #{seller.name_or_username}'s launch. Check your inbox to confirm.")
+      end
+
+      it "tells a confirmed follower that they are on the waitlist" do
+        product = create(:product, user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current)
+        create(:active_follower, user: seller, email: "follower@example.com")
+
+        post :create, params: { email: "follower@example.com", seller_id: seller.external_id, product_id: product.external_id }, format: :json
+
+        expect(response.parsed_body).to eq("success" => true, "message" => "You're on the list. #{seller.name_or_username} will email you when it launches.")
+      end
+
+      it "follows the seller without a waitlist entry when the product does not show the waitlist" do
+        published_product = create(:product, user: seller, waitlist_enabled: true)
+        product_without_waitlist = create(:product, user: seller, purchase_disabled_at: Time.current)
+        taken_down_product = create(:product, user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current, is_unpublished_by_admin: true)
+
+        expect do
+          post :create, params: { email: "published@example.com", seller_id: seller.external_id, product_id: published_product.external_id }, format: :json
+          expect(response.parsed_body["message"]).to eq("Check your inbox to confirm your follow request to #{seller.name_or_username}.")
+          post :create, params: { email: "off@example.com", seller_id: seller.external_id, product_id: product_without_waitlist.external_id }
+          post :create, params: { email: "takedown@example.com", seller_id: seller.external_id, product_id: taken_down_product.external_id }
+        end.to change { seller.followers.count }.by(3)
+
+        expect(WaitlistEntry.count).to eq 0
+      end
+
+      it "ignores a product that belongs to another seller" do
+        other_product = create(:product, waitlist_enabled: true, purchase_disabled_at: Time.current)
+
+        expect do
+          post :create, params: { email: "follower@example.com", seller_id: seller.external_id, product_id: other_product.external_id }
+        end.not_to change { WaitlistEntry.count }
+
+        expect(Follower.last.user).to eq seller
+      end
+
+      it "ignores a deleted or banned product" do
+        deleted_product = create(:product, user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current, deleted_at: Time.current)
+        banned_product = create(:product, user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current, banned_at: Time.current)
+
+        expect do
+          post :create, params: { email: "deleted@example.com", seller_id: seller.external_id, product_id: deleted_product.external_id }
+          post :create, params: { email: "banned@example.com", seller_id: seller.external_id, product_id: banned_product.external_id }
+        end.to change { seller.followers.count }.by(2)
+
+        expect(WaitlistEntry.count).to eq 0
+      end
+
+      it "records a waitlist entry for the seller's own unpublished product" do
+        unpublished_product = create(:product, user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current)
+
+        expect do
+          post :create, params: { email: "follower@example.com", seller_id: seller.external_id, product_id: unpublished_product.external_id }
+        end.to change { WaitlistEntry.count }.by(1)
+
+        expect(WaitlistEntry.last.product).to eq unpublished_product
       end
 
       it "redirects to subscribe page with alert when email is invalid" do
@@ -189,7 +348,7 @@ describe FollowersController, inertia: true do
 
           expect(response).to redirect_to(custom_domain_subscribe_path)
           expect(response).to have_http_status(:see_other)
-          expect(flash[:notice]).to eq("Check your inbox to confirm your follow request.")
+          expect(flash[:notice]).to eq("Check your inbox to confirm your follow request to #{seller.name_or_username}.")
 
           follower = Follower.last
           expect(follower.email).to eq "follower@example.com"
@@ -285,6 +444,39 @@ describe FollowersController, inertia: true do
           get :confirm, params: { id: unconfirmed_follower.external_id }
         end.to raise_error(ActionController::RoutingError)
       end
+
+      describe "after the seller's newsletter moved to Feature announcements" do
+        let!(:follower_workflow) { create(:follower_workflow, seller:, published_at: 1.week.ago) }
+        # Each confirmation link was sent before the newsletter retired.
+        let!(:pending_follower) { unconfirmed_follower }
+        let!(:cancelled_follower) { create(:active_follower, user: seller).tap(&:mark_deleted!) }
+        let!(:active_follower) { create(:active_follower, user: seller) }
+
+        before do
+          create(:installment_rule, installment: create(:installment, workflow: follower_workflow), delayed_delivery_time: 1.day)
+          FeatureAnnouncementNewsletterCutover.create!(seller:, state: "retired", cutoff_at: 1.day.ago, retired_at: Time.current)
+        end
+
+        it "doesn't confirm or revive the follow, and says the newsletter moved" do
+          [pending_follower, cancelled_follower, active_follower].each do |follower|
+            expect { get :confirm, params: { id: follower.external_id } }.not_to change { follower.reload.attributes.slice("confirmed_at", "deleted_at") }
+
+            expect(response).to redirect_to(seller.profile_url)
+            expect(flash[:alert]).to eq(Follower::RETIRED_NEWSLETTER_MESSAGE)
+            expect(flash[:notice]).to be_nil
+          end
+          expect(SendWorkflowInstallmentWorker.jobs.size).to eq(0)
+        end
+
+        it "still confirms follows of other creators" do
+          other_follower = create(:follower, user: create(:user))
+
+          get :confirm, params: { id: other_follower.external_id }
+
+          expect(other_follower.reload.confirmed_at).to be_present
+          expect(flash[:notice]).to eq("Thanks for the follow!")
+        end
+      end
     end
 
     describe "POST from_embed_form" do
@@ -305,7 +497,8 @@ describe FollowersController, inertia: true do
         expect(response).to be_successful
         expect(inertia.component).to eq("Followers/FromEmbedForm")
         expect(inertia.props[:success]).to be(true)
-        expect(inertia.props[:message]).to eq("Check your inbox to confirm your follow request.")
+        expect(inertia.props[:confirmed]).to be(false)
+        expect(inertia.props[:message]).to eq("Check your inbox to confirm your follow request to #{seller.name_or_username}.")
       end
 
       it "redirects to seller profile with flash warning on failure" do
@@ -313,6 +506,39 @@ describe FollowersController, inertia: true do
         expect(response).to redirect_to(seller.profile_url)
         expect(flash[:warning]).to be_present
         expect(flash[:warning]).to include("Email invalid")
+      end
+
+      it "records a waitlist entry for the seller's own unpublished product" do
+        unpublished_product = create(:product, user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current)
+
+        expect do
+          post :from_embed_form, params: { email: "follower@example.com", seller_id: seller.external_id, product_id: unpublished_product.external_id }
+        end.to change { WaitlistEntry.count }.by(1)
+
+        expect(WaitlistEntry.last.product).to eq unpublished_product
+      end
+
+      it "ignores a deleted or banned product" do
+        deleted_product = create(:product, user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current, deleted_at: Time.current)
+        banned_product = create(:product, user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current, banned_at: Time.current)
+
+        expect do
+          post :from_embed_form, params: { email: "deleted@example.com", seller_id: seller.external_id, product_id: deleted_product.external_id }
+          post :from_embed_form, params: { email: "banned@example.com", seller_id: seller.external_id, product_id: banned_product.external_id }
+        end.to change { seller.followers.count }.by(2)
+
+        expect(WaitlistEntry.count).to eq 0
+      end
+
+      it "takes no new subscriber once the seller's newsletter moved to Feature announcements" do
+        FeatureAnnouncementNewsletterCutover.create!(seller:, state: "retired", cutoff_at: 1.day.ago, retired_at: Time.current)
+
+        post :from_embed_form, params: { email: "follower@example.com", seller_id: seller.external_id }
+        expect(flash[:warning]).to eq(Follower::CreateService::RETIRED_NEWSLETTER_MESSAGE)
+
+        post :from_embed_form, params: { email: "follower@example.com", seller_id: seller.external_id }, format: :json
+        expect(response.parsed_body).to eq("success" => false, "message" => Follower::CreateService::RETIRED_NEWSLETTER_MESSAGE)
+        expect(Follower.where(followed_id: seller.id)).to be_empty
       end
 
       context "when a user is already following the creator using the same email" do
@@ -328,6 +554,7 @@ describe FollowersController, inertia: true do
           expect(response).to be_successful
           expect(inertia.component).to eq("Followers/FromEmbedForm")
           expect(inertia.props[:success]).to be(true)
+          expect(inertia.props[:confirmed]).to be(true)
           expect(inertia.props[:message]).to eq("You are now following #{seller.name_or_username}!")
         end
       end
@@ -366,7 +593,7 @@ describe FollowersController, inertia: true do
           post :from_embed_form, params: { email: "follower@example.com", seller_id: seller.external_id }, format: :json
 
           expect(response).to be_successful
-          expect(response.parsed_body).to eq("success" => true, "message" => "Check your inbox to confirm your follow request.")
+          expect(response.parsed_body).to eq("success" => true, "message" => "Check your inbox to confirm your follow request to #{seller.name_or_username}.")
           follower = Follower.last
           expect(follower.email).to eq("follower@example.com")
           expect(follower.user).to eq(seller)
@@ -379,6 +606,16 @@ describe FollowersController, inertia: true do
           expect(response).to have_http_status(:unprocessable_entity)
           expect(response.parsed_body["success"]).to be(false)
           expect(response.parsed_body["message"]).to include("Email invalid")
+        end
+
+        it "records the waitlist entry and returns the waitlist message" do
+          product = create(:product, user: seller, waitlist_enabled: true, purchase_disabled_at: Time.current)
+
+          expect do
+            post :from_embed_form, params: { email: "follower@example.com", seller_id: seller.external_id, product_id: product.external_id }, format: :json
+          end.to change { WaitlistEntry.count }.by(1)
+
+          expect(response.parsed_body).to eq("success" => true, "message" => "You're on the list for #{seller.name_or_username}'s launch. Check your inbox to confirm.")
         end
 
         it "404s an unknown seller id" do
@@ -435,6 +672,46 @@ describe FollowersController, inertia: true do
           # The bridge relays this as plain text into a sandboxed page, so the URL
           # has to be in the sentence — there is no link element to render.
           expect(response.parsed_body["message"]).to include(custom_domain_subscribe_url(host: unreviewed_seller.subdomain_with_protocol))
+        end
+
+        it "sends a waitlist visitor to the native product page, which can run the challenge" do
+          product = create(:product, user: unreviewed_seller, waitlist_enabled: true, purchase_disabled_at: Time.current)
+
+          expect do
+            post :from_embed_form, params: { email: "follower@example.com", seller_id: unreviewed_seller.external_id, product_id: product.external_id }, format: :json
+          end.to_not change { Follower.count }
+
+          expect(response).to have_http_status(:unprocessable_entity)
+          expect(response.parsed_body["message"]).to include("#{product.long_url}?native=true")
+        end
+
+        it "sends a visitor of the embedded waitlist form to the native product page" do
+          product = create(:product, user: unreviewed_seller, waitlist_enabled: true, purchase_disabled_at: Time.current)
+
+          expect do
+            post :from_embed_form, params: { email: "follower@example.com", seller_id: unreviewed_seller.external_id, product_id: product.external_id }
+          end.to_not change { Follower.count }
+
+          expect(inertia.component).to eq("Followers/FromEmbedForm")
+          expect(inertia.props[:success]).to be(false)
+          expect(inertia.props[:message]).to eq("Please join the waitlist from the product page so we can confirm you're not a bot.")
+          expect(inertia.props[:waitlist_url]).to eq("#{product.long_url}?native=true")
+
+          other_sellers_product = create(:product, user: create(:user), waitlist_enabled: true, purchase_disabled_at: Time.current)
+          post :from_embed_form, params: { email: "follower@example.com", seller_id: unreviewed_seller.external_id, product_id: other_sellers_product.external_id }
+
+          expect(inertia.props[:waitlist_url]).to be_nil
+          expect(inertia.props[:subscribe_url]).to eq(custom_domain_subscribe_url(host: unreviewed_seller.subdomain_with_protocol))
+        end
+
+        it "sends a coffee waitlist visitor to the native coffee page to complete the challenge" do
+          product = create(:product, user: unreviewed_seller, waitlist_enabled: true, purchase_disabled_at: Time.current)
+          product.update_column(:native_type, Link::NATIVE_TYPE_COFFEE)
+
+          post :from_embed_form, params: { email: "follower@example.com", seller_id: unreviewed_seller.external_id, product_id: product.external_id }, format: :json
+
+          expect(response).to have_http_status(:unprocessable_entity)
+          expect(response.parsed_body["message"]).to include("#{product.long_url}?native=true")
         end
 
         # The refusal copy is built from name_or_username, which is never blank:

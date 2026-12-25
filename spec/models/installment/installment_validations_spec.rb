@@ -34,7 +34,28 @@ describe "InstallmentValidations" do
           allow(@installment).to receive(:audience_members_count).and_return(Installment::SENDING_LIMIT + 1)
 
           expect(@installment.valid?).to eq false
-          expect(@installment.errors.full_messages.to_sentence).to eq("<a href='/help/article/269-balance-page' target='_blank' rel='noreferrer'>Sorry, you cannot send out more than 2 emails until you have $100 in total earnings.</a>")
+          expect(@installment.errors.full_messages.to_sentence).to eq("Sorry, you cannot send out more than 2 emails until you have $100 in total earnings.")
+        end
+
+        context "when the sending limit is skipped for a platform-written template" do
+          it "returns true with no errors" do
+            installment = build(:seller_post, seller: @seller)
+            installment.skip_sending_limit = true
+            allow(installment).to receive(:audience_members_count).and_return(Installment::SENDING_LIMIT + 1)
+
+            expect(installment).to be_valid
+            expect(installment.errors.size).to eq(0)
+          end
+        end
+
+        context "for a workflow installment the seller saved for new customers only" do
+          it "keeps the limit" do
+            installment = build(:seller_post, seller: @seller, is_for_new_customers_of_workflow: true)
+            allow(installment).to receive(:audience_members_count).and_return(Installment::SENDING_LIMIT + 1)
+
+            expect(installment).not_to be_valid
+            expect(installment.errors.full_messages.to_sentence).to include("you cannot send out more than 2 emails")
+          end
         end
 
         context "for an abandoned cart workflow installment" do
@@ -56,6 +77,101 @@ describe "InstallmentValidations" do
           expect(@installment.valid?).to eq true
           expect(@installment.errors.full_messages).to eq []
         end
+      end
+
+      context "when seller has an email sending override" do
+        before do
+          parent = create(:user, verified: true)
+          create(:payment_completed, user: parent)
+          create(:team_membership, user: parent, seller: @seller, role: TeamMembership::ROLE_ADMIN)
+          @seller.grant_email_sending_override!(parent:, author: create(:admin_user))
+        end
+
+        it "returns true with no errors despite having less than $100 sales" do
+          installment = build(:installment, seller: @seller)
+          allow(installment).to receive(:audience_members_count).and_return(Installment::SENDING_LIMIT + 1)
+
+          expect(installment).to be_valid
+          expect(installment.errors.full_messages).to eq []
+        end
+
+        it "returns minimum sales error when the seller is flagged" do
+          @seller.flag_for_fraud(author_id: create(:admin_user).id)
+          installment = build(:installment, seller: @seller)
+          allow(installment).to receive(:audience_members_count).and_return(Installment::SENDING_LIMIT + 1)
+
+          expect(installment.valid?).to eq false
+          expect(installment.errors.full_messages.to_sentence).to include("you cannot send out more than 2 emails")
+        end
+      end
+    end
+
+    context "with an email sending override and a real audience over the limit" do
+      let(:brand) { create(:user) }
+      let(:parent) { create(:user, verified: true) }
+      let(:admin_user) { create(:admin_user) }
+      let(:sending_limit_error) { "Sorry, you cannot send out more than #{Installment::SENDING_LIMIT} emails" }
+
+      before do
+        stub_const("Installment::SENDING_LIMIT", 100)
+        create(:team_membership, user: parent, seller: brand, role: TeamMembership::ROLE_ADMIN)
+        create(:payment_completed, user: parent)
+        create_list(:audience_member, Installment::SENDING_LIMIT + 1, seller: brand, follower: {})
+        index_model_records(AudienceMember)
+      end
+
+      it "saves a post from a brand whose override is active" do
+        brand.grant_email_sending_override!(parent:, author: admin_user)
+        post = build(:audience_installment, seller: brand)
+
+        expect(post.audience_members_count(Installment::SENDING_LIMIT + 1)).to eq(Installment::SENDING_LIMIT + 1)
+        expect(post.save).to eq(true)
+      end
+
+      it "skips the audience and sales searches for a brand whose override is active" do
+        brand.grant_email_sending_override!(parent:, author: admin_user)
+        post = build(:audience_installment, seller: brand)
+        allow(AudienceMember).to receive(:filter_count).and_call_original
+        allow(post.user).to receive(:sales_cents_total).and_call_original
+
+        expect(post).to be_valid
+        expect(AudienceMember).not_to have_received(:filter_count)
+        expect(post.user).not_to have_received(:sales_cents_total)
+      end
+
+      it "still runs the audience and sales searches for a raw override without a qualifying parent" do
+        brand.update!(email_sending_override: true)
+        post = build(:audience_installment, seller: brand)
+        allow(AudienceMember).to receive(:filter_count).and_call_original
+        allow(post.user).to receive(:sales_cents_total).and_call_original
+
+        expect(post).not_to be_valid
+        expect(AudienceMember).to have_received(:filter_count)
+        expect(post.user).to have_received(:sales_cents_total)
+      end
+
+      it "keeps the limit for a raw override without a qualifying parent" do
+        brand.update!(email_sending_override: true)
+        post = build(:audience_installment, seller: brand)
+
+        expect(post.save).to eq(false)
+        expect(post.errors.full_messages.to_sentence).to include(sending_limit_error)
+      end
+
+      it "keeps the limit once the override is revoked" do
+        brand.grant_email_sending_override!(parent:, author: admin_user)
+        brand.revoke_email_sending_override!(author: admin_user)
+        post = build(:audience_installment, seller: brand.reload)
+
+        expect(post.save).to eq(false)
+        expect(post.errors.full_messages.to_sentence).to include(sending_limit_error)
+      end
+
+      it "keeps the limit for a seller without an override" do
+        post = build(:audience_installment, seller: brand)
+
+        expect(post.save).to eq(false)
+        expect(post.errors.full_messages.to_sentence).to include(sending_limit_error)
       end
     end
   end

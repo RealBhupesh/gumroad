@@ -48,6 +48,13 @@ class CustomerMailerPreview < ActionMailer::Preview
     CustomerMailer.receipt(purchase&.id)
   end
 
+  # Turns the flag on for the seller it picks, so the preview shows their header and accent.
+  def receipt_seller_branded
+    purchase = Purchase.successful.not_recurring_charge.not_is_gift_sender_purchase.joins(seller: :avatar_attachment).last
+    Feature.activate_user(:seller_branded_receipt, purchase.seller) if purchase
+    CustomerMailer.receipt(purchase&.id)
+  end
+
   def receipt_custom
     purchase = Purchase.joins(:link).where("links.custom_receipt != ''").last
     CustomerMailer.receipt(purchase&.id)
@@ -131,5 +138,13 @@ class CustomerMailerPreview < ActionMailer::Preview
   def files_ready_for_download
     purchase = Purchase.joins(:url_redirect).last
     CustomerMailer.files_ready_for_download(purchase&.id)
+  end
+
+  def zip_ready
+    CustomerMailer.zip_ready(UrlRedirect.where.not(purchase_id: nil).last&.id)
+  end
+
+  def zip_failed
+    CustomerMailer.zip_failed(UrlRedirect.where.not(purchase_id: nil).last&.id)
   end
 end

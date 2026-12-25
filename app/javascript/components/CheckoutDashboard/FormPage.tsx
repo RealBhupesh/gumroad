@@ -12,6 +12,7 @@ import { CartItem } from "$app/components/Checkout/cartState";
 import { CheckoutPreview } from "$app/components/CheckoutDashboard/CheckoutPreview";
 import { Layout, Page } from "$app/components/CheckoutDashboard/Layout";
 import PayPalConnectSection, { PayPalConnect } from "$app/components/CheckoutDashboard/PayPalConnectSection";
+import { type FeeInfo } from "$app/components/FeeInfo";
 import { useLoggedInUser } from "$app/components/LoggedInUser";
 import { WithPreviewSidebar } from "$app/components/PreviewSidebar";
 import { Select } from "$app/components/Select";
@@ -46,6 +47,8 @@ type FormData = {
     tipping_enabled: boolean;
     ach_payments_enabled: boolean;
     gifting_disabled: boolean;
+    link_disabled: boolean;
+    paypal_card_funding_disabled: boolean;
   };
   custom_fields: CustomFieldWithKey[];
 };
@@ -60,24 +63,34 @@ export type FormPageProps = {
     tipping_enabled: boolean;
     ach_payments_enabled: boolean;
     gifting_disabled: boolean;
+    link_disabled: boolean;
+    paypal_card_funding_disabled: boolean;
   };
   cart_item: CartItem | null;
   card_product: CardProduct | null;
   custom_fields: CustomField[];
   products: SimpleProduct[];
   paypal_connect: PayPalConnect;
-  connect_account_fee_info_text: string;
+  connect_account_fee_info: FeeInfo;
 };
 
 const FormPage = ({
   pages,
-  user: { display_offer_code_field, recommendation_type, tipping_enabled, ach_payments_enabled, gifting_disabled },
+  user: {
+    display_offer_code_field,
+    recommendation_type,
+    tipping_enabled,
+    ach_payments_enabled,
+    gifting_disabled,
+    link_disabled,
+    paypal_card_funding_disabled,
+  },
   cart_item,
   card_product,
   custom_fields,
   products,
   paypal_connect,
-  connect_account_fee_info_text,
+  connect_account_fee_info,
 }: FormPageProps) => {
   const loggedInUser = useLoggedInUser();
 
@@ -96,6 +109,8 @@ const FormPage = ({
       tipping_enabled,
       ach_payments_enabled,
       gifting_disabled,
+      link_disabled,
+      paypal_card_funding_disabled,
     },
     custom_fields: custom_fields.map(addKey),
   });
@@ -168,6 +183,8 @@ const FormPage = ({
   const tippingEnabled = form.data.user.tipping_enabled;
   const achPaymentsEnabled = form.data.user.ach_payments_enabled;
   const giftingDisabled = form.data.user.gifting_disabled;
+  const linkDisabled = form.data.user.link_disabled;
+  const paypalCardFundingDisabled = form.data.user.paypal_card_funding_disabled;
 
   const productOptions = React.useMemo(
     () => products.filter((product) => !product.archived).map((product) => ({ id: product.id, label: product.name })),
@@ -197,10 +214,7 @@ const FormPage = ({
                 Learn more
               </a>
             </header>
-            <div>
-              You can add custom fields in your checkout form to get more information from your customers, such as their
-              name or more specific instructions.
-            </div>
+            <div>Ask your customers for more information at checkout, such as their name or specific instructions.</div>
             {customFields.length > 0 ? (
               <Card>
                 {customFields.map((field, i) => (
@@ -336,6 +350,7 @@ const FormPage = ({
               <Label>
                 <Radio
                   checked={displayOfferCodeField}
+                  name={`${uid}-display_offer_code_field`}
                   onChange={(evt) => updateUserData({ display_offer_code_field: evt.target.checked })}
                   disabled={!loggedInUser?.policies.checkout_form.update}
                 />
@@ -344,6 +359,7 @@ const FormPage = ({
               <Label>
                 <Radio
                   checked={!displayOfferCodeField}
+                  name={`${uid}-display_offer_code_field`}
                   onChange={(evt) => updateUserData({ display_offer_code_field: !evt.target.checked })}
                   disabled={!loggedInUser?.policies.checkout_form.update}
                 />
@@ -363,6 +379,7 @@ const FormPage = ({
               <Label>
                 <Radio
                   checked={recommendationType === "no_recommendations"}
+                  name={`${uid}-recommendation_type`}
                   onChange={(evt) => {
                     if (evt.target.checked) updateUserData({ recommendation_type: "no_recommendations" });
                   }}
@@ -372,6 +389,7 @@ const FormPage = ({
               <Label>
                 <Radio
                   checked={recommendationType === "own_products"}
+                  name={`${uid}-recommendation_type`}
                   onChange={(evt) => {
                     if (evt.target.checked) updateUserData({ recommendation_type: "own_products" });
                   }}
@@ -381,6 +399,7 @@ const FormPage = ({
               <Label>
                 <Radio
                   checked={recommendationType === "directly_affiliated_products"}
+                  name={`${uid}-recommendation_type`}
                   onChange={(evt) => {
                     if (evt.target.checked) updateUserData({ recommendation_type: "directly_affiliated_products" });
                   }}
@@ -390,6 +409,7 @@ const FormPage = ({
               <Label>
                 <Radio
                   checked={recommendationType === "gumroad_affiliates_products"}
+                  name={`${uid}-recommendation_type`}
                   onChange={(evt) => {
                     if (evt.target.checked) updateUserData({ recommendation_type: "gumroad_affiliates_products" });
                   }}
@@ -430,22 +450,43 @@ const FormPage = ({
             <header>
               <h2>Payment methods</h2>
             </header>
-            <Switch
-              checked={achPaymentsEnabled}
-              onChange={(e) => updateUserData({ ach_payments_enabled: e.target.checked })}
-              label="Allow customers to pay by bank account (ACH Direct Debit)"
-            />
-            <p className="text-muted">
-              Bank account payments take about 4 business days to clear, and customers only receive their purchase once
-              the payment settles. Not recommended for time-sensitive products. Available to customers in the United
-              States.
-            </p>
+            <div className="space-y-6">
+              <div className="space-y-2">
+                <Switch
+                  checked={achPaymentsEnabled}
+                  onChange={(e) => updateUserData({ ach_payments_enabled: e.target.checked })}
+                  label="Allow customers to pay by bank account (ACH Direct Debit)"
+                />
+                <p className="text-muted">
+                  Bank account payments take about 4 business days to clear, and customers only receive their purchase
+                  once the payment settles. Available to customers in the United States.
+                </p>
+              </div>
+              <div className="space-y-2">
+                <Switch
+                  checked={!linkDisabled}
+                  onChange={(e) => updateUserData({ link_disabled: !e.target.checked })}
+                  label="Offer Stripe Link at checkout"
+                />
+                <p className="text-muted">
+                  Link lets customers save their payment details and pay with one click. Turning it off also removes the
+                  optional "save my information" section Link renders under the card fields.
+                </p>
+              </div>
+              <div className="space-y-2">
+                <Switch
+                  checked={!paypalCardFundingDisabled}
+                  onChange={(e) => updateUserData({ paypal_card_funding_disabled: !e.target.checked })}
+                  label="Show PayPal's debit or credit card button"
+                />
+                <p className="text-muted">
+                  PayPal adds this button next to the PayPal button for customers who would rather pay with a card.
+                </p>
+              </div>
+            </div>
           </section>
           {paypal_connect.show_paypal_connect ? (
-            <PayPalConnectSection
-              paypalConnect={paypal_connect}
-              connectAccountFeeInfoText={connect_account_fee_info_text}
-            />
+            <PayPalConnectSection paypalConnect={paypal_connect} connectAccountFeeInfo={connect_account_fee_info} />
           ) : null}
         </div>
         <CheckoutPreview
@@ -459,7 +500,10 @@ const FormPage = ({
               can_gift: !giftingDisabled,
             },
           }}
-          recommendedProduct={recommendationType !== "no_recommendations" ? cardProduct : undefined}
+          recommendedProduct={
+            recommendationType !== "no_recommendations" ? { ...cardProduct, co_purchase: true } : undefined
+          }
+          stripeLinkEnabled={!linkDisabled}
         />
       </WithPreviewSidebar>
     </Layout>

@@ -171,6 +171,29 @@ describe AffiliateRequestsController, inertia: true do
             expect(affiliate_request).to be_approved
           end
         end
+
+        context "when the request arrives on the creator's custom domain" do
+          before do
+            create(:custom_domain, domain: "store.example1.com", user: creator)
+            @request.host = "store.example1.com"
+          end
+
+          # PROTOCOL is http in the test env, and stubbing it restores the production scheme: what
+          # the example pins is that the confirmation uses the app's protocol rather than the http
+          # the origin sees behind the edge.
+          it "confirms over the app protocol rather than the scheme the origin sees" do
+            stub_const("PROTOCOL", "https")
+
+            post :create, params: { username: creator.username, affiliate_request: { name: "John Doe", email: "john@example.com", promotion_text: "hello" } }
+
+            expect(response.location).to start_with("https://store.example1.com/affiliates?")
+            expect(Rack::Utils.parse_query(URI.parse(response.location).query)).to include(
+              "success" => "true",
+              "requester_has_existing_account" => "false",
+              "email" => "john@example.com"
+            )
+          end
+        end
       end
     end
   end
@@ -309,6 +332,32 @@ describe AffiliateRequestsController, inertia: true do
       sign_in affiliate_request.seller
     end
 
+    it_behaves_like "authorize called for action", :get, :approve do
+      let(:record) { affiliate_request }
+      let(:policy_method) { :update? }
+      let(:request_params) { { id: affiliate_request.external_id } }
+    end
+
+    context "when a team member with the support role is signed in" do
+      let(:seller) { create(:named_seller) }
+      let(:affiliate_request) { create(:affiliate_request, seller:) }
+      let(:support_member) { create(:user) }
+
+      before do
+        create(:team_membership, user: support_member, seller:, role: TeamMembership::ROLE_SUPPORT)
+        cookies.encrypted[:current_seller_id] = seller.id
+        sign_in support_member
+      end
+
+      it "does not approve the request" do
+        expect do
+          get :approve, params: { id: affiliate_request.external_id }
+        end.to_not change { affiliate_request.reload.approved? }.from(false)
+
+        expect(response).to redirect_to(dashboard_url)
+      end
+    end
+
     context "when the affiliate request is not attended yet" do
       it "approves the affiliate request" do
         expect do
@@ -343,6 +392,32 @@ describe AffiliateRequestsController, inertia: true do
 
     before do
       sign_in affiliate_request.seller
+    end
+
+    it_behaves_like "authorize called for action", :get, :ignore do
+      let(:record) { affiliate_request }
+      let(:policy_method) { :update? }
+      let(:request_params) { { id: affiliate_request.external_id } }
+    end
+
+    context "when a team member with the accountant role is signed in" do
+      let(:seller) { create(:named_seller) }
+      let(:affiliate_request) { create(:affiliate_request, seller:) }
+      let(:accountant_member) { create(:user) }
+
+      before do
+        create(:team_membership, user: accountant_member, seller:, role: TeamMembership::ROLE_ACCOUNTANT)
+        cookies.encrypted[:current_seller_id] = seller.id
+        sign_in accountant_member
+      end
+
+      it "does not ignore the request" do
+        expect do
+          get :ignore, params: { id: affiliate_request.external_id }
+        end.to_not change { affiliate_request.reload.ignored? }.from(false)
+
+        expect(response).to redirect_to(dashboard_url)
+      end
     end
 
     context "when the affiliate request is not attended yet" do

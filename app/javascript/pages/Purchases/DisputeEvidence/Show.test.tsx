@@ -3,8 +3,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import * as React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Show is imported statically rather than lazily: it pulls in typia plus the whole ui component
-// tree, and transforming that graph inside a hook exceeds vitest's default hookTimeout.
+// Show is imported statically rather than lazily: it pulls in the whole ui component tree, and transforming that graph inside a hook exceeds vitest's default hookTimeout.
 // See DownloadPage.test.tsx.
 import Show from "$app/pages/Purchases/DisputeEvidence/Show";
 
@@ -162,6 +161,20 @@ describe("DisputeEvidence Show", () => {
     expect(mocks.put.mock.calls[0]?.[1]).toMatchObject({
       dispute_evidence: { customer_communication_file_signed_blob_ids: ["signed-first", "signed-second"] },
     });
+  });
+
+  it.each([
+    ["debit_not_authorized", "The cardholder's bank claims the debit was not authorized by the account holder."],
+    ["some_future_stripe_reason", "This is an uncategorized inquiry for which we have no details."],
+    [null, "This is an uncategorized inquiry for which we have no details."],
+  ])("renders the form for dispute reason %s", async (reason, message) => {
+    mocks.usePage.mockReturnValue({
+      props: { ...pageProps, dispute_evidence: { ...pageProps.dispute_evidence, dispute_reason: reason } },
+    });
+    renderPage();
+
+    expect(await screen.findByText(message, { exact: false })).toBeTruthy();
+    expect(submitButton()).toBeTruthy();
   });
 
   // A seller returning mid-window must be able to revise what they saved, not just read it back.

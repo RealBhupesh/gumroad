@@ -58,6 +58,26 @@ describe CreatorAnalytics::Sales do
       expect(result).to eq(expected_result)
     end
 
+    it "raises rather than returning a truncated walk at the page cap" do
+      stub_const("#{described_class}::ES_MAX_BUCKET_SIZE", 2)
+      stub_const("CreatorAnalytics::Pagination::MAX_PAGES", 1)
+      expect(Purchase).to receive(:search).once.and_call_original
+
+      CreatorAnalytics::Pagination.within_budget do
+        expect { @service.by_product_and_date }.to raise_error(CreatorAnalytics::Pagination::BudgetExceeded)
+      end
+    end
+
+    it "covers every product the seller sells, and no one else's, without a product list" do
+      other_seller_product = create(:product)
+      create(:purchase, link: other_seller_product, created_at: Time.utc(2021, 1, 2))
+      index_model_records(Purchase)
+
+      result = described_class.new(user: @user, products: nil, dates: (Date.new(2021, 1, 1) .. Date.new(2021, 1, 3)).to_a).by_product_and_date
+
+      expect(result).to eq(expected_result)
+    end
+
     context "when user time zone is Pacific Time" do
       let(:user_timezone) { "Pacific Time (US & Canada)" }
 
@@ -323,6 +343,38 @@ describe CreatorAnalytics::Sales, "DST handling" do
 
       expect(result[[product.id, "2025-03-08"]]).to be_present
       expect(result[[product.id, "2025-03-10"]]).to be_present
+    end
+  end
+end
+
+describe CreatorAnalytics::Sales, "refund and chargeback revenue" do
+  [
+    ["ordinary sale", 0, false, false, 10_00],
+    ["partially refunded sale", 3_00, false, false, 7_00],
+    ["fully refunded sale", 10_00, false, false, 0],
+    ["charged-back sale", 0, true, false, 0],
+    ["partially refunded charged-back sale", 3_00, true, false, 0],
+    ["reversed chargeback", 0, true, true, 10_00],
+    ["partially refunded reversed chargeback", 3_00, true, true, 7_00],
+  ].each do |name, refund_cents, charged_back, chargeback_reversed, expected_cents|
+    it "reports the remaining revenue for #{name}" do
+      create(:merchant_account, user: nil) unless MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id)
+      seller = create(:user, timezone: "UTC", email: "seller@example.com", created_at: Time.utc(2025, 1, 1))
+      product = create(:product, user: seller, price_cents: 10_00)
+      purchase = create(:purchase, link: product, email: "buyer@example.com", created_at: Time.utc(2026, 1, 1, 12), ip_country: "Japan", referrer: "https://example.com")
+      if refund_cents.positive?
+        expect(purchase.refund_purchase!(FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -refund_cents), seller.id)).to eq(true)
+      end
+      purchase.update!(chargeback_date: Time.utc(2026, 1, 3), chargeback_reversed:) if charged_back
+      index_model_records(Purchase)
+
+      service = described_class.new(user: seller, products: [product], dates: [Date.new(2026, 1, 1)])
+
+      aggregate_failures do
+        expect(service.by_product_and_date).to eq([product.id, "2026-01-01"] => { count: 1, total: expected_cents })
+        expect(service.by_product_and_country_and_state).to eq([product.id, "Japan", nil] => { count: 1, total: expected_cents })
+        expect(service.by_product_and_referrer_and_date).to eq([product.id, "example.com", "2026-01-01"] => { count: 1, total: expected_cents })
+      end
     end
   end
 end

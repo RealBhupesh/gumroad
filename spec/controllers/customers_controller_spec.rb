@@ -167,6 +167,92 @@ describe CustomersController, :vcr, type: :controller, inertia: true do
       expect(customer_ids[response]).to match_array([purchases.third.external_id, purchases.fourth.external_id])
     end
 
+    it "ignores blank date filters instead of raising" do
+      get :paged, params: { page: 1, created_after: "", created_before: "" }
+
+      expect(response).to be_successful
+      expect(response.parsed_body.deep_symbolize_keys[:customers].size).to eq(3)
+    end
+
+    it "ignores a nested page param instead of raising" do
+      get :paged, params: { page: { a: "1" } }
+
+      expect(response).to be_successful
+      expect(response.parsed_body.deep_symbolize_keys[:customers].size).to eq(3)
+    end
+
+    # `?query[]=x` and `?query[a]=x` reach the service as an Array or ActionController::Parameters,
+    # where the fulltext build's String methods do not exist.
+    { "an array" => ["customer1"], "a hash" => { "a" => "customer1" } }.each do |label, shape|
+      it "ignores a query param that arrives as #{label}" do
+        get :paged, params: { page: 1, query: shape }
+
+        expect(response).to be_successful
+        expect(response.parsed_body.deep_symbolize_keys[:customers].size).to eq(3)
+      end
+    end
+
+    # `?created_after[]=x` / `?created_before[a]=x` reach `TimeZone#parse` as an Array or
+    # ActionController::Parameters and raise TypeError; `?sort[]=a` / `?sort=a` have no `dig`.
+    it "ignores non-scalar date and sort params instead of raising" do
+      get :paged, params: { page: 1, created_after: ["x"], created_before: { "a" => "x" } }
+      expect(response).to be_successful
+      expect(response.parsed_body.deep_symbolize_keys[:customers].size).to eq(3)
+
+      get :paged, params: { page: 1, sort: ["a"] }
+      expect(response).to be_successful
+
+      get :paged, params: { page: 1, sort: "name" }
+      expect(response).to be_successful
+      expect(response.parsed_body.deep_symbolize_keys[:customers].size).to eq(3)
+    end
+
+    it "ignores a non-scalar minimum_license_uses filter instead of raising" do
+      Feature.activate_user(:license_uses_sales_filter, seller)
+      purchases.first.license.update!(uses: 10)
+
+      get :paged, params: { page: 1, minimum_license_uses: ["5"] }
+      expect(response).to be_successful
+      expect(response.parsed_body.deep_symbolize_keys[:customers].size).to eq(3)
+    end
+
+    it "ignores a non-numeric amount filter instead of raising" do
+      seller.update!(currency_type: Currency::EUR)
+      allow(controller).to receive(:get_rate).and_return("1.0")
+
+      get :paged, params: { page: 1, minimum_amount_cents: "1) or (1=1", maximum_amount_cents: "1) or (1=1" }
+
+      expect(response).to be_successful
+      expect(response.parsed_body.deep_symbolize_keys[:customers].size).to eq(3)
+    end
+
+    describe "failure pending filter" do
+      let(:membership_product) { create(:membership_product, user: seller) }
+      let!(:failing_subscription) do
+        create(:membership_purchase, link: membership_product, seller:).subscription.tap do |subscription|
+          travel(1.minute) { create(:membership_purchase, link: membership_product, seller:, subscription:, is_original_subscription_purchase: false, purchase_state: "failed") }
+        end
+      end
+
+      before { index_model_records(Purchase) }
+
+      it "returns only memberships inside the payment retry window" do
+        get :paged, params: { page: 1, failure_pending_only: "true" }
+
+        expect(response).to be_successful
+        body = response.parsed_body.deep_symbolize_keys
+        expect(body[:customers].map { _1[:id] }).to eq([failing_subscription.original_purchase.external_id])
+        expect(body[:customers].first[:subscription][:status]).to eq("pending_failure")
+        expect(body[:count]).to eq(1)
+      end
+
+      it "does not filter when the param is absent" do
+        get :paged, params: { page: 1 }
+
+        expect(response.parsed_body.deep_symbolize_keys[:count]).to eq(7)
+      end
+    end
+
     describe "minimum license uses filter" do
       before do
         purchases.first.license.update!(uses: 10)
@@ -522,6 +608,24 @@ describe CustomersController, :vcr, type: :controller, inertia: true do
         expect(response.parsed_body[3]["type"]).to eq("post")
         expect(response.parsed_body[3]["id"]).to eq @post3.external_id
         expect(response.parsed_body[3]["state"]).to eq "Delivered"
+      end
+
+      # A bounce that overtook the send leaves the row with no timestamp at all.
+      it "returns a post whose email info has no state timestamp" do
+        create(:creator_contacting_customers_email_info, installment: @post1, purchase: @purchase)
+        get :customer_emails, params: { purchase_id: @purchase.external_id }
+        expect(response).to be_successful
+        expect(response.parsed_body[1]["type"]).to eq("post")
+        expect(response.parsed_body[1]["state"]).to eq "Created"
+        expect(response.parsed_body[1]["state_at"]).to be_present
+      end
+
+      it "returns a receipt whose email info has no state timestamp" do
+        create(:customer_email_info, purchase: @purchase)
+        get :customer_emails, params: { purchase_id: @purchase.external_id }
+        expect(response).to be_successful
+        expect(response.parsed_body[0]["state"]).to eq "Created"
+        expect(response.parsed_body[0]["state_at"]).to be_present
       end
     end
 

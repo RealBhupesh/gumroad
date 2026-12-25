@@ -53,12 +53,16 @@ class Api::V2::FilesController < Api::V2::BaseController
 
     return error_400("invalid key") unless key.start_with?(s3_key_prefix)
 
-    raw_parts = Array(params[:parts])
-    unless raw_parts.all? { |p| p.is_a?(ActionController::Parameters) && !p[:part_number].is_a?(Array) && !p[:etag].is_a?(Array) }
-      return error_400("each part must have scalar part_number and etag values")
-    end
+    parts = Array(params[:parts]).map do |part|
+      unless part.is_a?(ActionController::Parameters) && part.key?(:part_number) && part.key?(:etag)
+        return error_400("each part must be an object with part_number and etag")
+      end
 
-    parts = raw_parts.map { |p| { part_number: p[:part_number].to_i, etag: p[:etag].to_s } }
+      return error_400("part_number must be an integer from 1 to 10000") unless valid_part_number?(part[:part_number])
+      return error_400("etag must be a nonempty string or a finite number") unless valid_etag?(part[:etag])
+
+      { part_number: part[:part_number].to_i, etag: part[:etag].to_s }
+    end
 
     Aws::S3::Client.new.complete_multipart_upload(
       bucket: S3_BUCKET,
@@ -68,6 +72,8 @@ class Api::V2::FilesController < Api::V2::BaseController
     )
 
     render json: { success: true, file_url: s3_file_url(key) }
+  rescue Aws::S3::Errors::NoSuchUpload => e
+    render status: :bad_request, json: { status: 400, error: e.message, error_code: "multipart_upload_not_found" }
   rescue Aws::S3::Errors::ServiceError => e
     error_400(e.message)
   end
@@ -90,6 +96,19 @@ class Api::V2::FilesController < Api::V2::BaseController
   end
 
   private
+    def valid_part_number?(value)
+      if value.is_a?(String)
+        return false unless value.match?(/\A[0-9]+\z/)
+        value = value.to_i
+      end
+
+      value.is_a?(Numeric) && value.between?(1, 10_000) && value == value.to_i
+    end
+
+    def valid_etag?(value)
+      (value.is_a?(String) && value.present?) || (value.is_a?(Numeric) && value.finite?)
+    end
+
     def s3_key_prefix
       "attachments/#{current_resource_owner.external_id}/"
     end

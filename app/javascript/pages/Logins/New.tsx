@@ -1,7 +1,7 @@
 import { Link, useForm, usePage } from "@inertiajs/react";
 import * as React from "react";
-import typia from "typia";
 
+import { cast } from "$app/utils/cast";
 import { asyncVoid } from "$app/utils/promise";
 import { AbortError, request, ResponseError } from "$app/utils/request";
 import {
@@ -13,6 +13,7 @@ import {
 
 import { AuthAlert } from "$app/components/AuthAlert";
 import { Layout } from "$app/components/Authentication/Layout";
+import { SlowConnectionNotice } from "$app/components/Authentication/SlowConnectionNotice";
 import { SocialAuth } from "$app/components/Authentication/SocialAuth";
 import { Button } from "$app/components/Button";
 import { PasswordInput } from "$app/components/PasswordInput";
@@ -28,6 +29,8 @@ const PASSKEY_ERROR = "We couldn't sign you in with that passkey. Please try aga
 type PageProps = {
   email: string | null;
   application_name: string | null;
+  application_icon_url: string | null;
+  migration_product_count?: number;
   authenticity_token: string;
   passkey_login_options: PasskeyAuthenticationOptions | null;
   is_gumroad_mobile_app: boolean;
@@ -46,6 +49,8 @@ function LoginPage() {
   const {
     email: initialEmail,
     application_name,
+    application_icon_url,
+    migration_product_count,
     authenticity_token,
     passkey_login_options,
     is_gumroad_mobile_app,
@@ -97,7 +102,7 @@ function LoginPage() {
             accept: "json",
             abortSignal: signal,
           });
-          const optionsResult = typia.assert<{
+          const optionsResult = cast<{
             success: boolean;
             options?: PasskeyAuthenticationOptions;
             error_message?: string;
@@ -119,7 +124,7 @@ function LoginPage() {
           data: { credential, next },
           abortSignal: signal,
         });
-        const loginResult = typia.assert<{ success: boolean; redirect_location?: string; error_message?: string }>(
+        const loginResult = cast<{ success: boolean; redirect_location?: string; error_message?: string }>(
           await loginResponse.json(),
         );
         if (!loginResponse.ok || !loginResult.success || !loginResult.redirect_location) {
@@ -160,17 +165,54 @@ function LoginPage() {
     return () => controller.abort();
   }, [passkeyLoginEnabled, passkey_login_options, runPasskeyLogin]);
 
+  // The app's own webview keeps the full page it was built around.
+  const connecting =
+    application_name && application_icon_url && migration_product_count === undefined && !is_gumroad_mobile_app
+      ? { name: application_name, iconUrl: application_icon_url }
+      : null;
+
   return (
     <Layout
-      header={<h1>{application_name ? `Connect ${application_name} to Gumroad` : "Log in"}</h1>}
-      headerActions={<Link href={Routes.signup_path({ next })}>Sign up</Link>}
+      application={connecting ?? undefined}
+      header={
+        connecting ? (
+          <>
+            <h1 className="text-xl">
+              Connect <strong>{connecting.name}</strong> to Gumroad
+            </h1>
+            <p>Log in to your Gumroad account to continue.</p>
+          </>
+        ) : (
+          <h1>
+            {migration_product_count !== undefined
+              ? `Log in to import your ${migration_product_count === 1 ? "product" : "products"}`
+              : application_name
+                ? `Connect ${application_name} to Gumroad`
+                : "Log in"}
+          </h1>
+        )
+      }
+      headerActions={
+        connecting ? (
+          <p>
+            New to Gumroad? <Link href={Routes.signup_path({ next })}>Sign up</Link>
+          </p>
+        ) : (
+          <Link href={Routes.signup_path({ next })}>Sign up</Link>
+        )
+      }
+      migration={
+        migration_product_count !== undefined
+          ? { productCount: migration_product_count, applicationName: application_name }
+          : undefined
+      }
     >
       <form onSubmit={handleSubmit}>
-        <SocialAuth />
+        <SocialAuth compact={!!connecting} />
         <Separator>
           <span>or</span>
         </Separator>
-        <section className="grid gap-8 py-12">
+        <section className={connecting ? "grid gap-6 pt-6" : "grid gap-8 py-12"}>
           <AuthAlert />
           <Fieldset>
             <FieldsetTitle>
@@ -178,7 +220,12 @@ function LoginPage() {
             </FieldsetTitle>
             <Input
               id={`${uid}-email`}
-              type="email"
+              // The server also accepts a username here, so a browser's email validation must not block it.
+              type="text"
+              inputMode="email"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               value={form.data.user.login_identifier}
               onChange={(e) => form.setData("user.login_identifier", e.target.value)}
               required
@@ -206,6 +253,7 @@ function LoginPage() {
             <Button color="primary" type="submit" disabled={form.processing}>
               {form.processing ? "Logging in..." : "Login"}
             </Button>
+            <SlowConnectionNotice processing={form.processing} />
             {passkeyLoginEnabled ? (
               <>
                 {passkeyError ? <Alert variant="danger">{passkeyError}</Alert> : null}

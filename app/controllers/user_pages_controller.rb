@@ -17,9 +17,10 @@ class UserPagesController < ApplicationController
   include CustomDomainConfig
   include RendersCustomHtmlPages
 
-  before_action :stick_to_primary_for_landing_iframe, only: %i[landing_iframe_content landing_version]
+  around_action :use_primary_for_landing_iframe, only: %i[landing_iframe_content landing_version]
   before_action :set_user_by_domain
   before_action :set_page
+  before_action :set_noindex_header_for_unproven_storefront, only: %i[show landing_iframe_content]
 
   def show
     if @page.custom_html.present?
@@ -81,9 +82,15 @@ class UserPagesController < ApplicationController
     end
 
     def page_meta_head
-      title = ERB::Util.h(@page.title.to_s)
+      title = ERB::Util.h(@page.seo_title || @page.title.to_s)
       canonical = ERB::Util.h(page_url)
       favicon_url = ERB::Util.h(@user.avatar_url)
+      description_tags = if @page.seo_description.present?
+        description = ERB::Util.h(@page.seo_description)
+        %(<meta name="description" content="#{description}">\n<meta property="og:description" content="#{description}">)
+      else
+        ""
+      end
       <<~HTML
         <link rel="canonical" href="#{canonical}">
         <link rel="shortcut icon" href="#{favicon_url}">
@@ -91,7 +98,32 @@ class UserPagesController < ApplicationController
         <meta property="og:title" content="#{title}">
         <meta property="og:type" content="website">
         <meta property="og:url" content="#{canonical}">
+        #{description_tags}
+        #{page_share_image_tags}
+        #{page_article_structured_data_tag}
       HTML
+    end
+
+    def page_article_structured_data_tag
+      return "" unless @page.article_structured_data_enabled?
+
+      data = Pages::ArticleStructuredData.build(page: @page, seller: @user, url: page_url,
+                                                profile_url: "#{PROTOCOL}://#{request.host_with_port}/",
+                                                image_url: page_share_card&.url)
+      %(<script type="application/ld+json">#{ERB::Util.json_escape(data.to_json)}</script>)
+    end
+
+    # Same chain as the profile root (PageMeta::ShareCard); "" when the seller
+    # has no card, so the scraper falls back to its own image.
+    def page_share_image_tags
+      card = page_share_card
+      card ? card.to_html : ""
+    end
+
+    def page_share_card
+      return @page_share_card if defined?(@page_share_card)
+
+      @page_share_card = PageMeta::ShareCard.for(@user)
     end
 
     # Sanitized rich text renders directly — it can't carry scripts, so it
@@ -108,6 +140,7 @@ class UserPagesController < ApplicationController
     def page_custom_html_wrapper_document
       iframe_src = ERB::Util.h("/#{@page.slug}/landing/embed")
       title = ERB::Util.h(@page.title.to_s)
+      document_title = ERB::Util.h(Pages::DocumentTitle.for(page_title: @page.title, seller_name: @user.name_or_username, seo_title: @page.seo_title))
       store_hostnames_json = ERB::Util.json_escape(page_store_hostnames.to_json)
       nonce = SecureHeaders.content_security_policy_script_nonce(request)
       live_reload = if current_seller.present? && current_seller == @user
@@ -121,9 +154,10 @@ class UserPagesController < ApplicationController
           <head>
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>#{document_title}</title>
             #{page_meta_head}
             <meta name="csrf-token" content="#{CsrfTokenInjector::TOKEN_PLACEHOLDER}">
-            <style>html,body{margin:0;padding:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}</style>
+            <style>html,body{margin:0;padding:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}#{custom_html_wrapper_theme_background_css(@user)}#{CUSTOM_HTML_FLASH_BANNER_CSS}</style>
           </head>
           <body>
             <iframe
@@ -132,6 +166,7 @@ class UserPagesController < ApplicationController
               title="#{title}"
               sandbox="#{CUSTOM_HTML_SANDBOX}"
             ></iframe>
+            #{custom_html_wrapper_flash_banner(nonce:)}
             <script nonce="#{ERB::Util.h(nonce)}" data-cfasync="false">
               (function () {
                 var frame = document.getElementById("gumroad-landing-frame");

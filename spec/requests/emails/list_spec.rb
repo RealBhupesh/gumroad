@@ -4,6 +4,15 @@ require "spec_helper"
 require "shared_examples/authorize_called"
 
 describe("Email List", :js, :sidekiq_inline, :elasticsearch_wait_for_refresh, type: :system) do
+  # wait_for_ajax only counts requests made through `request`; the cart count uses fetch directly.
+  def wait_for_finished_requests(*paths)
+    Timeout.timeout(Capybara.default_max_wait_time) do
+      sleep 0.05 until page.evaluate_script(<<~JS)
+        #{paths.to_json}.every((path) => performance.getEntriesByType("resource").some((entry) => entry.name.includes(path)))
+      JS
+    end
+  end
+
   describe "emails" do
     let(:seller) { create(:named_seller, timezone: "UTC") }
     let(:buyer) { create(:user) }
@@ -97,6 +106,9 @@ describe("Email List", :js, :sidekiq_inline, :elasticsearch_wait_for_refresh, ty
           new_window = window_opened_by { click_on "View post" }
           within_window new_window do
             expect(page).to have_text("Email 3 (sent)")
+            # These run in the seller's session. One still in flight would take the buyer's `login_as` below,
+            # which applies to whichever request reaches the app next.
+            wait_for_finished_requests("/cart_items_count", "/increment_post_views")
           end
 
           click_on "Close"
@@ -110,6 +122,188 @@ describe("Email List", :js, :sidekiq_inline, :elasticsearch_wait_for_refresh, ty
         end
         refresh
         expect(page).to have_table_row({ "Subject" => "Email 3 (sent)", "Emailed" => "--", "Opened" => "--", "Clicks" => "0", "Views" => "1" })
+      end
+
+      it "flags a blast that stopped short instead of passing it off as finished" do
+        blast = create(:blast, post: installment1, requested_at: 2.days.ago, started_at: 2.days.ago, first_email_delivered_at: 2.days.ago,
+                               last_email_delivered_at: 2.days.ago, completed_at: nil, delivery_count: 6_798)
+        $redis.set(RedisKey.blast_pending_recipients(blast.id), 16_212)
+        Feature.activate(:auto_resume_stalled_post_blasts)
+        installment1.update!(customer_count: 6_798)
+        create(:blast, post: installment3, completed_at: 3.days.ago, delivery_count: 1)
+
+        visit "#{emails_path}/published"
+
+        within_table "Published" do
+          expect(page).to have_table_row({ "Subject" => "Email 1 (sent)", "Emailed" => "6,798", "Status" => "Incomplete" })
+          expect(page).to have_table_row({ "Subject" => "Email 3 (sent)", "Emailed" => "--", "Status" => "Sent" })
+          find(:table_row, { "Subject" => "Email 1 (sent)" }).click
+        end
+
+        within_modal "Email 1 (sent)" do
+          expect(page).to have_text("Status Incomplete", normalize_ws: true)
+          expect(page).to have_text("16,212 people have not received it yet. We are retrying automatically.")
+          expect(page).not_to have_text("6,798 people got this email")
+          # One path at a time: while the monitor retries, the seller is not offered a second sender.
+          expect(page).not_to have_button("Send to the rest")
+        end
+      ensure
+        $redis.del(RedisKey.blast_pending_recipients(blast.id)) if blast
+        Feature.deactivate(:auto_resume_stalled_post_blasts)
+      end
+
+      it "tells the seller an email was not sent once its daily-limit wait ran past the content window" do
+        create(:blast, post: installment1, requested_at: 3.days.ago, started_at: 3.days.ago, completed_at: nil, first_email_delivered_at: nil, delivery_count: 0, expired_at: 1.hour.ago, expiry_reason: PostEmailBlast::EXPIRY_QUOTA)
+
+        visit "#{emails_path}/published"
+
+        within_table "Published" do
+          expect(page).to have_table_row({ "Subject" => "Email 1 (sent)", "Status" => "Not sent" })
+          find(:table_row, { "Subject" => "Email 1 (sent)" }).click
+        end
+
+        within_modal "Email 1 (sent)" do
+          expect(page).to have_text("Status Not sent", normalize_ws: true)
+          expect(page).to have_text("Published #{installment1.published_at.in_time_zone(seller.timezone).strftime("%-m/%-d/%Y, %-I:%M:%S %p")}", normalize_ws: true)
+          expect(page).not_to have_text("Sent #{installment1.published_at.in_time_zone(seller.timezone).strftime("%-m/%-d/%Y, %-I:%M:%S %p")}", normalize_ws: true)
+          expect(page).to have_text("This email never got a turn under your daily limit for large emails, so we stopped trying before it went out late.")
+          expect(page).not_to have_text("Not sent.")
+          expect(page).not_to have_button("Resend to non-openers")
+          expect(page).to have_button("Send now")
+        end
+      end
+
+      it "says a newsletter email stopped at retirement, how many people got it, and offers no resend" do
+        installment1.update!(customer_count: 120)
+        create(:blast, post: installment1, requested_at: 2.days.ago, started_at: 2.days.ago, first_email_delivered_at: 2.days.ago,
+                       last_email_delivered_at: 2.days.ago, completed_at: nil, delivery_count: 120,
+                       expired_at: 1.day.ago, expiry_reason: PostEmailBlast::EXPIRY_NEWSLETTER_RETIRED)
+
+        visit "#{emails_path}/published"
+
+        within_table "Published" do
+          expect(page).to have_table_row({ "Subject" => "Email 1 (sent)", "Emailed" => "120", "Status" => "Stopped" })
+          find(:table_row, { "Subject" => "Email 1 (sent)" }).click
+        end
+
+        within_modal "Email 1 (sent)" do
+          expect(page).to have_text("Status Stopped", normalize_ws: true)
+          expect(page).to have_text("This newsletter was retired, so we stopped sending this email. 120 people got it.")
+          expect(page).not_to have_text("Not sent")
+          expect(page).not_to have_text("reached anyone")
+          expect(page).not_to have_button("Send now")
+          expect(page).not_to have_button("Send to the rest")
+        end
+      end
+
+      it "does not blame the daily limit when the send was lost before any email went out" do
+        create(:blast, post: installment1, requested_at: 20.days.ago, started_at: nil, completed_at: nil, first_email_delivered_at: nil, delivery_count: 0, expired_at: 1.hour.ago, expiry_reason: PostEmailBlast::EXPIRY_ABANDONED)
+
+        visit "#{emails_path}/published"
+
+        within_table "Published" do
+          expect(page).to have_table_row({ "Subject" => "Email 1 (sent)", "Status" => "Not sent" })
+          find(:table_row, { "Subject" => "Email 1 (sent)" }).click
+        end
+
+        within_modal "Email 1 (sent)" do
+          expect(page).to have_text("A problem on our side stopped this email before it reached anyone.")
+          expect(page).to have_text("Published #{installment1.published_at.in_time_zone(seller.timezone).strftime("%-m/%-d/%Y, %-I:%M:%S %p")}", normalize_ws: true)
+          expect(page).not_to have_text("daily limit")
+          expect(page).not_to have_button("Resend to non-openers")
+        end
+      end
+
+      it "hides the sent count and rates of a behavior-filtered email whose size would single out buyers" do
+        installment1.update!(not_clicked_post_id: installment3.external_id, customer_count: 49)
+        allow(EmailEngagementDynamoStore).to receive(:clicked_recipient_purchase_ids).and_return([])
+        allow(AudienceMember).to receive(:filter_count).and_return(50)
+        3.times { EmailEngagementDynamoStore.record_open(installment_id: installment1.id, mailer_method: "M.a", mailer_args: "[#{_1}]") }
+        EmailEngagementDynamoStore.record_click(installment_id: installment1.id, mailer_method: "M.a", mailer_args: "[0]", click_url: "example.com")
+        create(:blast, post: installment1, recipient_filter: "unopened", requested_at: 1.day.ago, started_at: 1.day.ago, completed_at: 1.day.ago, delivery_count: 12)
+        create(:creator_contacting_customers_email_info_opened, installment: installment1, purchase:, opened_at: 1.hour.ago)
+
+        visit "#{emails_path}/published"
+
+        within_table "Published" do
+          expect(page).to have_table_row({ "Subject" => "Email 1 (sent)", "Emailed" => "Hidden for privacy", "Opened" => "3", "Clicks" => "1" })
+          expect(page).to have_table_row({ "Subject" => "↳ Resend to non-openers", "Emailed" => "Hidden for privacy", "Opened" => "1" })
+          find(:table_row, { "Subject" => "Email 1 (sent)" }).click
+        end
+
+        within_modal "Email 1 (sent)" do
+          expect(page).to have_text("Emailed Hidden for privacy", normalize_ws: true)
+          expect(page).to have_text("Opened 3 Clicks 1", normalize_ws: true)
+          expect(page).to have_text("Hidden for privacy, 1 opened")
+        end
+      end
+
+      it "says a behavior-filtered email did not go out because too few customers matched by send time" do
+        create(:blast, post: installment1, requested_at: 1.day.ago, started_at: 1.day.ago, completed_at: nil, first_email_delivered_at: nil, delivery_count: 0, expired_at: 1.day.ago, expiry_reason: "too_few_recipients")
+
+        visit "#{emails_path}/published"
+
+        within_table "Published" do
+          expect(page).to have_table_row({ "Subject" => "Email 1 (sent)", "Status" => "Not sent" })
+          find(:table_row, { "Subject" => "Email 1 (sent)" }).click
+        end
+
+        within_modal "Email 1 (sent)" do
+          expect(page).to have_text("Fewer than 5 customers matched this email's filters when it was time to send, so it didn't go out.")
+          expect(page).not_to have_button("Send now")
+        end
+      end
+
+      it "lets the seller send an email that was never sent with one click" do
+        expired = create(:blast, post: installment1, requested_at: 3.days.ago, started_at: 3.days.ago, completed_at: nil, first_email_delivered_at: nil, delivery_count: 0, expired_at: 1.hour.ago, expiry_reason: PostEmailBlast::EXPIRY_QUOTA)
+
+        visit "#{emails_path}/published"
+
+        within_table "Published" do
+          find(:table_row, { "Subject" => "Email 1 (sent)" }).click
+        end
+
+        within_modal "Email 1 (sent)" do
+          click_on "Send now"
+        end
+
+        within_modal "Send now?" do
+          expect(page).to have_text('This will send "Email 1 (sent)" now. If your daily limit for large emails is already used, it waits until the limit resets.')
+          click_on "Send"
+        end
+
+        expect(page).to have_alert(text: "Sending to everyone who has not received this yet. This may take a while.")
+        expect(page).not_to have_table_row({ "Subject" => "Email 1 (sent)", "Status" => "Not sent" })
+        expect(installment1.reload.latest_regular_blast).not_to eq(expired)
+      end
+
+      it "lets the seller send an incomplete email to the rest once no automatic retry is coming" do
+        blast = create(:blast, post: installment1, requested_at: 2.days.ago, started_at: 2.days.ago, first_email_delivered_at: 2.days.ago,
+                               last_email_delivered_at: 2.days.ago, completed_at: nil, delivery_count: 6_798)
+        $redis.set(RedisKey.blast_pending_recipients(blast.id), 16_212)
+        Feature.deactivate(:auto_resume_stalled_post_blasts)
+
+        visit "#{emails_path}/published"
+
+        within_table "Published" do
+          find(:table_row, { "Subject" => "Email 1 (sent)" }).click
+        end
+
+        within_modal "Email 1 (sent)" do
+          # Emailed reads "--" here, so the send's own count is worth repeating.
+          expect(page).to have_text("6,798 people got this email. 16,212 people have not received it yet.")
+          click_on "Send to the rest"
+        end
+
+        within_modal "Send to the rest?" do
+          expect(page).to have_text('This will send "Email 1 (sent)" to the 16,212 people who have not received it yet.')
+          click_on "Send"
+        end
+
+        expect(page).to have_alert(text: "Sending to everyone who has not received this yet. This may take a while.")
+        expect($redis.get(RedisKey.stalled_blast_auto_resumed(blast.id))).to start_with("seller:")
+      ensure
+        $redis.del(RedisKey.blast_pending_recipients(blast.id), RedisKey.stalled_blast_auto_resumed(blast.id)) if blast
       end
 
       it "loads more emails" do

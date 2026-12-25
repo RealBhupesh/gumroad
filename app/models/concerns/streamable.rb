@@ -8,8 +8,10 @@ module Streamable
   end
 
   def attempt_to_transcode?(allowed_when_processing: false)
-    # Don't transcode if another transcoding job is already pending for this particular video.
-    return false if !allowed_when_processing && transcoded_videos.alive.processing.exists?(original_video_key: s3_key)
+    # Don't transcode if another transcoding job is already pending for this particular video. A row that never
+    # got a job_id is not pending, so `in_flight` ignores ones older than the grace period instead of letting
+    # them block every later attempt.
+    return false if !allowed_when_processing && transcoded_videos.alive.in_flight.exists?(original_video_key: s3_key)
 
     # Don't transcode if the video is already transcoded.
     return false if transcoded_videos.alive.completed.exists?(original_video_key: s3_key)
@@ -25,9 +27,9 @@ module Streamable
     return false unless streamable?
 
     if transcoded_videos.loaded?
-      transcoded_videos.any? { |tv| tv.alive? && tv.state == "processing" && tv.original_video_key == s3_key }
+      transcoded_videos.any? { |tv| tv.alive? && (tv.processing? || tv.waiting_for_grmc?) && tv.original_video_key == s3_key }
     else
-      transcoded_videos.alive.processing.exists?(original_video_key: s3_key)
+      transcoded_videos.alive.pending.exists?(original_video_key: s3_key)
     end
   end
 
@@ -36,6 +38,10 @@ module Streamable
 
   def streamable?
     true
+  end
+
+  def completed_hls_rendition?
+    transcoded_videos.alive.is_hls.completed.exists?(original_video_key: s3_key)
   end
 
   # This method returns a string representing the secured m3u8 HLS playlist
@@ -67,20 +73,20 @@ module Streamable
       resolution_specific_playlist_key = playlist_line
       resolution_specific_playlist_key.prepend(hls_key_prefix)
 
-      # Escape the user-provided portion of the URL, which is the original file
-      # name. Note that the ProductFile could have been renamed by now. That's
-      # why we get the original file name from the hls_key_prefix, which comes
-      # from the TranscodedVideo object that was created when the video was
-      # originally transcoded.
+      # The escaped portion is the original file name, taken from the transcoded key because the
+      # ProductFile may have been renamed since. A key that is neither an attachment nor an original
+      # upload carries no file name segment, and then there is nothing to escape.
       original_file_name = if hls_key_prefix.include?("/original/")
         hls_key_prefix[%r{/original/(.*?)/hls}m, 1]
       else
         hls_key_prefix[%r{attachments/.*/(.*?)/hls}m, 1]
       end
-      resolution_specific_playlist_key.gsub!(
-        original_file_name,
-        CGI.escape(original_file_name)
-      )
+      if original_file_name
+        resolution_specific_playlist_key.gsub!(
+          original_file_name,
+          CGI.escape(original_file_name)
+        )
+      end
 
       signed_resolution_specific_playlist_url = signed_cloudfront_url(
         "#{HLS_DISTRIBUTION_URL}#{resolution_specific_playlist_key}",

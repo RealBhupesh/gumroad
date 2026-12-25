@@ -19,12 +19,24 @@ describe TestPingsController do
   end
 
   describe "POST create" do
+    it "rearms a successful test of the current endpoint" do
+      allow(controller).to receive(:current_seller).and_return(seller)
+      allow(seller).to receive(:send_test_ping).and_return(double(success?: true, code: 200))
+      notified = RedisKey.failed_ping_delivery_notified(seller.id, seller.notification_endpoint)
+      $redis.set(notified, FailedPingDeliveryNotifier::SENT)
+
+      post :create, params: { url: seller.notification_endpoint }
+
+      expect(response.parsed_body["success"]).to eq(true)
+      expect($redis.exists?(notified)).to be false
+    end
+
     it "posts a test ping containing latest sale details to the specified endpoint and reports the endpoint's status" do
       create(:purchase, link: product, created_at: 2.days.ago)
       create(:purchase, link: product)
       last_purchase = create(:purchase, link: product, created_at: 2.hours.from_now)
       ping_url = last_purchase.seller.notification_endpoint
-      ping_params = last_purchase.payload_for_ping_notification
+      ping_params = last_purchase.payload_for_ping_notification(resource_name: ResourceSubscription::SALE_RESOURCE_NAME)
       http_double = double(success?: true, code: 200)
       expect(HTTParty).to receive(:post).with(ping_url,
                                               timeout: 5,

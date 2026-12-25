@@ -72,6 +72,7 @@ describe CustomersPresenter do
           show_refund_fee_notice: false,
           license_uses_filter_enabled: false,
           can_send_emails: false,
+          failure_pending_count: 0,
         }
       )
     end
@@ -81,6 +82,25 @@ describe CustomersPresenter do
 
       it "returns license_uses_filter_enabled as true" do
         expect(presenter.customers_props[:license_uses_filter_enabled]).to eq(true)
+      end
+    end
+
+    describe "failure_pending_count" do
+      before do
+        travel(1.minute) do
+          create(:membership_purchase, link: membership, seller:, subscription: purchase2.subscription, is_original_subscription_purchase: false, purchase_state: "failed")
+        end
+      end
+
+      it "counts the seller's failing memberships" do
+        expect(presenter.customers_props[:failure_pending_count]).to eq(1)
+      end
+
+      it "only counts the page's product when the page is scoped to one" do
+        other_membership = create(:membership_product, user: seller)
+
+        expect(described_class.new(pundit_user:, product: membership).customers_props[:failure_pending_count]).to eq(1)
+        expect(described_class.new(pundit_user:, product: other_membership).customers_props[:failure_pending_count]).to eq(0)
       end
     end
 
@@ -98,6 +118,17 @@ describe CustomersPresenter do
           expect(presenter.customers_props[:can_send_emails]).to eq(false)
         end
       end
+    end
+  end
+
+  describe "#paged_props" do
+    it "returns only the table props, without the filter-box payload the page already has" do
+      expect(presenter.paged_props).to eq(
+        customers: [purchase1, purchase2].map { CustomerPresenter.new(purchase: _1).customer(pundit_user:) },
+        count: 2,
+        pagination: nil,
+        product_id: nil,
+      )
     end
   end
 

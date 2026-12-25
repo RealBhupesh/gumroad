@@ -126,6 +126,7 @@ module Product::StructuredData
     end
 
     def availability_for_schema_org
+      return AVAILABILITY_SOLD_OUT if closed_membership_for_new_buyers?
       return AVAILABILITY_IN_STOCK unless max_purchase_count?
 
       if remaining_for_sale_count&.zero?
@@ -133,6 +134,13 @@ module Product::StructuredData
       else
         AVAILABILITY_LIMITED
       end
+    end
+
+    def closed_membership_for_new_buyers?
+      return false unless is_tiered_membership?
+
+      alive_tiers = tiers.alive
+      alive_tiers.any? && alive_tiers.none?(&:available?)
     end
 
     def aggregate_rating_data
@@ -161,9 +169,12 @@ module Product::StructuredData
     end
 
     def product_description
-      (custom_summary.presence || strip_tags(html_safe_description).presence)
-        .to_s
-        .truncate(160)
-        .presence
+      # Same cut as the product page meta description, so the head tag and the JSON-LD
+      # snippet cannot disagree.
+      SnippetText.truncate(
+        (custom_summary.presence || TextScrubber.plain_text(html_safe_description).presence)
+          .to_s
+          .squish
+      ).presence
     end
 end

@@ -71,6 +71,10 @@ module StripeBeneficialOwnersManager
     validate_required_fields!(params, action: :create, user: user)
     validate_jp_kana_address_format!(params, user)
     validate_colombia_id_number!(params, user)
+    validate_dominican_republic_cie!(params, user)
+    validate_pakistan_cnic!(params, user)
+    validate_canada_sin!(params, user)
+    validate_uae_emirates_id!(params, user)
     person_params = build_person_params(params, user, action: :create)
     person = Stripe::Account.create_person(stripe_account.charge_processor_merchant_id, person_params)
     serialize(person)
@@ -86,6 +90,10 @@ module StripeBeneficialOwnersManager
       validate_required_fields!(params, action: :update, user: user)
       validate_jp_kana_address_format!(params, user)
       validate_colombia_id_number!(params, user)
+      validate_dominican_republic_cie!(params, user)
+      validate_pakistan_cnic!(params, user)
+      validate_canada_sin!(params, user)
+      validate_uae_emirates_id!(params, user)
       person_params = build_person_params(params, user, action: :update)
     end
 
@@ -155,6 +163,13 @@ module StripeBeneficialOwnersManager
     end
     if action == :create && COUNTRIES_REQUIRING_NATIONALITY.include?(seller_country) && params[:nationality].to_s.strip.empty?
       missing << "Nationality"
+    end
+    # A Hong Kong company's owner who lives abroad gives a passport in place of a HKID, and Stripe
+    # wants the issuing country (sent as the nationality) with it.
+    if action == :create && seller_country == Compliance::Countries::HKG.alpha2 && address_submitted &&
+        address[:country].to_s.strip.present? && address[:country].to_s.strip != Compliance::Countries::HKG.alpha2 &&
+        params[:nationality].to_s.strip.empty?
+      missing << "Passport issuing country"
     end
     if truthy?(params[:owner]) && params[:percent_ownership].to_s.strip.empty?
       missing << "Ownership percentage"
@@ -229,6 +244,57 @@ module StripeBeneficialOwnersManager
   end
   private_class_method :validate_colombia_id_number!
 
+  def self.validate_dominican_republic_cie!(params, user)
+    return unless user.alive_user_compliance_info&.legal_entity_country_code == Compliance::Countries::DOM.alpha2
+    id_number = params[:id_number].to_s
+    return if id_number.strip.blank?
+    return if Compliance::DominicanRepublicCie.valid?(id_number)
+    raise InvalidFieldError, Compliance::DominicanRepublicCie::ERROR_MESSAGE
+  end
+  private_class_method :validate_dominican_republic_cie!
+
+  def self.validate_pakistan_cnic!(params, user)
+    return unless cnic_owner?(params, user)
+    id_number = params[:id_number].to_s
+    return if id_number.strip.blank?
+    return if Compliance::PakistanCnic.valid?(id_number)
+    raise InvalidFieldError, Compliance::PakistanCnic::ERROR_MESSAGE
+  end
+  private_class_method :validate_pakistan_cnic!
+
+  def self.validate_canada_sin!(params, user)
+    return unless domestic_owner?(params, user, Compliance::Countries::CAN.alpha2)
+    id_number = params[:id_number].to_s
+    return if id_number.strip.blank?
+    return if Compliance::CanadaSin.valid?(id_number)
+    raise InvalidFieldError, Compliance::CanadaSin::ERROR_MESSAGE
+  end
+  private_class_method :validate_canada_sin!
+
+  def self.validate_uae_emirates_id!(params, user)
+    return unless domestic_owner?(params, user, Compliance::Countries::ARE.alpha2)
+    id_number = params[:id_number].to_s
+    return if id_number.strip.blank?
+    return if Compliance::UaeEmiratesId.valid?(id_number)
+    raise InvalidFieldError, Compliance::UaeEmiratesId::ERROR_MESSAGE
+  end
+  private_class_method :validate_uae_emirates_id!
+
+  # A foreign owner of a business in one of these countries supplies their own document (a passport
+  # number, say), not the local tax ID, so the local shape check does not apply to them.
+  def self.cnic_owner?(params, user)
+    domestic_owner?(params, user, Compliance::Countries::PAK.alpha2)
+  end
+  private_class_method :cnic_owner?
+
+  def self.domestic_owner?(params, user, country_alpha2)
+    return false unless user.alive_user_compliance_info&.legal_entity_country_code == country_alpha2
+    address = params[:address]
+    owner_country = (address[:country].to_s.strip.presence if address.is_a?(Hash) || address.is_a?(ActionController::Parameters))
+    owner_country.nil? || owner_country == country_alpha2
+  end
+  private_class_method :domestic_owner?
+
   def self.representative?(person)
     relationship = person.is_a?(Hash) ? person[:relationship] || person["relationship"] : person[:relationship]
     !!(relationship && (relationship[:representative] || relationship["representative"]))
@@ -276,6 +342,7 @@ module StripeBeneficialOwnersManager
       address_kana: data[:address_kana] || {},
       verification_status: data.dig(:verification, :status),
       requirements_currently_due: data.dig(:requirements, :currently_due) || [],
+      requirements_alternatives: data.dig(:requirements, :alternatives) || [],
     }
   end
   private_class_method :serialize
@@ -371,9 +438,16 @@ module StripeBeneficialOwnersManager
     end
 
     id_number = params[:id_number].to_s.strip
-    # Send the digits the guard counted, not the separators the seller typed — Stripe refuses a CO
-    # id_number that is not digits-only.
+    # Send the digits the guard counted; Stripe refuses a CO id_number that is not digits-only.
     id_number = Compliance::ColombiaIdNumber.normalize(id_number) if country_code == Compliance::Countries::COL.alpha2
+    id_number = Compliance::PakistanCnic.normalize(id_number) if cnic_owner?(params, user)
+    # Same shape of exception for a SIN (3-3-3) and an Emirates ID (3-4-7-1): both are printed with
+    # separators and Stripe's id_number takes the digits only.
+    if domestic_owner?(params, user, Compliance::Countries::CAN.alpha2)
+      id_number = Compliance::CanadaSin.normalize(id_number)
+    elsif domestic_owner?(params, user, Compliance::Countries::ARE.alpha2)
+      id_number = Compliance::UaeEmiratesId.normalize(id_number)
+    end
     if id_number.present?
       if country_code == Compliance::Countries::USA.alpha2 && id_number.length == 4
         hash[:ssn_last_4] = id_number
@@ -382,9 +456,7 @@ module StripeBeneficialOwnersManager
       end
     end
 
-    if COUNTRIES_REQUIRING_NATIONALITY.include?(country_code) && params[:nationality].present?
-      hash[:nationality] = params[:nationality]
-    end
+    hash[:nationality] = params[:nationality] if params[:nationality].present?
 
     if country_code == Compliance::Countries::SGP.alpha2 && action == :create
       hash[:full_name_aliases] = [""]

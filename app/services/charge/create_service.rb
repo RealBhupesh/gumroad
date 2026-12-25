@@ -6,6 +6,7 @@ class Charge::CreateService
 
   attr_accessor :order, :seller, :merchant_account, :chargeable, :purchases, :amount_cents, :gumroad_amount_cents,
                 :setup_future_charges, :off_session, :statement_description, :charge, :mandate_options, :params
+  attr_reader :processor_outcome_unknown
 
   def initialize(order:, seller:, merchant_account:, chargeable:,
                  purchases:, amount_cents:, gumroad_amount_cents:,
@@ -39,6 +40,21 @@ class Charge::CreateService
       purchase.save!
     end
 
+    # Buyer-level chargeback-ring refusal (see Purchase::ChargebackRingSignal). A combined
+    # charge is one processor call for one buyer and one seller, so one refused purchase
+    # refuses the group; marking every purchase keeps ensure_all_purchases_processed's
+    # accounting consistent. Checked here so cart checkouts are refused before the processor
+    # exactly like single purchases are in Purchase#charge!.
+    if purchases.any?(&:refuse_charge_for_chargeback_ring_signal?)
+      purchases.each do |purchase|
+        next if purchase.error_code == PurchaseErrorCode::CHARGEBACK_RING_SIGNAL
+
+        purchase.error_code = PurchaseErrorCode::CHARGEBACK_RING_SIGNAL
+        purchase.errors.add :base, purchase.send(:vague_error_message)
+      end
+      return charge
+    end
+
     charge_intent = with_charge_processor_error_handler do
       presentment_args = buyer_currency_presentment_processor_args
       idempotency_key = payment_intent_idempotency_key(presentment_args)
@@ -54,6 +70,7 @@ class Charge::CreateService
                                                        transfer_group: charge.id_with_prefix,
                                                        off_session:,
                                                        setup_future_charges:,
+                                                       seller:,
                                                        metadata: StripeMetadata.build_metadata_large_list(purchases.map(&:external_id), key: :purchases, separator: ","),
                                                        mandate_options: mandate_options_in_charge_currency(processor_args),
                                                        **processor_args)
@@ -62,7 +79,7 @@ class Charge::CreateService
     # confirmed the presentment PaymentIntent at Stripe; keep the snapshots so support
     # recovery (Purchase::SyncStatusWithChargeProcessorService) retains the presentment
     # context it needs to book canonical seller/affiliate balances.
-    clear_buyer_currency_presentments if charge_intent.blank? && !@processor_outcome_unknown
+    clear_buyer_currency_presentments if charge_intent.blank? && !@processor_outcome_unknown && !charge.client_confirmed?
 
     if charge_intent.present?
       charge.charge_intent = charge_intent
@@ -110,14 +127,12 @@ class Charge::CreateService
       return nil
     end
 
-    # The processor rejected our request as malformed — a deterministic failure on our side,
-    # not an outage. The intent was never created, so the outcome is known. Record it under its
-    # own code so a code regression shows up in monitoring instead of hiding inside
-    # Stripe-outage noise. Retry behavior is unchanged.
+    # A named cause gets its own code; everything unnamed keeps PROCESSOR_INVALID_REQUEST so a
+    # real malformed-request regression still stands out. Retry behavior is unchanged.
     logger.error "Charge processor error: #{e.message} in charge: #{charge.external_id}"
     purchases.each do |purchase|
-      purchase.errors.add :base, "There is a temporary problem, please try again (your card was not charged)."
-      purchase.error_code = PurchaseErrorCode::PROCESSOR_INVALID_REQUEST
+      purchase.error_code = PurchaseErrorCode.for_processor_error(e.processor_error_code)
+      purchase.errors.add :base, PurchaseErrorCode.buyer_facing_message(purchase.error_code, e.processor_error_code)
       purchase.stripe_error_code = e.processor_error_code if purchase.stripe_error_code.blank?
     end
     nil
@@ -248,18 +263,16 @@ class Charge::CreateService
     # renewal at the same price is guaranteed to need re-authorisation.
     presentment_cap_cents = [presentment_cap_cents, processor_args[:processor_amount_cents].to_i].max
 
-    deep_merged_mandate_options(presentment_cap_cents, presentment_currency)
+    deep_merged_mandate_options(presentment_cap_cents)
   end
 
-  # Stripe uses the PaymentIntent currency for mandate options. Older code added an unsupported
-  # nested currency field, so preserve that behavior until the reliability flag is active.
-  def deep_merged_mandate_options(cap_cents, currency)
+  # Stripe uses the PaymentIntent currency for card mandate options. Nested
+  # `currency` is a SetupIntent-only field; sending it on a PaymentIntent 400s
+  # with "Received unknown parameter: currency" and the buyer sees a generic
+  # temporary-problem error after a successful 0.00 e-mandate OTP.
+  def deep_merged_mandate_options(cap_cents)
     card_options = mandate_options[:payment_method_options][:card]
-    inner = card_options[:mandate_options].merge(amount: cap_cents)
-    unless Feature.active?(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, seller) &&
-           !StripeIntentChargeRouting.direct_charge_account?(merchant_account)
-      inner = inner.merge(currency:)
-    end
+    inner = card_options[:mandate_options].merge(amount: cap_cents).except(:currency)
 
     mandate_options.merge(
       payment_method_options: mandate_options[:payment_method_options].merge(
@@ -480,8 +493,15 @@ class Charge::CreateService
   # not retry their card at all. Duplicate intents are recoverable; a locked-out buyer is not.
   def payment_intent_idempotency_key(presentment_args)
     stripe_fx_quote_id = presentment_args[:stripe_fx_quote_id]
-    return if stripe_fx_quote_id.blank?
+    return "buyer-currency-charge-#{charge.external_id}-#{stripe_fx_quote_id}" if stripe_fx_quote_id.present?
 
-    "buyer-currency-charge-#{charge.external_id}-#{stripe_fx_quote_id}"
+    # ConfirmService resume charges always key by charge id so a lost first response and a
+    # concurrent retry share one Stripe PaymentIntent. Ordinary create-time off-session
+    # charges omit this flag so a declined card can be retried on the same charge row.
+    if params[:setup_confirmed_resume] && off_session && !setup_future_charges
+      return "setup-confirmed-charge-#{charge.external_id}"
+    end
+
+    nil
   end
 end

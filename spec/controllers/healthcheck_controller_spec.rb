@@ -23,6 +23,17 @@ describe HealthcheckController do
 
       expect(response.status).to eq(200)
     end
+
+    # The gate polls the instance's IP, which GumroadDomainConstraint does not match and
+    # PublicSuffix.valid? accepts as a domain, so the filter chain reached the DB here too.
+    it "answers without checking out a database connection" do
+      request.host = "10.0.34.160"
+      expect(CustomDomain).not_to receive(:find_by_host)
+
+      get :index
+
+      expect(response.status).to eq(200)
+    end
   end
 
   SIDEKIQ_QUEUE_NAMES = [:critical, :default].freeze
@@ -167,6 +178,19 @@ describe HealthcheckController do
       it "returns 200 and prunes the stale entry" do
         stale_score = (LongRunningJobTracking::IN_FLIGHT_ENTRY_TTL + 1.minute).ago.to_i
         $redis.zadd(key, stale_score, "dead-job-token")
+
+        get :long_running_jobs
+
+        expect(response.status).to eq(200)
+        expect($redis.zcard(key)).to eq(0)
+      end
+    end
+
+    context "when the only entry belongs to a Sidekiq process that was killed" do
+      it "returns 200 without waiting for the TTL" do
+        token = ["EmailOutstandingBalancesCsvWorker", "sidekiq_worker-abc:7:deadbeef0001", SecureRandom.uuid].join("|")
+        $redis.zadd(key, 10.minutes.ago.to_i, token)
+        allow(Sidekiq::ProcessSet).to receive(:[]).with("sidekiq_worker-abc:7:deadbeef0001").and_return(nil)
 
         get :long_running_jobs
 

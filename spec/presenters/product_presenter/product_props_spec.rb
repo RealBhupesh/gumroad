@@ -122,7 +122,8 @@ describe ProductPresenter::ProductProps do
               rental: nil,
               recurrences: {
                 default: "monthly",
-                enabled: [{ id: product.prices.alive.first.external_id, recurrence: "monthly", price_cents: 0 }]
+                enabled: [{ id: product.prices.alive.first.external_id, recurrence: "monthly", price_cents: 0, renewal_reminder_days: [] }],
+                free_trial_reminder_days: nil
               },
               rental_price_cents: nil,
               sales_count: nil,
@@ -132,6 +133,8 @@ describe ProductPresenter::ProductProps do
               has_third_party_analytics: false,
               ppp_details: nil,
               can_edit: false,
+              viewer_is_seller: false,
+              waitlist: nil,
               refund_policy: {
                 title: "30-day money back guarantee",
                 fine_print: nil,
@@ -139,6 +142,7 @@ describe ProductPresenter::ProductProps do
               },
               bundle_products: [],
               public_files: [],
+              file_summaries: { product: nil, options: {} },
             },
             discount_code: {
               valid: true,
@@ -153,6 +157,28 @@ describe ProductPresenter::ProductProps do
                 minimum_amount_cents: nil,
               },
             },
+            sale_label: nil,
+            selection_discounts: {
+              url_code: "sxsw", quantity: 1, recurrence: "monthly", option_id: nil, price_cents: nil, rent_options: nil,
+              options: {
+                product.alive_variants.first.external_id => {
+                  discount_code: {
+                    valid: true,
+                    code: "sxsw",
+                    discount: {
+                      type: "fixed",
+                      cents: 100,
+                      product_ids: [product.external_id],
+                      expires_at: offer_code.expires_at,
+                      minimum_quantity: 1,
+                      duration_in_billing_cycles: 1,
+                      minimum_amount_cents: nil,
+                    },
+                  },
+                  sale_label: nil,
+                },
+              },
+            },
             purchase: {
               content_url: nil,
               created_at: purchase.created_at,
@@ -164,6 +190,7 @@ describe ProductPresenter::ProductProps do
                 tier_description: nil
               },
               review: ProductReviewPresenter.new(purchase.product_review).review_form_props,
+              review_account_name: purchase.rater_account_name,
               should_show_receipt: true,
               was_paid: false,
               is_gift_receiver_purchase: false,
@@ -176,6 +203,29 @@ describe ProductPresenter::ProductProps do
           )
         end
 
+        context "when the product shows the waitlist" do
+          before do
+            product.update!(waitlist_enabled: true, purchase_disabled_at: Time.current)
+            create(:waitlist_entry, product:, follower: create(:active_follower, user: seller))
+            create(:waitlist_entry, product:, follower: create(:follower, user: seller))
+          end
+
+          it "sends the confirmed waitlist count to the seller only" do
+            seller_props = presenter.props(seller_custom_domain_url: nil, request:, pundit_user: SellerContext.new(user: seller, seller:))
+            visitor_props = presenter.props(seller_custom_domain_url: nil, request:, pundit_user: nil)
+
+            expect(seller_props[:product][:waitlist][:count]).to eq(1)
+            expect(visitor_props[:product][:waitlist]).to be_present
+            expect(visitor_props[:product][:waitlist][:count]).to be_nil
+          end
+
+          it "sends no waitlist once the product is published" do
+            product.update!(purchase_disabled_at: nil)
+
+            expect(presenter.props(seller_custom_domain_url: nil, request:, pundit_user: nil)[:product][:waitlist]).to be_nil
+          end
+        end
+
         context "when the user has read-only access" do
           let(:support_for_seller) { create(:user, username: "supportforseller") }
           let(:pundit_user) { SellerContext.new(user: support_for_seller, seller:) }
@@ -186,6 +236,33 @@ describe ProductPresenter::ProductProps do
 
           it "sets can_edit to false" do
             expect(presenter.props(seller_custom_domain_url: nil, request:, pundit_user:)[:product][:can_edit]).to eq(false)
+          end
+
+          it "sets viewer_is_seller to false" do
+            expect(presenter.props(seller_custom_domain_url: nil, request:, pundit_user:)[:product][:viewer_is_seller]).to eq(false)
+          end
+        end
+
+        context "when the seller views the product" do
+          let(:pundit_user) { SellerContext.new(user: seller, seller:) }
+
+          it "sets viewer_is_seller to true" do
+            expect(presenter.props(seller_custom_domain_url: nil, request:, pundit_user:)[:product][:viewer_is_seller]).to eq(true)
+          end
+        end
+
+        context "when a team member who can edit views the product" do
+          let(:admin_for_seller) { create(:user) }
+          let(:pundit_user) { SellerContext.new(user: admin_for_seller, seller:) }
+
+          before do
+            create(:team_membership, user: admin_for_seller, seller:, role: TeamMembership::ROLE_ADMIN)
+          end
+
+          it "sets can_edit to true and viewer_is_seller to false, because the checkout takes only the seller's own purchase as a test purchase" do
+            product_props = presenter.props(seller_custom_domain_url: nil, request:, pundit_user:)[:product]
+            expect(product_props[:can_edit]).to eq(true)
+            expect(product_props[:viewer_is_seller]).to eq(false)
           end
         end
 
@@ -388,6 +465,8 @@ describe ProductPresenter::ProductProps do
               has_third_party_analytics: false,
               ppp_details: nil,
               can_edit: false,
+              viewer_is_seller: false,
+              waitlist: nil,
               refund_policy: {
                 title: product.user.refund_policy.title,
                 fine_print: product.user.refund_policy.fine_print,
@@ -395,8 +474,11 @@ describe ProductPresenter::ProductProps do
               },
               bundle_products: [],
               public_files: [],
+              file_summaries: { product: nil, options: {} },
             },
+            sale_label: nil,
             discount_code: nil,
+            selection_discounts: { url_code: nil, quantity: 1, recurrence: nil, option_id: nil, price_cents: nil, options: {}, rent_options: nil },
             purchase: {
               content_url: nil,
               id: purchase.external_id,
@@ -404,6 +486,7 @@ describe ProductPresenter::ProductProps do
               created_at: purchase.created_at,
               membership: nil,
               review: ProductReviewPresenter.new(purchase.product_review).review_form_props,
+              review_account_name: purchase.rater_account_name,
               should_show_receipt: true,
               was_paid: true,
               is_gift_receiver_purchase: false,
@@ -421,6 +504,92 @@ describe ProductPresenter::ProductProps do
 
           expect(described_class.new(product:).props(seller_custom_domain_url: nil, request:, pundit_user: nil)[:seller]).to be_nil
         end
+      end
+    end
+
+    context "with a shop-wide auto-applied code and sale label" do
+      let(:product) { create(:product, user: seller, price_cents: 1000) }
+      let!(:sale) { seller.offer_codes.create!(code: "BF30", amount_percentage: 30, universal: true, products: [], auto_apply: true, sale_label: "Black Friday") }
+
+      before { Current.reset }
+
+      def props(**opts)
+        presenter.props(seller_custom_domain_url: nil, request:, pundit_user: nil, **opts)
+      end
+
+      it "returns the label when the auto-applied code produced the discount" do
+        result = props
+
+        expect(result[:discount_code]).to include(valid: true, code: "BF30")
+        expect(result[:sale_label]).to eq("Black Friday")
+      end
+
+      it "prices with the sale that is open now when a scheduled one is also set" do
+        sale.update!(valid_at: 1.week.from_now, expires_at: 2.weeks.from_now)
+        seller.offer_codes.create!(code: "LIVE30", amount_percentage: 30, universal: true, products: [], auto_apply: true,
+                                   sale_label: "Live now", valid_at: Time.current, expires_at: 3.days.from_now)
+        Current.reset
+
+        result = props
+
+        expect(result[:discount_code]).to include(valid: true, code: "LIVE30")
+        expect(result[:sale_label]).to eq("Live now")
+      end
+
+      it "returns no label when a different, better url code won" do
+        better = create(:percentage_offer_code, products: [product], code: "BIG50", amount_percentage: 50)
+        result = props(discount_code: better.code)
+
+        expect(result[:discount_code][:code]).to eq("BIG50")
+        expect(result[:sale_label]).to be_nil
+      end
+
+      it "returns the label when the buyer arrives with the sale code itself" do
+        expect(props(discount_code: "bf30")[:sale_label]).to eq("Black Friday")
+      end
+
+      it "returns no label when a per-product default wins" do
+        own = create(:percentage_offer_code, products: [product], code: "OWN10", amount_percentage: 10)
+        product.update!(default_offer_code: own)
+
+        expect(props[:discount_code][:code]).to eq("OWN10")
+        expect(props[:sale_label]).to be_nil
+      end
+
+      it "returns the label when the buyer's sale code beats the per-product default" do
+        own = create(:percentage_offer_code, products: [product], code: "OWN10", amount_percentage: 10)
+        product.update!(default_offer_code: own)
+        result = props(discount_code: "bf30")
+
+        expect(result[:discount_code]).to include(valid: true, code: "bf30")
+        expect(result[:sale_label]).to eq("Black Friday")
+      end
+
+      it "falls back to the sale for a visitor an existing-customers-only default rejects" do
+        renewal = seller.offer_codes.create!(code: "RENEW10", amount_percentage: 10, products: [product],
+                                             existing_customers_only: true, ownership_products: [product])
+        product.update!(default_offer_code: renewal)
+        result = props
+
+        expect(result[:discount_code]).to include(valid: true, code: "BF30")
+        expect(result[:sale_label]).to eq("Black Friday")
+      end
+
+      it "returns no label for a per-product default given a label without auto apply" do
+        own = seller.offer_codes.create!(code: "OWN10", amount_percentage: 10, products: [product], sale_label: "Flash sale")
+        product.update!(default_offer_code: own)
+
+        expect(props[:discount_code][:code]).to eq("OWN10")
+        expect(props[:sale_label]).to be_nil
+      end
+
+      it "returns the default label when the code has none, and no label once the sale is over" do
+        sale.update!(sale_label: nil)
+        expect(props[:sale_label]).to eq("Sale")
+
+        sale.update!(sale_label: "Black Friday", valid_at: 3.days.ago, expires_at: 1.day.ago)
+        Current.reset
+        expect(props[:sale_label]).to be_nil
       end
     end
 
@@ -495,7 +664,7 @@ describe ProductPresenter::ProductProps do
       it "includes the summary excluding the viewed product when the flag is on" do
         Feature.activate_user(:seller_reputation_summary, seller)
         summary = { average: 4.8, count: 12, products_count: 2 }
-        expect_any_instance_of(User).to receive(:seller_reputation_summary).with(exclude_product: product).and_return(summary)
+        expect_any_instance_of(User).to receive(:seller_reputation_summary).with(exclude_product: product, snapshot_only: true).and_return(summary)
 
         expect(described_class.new(product:).props(seller_custom_domain_url: nil, request:, pundit_user: nil)[:product][:seller_reputation]).to eq(summary)
       end
@@ -567,6 +736,21 @@ describe ProductPresenter::ProductProps do
         props = described_class.new(product: bundle).props(seller_custom_domain_url: nil, request:, pundit_user: nil)
         card = props[:product][:bundle_products].find { _1[:id] == first_bundled_product.external_id }
         expect(card[:ratings]).to eq(count: 1, average: 5.0)
+      end
+
+      it "hides per-product ratings on the bundle page without changing the child's own page" do
+        first_bundled_product = bundle.bundle_products.in_order.first.product
+        create(:product_review, purchase: create(:purchase, link: first_bundled_product), rating: 5)
+        bundle.update!(hide_bundle_product_reviews: true)
+        bundle.reload
+        first_bundled_product.reload
+
+        bundle_card = described_class.new(product: bundle).props(seller_custom_domain_url: nil, request:, pundit_user: nil)[:product][:bundle_products].find { _1[:id] == first_bundled_product.external_id }
+        expect(bundle_card[:ratings]).to be_nil
+
+        child_ratings = described_class.new(product: first_bundled_product).props(seller_custom_domain_url: nil, request:, pundit_user: nil)[:product][:ratings]
+        expect(child_ratings[:count]).to eq(1)
+        expect(child_ratings[:average]).to eq(5.0)
       end
 
       it "does not issue per-row queries for bundle product card associations" do
@@ -742,6 +926,64 @@ describe ProductPresenter::ProductProps do
       end
     end
 
+    describe "pwyw default_price_cents" do
+      let(:product) { create(:product, user: seller, price_cents: 0, customizable_price: true) }
+
+      def pwyw_props(product)
+        described_class.new(product:).props(seller_custom_domain_url: nil, request:, pundit_user: nil)[:product][:pwyw]
+      end
+
+      it "is nil when the product is not pay what you want" do
+        product.update!(price_cents: 500, customizable_price: false)
+
+        expect(pwyw_props(product)).to be_nil
+      end
+
+      it "is 0 for a free product with no suggested price" do
+        expect(pwyw_props(product)).to eq(suggested_price_cents: nil, default_price_cents: 0)
+      end
+
+      it "is 0 when every option is also free" do
+        category = create(:variant_category, link: product)
+        create(:variant, variant_category: category, price_difference_cents: 0)
+        create(:variant, variant_category: category, price_difference_cents: nil)
+
+        expect(pwyw_props(product)[:default_price_cents]).to eq(0)
+      end
+
+      it "is nil when the product has a price" do
+        product.update!(price_cents: 500)
+
+        expect(pwyw_props(product)[:default_price_cents]).to be_nil
+      end
+
+      it "is nil when the seller suggests a price, so it shows as the placeholder" do
+        product.update!(suggested_price_cents: 500)
+
+        expect(pwyw_props(product)[:default_price_cents]).to be_nil
+      end
+
+      it "is nil when an option costs money" do
+        category = create(:variant_category, link: product)
+        create(:variant, variant_category: category, price_difference_cents: 0)
+        create(:variant, variant_category: category, price_difference_cents: 300)
+
+        expect(pwyw_props(product)[:default_price_cents]).to be_nil
+      end
+
+      it "is nil when renting costs money" do
+        product.update!(purchase_type: :buy_and_rent, rental_price_cents: 100)
+
+        expect(pwyw_props(product)[:default_price_cents]).to be_nil
+      end
+
+      it "is nil for a tiered membership" do
+        membership = create(:membership_product, user: seller, customizable_price: true)
+
+        expect(pwyw_props(membership)[:default_price_cents]).to be_nil
+      end
+    end
+
     context "multi-seat license on a non-membership product" do
       let(:product) { create(:product, native_type: Link::NATIVE_TYPE_COURSE, is_licensed: true, is_multiseat_license: true) }
 
@@ -810,6 +1052,141 @@ describe ProductPresenter::ProductProps do
 
         expect(props[:purchase].to_json).not_to include(purchase.license_key)
       end
+    end
+  end
+
+  describe "purchase props" do
+    let(:seller) { create(:named_seller) }
+    let(:product) { create(:product, user: seller) }
+    let(:buyer) { create(:user, name: nil, username: "yacobyte") }
+    let(:request) do
+      OpenStruct.new(remote_ip: "12.12.128.128", host: "example.com", host_with_port: "example.com", params: {}, cookie_jar: {})
+    end
+
+    # The review form needs this name before a first review exists, so it rides on the purchase
+    # rather than on review props. `purchase_props` copies an explicit list of keys, which is easy
+    # to miss when adding one.
+    it "carries the name the review form offers as the public identity" do
+      purchase = create(:purchase, link: product, purchaser: buyer, email: buyer.email, full_name: "Checkout Name")
+
+      props = presenter.props(
+        seller_custom_domain_url: nil,
+        request:,
+        pundit_user: SellerContext.new(user: buyer, seller: buyer),
+        purchase_id: purchase.external_id,
+        purchase_email_digest: purchase.email_digest
+      )
+
+      expect(props[:purchase][:id]).to eq(purchase.external_id)
+      expect(props[:purchase][:review_account_name]).to eq("yacobyte")
+    end
+  end
+
+  describe "#selection_discounts" do
+    let(:seller) { create(:compliant_user) }
+    let(:buyer) { create(:user) }
+    let(:owned_product) { create(:product, user: seller, price_cents: 2000) }
+
+    before { create(:purchase, purchaser: buyer, link: owned_product, seller:, price_cents: 0) }
+
+    def loyalty_default(product, **attributes)
+      renewal = seller.offer_codes.create!(code: "RENEW20", amount_percentage: 20, products: [product],
+                                           existing_customers_only: true, ownership_products: [owned_product], **attributes)
+      product.update!(default_offer_code: renewal)
+    end
+
+    def codes(result) = result[:options].transform_values { _1[:discount_code]&.dig(:code) }
+
+    it "weighs each tier on its own price, so the higher tier gets the larger loyalty discount" do
+      membership = create(:membership_product_with_preset_tiered_pricing, user: seller,
+                                                                          recurrence_price_values: [
+                                                                            { "monthly" => { enabled: true, price: 10 } },
+                                                                            { "monthly" => { enabled: true, price: 100 } },
+                                                                          ])
+      loyalty_default(membership)
+      seller.offer_codes.create!(code: "SHOP5", amount_cents: 500, currency_type: "usd", universal: true, products: [], auto_apply: true, sale_label: "Spring sale")
+      first_tier, second_tier = membership.alive_variants.in_order.map(&:external_id)
+
+      result = described_class.new(product: membership).selection_discounts(url_code: nil, quantity: 1, recurrence: "monthly", buyer:)
+
+      expect(codes(result)).to eq(first_tier => "SHOP5", second_tier => "RENEW20")
+      expect(result[:options][first_tier][:sale_label]).to eq("Spring sale")
+      expect(result[:options][second_tier][:sale_label]).to be_nil
+      expect(result).to include(url_code: nil, quantity: 1, recurrence: "monthly", option_id: nil, price_cents: nil, rent_options: nil)
+
+      guest = described_class.new(product: membership).selection_discounts(url_code: nil, quantity: 1, recurrence: "monthly", buyer: nil)
+      expect(codes(guest)).to eq(first_tier => "SHOP5", second_tier => "SHOP5")
+    end
+
+    it "weighs a once-per-cart sale against a per-unit loyalty discount at the chosen quantity" do
+      product = create(:product, user: seller, price_cents: 1000, quantity_enabled: true)
+      loyalty_default(product)
+      seller.offer_codes.create!(code: "ONCE5", amount_cents: 500, currency_type: "usd", universal: true, products: [], auto_apply: true, once_per_cart: true)
+
+      expect(codes(described_class.new(product:).selection_discounts(url_code: nil, quantity: 1, recurrence: nil, buyer:))).to eq("" => "ONCE5")
+      expect(codes(described_class.new(product:).selection_discounts(url_code: nil, quantity: 3, recurrence: nil, buyer:))).to eq("" => "RENEW20")
+    end
+
+    it "weighs the defaults on the pay-what-you-want amount the buyer entered" do
+      product = create(:product, user: seller, price_cents: 500, customizable_price: true)
+      loyalty_default(product)
+      seller.offer_codes.create!(code: "SHOP3", amount_cents: 300, currency_type: "usd", universal: true, products: [], auto_apply: true)
+
+      expect(codes(described_class.new(product:).selection_discounts(url_code: nil, quantity: 1, recurrence: nil, buyer:, price_cents: 1000))).to eq("" => "SHOP3")
+      expect(codes(described_class.new(product:).selection_discounts(url_code: nil, quantity: 1, recurrence: nil, buyer:, price_cents: 3000))).to eq("" => "RENEW20")
+    end
+
+    it "weighs the defaults on the rental price for renting, beside the purchase price for buying" do
+      product = create(:product, user: seller, price_cents: 10_000, purchase_type: :buy_and_rent, rental_price_cents: 1000)
+      loyalty_default(product)
+      seller.offer_codes.create!(code: "SHOP5", amount_cents: 500, currency_type: "usd", universal: true, products: [], auto_apply: true)
+
+      result = described_class.new(product:).selection_discounts(url_code: nil, quantity: 1, recurrence: nil, buyer:)
+
+      expect(codes(result)).to eq("" => "RENEW20")
+      expect(result[:rent_options].transform_values { _1[:discount_code][:code] }).to eq("" => "SHOP5")
+    end
+
+    it "weighs a rent-only product on its rental price" do
+      product = create(:product, user: seller, price_cents: 10_000, purchase_type: :rent_only, rental_price_cents: 1000)
+      loyalty_default(product)
+      seller.offer_codes.create!(code: "SHOP5", amount_cents: 500, currency_type: "usd", universal: true, products: [], auto_apply: true)
+
+      result = described_class.new(product:).selection_discounts(url_code: nil, quantity: 1, recurrence: nil, buyer:)
+
+      expect(codes(result)).to eq("" => "SHOP5")
+      expect(result[:rent_options]).to be_nil
+    end
+
+    it "keeps the sale over a larger URL code until the selection meets the URL code's minimum quantity" do
+      product = create(:product, user: seller, price_cents: 1000, quantity_enabled: true)
+      seller.offer_codes.create!(code: "AUTO20", amount_percentage: 20, universal: true, products: [], auto_apply: true)
+      seller.offer_codes.create!(code: "URL50", amount_percentage: 50, products: [product], minimum_quantity: 2)
+      quote = ->(quantity) { codes(described_class.new(product:).selection_discounts(url_code: "URL50", quantity:, recurrence: nil, buyer: nil)) }
+
+      expect(quote.(1)).to eq("" => "AUTO20")
+      expect(quote.(2)).to eq("" => "URL50")
+    end
+
+    it "computes each code once per scope across options, and keeps a code scoped to one tier off the others" do
+      membership = create(:membership_product_with_preset_tiered_pricing, user: seller,
+                                                                          recurrence_price_values: Array.new(10) { |i| { "monthly" => { enabled: true, price: 10 * (i + 1) } } })
+      tiers = membership.alive_variants.in_order.to_a
+      seller.offer_codes.create!(code: "SHOP5", amount_cents: 500, currency_type: "usd", universal: true, products: [], auto_apply: true)
+      seller.offer_codes.create!(code: "TOP50", amount_percentage: 50, products: [membership], variants: [tiers.last])
+      allow(OfferCodeDiscountComputingService).to receive(:new).and_call_original
+
+      result = described_class.new(product: membership).selection_discounts(url_code: "TOP50", quantity: 1, recurrence: "monthly", buyer:)
+
+      expect(codes(result)).to eq(tiers[0..-2].to_h { [_1.external_id, "SHOP5"] }.merge(tiers.last.external_id => "TOP50"))
+      # SHOP5 once, TOP50 once for the tier it covers and once for the rest.
+      expect(OfferCodeDiscountComputingService).to have_received(:new).exactly(3).times
+    end
+
+    it "quotes nothing when the product has no default and no code was given" do
+      product = create(:product, user: seller)
+
+      expect(described_class.new(product:).selection_discounts(url_code: nil, quantity: 1, recurrence: nil, buyer:)[:options]).to eq({})
     end
   end
 end

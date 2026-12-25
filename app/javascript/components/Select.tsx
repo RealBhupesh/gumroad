@@ -28,12 +28,18 @@ type CustomProps = {
   focusedOptionId: null | string;
   setFocusedOptionId?: (id: null | string) => void;
   maxLength: number | null;
+  inputElRef: React.MutableRefObject<HTMLInputElement | null>;
+  suppressMenuOpenRef: React.MutableRefObject<boolean>;
+  pinClearIndicator: boolean;
 };
 const CustomPropsContext = React.createContext<CustomProps>({
   customOption: null,
   menuListId: null,
   focusedOptionId: null,
   maxLength: null,
+  inputElRef: { current: null },
+  suppressMenuOpenRef: { current: false },
+  pinClearIndicator: false,
 });
 
 export type Props<IsMulti extends boolean = boolean> = Omit<
@@ -51,11 +57,14 @@ export type Props<IsMulti extends boolean = boolean> = Omit<
   customOption?: CustomOption;
   allowMenuOpen?: () => boolean;
   maxLength?: number;
+  // Keeps the clear-all control in the control's top-right corner, apart from wrapped value pills,
+  // so it can't be mistaken for (or tapped instead of) the last pill's own remove control.
+  pinClearIndicator?: boolean;
 };
 
 // Forward a ref to react-select so parents can call .focus(), .blur(), etc.
 const SelectInner = <IsMulti extends boolean>(
-  props: Props<IsMulti>,
+  { pinClearIndicator = false, ...props }: Props<IsMulti>,
   ref: React.ForwardedRef<SelectInstance<Option, IsMulti, GroupBase<Option>>>,
 ) => {
   const [isMenuOpen, setIsMenuOpen] = React.useState(false);
@@ -71,6 +80,8 @@ const SelectInner = <IsMulti extends boolean>(
   };
 
   const menuListId = React.useId();
+  const inputElRef = React.useRef<HTMLInputElement | null>(null);
+  const suppressMenuOpenRef = React.useRef(false);
   const customProps = React.useMemo(
     () => ({
       customOption: props.customOption ?? null,
@@ -78,8 +89,11 @@ const SelectInner = <IsMulti extends boolean>(
       focusedOptionId,
       setFocusedOptionId,
       maxLength: props.maxLength ?? null,
+      inputElRef,
+      suppressMenuOpenRef,
+      pinClearIndicator,
     }),
-    [props.customOption, focusedOptionId],
+    [props.customOption, focusedOptionId, pinClearIndicator],
   );
 
   return (
@@ -106,7 +120,15 @@ const SelectInner = <IsMulti extends boolean>(
         openMenuOnFocus
         menuIsOpen={isMenuOpen}
         onMenuClose={handleMenuClose}
-        onMenuOpen={() => ((props.allowMenuOpen?.() ?? true) ? handleMenuOpen() : null)}
+        onMenuOpen={() => {
+          // A keyboard clear puts focus back on the input, and openMenuOnFocus would open the menu on
+          // the way there. The clear consumes that one open so it does not.
+          if (suppressMenuOpenRef.current) {
+            suppressMenuOpenRef.current = false;
+            return;
+          }
+          if (props.allowMenuOpen?.() ?? true) handleMenuOpen();
+        }}
         filterOption={filterOptionFn}
         formatOptionLabel={formatOptionLabel}
         styles={{
@@ -175,13 +197,44 @@ const formatOptionLabel: NonNullable<ReactSelectProps<Option>["formatOptionLabel
 const LoadingIndicator = () => null;
 const IndicatorSeparator = () => null;
 
-const ClearIndicator = <IsMulti extends boolean>(props: ClearIndicatorProps<Option, IsMulti>) => (
-  <components.ClearIndicator {...props}>
-    <button className="cursor-pointer all-unset" aria-label="Clear value">
-      <X className="size-5" />
-    </button>
-  </components.ClearIndicator>
-);
+// Let action buttons activate natively instead of selecting an option or opening the menu.
+const stopButtonActivationPropagation = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+  if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+};
+
+const ClearIndicator = <IsMulti extends boolean>(props: ClearIndicatorProps<Option, IsMulti>) => {
+  const { inputElRef, suppressMenuOpenRef, pinClearIndicator } = React.useContext(CustomPropsContext);
+
+  return (
+    <components.ClearIndicator
+      {...props}
+      // The top margin centers it on a single-row control (min-h-12), which is also the first pill row.
+      className={pinClearIndicator ? "mt-3.5 ml-4 flex self-start" : undefined}
+      innerProps={{ ...props.innerProps, "aria-hidden": undefined }}
+    >
+      <button
+        type="button"
+        className="cursor-pointer all-unset"
+        aria-label="Clear value"
+        onClick={(event) => {
+          // react-select already handles mouse/touch clearing on the wrapper.
+          if (event.detail !== 0) return;
+          props.clearValue();
+          // The button unmounts with the value it cleared, so a keyboard clear would otherwise leave
+          // focus on the body. Put it back on the control's input, where react-select's own mouse
+          // path leaves it, without opening the menu on the way.
+          if (inputElRef.current && document.activeElement !== inputElRef.current) {
+            suppressMenuOpenRef.current = true;
+            inputElRef.current.focus();
+          }
+        }}
+        onKeyDown={stopButtonActivationPropagation}
+      >
+        <X className="size-5" />
+      </button>
+    </components.ClearIndicator>
+  );
+};
 
 const DropdownIndicator = <IsMulti extends boolean>(props: DropdownIndicatorProps<Option, IsMulti>) =>
   props.isMulti ? null : (
@@ -218,7 +271,7 @@ const MIN_MENU_HEIGHT = 140;
 
 const MenuList = <IsMulti extends boolean>(props: MenuListProps<Option, IsMulti>) => {
   const menuListId = React.useContext(CustomPropsContext).menuListId;
-  const listRef = React.useRef<HTMLDataListElement | null>(null);
+  const listRef = React.useRef<HTMLDivElement | null>(null);
   const [maxHeight, setMaxHeight] = React.useState(props.maxHeight);
 
   // The menu is absolutely positioned below the control with a fixed max height, so on short
@@ -251,17 +304,18 @@ const MenuList = <IsMulti extends boolean>(props: MenuListProps<Option, IsMulti>
   }, [props.maxHeight, props.children]);
 
   const setRefs = React.useCallback(
-    (node: HTMLDataListElement | null) => {
+    (node: HTMLDivElement | null) => {
       listRef.current = node;
-      // react-select types innerRef as a div ref, but our menu is a <datalist>.
-      // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
-      (props.innerRef as unknown as ((instance: HTMLDataListElement | null) => void) | undefined)?.(node);
+      // react-select supplies a callback for its MenuList override.
+      if (typeof props.innerRef === "function") props.innerRef(node);
     },
     [props.innerRef],
   );
 
   return (
-    <datalist
+    <div
+      role="listbox"
+      aria-multiselectable={props.isMulti || undefined}
       ref={setRefs}
       style={{ maxHeight }}
       id={menuListId ?? undefined}
@@ -270,16 +324,16 @@ const MenuList = <IsMulti extends boolean>(props: MenuListProps<Option, IsMulti>
       )}
     >
       {props.children}
-    </datalist>
+    </div>
   );
 };
 
 const MultiValue = <IsMulti extends boolean>(props: MultiValueProps<Option, IsMulti>) => (
-  <div {...props.removeProps}>
-    <Pill asChild color="primary" className="cursor-pointer font-[inherit] text-[length:inherit]">
-      <button>
-        {props.data.label}
-        <X className="ml-2 size-5" />
+  <div {...props.removeProps} className="max-w-full min-w-0">
+    <Pill asChild color="primary" className="max-w-full cursor-pointer text-left font-[inherit] text-[length:inherit]">
+      <button type="button" disabled={props.isDisabled} onKeyDown={stopButtonActivationPropagation}>
+        <span className="min-w-0 break-words whitespace-normal">{props.data.label}</span>
+        <X className="ml-2 size-5 shrink-0" />
       </button>
     </Pill>
   </div>
@@ -292,6 +346,10 @@ const Input = <IsMulti extends boolean>(props: InputProps<Option, IsMulti>) => {
   return (
     <components.Input
       {...props}
+      innerRef={(el) => {
+        customProps.inputElRef.current = el;
+        props.innerRef?.(el);
+      }}
       className="-mx-4 max-w-none flex-1 border-none bg-transparent shadow-none outline-none"
       aria-owns={customProps.menuListId ?? undefined}
       aria-controls={customProps.menuListId ?? undefined}
@@ -326,6 +384,7 @@ const Option = <IsMulti extends boolean>(props: OptionProps<Option, IsMulti>) =>
       onMouseOver={innerProps.onMouseOver}
       tabIndex={innerProps.tabIndex}
       role="option"
+      aria-selected={innerProps["aria-selected"]}
       aria-disabled={props.isDisabled}
     >
       {customProps.customOption?.({ id: props.label, label: props.label }) ?? props.children}

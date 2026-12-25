@@ -64,12 +64,15 @@ describe User::OmniauthCallbacksController do
         expect(response).to redirect_to safe_redirect_path(oauth_completions_stripe_path)
       end
 
-      it "does not create a new user if the email is already taken" do
+      it "does not sign in an existing user that only shares the Stripe account email" do
         create(:user, email: "stripe.connect@gum.co")
 
         expect { post :stripe_connect }.not_to change { User.count }
 
-        expect(response).to redirect_to safe_redirect_path(oauth_completions_stripe_path)
+        expect(controller.user_signed_in?).to be false
+        expect(session[:stripe_connect_data]).to be_nil
+        expect(flash[:alert]).to eq "An account already exists with this email."
+        expect(response).to redirect_to safe_redirect_path(request.env["omniauth.params"]["referer"])
       end
     end
 
@@ -197,12 +200,13 @@ describe User::OmniauthCallbacksController do
         expect(response).to redirect_to safe_redirect_path(oauth_completions_stripe_path)
       end
 
-      it "allows existing users with matching email (without Stripe connected) to log in" do
+      it "does not log in existing users with matching email (without Stripe connected)" do
         create(:user, email: "stripe.connect@gum.co")
 
         expect { post :stripe_connect }.not_to change { User.count }
 
-        expect(response).to redirect_to safe_redirect_path(oauth_completions_stripe_path)
+        expect(controller.user_signed_in?).to be false
+        expect(response).to redirect_to signup_url
       end
 
       it "allows existing users without email to log in" do
@@ -235,6 +239,15 @@ describe User::OmniauthCallbacksController do
       expect(user.email).to eq "apple-user@example.com"
       expect(user.user_external_authentications.find_by(provider: "apple")&.uid).to eq "001234.abcdef1234567890abcdef1234567890.1234"
       expect(user.global_affiliate).to be_present
+    end
+
+    it "signs in when Apple posts user as a JSON string" do
+      # First-time Sign In sends `user` as JSON. The pwned-password hook must not call String#fetch on it.
+      expect do
+        post :apple, params: { user: '{"name":{"firstName":"Jane","lastName":"Appleseed"},"email":"apple-user@example.com"}' }
+      end.to change { User.count }.by(1)
+
+      expect(controller.user_signed_in?).to be true
     end
 
     it "associates past purchases with the same email to the new user" do
@@ -407,6 +420,24 @@ describe User::OmniauthCallbacksController do
         expect(@user.twitter_handle).to_not be(nil)
       end
 
+      it "clears a recorded read-only X reason so the seller can post after reconnecting", :vcr do
+        user = create(:user)
+        action = create(:marketing_action, user:)
+        action.update!(error_code: Marketing::Action::X_WRITE_PERMISSION_MISSING)
+        other = create(:marketing_action)
+        other.update!(error_code: Marketing::Action::X_WRITE_PERMISSION_MISSING)
+        request.env["omniauth.params"] = { "state" => "link_twitter_account" }
+        OmniAuth.config.mock_auth[:twitter] = OmniAuth::AuthHash.new fetch_json("twitter")
+        request.env["omniauth.auth"] = OmniAuth.config.mock_auth[:twitter]
+        allow(controller).to receive(:current_user).and_return(user)
+
+        post :twitter
+
+        expect(action.reload.error_code).to be_nil
+        expect(action).not_to be_terminal
+        expect(other.reload.error_code).to eq(Marketing::Action::X_WRITE_PERMISSION_MISSING)
+      end
+
       it "updates the Twitter OAuth credentials on account creation", :vcr do
         user = create(:user)
         allow(User).to receive(:new).and_return(user)
@@ -512,13 +543,96 @@ describe User::OmniauthCallbacksController do
     end
 
     context "when user is marked as deleted" do
-      let!(:user) { create(:user, google_uid: "101656774483284362141", deleted_at: Time.current) }
+      let!(:user) { create(:user, google_uid: "101656774483284362141", email: "pdragunas@example.com", deleted_at: Time.current) }
 
       it "does not allow user to login" do
-        post :google_oauth2
+        expect { post :google_oauth2 }.not_to change(User, :count)
 
         expect(flash[:alert]).to eq ACCOUNT_DELETION_ERROR_MSG
         expect(response).to redirect_to login_path
+        expect(controller.user_signed_in?).to be false
+      end
+    end
+
+    context "when a deleted husk keeps the Google uid on a placeholder email" do
+      let(:google_uid) { "101656774483284362141" }
+      let(:google_email) { "pdragunas@example.com" }
+      let!(:husk) { create(:user) }
+
+      before do
+        husk.update_columns(
+          google_uid:,
+          email: "released-#{google_uid}@deleted.invalid",
+          deleted_at: Time.current
+        )
+        allow_any_instance_of(User).to receive(:google_picture_url).and_return(nil)
+      end
+
+      it "signs in the live user and leaves both Google uids unchanged" do
+        live_user = create(:user, google_uid: "live-google-uid", email: google_email)
+        husk_email = husk.reload.email
+        husk_deleted_at = husk.deleted_at
+
+        expect { post :google_oauth2 }.not_to change(User, :count)
+
+        expect(controller.user_signed_in?).to be true
+        expect(controller.current_user).to eq(live_user)
+        expect(flash[:alert]).not_to eq ACCOUNT_DELETION_ERROR_MSG
+        expect(live_user.reload.google_uid).to eq("live-google-uid")
+        expect(husk.reload.google_uid).to eq(google_uid)
+        expect(husk.email).to eq(husk_email)
+        expect(husk.deleted_at).to be_within(1.second).of(husk_deleted_at)
+      end
+
+      it "refuses login and does not create an account when no live user has the Google email" do
+        husk_email = husk.reload.email
+
+        expect { post :google_oauth2 }.not_to change(User, :count)
+
+        expect(flash[:alert]).to eq ACCOUNT_DELETION_ERROR_MSG
+        expect(response).to redirect_to login_path
+        expect(controller.user_signed_in?).to be false
+        expect(husk.reload.google_uid).to eq(google_uid)
+        expect(husk.email).to eq(husk_email)
+        expect(husk).to be_deleted
+      end
+    end
+
+    context "when the Google identity is parked on a deleted account whose address moved to a live account with its own identity" do
+      let(:google_auth) { fetch_json("google").tap { |auth| auth["info"]["image"] = nil } }
+      let!(:deleted_user) { create(:user, google_uid: "101656774483284362141", email: "pdragunas-freed-1@deleted.invalid", deleted_at: Time.current) }
+      let!(:live_user) { create(:user, email: "pdragunas@example.com", google_uid: "202020202020") }
+
+      before { request.env["omniauth.auth"] = google_auth }
+
+      it "signs in the live account and keeps both identities", :aggregate_failures do
+        expect { post :google_oauth2 }.not_to change { User.count }
+
+        expect(flash[:alert]).to be_nil
+        expect(controller.current_user).to eq(live_user)
+        expect(response).to redirect_to dashboard_path
+        expect(live_user.reload.google_uid).to eq("202020202020")
+        expect(deleted_user.reload.google_uid).to eq("101656774483284362141")
+        expect(deleted_user.email).to eq("pdragunas-freed-1@deleted.invalid")
+      end
+
+      it "keeps signing in the live account without applying its pending email change", :aggregate_failures do
+        live_user.update!(email: "pdragunas-pending@example.com")
+        expect(live_user.reload.unconfirmed_email).to eq("pdragunas-pending@example.com")
+
+        post :google_oauth2
+        expect(controller.current_user).to eq(live_user)
+
+        sign_out :user
+        request.env["omniauth.auth"] = google_auth
+        post :google_oauth2
+
+        expect(flash[:alert]).to be_nil
+        expect(controller.current_user).to eq(live_user)
+        expect(live_user.reload.email).to eq("pdragunas@example.com")
+        expect(live_user.unconfirmed_email).to eq("pdragunas-pending@example.com")
+        expect(live_user.google_uid).to eq("202020202020")
+        expect(deleted_user.reload.google_uid).to eq("101656774483284362141")
       end
     end
 
@@ -613,7 +727,7 @@ describe User::OmniauthCallbacksController do
 
       post :youtube
 
-      expect(response).to redirect_to profile_path
+      expect(response).to redirect_to settings_social_connections_path
       identity = user.reload.youtube_identity
       expect(identity.channel_id).to eq("UC_x5XG1OV2P6uZZ5FSM9Ttw")
       expect(identity.handle).to eq("googledevelopers")
@@ -647,7 +761,7 @@ describe User::OmniauthCallbacksController do
       expect(YoutubeChannelFetcher).not_to have_received(:new)
       expect(user.reload.youtube_identity).to be_nil
       expect(flash[:alert]).to eq "YouTube connect is not available."
-      expect(response).to redirect_to profile_path
+      expect(response).to redirect_to settings_social_connections_path
     end
 
     it "does not 500 when the channel fetch raises" do
@@ -659,7 +773,7 @@ describe User::OmniauthCallbacksController do
 
       post :youtube
 
-      expect(response).to redirect_to profile_path
+      expect(response).to redirect_to settings_social_connections_path
       expect(flash[:alert]).to eq "Couldn't read a YouTube channel for that Google account."
       expect(user.reload.youtube_identity).to be_nil
     end
@@ -693,7 +807,7 @@ describe User::OmniauthCallbacksController do
 
       post :instagram
 
-      expect(response).to redirect_to profile_path
+      expect(response).to redirect_to settings_social_connections_path
       identity = user.reload.instagram_identity
       expect(identity.instagram_user_id).to eq("17841400000000000")
       expect(identity.handle).to eq("gumroad")
@@ -701,6 +815,92 @@ describe User::OmniauthCallbacksController do
         uid: "17841400000000000",
         handle: "gumroad",
       )
+    end
+
+    it "stores the id the login returned so Meta's callbacks can match it" do
+      Feature.activate_user(:instagram_connect, user)
+      allow(controller).to receive(:logged_in_user).and_return(user)
+      allow(InstagramProfileFetcher).to receive(:new).and_return(instance_double(InstagramProfileFetcher, fetch: profile))
+      request.env["omniauth.auth"] = OmniAuth::AuthHash.new(
+        provider: "instagram", uid: "app-scoped-1", credentials: { token: "instagram-token" },
+      )
+
+      post :instagram
+
+      identity = user.reload.instagram_identity
+      expect(identity).to have_attributes(instagram_user_id: "17841400000000000", app_scoped_user_id: "app-scoped-1")
+      expect(user.social_connect_verifications.find_by!(platform: "instagram").app_scoped_uid).to eq("app-scoped-1")
+    end
+
+    describe "the publishing token" do
+      before do
+        stub_const("INSTAGRAM_LOGIN_CONFIG_ID", "login-config")
+        stub_const("INSTAGRAM_PUBLISH_CONFIG_ID", "publish-config")
+        Feature.activate_user(:instagram_connect, user)
+        allow(controller).to receive(:logged_in_user).and_return(user)
+        allow(InstagramProfileFetcher).to receive(:new).and_return(instance_double(InstagramProfileFetcher, fetch: profile))
+      end
+
+      def connect_through(config_id)
+        request.env["omniauth.auth"] = OmniAuth::AuthHash.new(
+          provider: "instagram", uid: "system-user-1", credentials: { token: "instagram-token" },
+          extra: { config_id: },
+        )
+      end
+
+      it "keeps the token, which never expires, when the seller connected through the publishing configuration" do
+        Feature.activate_user(:marketing_instagram_posting, user)
+        connect_through("publish-config")
+
+        post :instagram
+
+        identity = user.reload.instagram_identity
+        expect(identity.access_token).to eq("instagram-token")
+        expect(identity.access_token_expires_at).to be_nil
+        expect(identity.can_publish?).to eq(true)
+      end
+
+      it "clears the reconnect reason only when the new connection can publish" do
+        Feature.activate_user(:marketing_instagram_posting, user)
+        action = create(:marketing_action, user:, channel: "instagram", error_code: Marketing::Action::INSTAGRAM_PUBLISH_PERMISSION_MISSING)
+
+        connect_through("login-config")
+        post :instagram
+        expect(action.reload.error_code).to eq(Marketing::Action::INSTAGRAM_PUBLISH_PERMISSION_MISSING)
+
+        connect_through("publish-config")
+        post :instagram
+        expect(action.reload.error_code).to be_nil
+      end
+
+      it "keeps no token when the seller connected through the profile-only configuration" do
+        Feature.activate_user(:marketing_instagram_posting, user)
+        connect_through("login-config")
+
+        post :instagram
+
+        expect(user.reload.instagram_identity.can_publish?).to eq(false)
+      end
+
+      it "keeps no token while posting is not enabled for the seller" do
+        connect_through("publish-config")
+
+        post :instagram
+
+        expect(user.reload.instagram_identity.encrypted_access_token).to be_nil
+      end
+
+      it "drops an earlier token when a reconnect comes back without publishing" do
+        create(:user_instagram_identity, user:, access_token: "old", access_token_expires_at: 30.days.from_now)
+        Feature.activate_user(:marketing_instagram_posting, user)
+        connect_through("login-config")
+
+        post :instagram
+
+        identity = user.reload.instagram_identity
+        expect(identity.encrypted_access_token).to be_nil
+        expect(identity.access_token_expires_at).to be_nil
+      end
     end
 
     it "redirects to login when no user is signed in" do
@@ -720,7 +920,67 @@ describe User::OmniauthCallbacksController do
       expect(user.social_connect_verifications.find_by(platform: "instagram")).to be_nil
       expect(user.reload.instagram_identity).to be_nil
       expect(flash[:alert]).to eq "Instagram connect is not available."
-      expect(response).to redirect_to profile_path
+      expect(response).to redirect_to settings_social_connections_path
+    end
+  end
+
+  describe "#tiktok" do
+    let(:user) { create(:user) }
+    let(:profile) do
+      {
+        "open_id" => "open-123",
+        "username" => "gumroad",
+        "follower_count" => 250_000,
+        "video_count" => 1_200,
+      }
+    end
+
+    before do
+      OmniAuth.config.mock_auth[:tiktok] = OmniAuth::AuthHash.new(
+        provider: "tiktok",
+        uid: profile["open_id"],
+        credentials: { token: "tiktok-token" },
+      )
+      request.env["omniauth.auth"] = OmniAuth.config.mock_auth[:tiktok]
+    end
+
+    it "records the TikTok account on a signed-in user" do
+      Feature.activate_user(:tiktok_connect, user)
+      allow(controller).to receive(:logged_in_user).and_return(user)
+      allow(TiktokProfileFetcher).to receive(:new).and_return(instance_double(TiktokProfileFetcher, fetch: profile))
+
+      post :tiktok
+
+      expect(response).to redirect_to settings_social_connections_path
+      identity = user.reload.tiktok_identity
+      expect(identity.tiktok_open_id).to eq("open-123")
+      expect(identity.handle).to eq("gumroad")
+      expect(user.social_connect_verifications.find_by!(platform: "tiktok")).to have_attributes(
+        uid: "open-123",
+        handle: "gumroad",
+        account_created_at: nil,
+        last_posted_at: nil,
+      )
+    end
+
+    it "redirects to login when no user is signed in" do
+      allow(controller).to receive(:logged_in_user).and_return(nil)
+
+      post :tiktok
+
+      expect(response).to redirect_to login_path
+      expect(flash[:alert]).to eq "You need to be logged in to link your TikTok account."
+    end
+
+    it "does not connect when the tiktok_connect flag is off" do
+      allow(controller).to receive(:logged_in_user).and_return(user)
+
+      post :tiktok
+
+      expect(user.social_connect_verifications.find_by(platform: "tiktok")).to be_nil
+      expect(user.reload.tiktok_identity).to be_nil
+      expect(flash[:alert]).to eq "TikTok connect is not available."
+      expect(response).to redirect_to settings_social_connections_path
     end
   end
 
@@ -732,8 +992,14 @@ describe User::OmniauthCallbacksController do
 
       get :failure, params: { error: "access_denied" }
 
-      expect(response).to redirect_to profile_path
+      expect(response).to redirect_to settings_social_connections_path
       expect(flash[:alert]).to eq "Couldn't connect YouTube. Please try again."
+      expect(Event.last).to have_attributes(
+        event_name: "social_connect_failed",
+        parent_referrer: "youtube",
+        referrer: "access_denied",
+        user_id: user.id,
+      )
     end
 
     it "redirects Instagram OAuth failures to profile" do
@@ -743,8 +1009,47 @@ describe User::OmniauthCallbacksController do
 
       get :failure, params: { error: "access_denied" }
 
-      expect(response).to redirect_to profile_path
+      expect(response).to redirect_to settings_social_connections_path
       expect(flash[:alert]).to eq "Couldn't connect Instagram. Please try again."
+    end
+
+    it "redirects TikTok OAuth failures to Social connections" do
+      user = create(:user)
+      allow(controller).to receive(:logged_in_user).and_return(user)
+      request.env["omniauth.error.strategy"] = instance_double(OmniAuth::Strategies::Tiktok, name: "tiktok")
+
+      get :failure, params: { error: "access_denied" }
+
+      expect(response).to redirect_to settings_social_connections_path
+      expect(flash[:alert]).to eq "Couldn't connect TikTok. Please try again."
+    end
+
+    it "sanitizes user-controlled OAuth error strings before writing Event.referrer" do
+      user = create(:user)
+      allow(controller).to receive(:logged_in_user).and_return(user)
+      request.env["omniauth.error.strategy"] = instance_double(OmniAuth::Strategies::Youtube, name: "youtube")
+
+      get :failure, params: { error: "access_denied<script>alert(1)</script>/../../../etc/passwd" }
+
+      expect(Event.last.referrer).to eq("access_deniedscriptalert1script......etcpasswd")
+    end
+
+    it "returns a cancelled X connection from Settings to Social connections" do
+      user = create(:user)
+      allow(controller).to receive(:logged_in_user).and_return(user)
+      request.env["omniauth.error.strategy"] = instance_double(OmniAuth::Strategies::Twitter, name: "twitter")
+      request.env["omniauth.params"] = { "state" => "link_twitter_account" }
+
+      get :failure, params: { error: "access_denied" }
+
+      expect(response).to redirect_to settings_social_connections_path
+      expect(flash[:alert]).to eq "Couldn't connect X. Please try again."
+    end
+
+    it "redirects a request with no OAuth strategy to login" do
+      get :failure
+
+      expect(response).to redirect_to login_path
     end
   end
 end

@@ -1,7 +1,7 @@
-import { Star } from "@boxicons/react";
-import { EditorContent } from "@tiptap/react";
+import { Discount as DiscountIcon, Star } from "@boxicons/react";
 import { differenceInYears, parseISO } from "date-fns";
 import * as React from "react";
+import { createPortal } from "react-dom";
 
 import { getReviews, type Review } from "$app/data/product_reviews";
 import { trackUserProductAction } from "$app/data/user_action_event";
@@ -24,12 +24,16 @@ import { classNames } from "$app/utils/classNames";
 import {
   BuyerLocalCurrencyContext,
   CurrencyCode,
+  findCurrencyByCode,
   formatBuyerLocalOrSetPrice,
   formatPriceCentsWithCurrencySymbol,
 } from "$app/utils/currency";
 import { formatDate } from "$app/utils/date";
+import FileUtils from "$app/utils/file";
 import { formatOrderOfMagnitude } from "$app/utils/formatOrderOfMagnitude";
 import { variantLabel } from "$app/utils/labels";
+import { priceUnitToCents } from "$app/utils/price";
+import { isSingleChargeDuration, renewalReminderNotice } from "$app/utils/recurringPricing";
 import { assertResponseError } from "$app/utils/request";
 import { startTrackingForSeller, trackBuyerCurrencyDisplayView, trackProductEvent } from "$app/utils/user_analytics";
 
@@ -65,24 +69,22 @@ import {
   withConfiguredOncePerCartAmount,
 } from "$app/components/Product/ConfigurationSelector";
 import { Covers as CoversComponent } from "$app/components/Product/Covers";
-import { CtaButton } from "$app/components/Product/CtaButton";
 import { DiscountExpirationCountdown } from "$app/components/Product/DiscountExpirationCountdown";
+import { LazyDescription } from "$app/components/Product/LazyDescription";
 import { PriceTag } from "$app/components/Product/PriceTag";
 import { getBundleComparisonPriceCents, getStandalonePrice } from "$app/components/Product/pricing";
+import { PurchaseButton } from "$app/components/Product/PurchaseButton";
+import { initialOptionId } from "$app/components/Product/purchaseReadiness";
 import { Ribbon } from "$app/components/Product/Ribbon";
+import type { SelectionDiscounts, SelectionQuote } from "$app/components/Product/selectionDiscounts";
 import { ShareSection } from "$app/components/Product/ShareSection";
-import { SubscriptionChoiceModal } from "$app/components/Product/SubscriptionChoiceModal";
 import { Thumbnail } from "$app/components/Product/Thumbnail";
-import { PublicFilesSettingsContext } from "$app/components/ProductEdit/ProductTab/DescriptionEditor";
+import { WaitlistForm } from "$app/components/Product/WaitlistForm";
 import { InstallmentPlan } from "$app/components/ProductEdit/state";
 import { RatingStars } from "$app/components/RatingStars";
 import { Review as ReviewComponent } from "$app/components/Review";
 import { Review as FormReview, ReviewForm } from "$app/components/ReviewForm";
-import { useRichTextEditor } from "$app/components/RichTextEditor";
 import { showAlert } from "$app/components/server-components/Alert";
-import { PublicFileEmbed } from "$app/components/TiptapExtensions/PublicFileEmbed";
-import { ReviewCard } from "$app/components/TiptapExtensions/ReviewCard";
-import { UpsellCard } from "$app/components/TiptapExtensions/UpsellCard";
 import { Alert } from "$app/components/ui/Alert";
 import { Card, CardContent } from "$app/components/ui/Card";
 import { LinkButton } from "$app/components/ui/LinkButton";
@@ -92,6 +94,22 @@ import { useOriginalLocation } from "$app/components/useOriginalLocation";
 import { useUserAgentInfo } from "$app/components/UserAgent";
 import { useRunOnce } from "$app/components/useRunOnce";
 
+const FileSummaryNote = ({ product, optionId }: { product: Product; optionId: string | null }) => {
+  const summaries = product.file_summaries;
+  const summary = optionId ? (summaries?.options[optionId] ?? null) : (summaries?.product ?? null);
+  if (!summary) return null;
+  const parts = [
+    `${summary.count} ${summary.count === 1 ? "file" : "files"}`,
+    ...(summary.formats.length > 0 ? [summary.formats.join(", ")] : []),
+    ...(summary.total_size !== null ? [FileUtils.getReadableFileSize(summary.total_size)] : []),
+  ];
+  return (
+    <p className="text-sm" role="note">
+      Includes: {parts.join(" · ")}
+    </p>
+  );
+};
+
 export type Seller = { id: string; name: string; avatar_url: string; profile_url: string; is_verified: boolean };
 
 type RefundPolicy = {
@@ -99,6 +117,9 @@ type RefundPolicy = {
   fine_print: string | null;
   updated_at: string;
 };
+
+export type FileSummary = { formats: string[]; total_size: number | null; count: number };
+export type FileSummaries = { product: FileSummary | null; options: Record<string, FileSummary> };
 
 export type PublicFile = {
   id: string;
@@ -127,7 +148,7 @@ export type Product = {
   buyer_local_price_cents?: number;
   buyer_local_original_price_cents?: number;
   buyer_currency_display?: BuyerCurrencyDisplay;
-  pwyw: { suggested_price_cents: number | null } | null;
+  pwyw: { suggested_price_cents: number | null; default_price_cents?: number | null } | null;
   installment_plan: InstallmentPlan | null;
   ratings: RatingsWithPercentages | null;
   // Present only while seller_reputation_summary is on for the seller. Always
@@ -162,6 +183,10 @@ export type Product = {
   has_third_party_analytics: boolean;
   ppp_details: PurchasingPowerParityDetails | null;
   can_edit: boolean;
+  // The seller's own purchase is a test purchase, which the checkout accepts before the product is published.
+  viewer_is_seller?: boolean | undefined;
+  // Present while the page takes waitlist signups in place of purchases. The count is only sent to the seller.
+  waitlist?: { recaptcha_site_key: string | null; count: number | null } | null;
   refund_policy: RefundPolicy | null;
   bundle_products: {
     id: string;
@@ -176,12 +201,14 @@ export type Product = {
     variant: string | null;
   }[];
   public_files: PublicFile[];
+  file_summaries?: FileSummaries | null;
 };
 export type Purchase = {
   id: string;
   email_digest: string;
   created_at: string;
   review: FormReview | null;
+  review_account_name: string | null;
   should_show_receipt: boolean;
   was_paid: boolean;
   is_gift_receiver_purchase: boolean;
@@ -205,7 +232,8 @@ export type ProductDiscount =
         | "invalid_offer"
         | "inactive"
         | "unmet_minimum_purchase_quantity"
-        | "not_existing_customer";
+        | "not_existing_customer"
+        | "not_new_customer";
     }
   | { valid: true; code: string; discount: Discount }
   | null;
@@ -215,9 +243,15 @@ export const getNotForSaleMessage = (product: Product) =>
     ? "Sorry, this item is not available in your location."
     : product.quantity_remaining === 0
       ? "Sold out, please go back and pick another option."
-      : !product.is_published
+      : !product.is_published && !canTestPurchaseUnpublished(product)
         ? "This product is not currently for sale."
         : null;
+
+// Only the seller can buy an unpublished product, and that purchase is a test purchase.
+export const canTestPurchaseUnpublished = (product: Product) => !product.is_published && !!product.viewer_is_seller;
+
+export const UNPUBLISHED_TEST_PURCHASE_NOTICE =
+  "Only you can buy this product until you publish it. This is a test purchase, so we won't charge you.";
 
 export type WishlistForProduct = Wishlist & {
   selections_in_wishlist: { variant_id: string | null; recurrence: string | null; rent: boolean; quantity: number }[];
@@ -252,10 +286,7 @@ export const useSelectionFromUrl = (product: Product) => {
       ({ id, name }) => id === searchParams.get("option") || name === searchParams.get("variant"),
     );
     const parsedQuantity = Number(searchParams.get("quantity"));
-    const optionId =
-      parsedOption && parsedOption.quantity_left !== 0
-        ? parsedOption.id
-        : (product.options.find(({ quantity_left }) => quantity_left !== 0)?.id ?? null);
+    const optionId = initialOptionId(product, searchParams);
     const parsedPrice = Number(searchParams.get("price") ?? undefined);
     const parsedCallStartTime = new Date(searchParams.get("call_start_time") ?? "");
     const parsedPayInInstallments = searchParams.get("pay_in_installments") === "true" && !!product.installment_plan;
@@ -267,7 +298,16 @@ export const useSelectionFromUrl = (product: Product) => {
         (product.is_quantity_enabled || product.is_multiseat_license) && parsedQuantity > 0
           ? Math.min(parsedQuantity, getMaxQuantity(product, parsedOption ?? null) ?? Infinity)
           : 1,
-      price: { value: parsedPrice >= 0 ? parsedPrice * 100 : null, error: false },
+      price: {
+        value:
+          parsedPrice >= 0
+            ? // Whole cents, scaled like the server's checkout link: 19.99 * 100 is 1998.9999999999998.
+              priceUnitToCents(parsedPrice, findCurrencyByCode(product.currency_code).isSingleUnit)
+            : searchParams.has("price")
+              ? null
+              : (product.pwyw?.default_price_cents ?? null),
+        error: false,
+      },
       callStartTime: isNaN(parsedCallStartTime.getTime()) ? null : parsedCallStartTime.toISOString(),
       payInInstallments: parsedPayInInstallments,
     };
@@ -278,14 +318,21 @@ export type Props = {
   product: Product;
   purchase: Purchase | null;
   discount_code: ProductDiscount | null;
+  sale_label?: string | null;
+  selection_discounts?: SelectionDiscounts | null;
   wishlists: WishlistForProduct[];
 };
+
+// Past this many characters the 40px title wraps to three or more lines on a standard product page.
+export const LONG_TITLE_LENGTH = 60;
 
 export const Product = ({
   product,
   purchase,
   discountCode: initialDiscountCode,
-  ctaLabel,
+  saleLabel,
+  selectionDiscountCode,
+  quote,
   selection,
   setSelection,
   ctaButtonRef,
@@ -293,11 +340,17 @@ export const Product = ({
   wishlists = [],
   disableAnalytics,
   hideSellerByline,
+  scaleLongTitle = true,
 }: {
   product: Product;
   purchase: Purchase | null;
   discountCode?: ProductDiscount | null;
-  ctaLabel?: string | undefined;
+  // The seller's sale label; only sent when the displayed discount is their auto-applied code.
+  saleLabel?: string | null | undefined;
+  // The server's code for each option and for renting, when they get different ones; see useSelectionDiscounts.
+  selectionDiscountCode?: ((optionId: string | null, rent: boolean) => ProductDiscount | null) | undefined;
+  // Whether the codes above were quoted for the current selection; the buy buttons wait until they are.
+  quote?: SelectionQuote | undefined;
   selection: PriceSelection;
   setSelection?: React.Dispatch<React.SetStateAction<PriceSelection>>;
   ctaButtonRef?: React.MutableRefObject<HTMLAnchorElement | null>;
@@ -307,44 +360,45 @@ export const Product = ({
   // The storefront-wrapped product page renders the profile header directly above, which
   // already shows the same avatar and name — the byline is redundant there.
   hideSellerByline?: boolean | undefined;
+  // Long titles step down to 32px (24px on phones) on standard product pages. Surfaces that reuse
+  // this component under another heading, like the featured product on a profile, opt out.
+  scaleLongTitle?: boolean;
 }) => {
-  const [pageLoaded, setPageLoaded] = React.useState(false);
-  const [checkoutUrlForModal, setCheckoutUrlForModal] = React.useState<string | null>(null);
-  const loggedInUser = useLoggedInUser();
-  const descriptionEditor = useRichTextEditor({
-    // delay initialization to avoid errors in SSR
-    initialValue: pageLoaded ? product.description_html : null,
-    extensions: [UpsellCard, PublicFileEmbed, ReviewCard],
-    editable: false,
-  });
-
   const notForSaleMessage = getNotForSaleMessage(product);
-  const [discountCode, setDiscountCode] = React.useState(initialDiscountCode);
+  // Past buyers of a product that went back to a waitlist still need a way to their purchase.
+  const purchaseRecoveryLink =
+    purchase === null && !product.can_edit ? (
+      <PurchaseRecoveryLink
+        permalink={product.permalink}
+        isLicensed={product.is_licensed}
+        hasDownload={!product.is_physical && product.native_type !== "call" && product.native_type !== "commission"}
+        disableAnalytics={disableAnalytics}
+      />
+    ) : null;
+  // Kept by code, so another option's quote for an expired code cannot bring it back.
+  const [expiredCodes, setExpiredCodes] = React.useState<string[]>([]);
+  const isExpired = (code: ProductDiscount | null | undefined) => !!code?.valid && expiredCodes.includes(code.code);
+  const discountCode: ProductDiscount | null | undefined = isExpired(initialDiscountCode)
+    ? { valid: false, error_code: "inactive" }
+    : initialDiscountCode;
 
-  React.useEffect(() => {
-    setDiscountCode(initialDiscountCode);
-  }, [initialDiscountCode]);
-
-  const selectionAttributes = applySelection(product, discountCode?.valid ? discountCode.discount : null, selection);
+  const discount = discountCode?.valid ? discountCode.discount : null;
+  const renewalNotice =
+    selection.recurrence && !isSingleChargeDuration(selection.recurrence, product.duration_in_months ?? null)
+      ? renewalReminderNotice(product.recurrences, selection.recurrence, { freeTrial: !!product.free_trial })
+      : null;
+  const selectionAttributes = applySelection(product, discount, selection);
   let { basePriceCents } = selectionAttributes;
-  const { priceCents, discountedPriceCents, pppDiscounted, isPWYW, maxQuantity, selectedOption } = selectionAttributes;
+  const { priceCents, discountedPriceCents, pppDiscounted, maxQuantity, selectedOption } = selectionAttributes;
   React.useEffect(() => {
     if (maxQuantity !== null && selection.quantity > maxQuantity)
       setSelection?.({ ...selection, quantity: maxQuantity });
   }, [maxQuantity, selection.quantity]);
-  const publicFilesSettings = React.useMemo(
-    () => ({
-      files: product.public_files,
-    }),
-    [product.public_files],
-  );
 
   const addThirdPartyAnalytics = useAddThirdPartyAnalytics();
 
   const { searchParams } = new URL(useOriginalLocation());
   useRunOnce(() => {
-    setPageLoaded(true);
-
     if (disableAnalytics) return;
     if (product.seller) {
       startTrackingForSeller(product.seller.id, product.analytics);
@@ -364,41 +418,8 @@ export const Product = ({
 
   const isBundle = product.bundle_products.length > 0;
   if (isBundle) basePriceCents = getStandalonePrice(product);
-  // What the price tag and the contents list below strike through as the
-  // "original price". Usually the same standalone sum, but on a bundle tier
-  // that costs extra there is no honest comparison to draw, so this is null
-  // and nothing is struck through. Kept separate from basePriceCents, which
-  // also drives whether the price tag renders at all.
+  // Paid bundle tiers have no standalone comparison; basePriceCents still controls price visibility.
   const comparisonPriceCents = isBundle ? getBundleComparisonPriceCents(product, selectedOption) : basePriceCents;
-
-  const validate = () => {
-    if (isPWYW && (selection.price.value === null || selection.price.value < discountedPriceCents)) {
-      setSelection?.({ ...selection, price: { ...selection.price, error: true } });
-      if (selection.price.value === null) {
-        configurationSelectorRef?.current?.focusRequiredInput();
-        showAlert("You must input an amount", "warning");
-      } else if (selection.price.value < discountedPriceCents) {
-        const formattedMinPrice = formatBuyerLocalOrSetPrice(
-          discountedPriceCents,
-          {
-            currencyCode: product.currency_code,
-            buyerCurrency: product.buyer_currency,
-            buyerLocalCurrencyRate: product.buyer_local_currency_rate,
-            buyerLocalCurrencySubunitToUnit: product.buyer_local_currency_subunit_to_unit,
-          },
-          { symbolFormat: "short" },
-        );
-        configurationSelectorRef?.current?.focusRequiredInput();
-        showAlert(`Minimum price for this product is ${formattedMinPrice}.`, "error");
-      }
-      return false;
-    }
-    if (product.native_type === "call" && !selection.callStartTime) {
-      showAlert("You must select a date and time for the call", "warning");
-      return false;
-    }
-    return true;
-  };
 
   // The storefront-wrapped page's profile header already shows the seller, but not a
   // collaborator — keep the byline when there is one so the "with X" context survives.
@@ -418,55 +439,169 @@ export const Product = ({
     !product.rental?.rent_only &&
     (basePriceCents !== 0 || product.pwyw);
 
-  return (
-    <article className="relative grid rounded border border-border bg-background lg:grid-cols-[2fr_1fr]">
-      <Covers covers={product.covers} mainCoverId={product.main_cover_id} productName={product.name} />
-      {product.quantity_remaining !== null ? <Ribbon>{product.quantity_remaining} left</Ribbon> : null}
-      <section className="lg:border-r">
-        <header className="grid gap-4 p-6 not-first:border-t">
-          {/* dir="auto" lets an RTL product name (Hebrew, Arabic) render right-to-left
-              instead of inheriting the document's LTR base direction, which misplaces
-              neutral characters like quotes and digits (gumroad-private#1259; same
-              rationale as the description fix in #6138). */}
-          <h1 itemProp="name" dir="auto">
-            {product.name}
-          </h1>
-        </header>
-        {/* Stack on mobile: an inflated price in an auto track leaves the name ~1ch
-            wide, and overflow-wrap:anywhere then stacks it one character at a time. */}
-        <section className="grid grid-cols-1 gap-[1px] border-t border-border p-0 sm:grid-cols-[auto_auto_minmax(max-content,1fr)]">
-          {showPrice ? (
-            <div className="px-6 py-4 outline outline-offset-0 outline-border">
-              <PriceTag
-                currencyCode={product.currency_code}
-                oldPrice={
-                  comparisonPriceCents !== null && discountedPriceCents < comparisonPriceCents
-                    ? comparisonPriceCents
-                    : undefined
-                }
-                price={discountedPriceCents}
-                url={product.long_url}
-                isPayWhatYouWant={!!product.pwyw}
-                isSalesLimited={product.is_sales_limited}
-                creatorName={product.seller?.name}
-                buyerCurrency={product.buyer_currency}
-                buyerLocalCurrencyRate={product.buyer_local_currency_rate}
-                buyerLocalCurrencySubunitToUnit={product.buyer_local_currency_subunit_to_unit}
-                buyerLocalPriceCents={buyerLocalPriceCentsForSelection(
-                  product.buyer_local_price_cents,
-                  discountCode?.valid ? discountCode.discount : null,
-                  selection.quantity,
-                )}
-                buyerLocalOriginalPriceCents={product.buyer_local_original_price_cents}
-              />
-            </div>
-          ) : null}
+  const hasRatings = product.ratings != null && product.ratings.count > 0;
+
+  // The label names the price the buyer sees, so it shows only while the code produced that price.
+  // applySelection already drops a code whose minimum quantity or amount this selection misses.
+  const codeDiscounts = (attributes: typeof selectionAttributes) =>
+    !attributes.pppDiscounted && attributes.discountedPriceCents < attributes.priceCents;
+  const sameCode = (left: ProductDiscount | null, right: ProductDiscount | null) =>
+    !!left?.valid && !!right?.valid && left.code === right.code;
+  // The code that prices a choice the buyer could make, such as another option row or the rent tab.
+  const rowDiscount = (rowSelection: PriceSelection) => {
+    if (!selectionDiscountCode || (rowSelection.optionId === null && product.options.length > 0)) return discount;
+    const rowCode = selectionDiscountCode(rowSelection.optionId, rowSelection.rent);
+    return rowCode?.valid && !isExpired(rowCode) ? withConfiguredOncePerCartAmount(rowCode.discount) : null;
+  };
+  // When another visible option gets a different code, the code's copy names the picked option it covers.
+  const discountScope =
+    selectedOption &&
+    selectionDiscountCode &&
+    product.options.some(
+      (option) =>
+        option.id !== selectedOption.id &&
+        !(product.hide_sold_out_variants && option.quantity_left === 0) &&
+        !sameCode(selectionDiscountCode(option.id, selection.rent), discountCode ?? null),
+    )
+      ? ` ${selectedOption.name}`
+      : "";
+  // With no option picked, each visible option shows its own price, so any discounted one earns the label.
+  const showSaleLabel =
+    !!saleLabel &&
+    !!discountCode?.valid &&
+    (product.options.length > 0 && selectedOption === null
+      ? product.options.some(
+          (option) =>
+            !(product.hide_sold_out_variants && option.quantity_left === 0) &&
+            (!selectionDiscountCode || sameCode(selectionDiscountCode(option.id, selection.rent), discountCode)) &&
+            codeDiscounts(
+              applySelection(product, rowDiscount({ ...selection, optionId: option.id }), {
+                ...selection,
+                optionId: option.id,
+              }),
+            ),
+        )
+      : codeDiscounts(selectionAttributes));
+
+  const hasDiscountTerms =
+    discount &&
+    (discount.minimum_quantity ||
+      (discount.duration_in_billing_cycles && product.is_recurring_billing) ||
+      discount.minimum_amount_cents ||
+      discount.expires_at);
+
+  const saleBanner =
+    showSaleLabel && discount ? (
+      <div
+        role="status"
+        data-testid="sale-banner"
+        // Without covers, the desktop banner fills the card's top-right corner and follows its inner radius.
+        className={classNames(
+          "flex items-center gap-2 border-b border-border bg-accent-with-text px-6 py-3 font-bold text-accent-foreground",
+          product.covers.length === 0 && "lg:rounded-tr-[calc(var(--radius)_-_var(--border-width))]",
+          // A long option name moves to its own line instead of squeezing the label mid-word.
+          discountScope && "flex-wrap",
+        )}
+      >
+        <DiscountIcon pack="filled" className="size-5 shrink-0" aria-hidden="true" />
+        <span className="min-w-0 wrap-break-word" data-testid="sale-label">
+          {saleLabel}
+        </span>
+        <span className={classNames("ml-auto", discountScope ? "min-w-0 text-right wrap-break-word" : "shrink-0")}>
+          {formatDiscountAmount(discount, buyerLocalContextFor(product))} off{discountScope}
+        </span>
+      </div>
+    ) : null;
+  const priceTag = showPrice ? (
+    <PriceTag
+      currencyCode={product.currency_code}
+      oldPrice={
+        comparisonPriceCents !== null && discountedPriceCents < comparisonPriceCents ? comparisonPriceCents : undefined
+      }
+      price={discountedPriceCents}
+      url={product.long_url}
+      isPayWhatYouWant={!!product.pwyw}
+      isSalesLimited={product.is_sales_limited}
+      creatorName={product.seller?.name}
+      buyerCurrency={product.buyer_currency}
+      buyerLocalCurrencyRate={product.buyer_local_currency_rate}
+      buyerLocalCurrencySubunitToUnit={product.buyer_local_currency_subunit_to_unit}
+      buyerLocalPriceCents={buyerLocalPriceCentsForSelection(
+        product.buyer_local_price_cents,
+        discount,
+        selection.quantity,
+      )}
+      buyerLocalOriginalPriceCents={product.buyer_local_original_price_cents}
+    />
+  ) : null;
+
+  // A returning buyer's access card lives in the details, so it stays ahead of "Purchase again" for them.
+  const showsExistingPurchase = !!purchase?.should_show_receipt;
+  // Below lg the reviews follow the description. At lg they stay inside the controls item: as a grid item of their
+  // own, a title taller than the price and controls would push them away from the controls. One instance renders
+  // into a host that moves, before paint, to whichever slot the stylesheet shows, so it is never remounted.
+  const [reviewsHost] = React.useState(() => document.createElement("div"));
+  const desktopReviewsSlot = React.useRef<HTMLDivElement>(null);
+  const narrowReviewsSlot = React.useRef<HTMLElement>(null);
+  const showsReviews = !!product.ratings || !!product.seller_reputation;
+  React.useLayoutEffect(() => {
+    if (!showsReviews) return;
+    // A real window resize hides the old slot, and the browser blurs focus inside it, before resize reaches adopt.
+    let blurredByHiding: HTMLElement | null = null;
+    const noteBlur = (event: FocusEvent) => {
+      if (event.target instanceof HTMLElement && event.target.getClientRects().length === 0) {
+        blurredByHiding = event.target;
+      }
+    };
+    const forgetBlur = () => {
+      blurredByHiding = null;
+    };
+    const adopt = () => {
+      const current = reviewsHost.parentElement;
+      // Moving the host would end a review video's fullscreen, and its slot hiding would blank it. Hold both until
+      // fullscreenchange reports the exit.
+      if (current && document.fullscreenElement && reviewsHost.contains(document.fullscreenElement)) {
+        current.style.display = "block";
+        return;
+      }
+      current?.style.removeProperty("display");
+      const slot = [desktopReviewsSlot.current, narrowReviewsSlot.current].find(
+        (candidate) => candidate && getComputedStyle(candidate).display !== "none",
+      );
+      if (!slot || current === slot) return;
+      // Moving a connected node blurs whatever inside it has focus, such as "Load more", so put focus back.
+      const focused = document.activeElement;
+      const refocus =
+        focused instanceof HTMLElement && reviewsHost.contains(focused)
+          ? focused
+          : focused === document.body && blurredByHiding && reviewsHost.contains(blurredByHiding)
+            ? blurredByHiding
+            : null;
+      slot.append(reviewsHost);
+      refocus?.focus({ preventScroll: true });
+      forgetBlur();
+    };
+    adopt();
+    reviewsHost.addEventListener("focusout", noteBlur);
+    document.addEventListener("focusin", forgetBlur);
+    window.addEventListener("resize", adopt);
+    document.addEventListener("fullscreenchange", adopt);
+    return () => {
+      reviewsHost.removeEventListener("focusout", noteBlur);
+      document.removeEventListener("focusin", forgetBlur);
+      window.removeEventListener("resize", adopt);
+      document.removeEventListener("fullscreenchange", adopt);
+    };
+  }, [showsReviews, reviewsHost]);
+  const details = (
+    <div className="[grid-area:details] lg:border-r">
+      {sellerByline || hasRatings ? (
+        <section className="grid grid-cols-1 gap-[1px] border-t border-border p-0 sm:grid-cols-[minmax(0,1fr)_auto]">
           {sellerByline ? (
             <div
               className={classNames(
                 "flex min-w-0 flex-wrap items-center gap-2 px-6 py-4 outline outline-offset-0 outline-border",
-                !showPrice && "col-span-full sm:col-auto",
-                showPrice && !(product.ratings != null && product.ratings.count > 0) && "sm:col-[2/-1]",
+                !hasRatings && "sm:col-span-full",
               )}
             >
               {product.collaborating_user ? (
@@ -483,253 +618,335 @@ export const Product = ({
               )}
             </div>
           ) : null}
-          {product.ratings != null && product.ratings.count > 0 ? (
-            <div className="flex items-center px-6 py-4 outline outline-offset-0 outline-border max-sm:col-span-full">
+          {product.ratings != null && hasRatings ? (
+            <div
+              className={classNames(
+                "flex items-center px-6 py-4 outline outline-offset-0 outline-border",
+                !sellerByline && "sm:col-span-full",
+              )}
+            >
               <RatingsSummary ratings={product.ratings} />
             </div>
           ) : null}
         </section>
-        {purchase !== null ? (
-          <ExistingPurchaseCard
-            purchase={purchase}
-            permalink={product.permalink}
-            isPreorder={product.preorder !== null}
-            isBundle={isBundle}
-            customViewContentButtonText={product.custom_view_content_button_text}
-          />
-        ) : product.is_licensed && !product.can_edit ? (
-          <LicenseKeyLookupPrompt />
-        ) : null}
-        {isBundle ? (
-          <section className="grid gap-4 border-t border-border p-6">
-            <h2>This bundle contains...</h2>
-            <CartItemList>
-              {product.bundle_products.map((bundleProduct) => {
-                const price =
-                  bundleProduct.currency_code === product.currency_code
-                    ? formatBuyerLocalOrSetPrice(bundleProduct.price, {
-                        currencyCode: product.currency_code,
-                        buyerCurrency: product.buyer_currency,
-                        buyerLocalCurrencyRate: product.buyer_local_currency_rate,
-                        buyerLocalCurrencySubunitToUnit: product.buyer_local_currency_subunit_to_unit,
-                      })
-                    : formatPriceCentsWithCurrencySymbol(bundleProduct.currency_code, bundleProduct.price, {
-                        symbolFormat: "long",
-                      });
-                return (
-                  <CartItem key={bundleProduct.id} isBundleItem>
-                    <CartItemMedia className="h-16 w-16 shrink-0 sm:h-28 sm:w-28">
-                      <Thumbnail url={bundleProduct.thumbnail_url} nativeType={bundleProduct.native_type} />
-                    </CartItemMedia>
-                    {/* Checkout's floor: without it a wide price squeezes this to one letter/line. */}
-                    <CartItemMain className="min-h-16 min-w-2/5 sm:h-28">
-                      <CartItemTitle asChild>
-                        <a href={bundleProduct.url}>
-                          <h4 className="font-bold">{bundleProduct.name}</h4>
-                        </a>
-                      </CartItemTitle>
-                      {bundleProduct.ratings ? (
-                        <div className="line-clamp-1 flex shrink-0 items-center gap-1" aria-label="Rating">
-                          <Star pack="filled" className="size-5" />
-                          {`${bundleProduct.ratings.average.toFixed(1)} (${bundleProduct.ratings.count})`}
-                        </div>
-                      ) : null}
-                      <span className="sr-only">Qty: {bundleProduct.quantity}</span>
-                      {bundleProduct.variant ? (
-                        <CartItemFooter>
-                          <span className="line-clamp-1">
-                            <strong>{variantLabel(bundleProduct.native_type)}:</strong> {bundleProduct.variant}
-                          </span>
-                        </CartItemFooter>
-                      ) : null}
-                    </CartItemMain>
-                    <CartItemEnd className="max-w-1/2 flex-row items-start gap-4 p-4 text-right">
-                      <span className="current-price" aria-label="Price">
-                        {comparisonPriceCents !== null && discountedPriceCents < comparisonPriceCents ? (
-                          <s>{price}</s>
-                        ) : (
-                          price
-                        )}
-                      </span>
-                    </CartItemEnd>
-                  </CartItem>
-                );
-              })}
-            </CartItemList>
-          </section>
-        ) : null}
-        <section className="border-t border-border p-6">
-          <CollapsibleDescription>
-            {/* dir="auto" gives the description a base direction from its first strong
-                character; per-block direction for mixed-language content is handled by
-                the unicode-bidi: plaintext rule in _rich_text.scss (gumroad-private#1244). */}
-            {pageLoaded ? (
-              <PublicFilesSettingsContext.Provider value={publicFilesSettings}>
-                <EditorContent className="rich-text" dir="auto" editor={descriptionEditor} />
-              </PublicFilesSettingsContext.Provider>
-            ) : (
-              <div
-                className="rich-text"
-                dir="auto"
-                dangerouslySetInnerHTML={{ __html: product.description_html ?? "" }}
-              />
-            )}
-          </CollapsibleDescription>
-        </section>
-      </section>
-      <section>
-        <section className="grid gap-4 p-6 not-first:border-t">
-          {notForSaleMessage ? (
-            <Alert role="status" variant="warning">
-              {notForSaleMessage}
-            </Alert>
-          ) : product.native_type === "commission" ? (
-            <Alert role="status" variant="info">
-              Secure your order with a {`${COMMISSION_DEPOSIT_PROPORTION * 100}%`} deposit today; the remaining balance
-              will be charged upon completion.
-            </Alert>
-          ) : null}
-          {discountCode ? (
-            discountCode.valid ? (
-              (discountedPriceCents < priceCents ||
-                discountCode.discount.minimum_quantity ||
-                (discountCode.discount.type === "fixed" && discountCode.discount.once_per_cart)) &&
-              !pppDiscounted ? (
-                <Alert role="status" variant="success">
-                  <div className="flex flex-col gap-4">
-                    {discountCode.discount.minimum_quantity
-                      ? `Get ${formatDiscountAmount(discountCode.discount, buyerLocalContextFor(product))} off when you buy ${discountCode.discount.minimum_quantity} or more (Code ${discountCode.code.toUpperCase()})`
-                      : `${formatDiscountAmount(discountCode.discount, buyerLocalContextFor(product))} off will be applied at checkout (Code ${discountCode.code.toUpperCase()})`}
-                    {discountCode.discount.duration_in_billing_cycles && product.is_recurring_billing ? (
-                      <div>This discount will only apply to the first payment of your subscription.</div>
-                    ) : null}
-                    {discountCode.discount.minimum_amount_cents ? (
-                      <div>
-                        {(discountCode.discount.product_ids?.length ?? 0) === 1
-                          ? `This discount will apply when you spend ${formatBuyerLocalOrSetPrice(
-                              discountCode.discount.minimum_amount_cents,
-                              buyerLocalContextFor(product),
-                              { symbolFormat: "short" },
-                            )} or more.`
-                          : `This discount will apply when you spend ${formatBuyerLocalOrSetPrice(
-                              discountCode.discount.minimum_amount_cents,
-                              buyerLocalContextFor(product),
-                              { symbolFormat: "short" },
-                            )} or more in ${
-                              !discountCode.discount.product_ids && product.seller
-                                ? `${product.seller.name}'s`
-                                : "selected"
-                            } products.`}
+      ) : null}
+      {purchase !== null ? (
+        <ExistingPurchaseCard
+          purchase={purchase}
+          permalink={product.permalink}
+          isPreorder={product.preorder !== null}
+          isBundle={isBundle}
+          customViewContentButtonText={product.custom_view_content_button_text}
+        />
+      ) : null}
+      {isBundle ? (
+        <section className="grid gap-4 border-t border-border p-6">
+          <h2>This bundle contains...</h2>
+          <CartItemList>
+            {product.bundle_products.map((bundleProduct) => {
+              const price =
+                bundleProduct.currency_code === product.currency_code
+                  ? formatBuyerLocalOrSetPrice(bundleProduct.price, {
+                      currencyCode: product.currency_code,
+                      buyerCurrency: product.buyer_currency,
+                      buyerLocalCurrencyRate: product.buyer_local_currency_rate,
+                      buyerLocalCurrencySubunitToUnit: product.buyer_local_currency_subunit_to_unit,
+                    })
+                  : formatPriceCentsWithCurrencySymbol(bundleProduct.currency_code, bundleProduct.price, {
+                      symbolFormat: "long",
+                    });
+              return (
+                <CartItem key={bundleProduct.id} isBundleItem>
+                  <CartItemMedia className="h-16 w-16 shrink-0 sm:h-28 sm:w-28">
+                    <Thumbnail url={bundleProduct.thumbnail_url} nativeType={bundleProduct.native_type} />
+                  </CartItemMedia>
+                  {/* Checkout's floor: without it a wide price squeezes this to one letter/line. */}
+                  <CartItemMain className="min-h-16 min-w-2/5 sm:h-28">
+                    <CartItemTitle asChild>
+                      <a href={bundleProduct.url}>
+                        <h4 className="font-bold wrap-break-word">{bundleProduct.name}</h4>
+                      </a>
+                    </CartItemTitle>
+                    {bundleProduct.ratings ? (
+                      <div className="line-clamp-1 flex shrink-0 items-center gap-1" aria-label="Rating">
+                        <Star pack="filled" className="size-5" />
+                        {`${bundleProduct.ratings.average.toFixed(1)} (${bundleProduct.ratings.count})`}
                       </div>
                     ) : null}
-                    {discountCode.discount.expires_at ? (
-                      <DiscountExpirationCountdown
-                        expiresAt={new Date(discountCode.discount.expires_at)}
-                        onExpiration={() => setDiscountCode({ valid: false, error_code: "inactive" })}
-                      />
+                    <span className="sr-only">Qty: {bundleProduct.quantity}</span>
+                    {bundleProduct.variant ? (
+                      <CartItemFooter>
+                        <span className="line-clamp-1">
+                          <strong>{variantLabel(bundleProduct.native_type)}:</strong> {bundleProduct.variant}
+                        </span>
+                      </CartItemFooter>
                     ) : null}
+                  </CartItemMain>
+                  <CartItemEnd className="max-w-1/2 shrink-0 flex-row items-start gap-4 p-4 text-right">
+                    <span className="current-price whitespace-nowrap" aria-label="Price">
+                      {comparisonPriceCents !== null && discountedPriceCents < comparisonPriceCents ? (
+                        <s>{price}</s>
+                      ) : (
+                        price
+                      )}
+                    </span>
+                  </CartItemEnd>
+                </CartItem>
+              );
+            })}
+          </CartItemList>
+        </section>
+      ) : null}
+      <section className="border-t border-border p-6">
+        <CollapsibleDescription>
+          <LazyDescription html={product.description_html} publicFiles={product.public_files} />
+        </CollapsibleDescription>
+      </section>
+    </div>
+  );
+
+  return (
+    <article
+      className={classNames(
+        // The article's DOM order is the stacked order so focus follows what the narrow layout draws;
+        // the named areas below put both back in the desktop columns.
+        "relative grid rounded border border-border bg-background lg:grid-cols-[2fr_1fr]",
+        showsExistingPurchase
+          ? "[grid-template-areas:'covers'_'title'_'price'_'details'_'controls'_'social']"
+          : "[grid-template-areas:'covers'_'title'_'price'_'controls'_'details'_'social']",
+        // The title spans two rows, so a tall title stretches the controls' row instead of the price row.
+        // In one shared row, the controls would start below the title and leave a gap under the price.
+        saleBanner || priceTag
+          ? "lg:grid-rows-[auto_auto_auto_1fr] lg:[grid-template-areas:'covers_covers'_'title_price'_'title_controls'_'details_controls']"
+          : "lg:grid-rows-[auto_auto_1fr] lg:[grid-template-areas:'covers_covers'_'title_controls'_'details_controls']",
+      )}
+    >
+      <Covers covers={product.covers} mainCoverId={product.main_cover_id} productName={product.name} />
+      {product.quantity_remaining !== null ? <Ribbon>{product.quantity_remaining} left</Ribbon> : null}
+      <header className="grid gap-4 p-6 [grid-area:title] lg:border-r">
+        {/* dir="auto" lets an RTL product name (Hebrew, Arabic) render right-to-left
+              instead of inheriting the document's LTR base direction, which misplaces
+              neutral characters like quotes and digits (gumroad-private#1259; same
+              rationale as the description fix in #6138).
+              wrap-break-word overrides the inherited global overflow-wrap: anywhere, which
+              splits titles mid-word in narrow in-app browsers. */}
+        <h1
+          itemProp="name"
+          dir="auto"
+          className={classNames(
+            "wrap-break-word",
+            scaleLongTitle && product.name.trim().length > LONG_TITLE_LENGTH && "text-[2rem] max-sm:text-[1.5rem]",
+          )}
+        >
+          {product.name}
+        </h1>
+      </header>
+      {/* Align the desktop title and price so both layouts keep one accessible reading order. */}
+      {saleBanner || priceTag ? (
+        <section className="border-t [grid-area:price] lg:border-t-0">
+          {saleBanner}
+          {priceTag ? <div className="px-6 py-4 lg:pt-6 lg:pb-0">{priceTag}</div> : null}
+        </section>
+      ) : null}
+      {showsExistingPurchase ? details : null}
+      <section className="[grid-area:controls]">
+        <section className="grid gap-4 border-t p-6 lg:border-t-0">
+          {product.waitlist ? (
+            <>
+              <WaitlistForm product={product} waitlist={product.waitlist} />
+              {purchaseRecoveryLink}
+            </>
+          ) : (
+            <>
+              {notForSaleMessage ? (
+                <Alert role="status" variant="warning">
+                  {notForSaleMessage}
+                </Alert>
+              ) : canTestPurchaseUnpublished(product) ? (
+                <Alert role="status" variant="info">
+                  {UNPUBLISHED_TEST_PURCHASE_NOTICE}
+                </Alert>
+              ) : product.native_type === "commission" ? (
+                <Alert role="status" variant="info">
+                  Secure your order with a {`${COMMISSION_DEPOSIT_PROPORTION * 100}%`} deposit today; the remaining
+                  balance will be charged upon completion.
+                </Alert>
+              ) : null}
+              {discountCode ? (
+                discountCode.valid ? (
+                  (
+                    showSaleLabel
+                      ? hasDiscountTerms
+                      : (discountedPriceCents < priceCents ||
+                          discountCode.discount.minimum_quantity ||
+                          discountCode.discount.minimum_amount_cents ||
+                          (discountCode.discount.type === "fixed" && discountCode.discount.once_per_cart)) &&
+                        !pppDiscounted
+                  ) ? (
+                    <Alert role="status" variant="success">
+                      <div className="flex flex-col gap-4">
+                        {showSaleLabel ? (
+                          discountCode.discount.minimum_quantity ? (
+                            <div>Applies when you buy {discountCode.discount.minimum_quantity} or more.</div>
+                          ) : null
+                        ) : discountCode.discount.minimum_quantity ? (
+                          `Get ${formatDiscountAmount(discountCode.discount, buyerLocalContextFor(product))} off${discountScope} when you buy ${discountCode.discount.minimum_quantity} or more`
+                        ) : discountCode.discount.new_customers_only ? (
+                          `${formatDiscountAmount(discountCode.discount, buyerLocalContextFor(product))} off${discountScope} for new customers of this store`
+                        ) : (
+                          `${formatDiscountAmount(discountCode.discount, buyerLocalContextFor(product))} off${discountScope} will be applied at checkout`
+                        )}
+                        {/* Shown before checkout knows who the buyer is, so the price above is conditional. */}
+                        {discountCode.discount.new_customers_only ? (
+                          <div>
+                            {discountCode.discount.minimum_quantity ? "For new customers of this store. " : null}
+                            We check previous purchases at checkout.
+                          </div>
+                        ) : null}
+                        {discountCode.discount.duration_in_billing_cycles && product.is_recurring_billing ? (
+                          <div>This discount will only apply to the first payment of your subscription.</div>
+                        ) : null}
+                        {discountCode.discount.minimum_amount_cents ? (
+                          <div>
+                            {(discountCode.discount.product_ids?.length ?? 0) === 1
+                              ? `This discount will apply when you spend ${formatBuyerLocalOrSetPrice(
+                                  discountCode.discount.minimum_amount_cents,
+                                  buyerLocalContextFor(product),
+                                  { symbolFormat: "short" },
+                                )} or more.`
+                              : `This discount will apply when you spend ${formatBuyerLocalOrSetPrice(
+                                  discountCode.discount.minimum_amount_cents,
+                                  buyerLocalContextFor(product),
+                                  { symbolFormat: "short" },
+                                )} or more in ${
+                                  !discountCode.discount.product_ids && product.seller
+                                    ? `${product.seller.name}'s`
+                                    : "selected"
+                                } products.`}
+                          </div>
+                        ) : null}
+                        {discountCode.discount.expires_at ? (
+                          <DiscountExpirationCountdown
+                            // The countdown reads its deadline on mount, and another selection can show another code.
+                            key={`${discountCode.code}:${discountCode.discount.expires_at}`}
+                            expiresAt={new Date(discountCode.discount.expires_at)}
+                            showEndDate={showSaleLabel}
+                            onExpiration={() => setExpiredCodes((codes) => [...codes, discountCode.code])}
+                          />
+                        ) : null}
+                      </div>
+                    </Alert>
+                  ) : null
+                ) : (
+                  <Alert role="status" variant="danger">
+                    {discountCode.error_code === "sold_out"
+                      ? "Sorry, the discount code you wish to use has reached its usage limit."
+                      : discountCode.error_code === "invalid_offer"
+                        ? "Sorry, the discount code you wish to use is invalid."
+                        : discountCode.error_code === "not_existing_customer"
+                          ? "Sorry, this discount code is only for existing customers."
+                          : discountCode.error_code === "not_new_customer"
+                            ? "Sorry, this discount code is only for new customers."
+                            : "Sorry, the discount code you wish to use is inactive."}
+                  </Alert>
+                )
+              ) : null}
+              <ConfigurationSelector
+                product={product}
+                selection={selection}
+                setSelection={setSelection}
+                discount={discountCode?.valid ? withConfiguredOncePerCartAmount(discountCode.discount) : null}
+                rowDiscount={selectionDiscountCode ? rowDiscount : undefined}
+                discountPending={!!quote && quote.state !== "ready"}
+                pwywAmountIsAfterDiscount
+                ref={configurationSelectorRef}
+              />
+              <FileSummaryNote product={product} optionId={selection.optionId} />
+              {product.ppp_details && pppDiscounted ? (
+                <Alert role="status" variant="info">
+                  This product supports purchasing power parity. Because you're located in{" "}
+                  <b>{product.ppp_details.country}</b>, the price has been discounted by{" "}
+                  <b>
+                    {(Math.round((1 - discountedPriceCents / priceCents) * 100) / 100).toLocaleString(undefined, {
+                      style: "percent",
+                    })}
+                  </b>{" "}
+                  to{" "}
+                  <b>
+                    {formatBuyerLocalOrSetPrice(discountedPriceCents, buyerLocalContextFor(product), {
+                      symbolFormat: "long",
+                    })}
+                  </b>
+                  .
+                  {discountCode?.valid
+                    ? " This discount will be applied because it is greater than the offer code discount."
+                    : null}
+                </Alert>
+              ) : null}
+              {product.free_trial ? (
+                <Alert role="status" variant="info">
+                  All memberships include a {product.free_trial.duration.amount} {product.free_trial.duration.unit} free
+                  trial
+                </Alert>
+              ) : null}
+              {product.duration_in_months ? (
+                <Alert role="status" variant="info">
+                  This membership will automatically end after{" "}
+                  {product.duration_in_months === 1 ? "one month" : `${product.duration_in_months} months`}
+                </Alert>
+              ) : null}
+              {renewalNotice ? (
+                <p className="text-sm" role="note">
+                  {renewalNotice}
+                </p>
+              ) : null}
+              {quote?.state === "failed" ? (
+                <Alert role="alert" variant="danger">
+                  <div className="flex flex-col gap-4">
+                    We couldn't check the discount for this selection.
+                    <Button onClick={quote.retry}>Try again</Button>
                   </div>
                 </Alert>
-              ) : null
-            ) : (
-              <Alert role="status" variant="danger">
-                {discountCode.error_code === "sold_out"
-                  ? "Sorry, the discount code you wish to use has reached its usage limit."
-                  : discountCode.error_code === "invalid_offer"
-                    ? "Sorry, the discount code you wish to use is invalid."
-                    : discountCode.error_code === "not_existing_customer"
-                      ? "Sorry, this discount code is only for existing customers."
-                      : "Sorry, the discount code you wish to use is inactive."}
-              </Alert>
-            )
-          ) : null}
-          <ConfigurationSelector
-            product={product}
-            selection={selection}
-            setSelection={setSelection}
-            discount={discountCode?.valid ? withConfiguredOncePerCartAmount(discountCode.discount) : null}
-            ref={configurationSelectorRef}
-          />
-          {product.ppp_details && pppDiscounted ? (
-            <Alert role="status" variant="info">
-              This product supports purchasing power parity. Because you're located in{" "}
-              <b>{product.ppp_details.country}</b>, the price has been discounted by{" "}
-              <b>
-                {(Math.round((1 - discountedPriceCents / priceCents) * 100) / 100).toLocaleString(undefined, {
-                  style: "percent",
-                })}
-              </b>{" "}
-              to{" "}
-              <b>
-                {formatBuyerLocalOrSetPrice(discountedPriceCents, buyerLocalContextFor(product), {
-                  symbolFormat: "long",
-                })}
-              </b>
-              .
-              {discountCode?.valid
-                ? " This discount will be applied because it is greater than the offer code discount."
-                : null}
-            </Alert>
-          ) : null}
-          {product.free_trial ? (
-            <Alert role="status" variant="info">
-              All memberships include a {product.free_trial.duration.amount} {product.free_trial.duration.unit} free
-              trial
-            </Alert>
-          ) : null}
-          {product.duration_in_months ? (
-            <Alert role="status" variant="info">
-              This membership will automatically end after{" "}
-              {product.duration_in_months === 1 ? "one month" : `${product.duration_in_months} months`}
-            </Alert>
-          ) : null}
-          <CtaButton
-            ref={ctaButtonRef}
-            product={product}
-            purchase={purchase}
-            discountCode={discountCode ?? null}
-            selection={selection}
-            label={ctaLabel}
-            showInstallmentPlanNotes
-            onClick={(e) => {
-              if (!validate()) {
-                e.preventDefault();
-                return;
-              }
-              if (
-                loggedInUser &&
-                purchase &&
-                (purchase.membership || purchase.subscription_has_lapsed) &&
-                product.is_recurring_billing
-              ) {
-                e.preventDefault();
-                setCheckoutUrlForModal(e.currentTarget.href);
-              }
-            }}
-          />
-          {product.sales_count !== null ? (
-            <Alert role="status" variant="info">
-              <strong>{product.sales_count.toLocaleString()}</strong>{" "}
-              {product.recurrences
-                ? "member"
-                : product.preorder
-                  ? "pre-order"
-                  : product.price_cents > 0 || product.options.some((option) => option.price_difference_cents)
-                    ? "sale"
-                    : "download"}
-              {product.sales_count === 1 ? "" : "s"}
-            </Alert>
-          ) : null}
-          {product.preorder ? (
-            <Alert role="status" variant="info">
-              Available on {formatDate(parseISO(product.preorder.release_date))}
-            </Alert>
-          ) : null}
-          {product.streamable ? (
-            <Alert role="status" variant="info">
-              Watch link provided after purchase
-            </Alert>
-          ) : null}
+              ) : null}
+              <PurchaseButton
+                ref={ctaButtonRef}
+                product={product}
+                purchase={purchase}
+                discountCode={discountCode ?? null}
+                pricePending={!!quote && quote.state !== "ready"}
+                priceLoading={quote?.state === "loading"}
+                selection={selection}
+                showInstallmentPlanNotes
+                setSelection={setSelection}
+                configurationSelectorRef={configurationSelectorRef}
+                openSubscriptionChoiceFromUrl
+              />
+              {purchaseRecoveryLink}
+              {product.sales_count !== null ? (
+                <Alert role="status" variant="info">
+                  <strong>{product.sales_count.toLocaleString()}</strong>{" "}
+                  {product.recurrences
+                    ? "member"
+                    : product.preorder
+                      ? "pre-order"
+                      : product.price_cents > 0 || product.options.some((option) => option.price_difference_cents)
+                        ? "sale"
+                        : "download"}
+                  {product.sales_count === 1 ? "" : "s"}
+                </Alert>
+              ) : null}
+              {product.preorder ? (
+                <Alert role="status" variant="info">
+                  Available on {formatDate(parseISO(product.preorder.release_date))}
+                </Alert>
+              ) : null}
+              {product.streamable ? (
+                <Alert role="status" variant="info">
+                  Video link provided after purchase
+                </Alert>
+              ) : null}
+            </>
+          )}
           {product.summary || product.attributes.length > 0 ? (
             <Card>
               {product.summary ? (
@@ -745,27 +962,32 @@ export const Product = ({
               ))}
             </Card>
           ) : null}
-          <ShareSection product={product} selection={selection} wishlists={wishlists} />
-          {product.refund_policy ? (
+          {product.waitlist ? null : <ShareSection product={product} selection={selection} wishlists={wishlists} />}
+          {product.refund_policy && !product.waitlist ? (
             <RefundPolicyInfo refundPolicy={product.refund_policy} permalink={product.permalink} />
           ) : null}
         </section>
-        {product.ratings ? <Reviews ratings={product.ratings} productId={product.id} seller={product.seller} /> : null}
-        {product.seller_reputation ? (
-          <SellerReputationSection
-            reputation={product.seller_reputation}
-            hasOwnReviews={product.ratings != null && product.ratings.count > 0}
-            seller={product.seller}
-          />
-        ) : null}
+        {showsReviews ? <div ref={desktopReviewsSlot} className="max-lg:hidden" /> : null}
       </section>
-      {purchase && (purchase.membership || purchase.subscription_has_lapsed) && product.is_recurring_billing ? (
-        <SubscriptionChoiceModal
-          purchase={purchase}
-          checkoutUrl={checkoutUrlForModal ?? ""}
-          onClose={() => setCheckoutUrlForModal(null)}
-        />
-      ) : null}
+      {showsExistingPurchase ? null : details}
+      {showsReviews ? <section ref={narrowReviewsSlot} className="[grid-area:social] lg:hidden" /> : null}
+      {showsReviews
+        ? createPortal(
+            <>
+              {product.ratings ? (
+                <Reviews ratings={product.ratings} productId={product.id} seller={product.seller} />
+              ) : null}
+              {product.seller_reputation ? (
+                <SellerReputationSection
+                  reputation={product.seller_reputation}
+                  hasOwnReviews={product.ratings != null && product.ratings.count > 0}
+                  seller={product.seller}
+                />
+              ) : null}
+            </>,
+            reviewsHost,
+          )
+        : null}
     </article>
   );
 };
@@ -790,7 +1012,7 @@ const Covers = ({
       activeCoverId={activeCoverId}
       setActiveCoverId={setActiveCoverId}
       productName={productName}
-      className={activeCoverId ? "" : "pb-[25%]"}
+      className={classNames("[grid-area:covers]", !activeCoverId && "pb-[25%]")}
     />
   );
 };
@@ -876,6 +1098,7 @@ const ExistingPurchaseCard = ({
             permalink={permalink}
             purchaseId={purchase.id}
             review={purchase.review}
+            accountName={purchase.review_account_name}
             purchaseEmailDigest={purchase.email_digest}
             className="flex flex-wrap items-center justify-between gap-4 p-4"
           />
@@ -900,28 +1123,36 @@ const LicenseKeyRow = ({ licenseKey }: { licenseKey: string }) => (
   </CardContent>
 );
 
-// For a licensed product where we could not identify the visitor as a past buyer, point
-// them at the existing self-serve lookup page instead of leaving them to contact the
-// seller. The page emails their receipt (including the license key) to the purchase email.
-const LicenseKeyLookupPrompt = () => {
-  // Absolute root-domain URL, not a path: this section renders on the seller's subdomain
-  // and custom domain too, and /license-key-lookup is only drawn under
-  // GumroadDomainConstraint, so a relative href 404s there.
+const PurchaseRecoveryLink = ({
+  permalink,
+  isLicensed,
+  hasDownload,
+  disableAnalytics,
+}: {
+  permalink: string;
+  isLicensed: boolean;
+  hasDownload: boolean;
+  disableAnalytics: boolean | undefined;
+}) => {
+  // The lookup route only exists on the root domain, including for products on custom domains.
   const { scheme, rootDomain } = useDomains();
 
   return (
-    <section className="border-t border-border p-6">
-      <Card>
-        <CardContent asChild>
-          <li>
-            <h3 className="grow">Already bought this?</h3>
-            <NavigationButton href={Routes.license_key_lookup_url({ protocol: scheme, host: rootDomain })}>
-              View your information
-            </NavigationButton>
-          </li>
-        </CardContent>
-      </Card>
-    </section>
+    <p className="text-center text-sm">
+      Already bought this?{" "}
+      <a
+        href={Routes.license_key_lookup_url({ protocol: scheme, host: rootDomain })}
+        className="relative inline-block underline after:absolute after:inset-x-0 after:top-1/2 after:h-10 after:-translate-y-1/2"
+        onClick={() => {
+          if (!disableAnalytics)
+            trackUserProductAction({ name: "product_purchase_recovery_click", permalink, keepalive: true }).catch(
+              assertResponseError,
+            );
+        }}
+      >
+        {isLicensed ? "View your information" : hasDownload ? "Get your download link" : "Resend your receipt"}
+      </a>
+    </p>
   );
 };
 
@@ -973,7 +1204,7 @@ const Reviews = ({
   if (ratings.count === 0) return null;
 
   return (
-    <section className="grid gap-4 p-6 not-first:border-t">
+    <section className="grid gap-4 border-t p-6">
       <header className="flex items-center justify-between">
         <h3>Ratings</h3>
         <div className="flex shrink-0 items-center gap-1">
@@ -1043,7 +1274,7 @@ const SellerReputationSection = ({
   hasOwnReviews: boolean;
   seller: Seller | null;
 }) => (
-  <section className="grid gap-2 p-6 not-first:border-t" aria-label="Creator rating">
+  <section className="grid gap-2 border-t p-6" aria-label="Creator rating">
     {!hasOwnReviews ? <div>This product has no reviews yet.</div> : null}
     <div className="flex flex-wrap items-center gap-1">
       <RatingStars rating={reputation.average} />

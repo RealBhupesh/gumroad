@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 class InstallmentPresenter
+  EMAILED_POST_OPTIONS_LIMIT = 50
+
   include ActionView::Helpers::NumberHelper
   include ActionView::Helpers::TextHelper
   include ApplicationHelper
@@ -13,11 +15,11 @@ class InstallmentPresenter
     @from_tab = from_tab
   end
 
-  def props
+  # Everything the list rows need. The email body and its files are the bulk of a row, and only the
+  # edit form reads them, so they live in #props and every list uses this.
+  def list_props
     attrs = {
       name: installment.displayed_name,
-      message: installment.message,
-      files: installment.alive_product_files.map(&:as_json),
       published_at: installment.published_at,
       updated_at: installment.updated_at,
       external_id: installment.external_id,
@@ -25,11 +27,11 @@ class InstallmentPresenter
       call_to_action_text: installment.call_to_action_text,
       call_to_action_url: installment.call_to_action_url,
       streamable: installment.streamable?,
-      sent_count: installment.customer_count,
+      sent_count: delivery_counts_withheld? ? nil : installment.customer_count,
       click_count: installment.unique_click_count,
       open_count: installment.unique_open_count,
-      click_rate: installment.click_rate_percent&.round(1),
-      open_rate: installment.open_rate_percent&.round(1),
+      click_rate: delivery_counts_withheld? ? nil : installment.click_rate_percent&.round(1),
+      open_rate: delivery_counts_withheld? ? nil : installment.open_rate_percent&.round(1),
       send_emails: installment.send_emails?,
       shown_on_profile: installment.shown_on_profile?,
       installment_type: installment.installment_type,
@@ -56,17 +58,14 @@ class InstallmentPresenter
       )
     else
       attrs.merge!(
-        clicked_urls: installment.clicked_urls.map do |(url, clicks_count)|
-          {
-            url: url == EmailEventInfo::VIEW_ATTACHMENTS_URL ? "View content" : url,
-            count: clicks_count
-          }
-        end,
         view_count: installment.shown_on_profile? ? installment.installment_events_count : nil,
         full_url: installment.full_url,
         has_been_blasted: installment.has_been_blasted?,
         shown_in_profile_sections: seller.seller_profile_posts_sections.filter_map { _1.external_id if _1.shown_posts.include?(installment.id) },
         non_opener_resends: non_opener_resend_props,
+        delivery: delivery_props,
+        never_reached_anyone: installment.never_reached_anyone?,
+        delivery_counts_withheld: delivery_counts_withheld?,
       )
 
       unless installment.published?
@@ -78,12 +77,20 @@ class InstallmentPresenter
     attrs.except(:paid_more_than, :paid_less_than)
   end
 
+  # The edit form's props: the list fields plus the body text and files it edits.
+  def props
+    list_props.merge(
+      message: installment.message,
+      files: installment.alive_product_files.map(&:as_json),
+    )
+  end
+
   def new_page_props(copy_from: nil, single_customer_purchase_id: nil)
     reference_installment = seller.installments.not_workflow_installment.alive.find_by_external_id(copy_from) if copy_from.present?
     installment_props = self.class.new(seller:, installment: reference_installment).props.except(:external_id) if reference_installment.present?
 
     {
-      context: installment_form_context_props,
+      context: installment_form_context_props(saved_post_ids: [reference_installment&.not_clicked_post_id, reference_installment&.opened_post_id]),
       installment: installment_props,
       single_customer_recipient: single_customer_recipient_props(single_customer_purchase_id),
     }
@@ -93,7 +100,45 @@ class InstallmentPresenter
     { context: installment_form_context_props, installment: props }
   end
 
+  # Not in `props`: it is a DynamoDB Query per post, and the list needs it only for the post the seller opens.
+  def clicked_urls_props
+    installment.clicked_urls.map do |(url, clicks_count)|
+      {
+        url: url == EmailEventInfo::VIEW_ATTACHMENTS_URL ? "View content" : url,
+        count: clicks_count
+      }
+    end
+  end
+
   private
+    # One decision for every delivery count and rate on the post, since a resend's count plus the
+    # opens, or a rate with its count, gives the sent count away. The size is only read for a post sent before the decision was
+    # stored; mid-send, delivered plus still-owed is the send's size.
+    def delivery_counts_withheld?
+      return @delivery_counts_withheld if defined?(@delivery_counts_withheld)
+      return @delivery_counts_withheld = false unless installment.published? && installment.send_emails? && installment.behavior_filtered?
+
+      blast = installment.latest_regular_blast
+      remaining = blast && blast.delivery_status != "sent" ? blast.remaining_recipient_count.to_i : 0
+      @delivery_counts_withheld = installment.delivery_counts_withheld?(installment.customer_count.to_i + remaining)
+    end
+
+    # State of the latest regular send. Without it an incomplete blast reads as a finished one:
+    # the Emailed column only ever showed the delivered count. Resends have their own rows.
+    def delivery_props
+      blast = installment.latest_regular_blast
+      return if blast&.requested_at.nil?
+
+      status = blast.delivery_status
+      {
+        status:,
+        delivered_count: delivery_counts_withheld? ? nil : blast.delivery_count,
+        remaining_count: status == "sent" || delivery_counts_withheld? ? nil : blast.remaining_recipient_count,
+        scheduled_for: status == "waiting" ? blast.quota_deferred_until : nil,
+        retrying: status == "incomplete" && AlertOnStalledPostEmailBlastsJob.auto_resume_eligible?(blast),
+      }
+    end
+
     # Stats for each "resend to non-openers" blast on this post, oldest first.
     #
     # Open events don't record which blast delivered the email — open tracking is
@@ -107,20 +152,23 @@ class InstallmentPresenter
       # Filter the preloaded association in Ruby (rather than a scoped query) so the
       # Published list page doesn't issue one blasts query per row.
       resends = installment.blasts.select(&:to_non_openers?).sort_by(&:requested_at)
-      open_counts = resend_open_counts(resends)
+      # An Everyone post's email_infos only cover the recipients it addressed as buyers, so they
+      # would undercount a resend that also reached followers and affiliates. Its rate shows as n/a.
+      open_counts = installment.audience_type? ? nil : resend_open_counts(resends)
 
       resends.map.with_index do |blast, index|
         completed = blast.completed_at.present?
-        open_count = completed ? open_counts.fetch(index, 0) : nil
+        open_count = completed && open_counts ? open_counts.fetch(index, 0) : nil
         open_rate =
-          if open_count.present? && blast.delivery_count > 0
+          if !delivery_counts_withheld? && open_count.present? && blast.delivery_count > 0
             [open_count / blast.delivery_count.to_f * 100, 100].min.round(1)
           end
 
         {
           requested_at: blast.requested_at,
-          delivery_count: blast.delivery_count,
+          delivery_count: delivery_counts_withheld? ? nil : blast.delivery_count,
           completed:,
+          expired: blast.expired_at.present?,
           open_count:,
           open_rate:,
         }
@@ -198,7 +246,11 @@ class InstallmentPresenter
       end
     end
 
-    def installment_form_context_props
+    def emailed_post_options(saved_ids, limit: EMAILED_POST_OPTIONS_LIMIT)
+      Installment.emailed_post_options(seller:, saved_ids:, limit:)
+    end
+
+    def installment_form_context_props(saved_post_ids: [installment&.not_clicked_post_id, installment&.opened_post_id])
       user_presenter = UserPresenter.new(user: seller)
       allow_comments_by_default = seller.installments.not_workflow_installment.order(:created_at).last&.allow_comments?
 
@@ -219,11 +271,14 @@ class InstallmentPresenter
             archived: product.archived?
           }
         end,
+        waitlist_products: seller.products.visible.where(WaitlistEntry.where("waitlist_entries.product_id = links.id").arel.exists)
+          .order(created_at: :desc).map { { permalink: _1.unique_permalink, name: _1.name } },
         timezone: ActiveSupport::TimeZone[seller.timezone].now.strftime("%Z"),
         currency_type: seller.currency_type.to_s,
         countries: ([Compliance::Countries::USA.common_name] + Compliance::Countries.for_select.map(&:last)).uniq,
-        profile_sections: seller.seller_profile_posts_sections.map { { id: _1.external_id, name: _1.header } },
+        profile_sections: seller.seller_profile_posts_sections.map { { id: _1.external_id, name: _1.header, add_new_posts: _1.add_new_posts } },
         has_scheduled_emails: Installment.alive.not_workflow_installment.scheduled.where(seller:).exists?,
+        emailed_posts: emailed_post_options(saved_post_ids),
         aws_access_key_id: AWS_ACCESS_KEY,
         s3_url: s3_bucket_url,
         user_id: seller.external_id,

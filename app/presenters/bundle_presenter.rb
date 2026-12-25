@@ -30,10 +30,18 @@ class BundlePresenter
     )
   end
 
-  def edit_content_props
+  def edit_content_props(pundit_user: nil)
+    # The stored flag can predate the first purchase the update can reach, so check for one here too.
+    has_bundle_purchases = bundle.has_outdated_purchases? && bundle.updatable_bundle_purchases.exists?
+    has_pre_bundle_purchases = bundle.is_bundle? && bundle.pre_bundle_purchases.exists?
+    skipped_purchases = Bundle::SkippedPurchases.new(bundle)
     shared_props.merge(
       products_count: bundle.user.products.alive.not_archived.not_is_recurring_billing.not_is_bundle.not_call.count,
-      has_outdated_purchases: bundle.has_outdated_purchases,
+      has_outdated_purchases: has_bundle_purchases || has_pre_bundle_purchases,
+      has_bundle_purchases:,
+      has_pre_bundle_purchases:,
+      # Lazy so the page's product search doesn't recompute it. Inertia runs this in the controller, hence the local.
+      skipped_buyers: -> { skipped_purchases.props(pundit_user:) if has_pre_bundle_purchases },
     )
   end
 
@@ -58,6 +66,10 @@ class BundlePresenter
         title: bundle.user.refund_policy.title,
         fine_print: bundle.user.refund_policy.fine_print,
       },
+      # The bundle Share tab has no inline HTML editor — the panel only reports whether a landing
+      # page is live and offers Remove — so the HTML itself never leaves the server.
+      custom_html_pages_enabled: Feature.active?(:custom_html_pages, bundle.user),
+      has_custom_landing_page: bundle.custom_html.present?,
     )
   end
 
@@ -100,8 +112,20 @@ class BundlePresenter
         max_refund_period_in_days: refund_policy.max_refund_period_in_days,
         fine_print: refund_policy.fine_print,
         fine_print_enabled: refund_policy.fine_print.present?,
+        refund_approval_required: refund_policy.refund_approval_required?,
         title: refund_policy.title,
       }
+    end
+
+    def retained_files_props
+      bundle.alive_product_files.map do |file|
+        {
+          id: file.external_id,
+          name: file.name_displayable,
+          filetype: file.filetype,
+          size: file.size_displayable,
+        }
+      end
     end
 
     def shared_props
@@ -129,13 +153,18 @@ class BundlePresenter
           taxonomy_id: bundle.taxonomy_id&.to_s,
           tags: bundle.tags.pluck(:name),
           display_product_reviews: bundle.display_product_reviews,
+          hide_bundle_product_reviews: bundle.hide_bundle_product_reviews?,
+          exclude_from_search: bundle.exclude_from_search?,
           is_adult: bundle.is_adult,
           discover_fee_per_thousand: bundle.discover_fee_per_thousand,
           section_ids: bundle.user.seller_profile_products_sections.on_profile.filter_map { |section| section.external_id if section.shown_products.include?(bundle.id) },
           is_published: !bundle.draft && bundle.alive?,
+          **PublishSchedulePresenter.editor_props(bundle),
           products: bundle.bundle_products.alive.in_order.includes(:variant, product: ProductPresenter::ASSOCIATIONS_FOR_CARD).map { self.class.bundle_product(product: _1.product, quantity: _1.quantity, selected_variant_id: _1.variant&.external_id) },
           collaborating_user: collaborator.present? ? UserPresenter.new(user: collaborator).author_byline_props : nil,
           public_files: bundle.alive_public_files.attached.map { PublicFilePresenter.new(public_file: _1).props },
+          # A converted bundle keeps files of its own; its members' files are separate.
+          retained_files: retained_files_props,
           default_offer_code: default_offer_code ? {
             id: default_offer_code.external_id,
             code: default_offer_code.code,

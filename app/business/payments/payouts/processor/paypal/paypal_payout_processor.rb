@@ -17,6 +17,9 @@ class PaypalPayoutProcessor
   PAYOUT_RECIPIENTS_PER_JOB = 240 # Max recipients allowed in one API call is 250. Using 240 because I don't trust PayPal.
   PAYPAL_PAYOUT_FEE_PERCENT = 2
   PAYPAL_PAYOUT_FEE_EXEMPT_COUNTRY_CODES = [Compliance::Countries::BRA.alpha2, Compliance::Countries::IND.alpha2]
+  # Safety valve against a stalled cursor, not a volume cap. The payout
+  # account's two-week TransactionSearch can exceed 1,000 rows.
+  TOPUP_SEARCH_PAGE_LIMIT = 100
 
   # Countries where a PayPal account registered there can RECEIVE a payout from us.
   # Ref: https://docs.paypal.ai/growth/payouts/reference/countries-supported-features
@@ -24,10 +27,11 @@ class PaypalPayoutProcessor
   # Not the same question as "does PayPal operate there" — PayPal has a localised site for ~200
   # countries but only pays into accounts in these. Zambia is the case that taught us the
   # difference: PayPal is available, the account exists, and every payout to it comes back 3148.
+  # PayPal's page codes China as C2; this list uses ISO alpha2, so it is CN.
   # Keep this list about RECEIVING only; sending/checkout support lives in
   # PaypalMerchantAccountManager::COUNTRY_CODES_NOT_SUPPORTED_BY_PCP.
   PAYOUT_RECEIVING_COUNTRY_CODES = %w[
-    AD AE AR AT AU BE BG BH BM BR BS BW CA CH CL CO CR CY CZ DE DK DO EC EE ES
+    AD AE AR AT AU BE BG BH BM BR BS BW CA CH CL CN CO CR CY CZ DE DK DO EC EE ES
     FI FO FR GB GE GI GL GR GT HK HN HR HU ID IE IL IN IT JM JO JP KE KW KY KZ
     LI LS LT LU LV MA MC MD MT MU MX MY MZ NI NL NO NZ OM PA PE PH PL PT QA RE
     RO RS SA SE SG SI SK SM SN SV TR TW US UY VE VN ZA
@@ -359,6 +363,11 @@ class PaypalPayoutProcessor
 
     errors = errors_for_parsed_paypal_response(parsed_paypal_response) if ack_status != "Success"
     Rails.logger.info("PayPal payouts: Payout errors for user IDs #{user_ids}: #{errors.inspect}") if errors.present?
+  rescue Socket::ResolutionError, Errno::ECONNREFUSED, Errno::ENETUNREACH, Errno::EHOSTUNREACH, Net::OpenTimeout => e
+    # DNS / connect failures never handed MassPay to PayPal. A read timeout is NOT in this
+    # list: PayPal may have accepted the request, and failing the slice would let a retry
+    # send the same money twice.
+    mark_payments_processor_unavailable!(payments, e)
   end
 
   # Public: Sends the money in `split_payment_by_cents(payment.user)` increments.
@@ -444,6 +453,19 @@ class PaypalPayoutProcessor
 
   def self.paypal_auth_params
     PAYPAL_API_PARAMS.merge("METHOD" => "MassPay", "RECEIVERTYPE" => "EmailAddress")
+  end
+
+  def self.mark_payments_processor_unavailable!(payments, error)
+    Rails.logger.error("PayPal payouts: MassPay never reached PayPal (#{error.class}: #{error.message}) for payment IDs #{payments.map(&:id)}")
+    ErrorNotifier.notify(error)
+    payments.each do |payment|
+      payment.error_message = "#{error.class}: #{error.message}".truncate(1000)
+      payment.mark_failed!(Payment::FailureReason::PROCESSOR_UNAVAILABLE)
+    rescue => e
+      # One bad row must not leave the rest of the slice stuck in processing.
+      Rails.logger.error("PayPal payouts: could not mark payment #{payment.id} processor_unavailable (#{e.class}: #{e.message})")
+      ErrorNotifier.notify(e)
+    end
   end
 
   def self.errors_for_parsed_paypal_response(parsed_paypal_response)
@@ -611,6 +633,12 @@ class PaypalPayoutProcessor
 
     response = Rack::Utils.parse_nested_query(paypal_response.parsed_response)
 
+    # Fail closed: a non-Success ACK with no L_STATUS* looks identical to "not found", and treating
+    # that as not-found marks the payout failed so the next batch can pay the same money twice.
+    unless %w[Success SuccessWithWarning].include?(response["ACK"])
+      raise "PayPal TransactionSearch failed (ACK=#{response["ACK"].inspect})"
+    end
+
     if response["L_STATUS0"].present? && response["L_STATUS1"].present? && response["L_STATUS2"].blank? &&
       transaction_id.in?([response["L_TRANSACTIONID0"], response["L_TRANSACTIONID1"]]) &&
       Set.new([response["L_AMT0"], response["L_AMT1"]]) == Set.new([amt_str, "-#{amt_str}"])
@@ -656,31 +684,62 @@ class PaypalPayoutProcessor
     (response["L_AMT0"].to_d * 100).to_i
   end
 
-  # This method assumes that each topup is made for $100,000.
-  # We've always made topups in chunks of $100,000 so far.
-  # If that ever changes, this method will need to be updated accordingly.
-  # The bank account transfer transactions are not searchable by type,
-  # so using the $100,000 amount to easily search for them here.
+  # Bank-account top-ups are not searchable by type or amount. Do not
+  # send TRANSACTIONCLASS or AMT; keep Transfer / Bank Account /
+  # Uncleared in Ruby. If PayPal truncates (warning 11002), page older
+  # windows until the two-week range is complete.
   def self.topup_amount_in_transit
-    individual_topup_amount = 100000
+    seen = {}
+    topup_amount = 0.to_d
+    start_date = 2.weeks.ago
+    end_date = nil
+    truncated = false
 
-    params = PAYPAL_API_PARAMS.merge("METHOD" => "TransactionSearch",
-                                     "AMT" => individual_topup_amount.to_s,
-                                     "STARTDATE" => 2.weeks.ago.iso8601) # Topups older than 2 weeks should have already completed
-    paypal_response = HTTParty.post(PAYPAL_ENDPOINT, body: params)
-    response = Rack::Utils.parse_nested_query(paypal_response.parsed_response)
-    return 0 unless %w[Success SuccessWithWarning].include?(response["ACK"])
+    TOPUP_SEARCH_PAGE_LIMIT.times do
+      params = PAYPAL_API_PARAMS.merge(
+        "METHOD" => "TransactionSearch",
+        "STARTDATE" => start_date.iso8601
+      )
+      params["ENDDATE"] = end_date.iso8601 if end_date
+      paypal_response = HTTParty.post(PAYPAL_ENDPOINT, body: params)
+      response = Rack::Utils.parse_nested_query(paypal_response.parsed_response)
+      unless %w[Success SuccessWithWarning].include?(response["ACK"])
+        # An unknown in-transit amount cannot safely clear the funding check.
+        raise "PayPal TransactionSearch failed (ACK=#{response["ACK"].inspect})"
+      end
 
-    topup_amount = 0
+      count = response.keys.count { _1.include?("L_TRANSACTIONID") }
+      oldest_ts = nil
+      new_ids = 0
+      count.times do |i|
+        txn_id = response["L_TRANSACTIONID#{i}"]
+        ts = Time.iso8601(response["L_TIMESTAMP#{i}"]) if response["L_TIMESTAMP#{i}"].present?
+        oldest_ts = ts if ts && (oldest_ts.nil? || ts < oldest_ts)
+        next if txn_id.blank? || seen[txn_id]
 
-    number_of_topups_made = response.keys.select { _1.include?("L_TRANSACTIONID") }.count
-    number_of_topups_made.times do |i|
-      topup_amount += individual_topup_amount if response["L_TYPE#{i}"] == "Transfer" &&
-        response["L_NAME#{i}"] == "Bank Account" &&
-        response["L_STATUS#{i}"] == "Uncleared" &&
-        response["L_AMT#{i}"].to_i == individual_topup_amount
+        seen[txn_id] = true
+        new_ids += 1
+        next unless response["L_TYPE#{i}"] == "Transfer" &&
+          response["L_NAME#{i}"] == "Bank Account" &&
+          response["L_STATUS#{i}"] == "Uncleared"
+
+        topup_amount += response["L_AMT#{i}"].to_d
+      end
+
+      truncated = response.keys.any? { |k| k.start_with?("L_ERRORCODE") && response[k] == "11002" }
+      break unless truncated
+      if oldest_ts.blank? || oldest_ts <= start_date || new_ids.zero?
+        raise "PayPal TransactionSearch truncated (11002); cannot page older than #{oldest_ts.inspect}"
+      end
+
+      # ENDDATE is inclusive. Keep the oldest returned timestamp so a
+      # same-second row that did not fit on this page is not skipped;
+      # seen[] drops the overlap.
+      end_date = oldest_ts
     end
-
+    if truncated
+      raise "PayPal TransactionSearch truncated (11002); pagination budget exhausted"
+    end
     topup_amount
   end
 end

@@ -4,6 +4,16 @@ class GdprDataErasureService
   ANONYMIZED_EMAIL_DOMAIN = "deleted.gumroad.com"
   ANONYMIZED_NAME = "[deleted]"
   ANONYMIZED_VALUE = "[redacted]"
+  SENT_POST_EMAIL_DELETE_BATCH_SIZE = 1_000
+  # Marks the payout note a run writes when it could not finish a step, so a later run that reports
+  # success can retract it. Notes without the flag are left alone: some are a seller-facing payout
+  # message and some predate the flag, and neither says anything this erasure has settled.
+  INCOMPLETE_ERASURE_NOTE_FLAG = "gdpr_incomplete_erasure"
+  # Clearing a value other than the one noted would hide a newer run's unfinished recheck.
+  SENT_POST_EMAIL_MANUAL_STEP = "A rerun cannot find them. Once no other erasure of this account is running, note " \
+                                "the account's gdpr_sent_post_emails_recheck_pending value, delete the original " \
+                                "address's sent post email rows by hand, then clear that field only if it still " \
+                                "holds the value you noted, before confirming the request as fulfilled."
 
   # Fields that must be retained for tax/legal compliance (Article 17(3)(b))
   # Transaction records, payout history, tax documents are kept.
@@ -11,16 +21,28 @@ class GdprDataErasureService
   def initialize(user, performed_by:)
     @user = user
     @performed_by = performed_by
-    @products_deleted = 0
-    @unreachable_guardian_person_ids = []
-    @unscanned_guardian_account_ids = []
-    @scanned_guardian_account_ids = []
-    @local_erasure_committed = false
+    reset_run_state!
   end
 
   def perform!
+    # A failed run rolls back the rows but not this object: @user would still hold the anonymized
+    # email and deleted_at, and a retry would then skip deactivation and every email-keyed step.
+    @user.reload
+    reset_run_state!
+    # Notes written from here on belong to another run that started alongside this one, and this run's
+    # success says nothing about the steps that run could not finish.
+    @incomplete_erasure_note_ids_at_start = incomplete_erasure_note_ids
+
+    # Only the confirmed address: unconfirmed_email was typed in but never proven to be theirs, so
+    # matching other people's rows on it could erase a stranger's data.
     original_email = @user.email
     credit_card_ids = credit_card_ids_for_erasure
+    # Read before anything below nulls the browser_guid columns this attribution is built from.
+    guest_cart_browser_guids = snapshot_browser_guids!(exclusive_browser_guids(original_email))
+    # Read before the transaction so the erasure's row locks are not held while it scans. A timeout
+    # here fails the run before anything is changed.
+    erase_sent_post_emails = email_keyed_erasure?(original_email:, anonymized_email: anonymized_account_email)
+    sent_post_email_ids = erase_sent_post_emails ? sent_post_email_ids_for(original_email) : []
     # Read before the transaction so the Stripe deletion below has the accounts to hand. The values
     # would survive the transaction unchanged, but resolving them up front keeps the deletion
     # independent of what erasure does to the account in between.
@@ -31,20 +53,40 @@ class GdprDataErasureService
 
     ActiveRecord::Base.transaction do
       @products_deleted = deactivate_account!
+      # Outside deactivate_account!, which returns early for an already-closed account: one closed
+      # before closure revoked third-party access still holds those tokens. Flags are cleared before
+      # the anonymize that overwrites the email gumroad_account? reads.
+      @user.revoke_all_oauth_access!
+      @user.clear_team_member_flags!
       anonymized_email = anonymize_user_pii!
       anonymize_compliance_info!
       delete_device_records!
-      anonymize_carts!(anonymized_email)
+      anonymize_carts!(anonymized_email:, original_email:, guest_cart_browser_guids:)
       anonymize_credit_cards!(credit_card_ids)
+      # Before the purchases lose the addresses its member lookup is keyed by.
+      remove_own_purchase_audience_details!(anonymized_email:, original_email:)
       anonymize_buyer_purchases!(anonymized_email:, original_email:)
+      erase_email_keyed_records!(anonymized_email:, original_email:, sent_post_email_ids:)
+      anonymize_linked_followers!(anonymized_email)
       log_erasure!
+      # Every run, not only the one that rewrote the rows: a rerun is what writes the documents an
+      # earlier run recorded but could not write.
+      AfterCommitEverywhere.after_commit { write_pending_audience_search_documents! }
     end
     # Set only once the anonymize has committed, because it is what makes an unfinished Stripe
     # deletion a retained-PII problem. A failure BEFORE this point erased nothing, and remediating
     # there would delete the guardian Person of an account that is still live and still needs it.
     @local_erasure_committed = true
 
+    if erase_sent_post_emails
+      delete_late_sent_post_emails!(original_email)
+    else
+      report_pending_sent_post_email_recheck!
+    end
     remove_profile_assets!
+    page_views_erased = erase_checkout_page_views!(guest_cart_browser_guids)
+    erase_discover_searches_and_utm_visits!(guest_cart_browser_guids)
+    clear_browser_guid_snapshot! if page_views_erased
     # Re-resolved after the commit and unioned with the snapshot, because an account created while
     # the transaction ran is absent from the snapshot and a sync can put a guardian Person on it.
     # Safe to trust this second read as final: past the anonymize no sync can create a Person at all
@@ -76,11 +118,18 @@ class GdprDataErasureService
 
       return {
         success: false,
-        error: incomplete_erasure_error(retained_guardian_person_ids),
+        error: [incomplete_erasure_error(retained_guardian_person_ids), @search_index_error, @sent_post_email_error].compact.join(" "),
         summary: erasure_summary
       }
     end
+    if @search_index_error || @sent_post_email_error
+      return { success: false, error: [@search_index_error, @sent_post_email_error].compact.join(" "), summary: erasure_summary }
+    end
 
+    # Last, and only on a run that reports success: those notes said steps were unfinished, and this
+    # is the run that says they are not. Nothing retracted them before, so a finished erasure kept
+    # reading as unfinished on the account for ever.
+    retire_incomplete_erasure_notes!
     { success: true, summary: erasure_summary }
   rescue => e
     Rails.logger.error("GDPR erasure failed for user #{@user.id}: #{e.message}")
@@ -93,6 +142,19 @@ class GdprDataErasureService
   end
 
   private
+    def reset_run_state!
+      @products_deleted = 0
+      @unreachable_guardian_person_ids = []
+      @unscanned_guardian_account_ids = []
+      @scanned_guardian_account_ids = []
+      @local_erasure_committed = false
+      @counts = Hash.new(0)
+      @search_index_error = nil
+      @sent_post_email_error = nil
+      @sent_post_email_recheck_generation = nil
+      @incomplete_erasure_note_ids_at_start = []
+    end
+
     # Hands every recorded guardian Person to the retry job and leaves the durable note. Selects on
     # the recorded stripe_person_id, which anonymize! deliberately does not clear — it is the only
     # handle left once the identifying columns are nil.
@@ -149,7 +211,8 @@ class GdprDataErasureService
       @user.add_payout_note(
         content: "GDPR erasure incomplete: #{subject}. " \
                  "#{incomplete_erasure_error(retained_guardian_person_ids)}",
-        seller_visible: false
+        seller_visible: false,
+        json_data: { INCOMPLETE_ERASURE_NOTE_FLAG => true }
       )
     rescue => e
       Rails.logger.error("GDPR: failed to record incomplete-erasure note for user #{@user.id}: #{e.message}")
@@ -183,7 +246,7 @@ class GdprDataErasureService
     def deactivate_account!
       return 0 if @user.deleted?
 
-      products_deleted = @user.links.alive.count
+      products_deleted = @user.links.visible.count
 
       # Skip balance validation for GDPR erasure. We are legally obligated
       # to erase regardless of outstanding balance (Article 17).
@@ -194,24 +257,24 @@ class GdprDataErasureService
         payouts_paused_internally: true,
       )
 
-      @user.links.alive.each(&:delete!)
-      @user.installments.alive.each(&:mark_deleted!)
-      @user.user_compliance_infos.alive.each(&:mark_deleted!)
-      @user.bank_accounts.alive.each(&:mark_deleted!)
+      # The account's own cleanup, shared with the self-serve closure so an erasure cannot leave
+      # behind records a closure removes. Validations are skipped: a legacy row that no longer
+      # validates must not abort a mandated erasure (Article 17).
+      @user.soft_delete_owned_records!
       @user.send(:cancel_active_subscriptions!)
       @user.invalidate_active_sessions!
-
-      if @user.custom_domain&.persisted? && !@user.custom_domain.deleted?
-        @user.custom_domain.mark_deleted!
-      end
 
       products_deleted
     end
 
-    def anonymize_user_pii!
-      anonymized_email = "deleted-#{@user.id}@#{ANONYMIZED_EMAIL_DOMAIN}"
+    def anonymized_account_email
+      "deleted-#{@user.id}@#{ANONYMIZED_EMAIL_DOMAIN}"
+    end
 
-      @user.update_columns(
+    def anonymize_user_pii!
+      anonymized_email = anonymized_account_email
+
+      pii = {
         email: anonymized_email,
         name: ANONYMIZED_NAME,
         encrypted_password: "",
@@ -221,6 +284,7 @@ class GdprDataErasureService
         account_created_ip: nil,
         payment_address: nil,
         unconfirmed_email: nil,
+        google_uid: nil,
         bio: nil,
         twitter_handle: nil,
         twitter_user_id: nil,
@@ -241,7 +305,13 @@ class GdprDataErasureService
         facebook_pixel_id: nil,
         notification_endpoint: nil,
         otp_secret_key: nil,
-      )
+      }
+      @user.update_columns(pii)
+
+      # The signing secret is a credential in its own table (CONTRIBUTING forbids schema changes on
+      # `users`), so the update_columns above cannot reach it.
+      @user.ping_signing_setting&.delete
+      @user.meta_conversions_setting&.delete
 
       # A removed PayPal payout address is the same email PII as `payment_address` above, just moved
       # into json_data (Payment#invalidate_paypal_payout_address). update_columns bypasses the
@@ -250,12 +320,17 @@ class GdprDataErasureService
         @user.invalidated_paypal_payout_address = nil
         @user.save!(validate: false)
       end
+      # json_data holds that PayPal address in earlier snapshots. deactivate_account! clears username
+      # through update!, so the old handle is in the versions too.
+      @counts[:versions] += GdprVersionRedactor.redact!(item_type: "User", item_ids: @user.id, attributes: pii.keys + %i[json_data username])
 
       # Erasure soft-deletes the user rather than destroying it, so the association's
       # `dependent: :destroy` never runs and the platform uid/handle must be removed here.
       @user.social_connect_verifications.destroy_all
+      @user.user_external_authentications.destroy_all
       @user.youtube_identity&.destroy
       @user.instagram_identity&.destroy
+      @user.tiktok_identity&.destroy
 
       anonymized_email
     end
@@ -478,12 +553,312 @@ class GdprDataErasureService
            .uniq
     end
 
-    def anonymize_carts!(anonymized_email)
-      @user.carts.update_all(
-        email: anonymized_email,
-        ip_address: nil,
-        browser_guid: nil,
+    def anonymize_carts!(anonymized_email:, original_email:, guest_cart_browser_guids:)
+      attributes = { email: anonymized_email, ip_address: nil, browser_guid: nil }
+      @counts[:carts] += @user.carts.update_all(attributes)
+
+      # A checkout started before signing in leaves a cart with no user_id, keyed only by the
+      # address typed into it.
+      if email_keyed_erasure?(original_email:, anonymized_email:)
+        @counts[:carts] += Cart.where(user_id: nil, email: original_email).update_all(attributes)
+      end
+
+      # A guest cart that never got an address can only be tied to this person by its device.
+      return if guest_cart_browser_guids.empty?
+      @counts[:carts] += Cart.where(user_id: nil, email: [nil, ""], browser_guid: guest_cart_browser_guids)
+                             .update_all(ip_address: nil, browser_guid: nil)
+    end
+
+    # Browser GUIDs this person used that nobody else is known to have used. A GUID is a device
+    # cookie, so one that also appears on another account's cart or purchase, or under another
+    # address, is a shared device: an address-less guest cart on it could be anyone's.
+    def exclusive_browser_guids(original_email)
+      own_guids = [
+        @user.carts.distinct.pluck(:browser_guid),
+        Purchase.where(purchaser_id: @user.id).distinct.pluck(:browser_guid),
+      ]
+      if original_email.present?
+        own_guids << Cart.where(user_id: nil, email: original_email).distinct.pluck(:browser_guid)
+        own_guids << Purchase.where(purchaser_id: nil, email: original_email).distinct.pluck(:browser_guid)
+      end
+      own_guids = own_guids.flatten.compact_blank.uniq
+      return [] if own_guids.empty?
+
+      other_identity = [nil, "", original_email.presence].compact
+      shared_guids = [
+        Cart.where(browser_guid: own_guids).where.not(user_id: [nil, @user.id]),
+        Cart.where(browser_guid: own_guids, user_id: nil).where.not(email: other_identity),
+        Purchase.where(browser_guid: own_guids).where.not(purchaser_id: [nil, @user.id]),
+        Purchase.where(browser_guid: own_guids, purchaser_id: nil).where.not(email: other_identity),
+      ].flat_map { _1.distinct.pluck(:browser_guid) }
+
+      own_guids - shared_guids
+    end
+
+    # False on a rerun, where the account already holds the anonymized address: matching on it
+    # finds the rows erasure itself rewrote, and the conflict handling would then delete them.
+    def email_keyed_erasure?(original_email:, anonymized_email:)
+      original_email.present? && !original_email.casecmp?(anonymized_email)
+    end
+
+    def erase_email_keyed_records!(anonymized_email:, original_email:, sent_post_email_ids:)
+      return unless email_keyed_erasure?(original_email:, anonymized_email:)
+
+      # Marketing-send dedupe rows. Nothing requires keeping them, so they are deleted rather than rewritten.
+      @counts[:sent_post_emails] = delete_sent_post_emails!(sent_post_email_ids)
+      # Commits with the anonymize, so a run that dies before the post-commit pass still leaves it set.
+      @sent_post_email_recheck_generation = SecureRandom.hex(8)
+      @user.reload.with_lock do
+        @user.gdpr_sent_post_emails_recheck_pending = @sent_post_email_recheck_generation
+        @user.save!(validate: false)
+      end
+
+      audience_records = GdprAudienceRecordsAnonymizer.new(email: original_email, anonymized_email:)
+      @counts[:audience_members] = audience_records.anonymize_audience_members!
+      @counts[:followers] = audience_records.anonymize_followers!
+      @counts[:imported_customers] = audience_records.anonymize_imported_customers!
+      record_pending_audience_search_index!(
+        reindex_ids: audience_records.pending_search_index_record_ids("index"),
+        unindex_ids: audience_records.pending_search_index_record_ids("delete"),
       )
+    end
+
+    # A send that locked its source before the anonymize did can have written a row since the first
+    # lookup, so one more pass on the primary deletes those. Every sent_post_emails writer checks its
+    # source under a share lock, so none writes the old address from a source this erasure rewrote after
+    # the commit; another account's row under the same address still can. A rerun cannot redo this pass,
+    # so the pending flag stays set until it succeeds.
+    def delete_late_sent_post_emails!(original_email)
+      rechecked = false
+      ApplicationRecord.connected_to(role: :writing) do
+        @counts[:sent_post_emails] += delete_sent_post_emails!(sent_post_email_ids_for(original_email))
+        rechecked = true
+        unless clear_sent_post_email_recheck_pending!
+          @sent_post_email_error = "Erasure incomplete: a later run of this erasure has not finished rechecking " \
+                                   "sent post email records for the original address. Wait for that run to " \
+                                   "finish and check its result before confirming the request as fulfilled."
+        end
+      end
+    rescue => e
+      Rails.logger.error("GDPR: could not recheck sent post emails for user #{@user.id}: #{e.message}")
+      ErrorNotifier.notify(e)
+      # After a finished recheck only the marker write failed: the rows are likely gone, but the marker
+      # still says otherwise and every rerun trusts it.
+      failure = if rechecked
+        "were rechecked after the erasure, but its pending recheck marker could not be cleared"
+      else
+        "could not be rechecked after the erasure"
+      end
+      @sent_post_email_error = "Erasure incomplete: sent post email records for the original address " \
+                               "#{failure}. #{SENT_POST_EMAIL_MANUAL_STEP}"
+      record_incomplete_erasure_step_note!(@sent_post_email_error)
+    end
+
+    # A rerun holds only the anonymized address, so it cannot tell whether those rows are gone. Matching
+    # on the anonymized address would prove nothing about the original one.
+    def report_pending_sent_post_email_recheck!
+      pending = ApplicationRecord.connected_to(role: :writing) { @user.reload.gdpr_sent_post_emails_recheck_pending }
+      return unless pending
+
+      @sent_post_email_error = "Erasure incomplete: an earlier run did not finish rechecking sent post email " \
+                               "records for the original address. #{SENT_POST_EMAIL_MANUAL_STEP}"
+      record_incomplete_erasure_step_note!(@sent_post_email_error)
+    rescue => e
+      # Rescued so the guardian deletion that follows still runs.
+      Rails.logger.error("GDPR: could not read the sent post email recheck flag for user #{@user.id}: #{e.message}")
+      ErrorNotifier.notify(e)
+      @sent_post_email_error = "Erasure incomplete: could not check whether an earlier run finished rechecking " \
+                               "sent post email records. Run the erasure again before confirming the request as fulfilled."
+    end
+
+    # Clears only this run's generation. A run that committed later wrote its own, and its recheck
+    # starts after this one's commit, so only that recheck can cover both. False while it is pending.
+    def clear_sent_post_email_recheck_pending!
+      @user.reload.with_lock do
+        pending = @user.gdpr_sent_post_emails_recheck_pending
+        if pending == @sent_post_email_recheck_generation
+          @user.gdpr_sent_post_emails_recheck_pending = nil
+          @user.save!(validate: false)
+          pending = nil
+        end
+        pending.nil?
+      end
+    end
+
+    def sent_post_email_ids_for(original_email)
+      SentPostEmail.ids_for_email(original_email, rewritten_to: anonymized_account_email)
+    end
+
+    def delete_sent_post_emails!(ids)
+      ids.each_slice(SENT_POST_EMAIL_DELETE_BATCH_SIZE).sum { SentPostEmail.where(id: _1).delete_all }
+    end
+
+    # A signed-in follow keeps follower_user_id and the address of that moment, which an email change
+    # never rewrites. Matched on that link only: an old address alone is no proof its rows are theirs.
+    def anonymize_linked_followers!(anonymized_email)
+      linked = Follower.where(follower_user_id: @user.id).where.not(email: anonymized_email)
+                       .pluck(:id, :followed_id, :deleted_at, :email)
+      return if linked.empty?
+
+      remove_owned_audience_details!(handles: linked.map { [_2, _4] }, follower_ids: linked.map(&:first))
+      # (email, followed_id) is unique, so at most one row per followed seller can take the address.
+      taken_followed_ids = Follower.where(email: anonymized_email, followed_id: linked.map(&:second).uniq).pluck(:followed_id)
+      kept_ids = linked.reject { taken_followed_ids.include?(_2) }
+                       .group_by(&:second)
+                       .map { |_, rows| rows.min_by { |id, _, deleted_at| [deleted_at ? 1 : 0, id] }.first }
+      Follower.where(id: linked.map(&:first) - kept_ids).delete_all
+      @counts[:followers] += Follower.where(id: kept_ids).update_all(email: anonymized_email)
+    end
+
+    # A purchase under another of the account's addresses is projected onto the seller's member there.
+    # Matched on purchaser_id; members under the current address are the email-keyed step's to erase.
+    def remove_own_purchase_audience_details!(anonymized_email:, original_email:)
+      purchases = Purchase.where(purchaser_id: @user.id).where.not(email: [original_email, anonymized_email].compact_blank)
+                          .pluck(:id, :seller_id, :email)
+      return if purchases.empty?
+
+      remove_owned_audience_details!(handles: purchases.map { [_2, _3] }, purchase_ids: purchases.map(&:first))
+    end
+
+    # Follows and purchases are rewritten without their audience callbacks, so the (seller, address)
+    # member would keep receiving posts, and a follow's own unsubscribe would look under the new
+    # address. Only the details these ids name are removed; anyone else's on the member stay.
+    def remove_owned_audience_details!(handles:, follower_ids: [], purchase_ids: [])
+      purchase_ids = purchase_ids.to_set
+      owned_follower = ->(details) { follower_ids.include?(details&.dig("follower", "id")) }
+      owned_purchase = ->(purchase) { purchase_ids.include?(purchase["id"]) }
+      # An already-anonymized member has NULL details.
+      owned = ->(member) { owned_follower.(member.details) || Array.wrap(member.details&.dig("purchases")).any?(&owned_purchase) }
+      candidate_ids = AudienceMember.where(seller_id: handles.map(&:first).uniq, email: handles.map(&:second).uniq)
+                                    .filter_map { _1.id if owned.(_1) }
+      return if candidate_ids.empty?
+
+      reindex_ids, unindex_ids = [], []
+      candidate_ids.each do |member_id|
+        # Re-read under the lock, or a purchase or affiliate added since the read above is lost.
+        member = AudienceMember.lock.find_by(id: member_id)
+        next unless member && owned.(member)
+
+        member.details.delete("follower") if owned_follower.(member.details)
+        member.details["purchases"]&.reject!(&owned_purchase)
+        if member.valid?
+          member.save!
+          reindex_ids << member.id
+        else
+          member.destroy!
+          unindex_ids << member.id
+        end
+      end
+      record_pending_audience_search_index!(reindex_ids:, unindex_ids:)
+    end
+
+    # Written in the erasure's transaction so the ids commit exactly when the rows do. After that
+    # commit nothing can find these documents again: the rows no longer hold the address, and the
+    # conflicting members are gone. Locked and unioned so a concurrent run cannot drop ids.
+    def record_pending_audience_search_index!(reindex_ids:, unindex_ids:)
+      return if reindex_ids.empty? && unindex_ids.empty?
+
+      @user.reload.with_lock do
+        @user.gdpr_audience_reindex_member_ids = @user.gdpr_audience_reindex_member_ids | reindex_ids
+        @user.gdpr_audience_unindex_member_ids = @user.gdpr_audience_unindex_member_ids | unindex_ids
+        @user.save!(validate: false)
+      end
+    end
+
+    # Inline, not queued: reliable_push! can hold a job in console memory without raising, so the ids
+    # are cleared only after every write completes and are kept on failure. Rescued so the guardian
+    # deletion that follows still runs.
+    def write_pending_audience_search_documents!
+      reindex_ids = unindex_ids = []
+      # A lagging replica would hand back the pre-erasure row, and its body would put the address
+      # back in the index.
+      ApplicationRecord.connected_to(role: :writing) do
+        @user.reload
+        reindex_ids = @user.gdpr_audience_reindex_member_ids
+        unindex_ids = @user.gdpr_audience_unindex_member_ids
+        return if reindex_ids.empty? && unindex_ids.empty?
+
+        members = AudienceMember.where(id: reindex_ids).to_a
+        # A member deleted since has no row to index, so its document is removed instead.
+        unindex_ids |= reindex_ids - members.map(&:id)
+        indexer = ElasticsearchIndexerWorker.new
+        members.each do |member|
+          indexer.perform("index", { "record_id" => member.id, "class_name" => "AudienceMember", "body" => member.as_indexed_json })
+        end
+        unindex_ids.each do |member_id|
+          indexer.perform("delete", { "record_id" => member_id, "class_name" => "AudienceMember" })
+        end
+
+        @user.reload.with_lock do
+          @user.gdpr_audience_reindex_member_ids = (@user.gdpr_audience_reindex_member_ids - reindex_ids).presence
+          @user.gdpr_audience_unindex_member_ids = (@user.gdpr_audience_unindex_member_ids - unindex_ids).presence
+          @user.save!(validate: false)
+        end
+      end
+    rescue => e
+      Rails.logger.error("GDPR: could not update audience search documents for user #{@user.id}: #{e.message}")
+      ErrorNotifier.notify(e)
+      @search_index_error = "Erasure incomplete: audience member search record(s) " \
+                            "#{(reindex_ids | unindex_ids).join(', ')} could not be updated or removed in " \
+                            "search and may still show the original address there. Run the erasure again to " \
+                            "retry them before confirming the request as fulfilled."
+      record_incomplete_erasure_step_note!(@search_index_error)
+    end
+
+    # Durable like the guardian note: the returned error is gone once the console session is.
+    def record_incomplete_erasure_step_note!(error)
+      @user.add_payout_note(
+        content: "GDPR: #{error}",
+        seller_visible: false,
+        json_data: { INCOMPLETE_ERASURE_NOTE_FLAG => true },
+      )
+    rescue => e
+      Rails.logger.error("GDPR: failed to record incomplete-erasure note for user #{@user.id}: #{e.message}")
+      ErrorNotifier.notify(e)
+    end
+
+    # A run that reaches success has finished every step those notes named, including the guardian
+    # deletes a retry job confirmed in the meantime, so the notes stop being true and are retracted.
+    # Soft-deleted rather than destroyed: a payout note is the audit trail of what we told ourselves
+    # about a completed erasure, and `git log` is not the only reader that wants it back.
+    #
+    # Only the notes this service flagged. `payout_note` is shared with the payout pipeline, whose
+    # notes describe a payout rather than an erasure and are not settled by one.
+    #
+    # And only those that were already there when this run started: another erasure of the same
+    # account may be running alongside, its unfinished step is this run's news to nobody, and
+    # retracting its note would hide a failure that is still true.
+    def retire_incomplete_erasure_notes!
+      return if @incomplete_erasure_note_ids_at_start.empty?
+
+      @user.comments
+           .with_type_payout_note
+           .alive
+           .where(id: @incomplete_erasure_note_ids_at_start)
+           .each(&:mark_deleted!)
+    rescue => e
+      # Never fails the run: the erasure itself is finished, and a note that outlives its truth is a
+      # stale record rather than retained PII.
+      Rails.logger.error("GDPR: failed to retract incomplete-erasure notes for user #{@user.id}: #{e.message}")
+      ErrorNotifier.notify(e)
+    end
+
+    # The flagged notes standing on the account right now. The flag lives in `json_data`, which MySQL
+    # cannot filter on usefully; the LIKE only narrows the scan and Ruby does the check. Read on the
+    # writing role like the other fresh reads here: the note a failed run wrote moments ago is the one
+    # that most needs retiring, and a lagging replica would leave it standing.
+    def incomplete_erasure_note_ids
+      ApplicationRecord.connected_to(role: :writing) do
+        @user.comments
+             .with_type_payout_note
+             .alive
+             .where("json_data LIKE ?", "%#{INCOMPLETE_ERASURE_NOTE_FLAG}%")
+             .filter_map { |note| note.id if note.json_data[INCOMPLETE_ERASURE_NOTE_FLAG] == true }
+      end
+    rescue => e
+      Rails.logger.error("GDPR: could not read incomplete-erasure notes for user #{@user.id}: #{e.message}")
+      ErrorNotifier.notify(e)
+      []
     end
 
     def delete_device_records!
@@ -519,9 +894,12 @@ class GdprDataErasureService
     end
 
     def anonymize_buyer_purchases!(anonymized_email:, original_email:)
-      # Anonymize PII on purchases made as a buyer
       # Keep transaction amounts and dates for tax/legal compliance
-      Purchase.where(purchaser_id: @user.id).update_all(
+      # Locked so a concurrent reassignment cannot move a row to another buyer before the update.
+      purchase_ids = Purchase.where(purchaser_id: @user.id).lock.pluck(:id)
+      # Guest purchases made under the account's address
+      purchase_ids += Purchase.where(email: original_email, purchaser_id: nil).lock.pluck(:id) if original_email.present?
+      pii = {
         email: anonymized_email,
         full_name: ANONYMIZED_NAME,
         street_address: nil,
@@ -530,21 +908,43 @@ class GdprDataErasureService
         zip_code: nil,
         country: nil,
         ip_address: nil,
+        ip_country: nil,
+        ip_state: nil,
         browser_guid: nil,
-      )
+        stripe_fingerprint: nil,
+        stripe_card_id: nil,
+        card_type: nil,
+        card_visual: nil,
+        card_bin: nil,
+        card_country: nil,
+        card_expiry_month: nil,
+        card_expiry_year: nil,
+        credit_card_zipcode: nil,
+        session_id: nil,
+        referrer: nil,
+        custom_fields: nil,
+      }
+      opted_out = Purchase.where(id: purchase_ids, can_contact: false).distinct.pluck(:seller_id, :email)
+      Purchase.where(id: purchase_ids).update_all(pii)
+      # update_all skips Purchase's own fence: each old address loses these opt-outs, which the newsletter
+      # cutover may have counted.
+      opted_out.each { |seller_id, email| FeatureAnnouncementNewsletterCutover.fence_buyer_resubscribe(seller_id, email) }
+      @counts[:versions] += GdprVersionRedactor.redact!(item_type: "Purchase", item_ids: purchase_ids, attributes: pii.keys)
+      anonymize_events!(purchase_ids)
+    end
 
-      # Anonymize purchases by email (guest purchases)
-      return if original_email.blank?
-
-      Purchase.where(email: original_email, purchaser_id: nil).update_all(
-        email: anonymized_email,
-        full_name: ANONYMIZED_NAME,
-        street_address: nil,
-        city: nil,
-        state: nil,
-        zip_code: nil,
-        country: nil,
+    def anonymize_events!(purchase_ids)
+      Event.where(purchase_id: purchase_ids).or(Event.where(user_id: @user.id)).update_all(
+        email: nil,
         ip_address: nil,
+        ip_country: nil,
+        ip_state: nil,
+        billing_zip: nil,
+        card_type: nil,
+        card_visual: nil,
+        fingerprint: nil,
+        browser_fingerprint: nil,
+        browser_plugins: nil,
         browser_guid: nil,
       )
     end
@@ -566,6 +966,55 @@ class GdprDataErasureService
       end
     rescue => e
       Rails.logger.warn("GDPR: Failed to purge profile assets for user #{@user.id}: #{e.message}")
+    end
+
+    # The GUIDs are read from columns that the transaction nulls, so a rerun could not find them
+    # again. They are saved on the user before the transaction and dropped only once the search
+    # delete has succeeded; a run reads the saved set together with what it finds now.
+    def snapshot_browser_guids!(found_guids)
+      saved = @user.reload.gdpr_checkout_page_view_browser_guids
+      return saved if (found_guids - saved).empty?
+
+      @user.with_lock do
+        @user.gdpr_checkout_page_view_browser_guids = @user.gdpr_checkout_page_view_browser_guids | found_guids
+        @user.save!(validate: false)
+        @user.gdpr_checkout_page_view_browser_guids
+      end
+    end
+
+    def clear_browser_guid_snapshot!
+      return if @user.reload.gdpr_checkout_page_view_browser_guids.empty?
+
+      @user.with_lock do
+        @user.gdpr_checkout_page_view_browser_guids = nil
+        @user.save!(validate: false)
+      end
+    end
+
+    # A signed-in visit carries the user_id; a guest visit only the browser_guid.
+    def erase_checkout_page_views!(browser_guids)
+      CheckoutPageView.erase!(user_id: @user.id, browser_guids:)
+      true
+    rescue => e
+      Rails.logger.error("GDPR: could not erase checkout page views for user #{@user.id}: #{e.message}")
+      ErrorNotifier.notify(e)
+      error = "Erasure incomplete: checkout page view records could not be deleted from search. Run the erasure " \
+              "again to retry them before confirming the request as fulfilled."
+      @search_index_error = [@search_index_error, error].compact.join(" ")
+      record_incomplete_erasure_step_note!(error)
+      false
+    end
+
+    # Discover searches and UTM visits keep an IP address and a browser GUID. The buyer erasure clears
+    # them; an account holder's rows carry the user_id, and a guest's only the GUID.
+    def erase_discover_searches_and_utm_visits!(browser_guids)
+      searches = DiscoverSearch.where(user_id: @user.id)
+      searches = searches.or(DiscoverSearch.where(browser_guid: browser_guids)) if browser_guids.present?
+      @counts[:discover_searches] = searches.update_all(ip_address: nil, browser_guid: nil)
+
+      visits = UtmLinkVisit.where(user_id: @user.id)
+      visits = visits.or(UtmLinkVisit.where(browser_guid: browser_guids)) if browser_guids.present?
+      @counts[:utm_link_visits] = visits.update_all(ip_address: ANONYMIZED_VALUE, browser_guid: ANONYMIZED_VALUE, user_agent: nil)
     end
 
     def credit_card_ids_for_erasure
@@ -597,6 +1046,12 @@ class GdprDataErasureService
         purchases_anonymized: true,
         account_deactivated: true,
         products_deleted: @products_deleted,
+        carts_anonymized: @counts[:carts],
+        sent_post_emails_deleted: @counts[:sent_post_emails],
+        audience_members_anonymized: @counts[:audience_members],
+        followers_anonymized: @counts[:followers],
+        imported_customers_anonymized: @counts[:imported_customers],
+        versions_redacted: @counts[:versions],
         external_cleanup_needed: [
           "Helper/Supabase (customer conversations)",
           "Gmail (correspondence)",

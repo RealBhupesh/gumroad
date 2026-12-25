@@ -2,6 +2,14 @@
 
 class CreatorMailerPreview < ActionMailer::Preview
   include CdnUrlHelper
+  def partner_migration_account_setup
+    CreatorMailer.partner_migration_account_setup(partner_migration&.id, PartnerMigration.encrypt_account_setup_token("preview-token"))
+  end
+
+  def partner_migration_finished
+    CreatorMailer.partner_migration_finished(partner_migration&.id, recipient: partner_migration&.user&.email)
+  end
+
   def gumroad_day_fee_saved
     CreatorMailer.gumroad_day_fee_saved(seller_id: seller&.id)
   end
@@ -67,6 +75,10 @@ class CreatorMailerPreview < ActionMailer::Preview
   end
 
   private
+    def partner_migration
+      PartnerMigration.where.not(user_id: nil).last
+    end
+
     def seller
       @_seller ||= User.first
     end
@@ -76,7 +88,7 @@ class CreatorMailerPreview < ActionMailer::Preview
     end
 
     def analytics_data
-      gpt_buy_list = SendYearInReviewEmailJob.get_buy_list_from_total(total_amount_cents: 4000, currency: seller.currency_type)
+      gpt_buy_list = SendYearInReviewEmailJob.get_buy_list_from_total(total_amount_cents: 4000, currency: Currency::USD)
 
       {
         total_views_count: 144,

@@ -7,6 +7,10 @@ module PurchaseErrorCode
   BLOCKED_BROWSER_GUID = "blocked_browser_guid"
   BLOCKED_EMAIL_DOMAIN = "blocked_email_domain"
   BLOCKED_IP_ADDRESS = "blocked_ip_address"
+  # Refused pre-charge by the checkout chargeback-ring signal (Purchase::ChargebackRingSignal):
+  # the SELLER's recent paid sales match a card-testing cash-out shape, so the refusal is about
+  # the storefront, not this buyer.
+  CHARGEBACK_RING_SIGNAL = "chargeback_ring_signal"
   BLOCKED_CHARGE_PROCESSOR_FINGERPRINT = "blocked_charge_processor_fingerprint"
   BLOCKED_CUSTOMER_EMAIL_ADDRESS = "blocked_customer_email_address"
   BLOCKED_CUSTOMER_CHARGE_PROCESSOR_FINGERPRINT = "blocked_customer_charge_processor_fingerprint"
@@ -20,6 +24,11 @@ module PurchaseErrorCode
   # regression apart from Stripe being down (a regression shows up as a spike in this
   # code against a near-zero baseline, instead of hiding inside outage noise).
   PROCESSOR_INVALID_REQUEST = "processor_invalid_request"
+  # Seller-specific and deterministic: no request we build avoids it while the account is in
+  # that state, and the remedy is an account action rather than a deploy. Split out of
+  # PROCESSOR_INVALID_REQUEST so that bucket keeps meaning "our request was malformed".
+  PROCESSOR_MERCHANT_CANNOT_RECEIVE_TRANSFERS = "processor_merchant_cannot_receive_transfers"
+  PAYPAL_PAYEE_COMPLIANCE_VIOLATION = "paypal_payee_compliance_violation"
   PROCESSING_ERROR = "processing_error"
   HIGH_PROXY_SCORE_AND_ADDITIONAL_CONTRIBUTION = "high_proxy_score_can_only_buy_once"
   BUYER_CHARGED_BACK = "buyer_has_charged_back"
@@ -78,6 +87,7 @@ module PurchaseErrorCode
   # in-progress/settling cases, the buyer can resolve this one: the client offers a "buy again"
   # confirmation and retries with confirmed_duplicate_purchase, which widens only this check.
   DUPLICATE_PURCHASE_CONFIRMATION_REQUIRED = "duplicate_purchase_confirmation_required"
+  ACCEPTED_OFFER_UNAVAILABLE = "accepted_offer_unavailable"
 
   PAYPAL_ERROR_CODES = {
     "2000" => "Do Not Honor",
@@ -259,6 +269,8 @@ module PurchaseErrorCode
                                                     STRIPE_UNAVAILABLE,
                                                     PAYPAL_UNAVAILABLE,
                                                     PROCESSOR_INVALID_REQUEST,
+                                                    PROCESSOR_MERCHANT_CANNOT_RECEIVE_TRANSFERS,
+                                                    PAYPAL_PAYEE_COMPLIANCE_VIOLATION,
                                                     PROCESSING_ERROR,
                                                     CREDIT_CARD_NOT_PROVIDED,
                                                     INDIA_CARD_MANDATE_MISSING,
@@ -267,6 +279,61 @@ module PurchaseErrorCode
                                                   ])
 
   UNBLOCK_BUYER_ERROR_CODES = FRAUD_RELATED_ERROR_CODES + [TEMPORARILY_BLOCKED_EMAIL_ADDRESS]
+
+  GENERIC_PROCESSOR_FAILURE_MESSAGE = "There is a temporary problem, please try again (your card was not charged)."
+
+  # Only codes whose cause we have named. An unnamed rejection must keep wearing the generic
+  # label, or the next regression is indistinguishable from these.
+  PROCESSOR_ERROR_CODE_MAP = {
+    "insufficient_capabilities_for_transfer" => PROCESSOR_MERCHANT_CANNOT_RECEIVE_TRANSFERS,
+    "COMPLIANCE_VIOLATION" => PAYPAL_PAYEE_COMPLIANCE_VIOLATION,
+  }.freeze
+
+  def self.for_processor_error(processor_error_code)
+    PROCESSOR_ERROR_CODE_MAP.fetch(processor_error_code.to_s, PROCESSOR_INVALID_REQUEST)
+  end
+
+  # Deliberately never names the seller's compliance state: it is their private business, and
+  # the buyer's next action is the same either way.
+  BUYER_MESSAGES_BY_ERROR_CODE = {
+    PROCESSOR_MERCHANT_CANNOT_RECEIVE_TRANSFERS =>
+      "This creator isn't able to accept payments right now. Your card was not charged — please try again later.",
+    PAYPAL_PAYEE_COMPLIANCE_VIOLATION =>
+      "This creator can't accept this PayPal payment. Your PayPal account was not charged.",
+  }.freeze
+
+  # PROCESSOR_INVALID_REQUEST stays one label for monitoring (see PROCESSOR_ERROR_CODE_MAP), but
+  # the processor's own code often says whose side the rejection is on, and the buyer's next step
+  # differs: a PayPal funding source PayPal refused will refuse again on a plain retry. These pick
+  # the buyer's copy only; the recorded error_code and the retry policy do not change.
+  PAYPAL_PAYER_DECLINED_ISSUES = %w[
+    INSTRUMENT_DECLINED
+    TRANSACTION_REFUSED
+    TRANSACTION_LIMIT_EXCEEDED
+    PAYER_CANNOT_PAY
+    PAYER_ACCOUNT_RESTRICTED
+    PAYER_ACCOUNT_LOCKED_OR_CLOSED
+  ].freeze
+  PAYPAL_PAYER_IS_PAYEE_ISSUES = %w[CANNOT_PAY_SELF].freeze
+  PAYPAL_PAYEE_CANNOT_RECEIVE_ISSUES = %w[PAYEE_ACCOUNT_LOCKED_OR_CLOSED PAYEE_ACCOUNT_RESTRICTED].freeze
+
+  PAYPAL_PAYER_DECLINED_MESSAGE = "PayPal couldn't complete this payment, and your PayPal account was not charged. Choose a different card or bank in PayPal, or use another payment method."
+  PAYPAL_PAYER_IS_PAYEE_MESSAGE = "This PayPal account belongs to the creator, so it can't be used to pay. It was not charged — please use a different PayPal account or another payment method."
+  PLATFORM_REQUEST_FAILURE_MESSAGE = "Something went wrong on our end, and you were not charged. Please try again in a moment — if it fails again, use a different payment method."
+
+  def self.buyer_facing_message(error_code, processor_error_code = nil)
+    return BUYER_MESSAGES_BY_ERROR_CODE.fetch(error_code, GENERIC_PROCESSOR_FAILURE_MESSAGE) unless error_code == PROCESSOR_INVALID_REQUEST
+
+    named_error_code = PROCESSOR_ERROR_CODE_MAP[processor_error_code.to_s]
+    return BUYER_MESSAGES_BY_ERROR_CODE.fetch(named_error_code) if named_error_code
+
+    case processor_error_code.to_s
+    when *PAYPAL_PAYER_DECLINED_ISSUES then PAYPAL_PAYER_DECLINED_MESSAGE
+    when *PAYPAL_PAYER_IS_PAYEE_ISSUES then PAYPAL_PAYER_IS_PAYEE_MESSAGE
+    when *PAYPAL_PAYEE_CANNOT_RECEIVE_ISSUES then BUYER_MESSAGES_BY_ERROR_CODE.fetch(PAYPAL_PAYEE_COMPLIANCE_VIOLATION)
+    else PLATFORM_REQUEST_FAILURE_MESSAGE
+    end
+  end
 
   def self.customer_error_message(error = nil)
     error || "Your card was declined. Please try a different card or contact your bank."
@@ -279,10 +346,33 @@ module PurchaseErrorCode
     # be fixed (these usually come from a short-lived deploy bug), so retrying lets renewals
     # self-heal once the bug is reverted instead of terminating subscriptions. Tightening the
     # retry policy is a separate decision from the observability split this code exists for.
-    error_code == STRIPE_UNAVAILABLE || error_code == PAYPAL_UNAVAILABLE || error_code == PROCESSING_ERROR || error_code == PROCESSOR_INVALID_REQUEST
+    #
+    # PROCESSOR_MERCHANT_CANNOT_RECEIVE_TRANSFERS too: the account state changes, not our code,
+    # and a renewal that self-heals beats a subscription terminated while the seller is blocked.
+    error_code == STRIPE_UNAVAILABLE || error_code == PAYPAL_UNAVAILABLE || error_code == PROCESSING_ERROR ||
+      error_code == PROCESSOR_INVALID_REQUEST || error_code == PROCESSOR_MERCHANT_CANNOT_RECEIVE_TRANSFERS ||
+      error_code == PAYPAL_PAYEE_COMPLIANCE_VIOLATION
   end
 
+  # Issuer declines that say "not now" rather than "never": a later attempt can succeed. Anything
+  # else (lost/stolen/pickup/fraudulent, expired_card, do_not_try_again, invalid numbers,
+  # authentication_required, ...) is a hard decline and is never retried.
+  SOFT_DECLINE_CODES = %w[
+    insufficient_funds
+    generic_decline
+    do_not_honor
+    processing_error
+    issuer_not_available
+    try_again_later
+    reenter_transaction
+    card_velocity_exceeded
+    withdrawal_count_limit_exceeded
+  ].freeze
+
   def self.is_error_retryable?(error_code)
-    error_code == STRIPE_INSUFFICIENT_FUNDS
+    code = error_code.to_s
+    return true if code == STRIPE_INSUFFICIENT_FUNDS
+
+    SOFT_DECLINE_CODES.include?(code.delete_prefix("card_declined_")) && code.start_with?("card_declined_")
   end
 end

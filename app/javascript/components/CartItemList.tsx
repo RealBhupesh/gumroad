@@ -41,7 +41,7 @@ export const CartItem = ({
         <>
           <section className={classNames("flex flex-row", rowGapClasses, paddingClasses)}>{children}</section>
           {extra ? (
-            <section className="flex flex-col gap-4 border-border p-4 pt-0 sm:p-6 sm:pt-0">{extra}</section>
+            <section className="flex flex-col gap-4 border-border p-4 pt-0 sm:p-5 sm:pt-0">{extra}</section>
           ) : null}
         </>
       </Comp>
@@ -51,8 +51,10 @@ export const CartItem = ({
 
 export const CartItemMedia = ({ className, children, ...props }: BaseProps) => {
   const { isBundleItem } = useCartItemContext();
+  // The first and last bundle thumbnails sit in the corners of CartItemList, inside its 1px border,
+  // where the curve's radius is the list's --radius-sm minus that border.
   const bundleClasses = isBundleItem
-    ? "rounded-none border-none group-first/bundle:rounded-tl group-last/bundle:rounded-bl"
+    ? "rounded-none border-none group-first/bundle:rounded-tl-[calc(var(--radius-sm)-1px)] group-last/bundle:rounded-bl-[calc(var(--radius-sm)-1px)]"
     : "";
 
   return (
@@ -78,7 +80,7 @@ export const CartItemQuantity = ({ className, children, ...props }: BaseProps & 
     {...props}
   >
     <span className="sr-only">Qty: {children}</span>
-    {children}
+    <span aria-hidden="true">{children}</span>
   </div>
 );
 

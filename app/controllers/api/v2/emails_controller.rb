@@ -260,6 +260,7 @@ class Api::V2::EmailsController < Api::V2::BaseController
         paid_less_than_cents: installment.paid_less_than_cents,
         created_after: installment.created_after,
         created_before: installment.created_before,
+        not_purchased_since: installment.not_purchased_since,
         bought_from: installment.bought_from,
         active_customers_only: installment.active_customers_only,
         minimum_license_uses: installment.minimum_license_uses,
@@ -271,6 +272,9 @@ class Api::V2::EmailsController < Api::V2::BaseController
         affiliate_products: installment.affiliate_products,
         not_bought_products: installment.not_bought_products,
         not_bought_variants: installment.not_bought_variants,
+        waitlisted_products: installment.waitlisted_products,
+        not_clicked_post_id: installment.not_clicked_post_id,
+        opened_post_id: installment.opened_post_id,
         shown_in_profile_sections: shown_in_profile_sections_for(installment),
         files: existing_files_for(installment),
       }

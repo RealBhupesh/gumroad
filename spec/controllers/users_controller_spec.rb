@@ -87,6 +87,60 @@ describe UsersController do
       expect(response.cookies[affiliate.cookie_key]).to be_present
     end
 
+    it "does not set an affiliate cookie if affiliate_id names a collaborator" do
+      collaborator = create(:collaborator)
+      user = create(:named_user)
+
+      # skip redirection to profile page
+      stub_const("ROOT_DOMAIN", "test.gumroad.com")
+      @request.host = "#{user.username}.test.gumroad.com"
+
+      get :show, params: { username: user.username, affiliate_id: collaborator.external_id_numeric }
+
+      expect(response).to be_successful
+      expect(response.cookies[collaborator.cookie_key]).to be_nil
+    end
+
+    describe "profile meta description" do
+      before do
+        stub_const("ROOT_DOMAIN", "test.gumroad.com")
+        @request.host = "#{creator.username}.test.gumroad.com"
+      end
+
+      it "uses the creator's bio when they have one" do
+        creator.update!(bio: "I write about woodworking.")
+
+        get :show, params: { username: creator.username }
+
+        html = Nokogiri::HTML.parse(response.body)
+        expect(html.at_css('meta[name="description"]')["content"]).to eq("I write about woodworking.")
+        expect(html.at_css('meta[property="og:description"]')["content"]).to eq("I write about woodworking.")
+      end
+
+      it "names the creator and the action when they have no bio" do
+        creator.update!(bio: nil)
+
+        get :show, params: { username: creator.username }
+
+        html = Nokogiri::HTML.parse(response.body)
+        expect(html.at_css('meta[name="description"]')["content"]).to eq("Get the latest products and updates from creator on Gumroad.")
+        expect(html.at_css('meta[property="og:description"]')["content"]).to eq("Get the latest products and updates from creator on Gumroad.")
+      end
+
+      it "uses the seller's SEO title and description over the name and bio" do
+        creator.update!(name: "Jane Doe", bio: "My bio")
+        creator.seller_profile.update!(seo_title: "Hand-lettered posters", seo_description: "Posters and prints by Jane Doe.")
+
+        get :show, params: { username: creator.username }
+
+        html = Nokogiri::HTML.parse(response.body)
+        expect(html.at_css("title").text).to eq("Hand-lettered posters")
+        expect(html.at_css('meta[property="og:title"]')["content"]).to eq("Hand-lettered posters")
+        expect(html.at_css('meta[name="description"]')["content"]).to eq("Posters and prints by Jane Doe.")
+        expect(html.at_css('meta[property="og:description"]')["content"]).to eq("Posters and prints by Jane Doe.")
+      end
+    end
+
     context "when the user is deleted" do
       let(:creator) { create(:user, username: "creator", deleted_at: Time.current) }
 
@@ -330,6 +384,40 @@ describe UsersController do
           expect(response.body).not_to include('name="facebook-domain-verification"')
         end
       end
+
+      describe "google-site-verification meta tag" do
+        before do
+          @user = create(:user, username: "googleverify")
+          create(:product, user: @user)
+          CustomDomain.create(domain: "google-verify.example.com", user: @user)
+          @request.host = "google-verify.example.com"
+        end
+
+        it "renders the meta tag next to the Facebook one" do
+          @user.update!(
+            enable_verify_domain_third_party_services: true,
+            facebook_meta_tag: '<meta name="facebook-domain-verification" content="abc123verifycode" />',
+            google_meta_tag: '<meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx" />'
+          )
+
+          get :show
+
+          expect(response.body).to include('name="google-site-verification"')
+          expect(response.body).to include('content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx"')
+          expect(response.body).to include('name="facebook-domain-verification"')
+        end
+
+        it "does not render the meta tag when domain verification is disabled" do
+          @user.update!(
+            enable_verify_domain_third_party_services: false,
+            google_meta_tag: '<meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx" />'
+          )
+
+          get :show
+
+          expect(response.body).not_to include('name="google-site-verification"')
+        end
+      end
     end
 
     context "with user signed in as admin for seller", inertia: true do
@@ -397,9 +485,111 @@ describe UsersController do
       expect(response.body).to have_selector("meta[name='description'][content='#{"f" * 300}']", visible: false)
     end
 
+    describe "default font preload" do
+      before { @request.host = seller.subdomain }
+
+      it "preloads the default font from the asset host when the seller uses it" do
+        original_asset_host = ActionController::Base.asset_host
+        ActionController::Base.asset_host = "https://assets.example.com"
+
+        get :show, params: { username: seller.username }
+
+        expect(response.body).to have_selector(
+          "head link[rel='preload'][as='font'][type='font/woff2'][crossorigin='anonymous']" \
+          "[href='https://assets.example.com/fonts/ABCFavorit-Regular.woff2']",
+          visible: false,
+        )
+      ensure
+        ActionController::Base.asset_host = original_asset_host
+      end
+
+      it "does not preload the default font when the seller picked another font" do
+        seller.seller_profile.update!(font: "Inter")
+
+        get :show, params: { username: seller.username }
+
+        expect(response.body).not_to have_selector("link[rel='preload'][as='font']", visible: false)
+      end
+    end
+
     describe "share card meta tags" do
       def meta_content(property)
         Nokogiri::HTML.parse(response.body).xpath("//meta[@property='#{property}']/@content").text
+      end
+
+      context "when the seller uploaded a storefront share image" do
+        let!(:share_image_seller) { create(:named_seller, :with_subscribe_preview, username: "shareimageseller") }
+
+        before do
+          share_image_seller.seller_profile.share_image.attach(
+            io: File.open(Rails.root.join("spec", "support", "fixtures", "smilie.png")),
+            filename: "smilie.png",
+            content_type: "image/png"
+          )
+          share_image_seller.seller_profile.save!
+          @request.host = share_image_seller.subdomain
+        end
+
+        # The seller picked this image for their profile's previews, so it wins
+        # over the generated card the same way the card wins over the avatar.
+        it "serves it ahead of the generated card on og:image and twitter:image" do
+          get :show, params: { username: share_image_seller.username }
+
+          expect(share_image_seller.seller_profile.share_image_url).to be_present
+          expect(meta_content("og:image")).to eq(share_image_seller.seller_profile.share_image_url)
+          expect(meta_content("twitter:image")).to eq(share_image_seller.seller_profile.share_image_url)
+          expect(meta_content("og:image")).to_not eq(share_image_seller.subscribe_preview_url)
+        end
+
+        it "describes the image with the seller's name and the uploaded type" do
+          get :show, params: { username: share_image_seller.username }
+
+          expect(meta_content("og:image:alt")).to eq(share_image_seller.name_or_username)
+          expect(meta_content("og:image:type")).to eq("image/png")
+        end
+
+        it "serves the image even when the seller has no generated card" do
+          share_image_seller.subscribe_preview.purge
+
+          get :show, params: { username: share_image_seller.username }
+
+          expect(share_image_seller.subscribe_preview_url).to be_nil
+          expect(meta_content("og:image")).to eq(share_image_seller.seller_profile.share_image_url)
+        end
+
+        # The card's dimensions describe the generated PNG, not the seller's own
+        # upload — advertising them here would lie to the crawler.
+        it "does not advertise the generated card's dimensions" do
+          get :show, params: { username: share_image_seller.username }
+
+          expect(meta_content("og:image:width")).to be_empty
+          expect(meta_content("og:image:height")).to be_empty
+        end
+
+        # "Subscribe to ..." describes the generated card, which the seller's own
+        # image replaces, so the title carries their name instead.
+        it "titles the card with the seller's name" do
+          get :show, params: { username: share_image_seller.username }
+
+          expect(meta_content("og:title")).to eq(share_image_seller.name)
+        end
+
+        it "keeps the seller's name as the title when there is no generated card behind the image" do
+          share_image_seller.subscribe_preview.purge
+
+          get :show, params: { username: share_image_seller.username }
+
+          expect(meta_content("og:title")).to eq(share_image_seller.name)
+        end
+
+        it "restores the generated card when the seller removes the image" do
+          share_image_seller.seller_profile.share_image.purge
+
+          get :show, params: { username: share_image_seller.username }
+
+          expect(meta_content("og:image")).to eq(share_image_seller.subscribe_preview_url)
+          expect(meta_content("og:image:width")).to eq(SubscribePreviewGeneratorService::OUTPUT_WIDTH.to_s)
+        end
       end
 
       context "when the seller has a subscribe preview" do
@@ -462,6 +652,9 @@ describe UsersController do
           expect(avatar_seller.avatar).to be_attached
           expect(meta_content("og:image")).to eq(avatar_seller.avatar_url)
           expect(meta_content("og:image:alt")).to eq("#{avatar_seller.name_or_username}'s profile picture")
+          # An avatar is not the generated preview, so the title keeps the seller's
+          # name rather than the "Subscribe to ..." phrasing.
+          expect(meta_content("og:title")).to eq(avatar_seller.name)
           # The card's dimensions describe the generated PNG, not an arbitrary
           # avatar upload — advertising them here would lie to the crawler.
           expect(meta_content("og:image:width")).to be_empty
@@ -563,14 +756,19 @@ describe UsersController do
         expect(flash[:notice]).to eq("Your purchase was successful! We sent a receipt to buyer@example.com.")
       end
 
+      it "sets a free-signup flash message when purchase_free is present" do
+        get :coffee, params: { username: seller.username, purchase_email: "buyer@example.com", purchase_free: "true" }
+
+        expect(flash[:notice]).to eq("You signed up with #{seller.name_or_username} for free. We emailed the details to buyer@example.com.")
+      end
+
       it "sets custom styles in page meta when user has custom_styles" do
         get :coffee, params: { username: seller.username }
 
         html = Nokogiri::HTML.parse(response.body)
         style_tag = html.at_css('style[inertia="custom_styles"]')
         expect(style_tag).to be_present
-        decoded_content = CGI.unescapeHTML(style_tag.text)
-        expect(decoded_content).to include(seller.seller_profile.custom_styles.to_s)
+        expect(style_tag.text).to include(seller.seller_profile.custom_styles.to_s)
       end
     end
 
@@ -771,6 +969,14 @@ describe UsersController do
       end
     end
 
+    it "turns off free download emails for the free_downloads type" do
+      secure_id = @user.secure_external_id(scope: "email_unsubscribe")
+      get :email_unsubscribe, params: { email_type: "free_downloads", id: secure_id }
+      expect(@user.reload.enable_free_downloads_email).to be(false)
+      expect(@user.enable_payment_email).to be(true)
+      expect(response).to redirect_to(root_path)
+    end
+
     context "with regular external id when user exists" do
       it "redirects to secure redirect page for confirmation" do
         get :email_unsubscribe, params: { email_type: "notify", id: @user.external_id }
@@ -870,6 +1076,22 @@ describe UsersController do
       expect(@purchase.reload.purchaser).to eq @user
     end
 
+    it "returns a failure response instead of raising when the user param is missing" do
+      post :add_purchase_to_library, params: { "purchase_id" => @purchase.external_id, "token" => "token" }
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body["success"]).to eq false
+      expect(@purchase.reload.purchaser).to be_nil
+    end
+
+    it "returns a failure response instead of raising when the user param is not a hash" do
+      post :add_purchase_to_library, params: { "user" => ["x"] }
+
+      expect(response).to have_http_status(:ok)
+      expect(response.parsed_body["success"]).to eq false
+      expect(@purchase.reload.purchaser).to be_nil
+    end
+
     it "claims a successful purchase with incomplete charge fields without re-running charge validation" do
       # Older/migrated or imported purchases can be successful and paid while missing
       # charge fields, which fails financial_transaction_validation on a plain save.
@@ -893,6 +1115,29 @@ describe UsersController do
       expect(@purchase.reload.purchaser).to eq @user
     end
 
+    it "does not move a customer's purchase into the signed-in seller's account" do
+      sign_in(@purchase.link.user)
+      post :add_purchase_to_library, params: @params
+
+      expect(@purchase.reload.purchaser).to be_nil
+      expect(response.parsed_body["success"]).to eq false
+      expect(response.parsed_body["error_message"]).to eq "This is your customer's purchase, so it can't be moved into your account."
+    end
+
+    it "does not let the seller take a buyer's purchase that was made with the seller's email" do
+      seller = @purchase.link.user
+      buyer = create(:user)
+      @purchase.update!(email: seller.email, purchaser: buyer)
+      @params["user"]["purchase_email"] = seller.email
+
+      sign_in(seller)
+      post :add_purchase_to_library, params: @params
+
+      expect(@purchase.reload.purchaser).to eq buyer
+      expect(response.parsed_body["success"]).to eq false
+      expect(response.parsed_body["error_message"]).to eq "This is your customer's purchase, so it can't be moved into your account."
+    end
+
     it "doesn't associate the purchase with the user if the password is incorrect" do
       @params["user"]["password"] = "wrong password"
       post :add_purchase_to_library, params: @params
@@ -903,6 +1148,18 @@ describe UsersController do
       @params["user"]["purchase_email"] = "wrong@example.com"
       post :add_purchase_to_library, params: @params
       expect(@purchase.reload.purchaser).to be(nil)
+    end
+
+    it "does not move a seller's own test purchase onto another signed-in user" do
+      seller = @purchase.link.user
+      @purchase.update!(purchaser: seller, email: seller.email, purchase_state: "test_successful")
+      @params["user"]["purchase_email"] = seller.email
+
+      sign_in(create(:user))
+      post :add_purchase_to_library, params: @params
+
+      expect(@purchase.reload.purchaser).to eq(seller)
+      expect(response.parsed_body["success"]).to eq(false)
     end
 
     it "doesn't associate a reassignment-locked purchase with the signed_in user even when the email matches" do
@@ -923,6 +1180,19 @@ describe UsersController do
       expect(@purchase.reload.purchaser).to be(nil)
       expect(response.parsed_body["success"]).to eq false
       expect(controller.logged_in_user).to be(nil)
+    end
+
+    it "attaches a bundle's unclaimed member purchases to the same account" do
+      bundle = create(:product, :bundle, user: @purchase.seller)
+      @purchase.update!(link: bundle, is_bundle_purchase: true)
+      member = create(:purchase, email: @purchase.email, purchaser: nil, seller: @purchase.seller, link: create(:product, user: @purchase.seller))
+      create(:bundle_product_purchase, bundle_purchase: @purchase, product_purchase: member)
+
+      sign_in(@user)
+      post :add_purchase_to_library, params: @params
+
+      expect(@purchase.reload.purchaser).to eq(@user)
+      expect(member.reload.purchaser).to eq(@user)
     end
 
     context "when two factor authentication is enabled for the user" do
@@ -969,8 +1239,7 @@ describe UsersController do
       html = Nokogiri::HTML.parse(response.body)
       style_tag = html.at_css('style[inertia="custom_styles"]')
       expect(style_tag).to be_present
-      decoded_content = CGI.unescapeHTML(style_tag.text)
-      expect(decoded_content).to include(creator.seller_profile.custom_styles.to_s)
+      expect(style_tag.text).to include(creator.seller_profile.custom_styles.to_s)
     end
 
     it "does not set custom_styles meta when user has no custom_styles" do
@@ -1019,8 +1288,7 @@ describe UsersController do
       html = Nokogiri::HTML.parse(response.body)
       style_tag = html.at_css('style[inertia="custom_styles"]')
       expect(style_tag).to be_present
-      decoded_content = CGI.unescapeHTML(style_tag.text)
-      expect(decoded_content).to include(creator.seller_profile.custom_styles.to_s)
+      expect(style_tag.text).to include(creator.seller_profile.custom_styles.to_s)
     end
   end
 end

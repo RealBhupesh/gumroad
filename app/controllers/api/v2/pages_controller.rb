@@ -10,6 +10,8 @@
 # page is NOT addressable here; it keeps its dedicated /user/custom_html
 # endpoints.
 class Api::V2::PagesController < Api::V2::BaseController
+  SEO_PARAMS = %i[seo_title seo_description].freeze
+
   before_action -> { doorkeeper_authorize!(*Doorkeeper.configuration.public_api_read_scopes.concat([:view_public])) }, only: [:index, :show]
   before_action(only: [:create, :update, :destroy]) { doorkeeper_authorize! :edit_profile }
   # The base controller adds the broad legacy `account` scope as a fallback to every
@@ -48,8 +50,11 @@ class Api::V2::PagesController < Api::V2::BaseController
     page = current_resource_owner.pages.build(title: params[:title].strip)
     page.slug = requested_slug || generate_slug(page.title)
     assign_content(page)
+    assign_seo(page)
+    assign_article_structured_data(page)
 
     if page.save
+      alert_seller_of_api_change("page_added", page.title)
       render_response(true, page: page_json(page))
     else
       error_with_object(:page, page)
@@ -63,8 +68,11 @@ class Api::V2::PagesController < Api::V2::BaseController
 
     @page.title = params[:title].strip if params[:title].is_a?(String) && params[:title].strip.present?
     assign_content(@page)
+    assign_seo(@page)
+    assign_article_structured_data(@page)
 
     if @page.save
+      alert_seller_of_api_change("page_changed", @page.title) if @page.saved_change_to_content? || @page.saved_change_to_custom_html?
       render_response(true, page: page_json(@page))
     else
       error_with_object(:page, @page)
@@ -73,6 +81,7 @@ class Api::V2::PagesController < Api::V2::BaseController
 
   def destroy
     @page.destroy!
+    alert_seller_of_api_change("page_deleted", @page.title)
     render_response(true, message: "The page was deleted successfully.")
   end
 
@@ -97,6 +106,12 @@ class Api::V2::PagesController < Api::V2::BaseController
       end
       if params.key?(:content) && !params[:content].nil? && !params[:content].is_a?(String)
         return "content must be a string."
+      end
+      SEO_PARAMS.each do |key|
+        return "#{key} must be a string." if params.key?(key) && !params[key].nil? && !params[key].is_a?(String)
+      end
+      if params.key?(:article_structured_data_enabled) && !params[:article_structured_data_enabled].in?([true, false, "true", "false", "1", "0"])
+        return "article_structured_data_enabled must be true or false."
       end
       if params.key?(:custom_html)
         return "custom_html must be a string." if !params[:custom_html].nil? && !params[:custom_html].is_a?(String)
@@ -125,6 +140,18 @@ class Api::V2::PagesController < Api::V2::BaseController
       end
     end
 
+    # A key that is sent but blank clears the field, so the page goes back to
+    # its default title and no description.
+    def assign_seo(page)
+      SEO_PARAMS.each { |key| page.public_send(:"#{key}=", params[key]) if params.key?(key) }
+    end
+
+    def assign_article_structured_data(page)
+      return unless params.key?(:article_structured_data_enabled)
+
+      page.article_structured_data_enabled = params[:article_structured_data_enabled].in?([true, "true", "1"])
+    end
+
     def requested_slug
       params[:slug].presence if params[:slug].is_a?(String)
     end
@@ -151,6 +178,9 @@ class Api::V2::PagesController < Api::V2::BaseController
       page_metadata_json(page).merge(
         content: page.content,
         custom_html: page.custom_html,
+        seo_title: page.seo_title,
+        seo_description: page.seo_description,
+        article_structured_data_enabled: page.article_structured_data_enabled,
       )
     end
 

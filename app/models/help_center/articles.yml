@@ -97,7 +97,7 @@
 - id: 74
   slug: "74-the-analytics-dashboard"
   title: "The sales analytics dashboard"
-  description: "In this article: Terms to know Diving into the data Churn Referrers Locations Exporting a customer sales CSV How to read your CSV Once you've started accruing sales, "
+  description: "Read your sales chart, understand the checkout funnel, and track churn. See where sales come from and how to read your sales CSV."
   category_id: <%= HelpCenter::Category::START_SELLING.id %>
 - id: 76
   slug: "76-license-keys"
@@ -272,7 +272,7 @@
 - id: 190
   slug: "190-how-do-i-get-a-refund"
   title: "How do I get a refund?"
-  description: "In this article: Website purchases In-app purchases Website purchases When you buy a product from a Gumroad creator, Gumroad only processes payments on behalf o"
+  description: "In this article: Website purchases In-app purchases To get a refund for a website purchase, contact the creator. They set their own refund policies."
   category_id: <%= HelpCenter::Category::RECEIPTS_AND_REFUNDS.id %>
 - id: 191
   slug: "191-a-guide-to-buying-on-gumroad"
@@ -342,7 +342,7 @@
 - id: 208
   slug: "208-how-do-i-send-my-gumroad-purchase-to-my-kindle"
   title: "How do I send my purchases to Kindle?"
-  description: "If you've purchased a .mobi or a PDF file, you can send it to your Kindle directly from your Gumroad Library. Note: ePub files do not work on Kindle for now. If"
+  description: "If you've purchased a PDF or an EPUB file, you can send it to your Kindle directly from your Gumroad Library."
   category_id: <%= HelpCenter::Category::ACCESSING_YOUR_PURCHASE.id %>
 - id: 209
   slug: "209-how-do-i-combine-two-accounts"
@@ -508,7 +508,7 @@
 - id: 292
   slug: "292-account-login-security"
   title: "Account login security"
-  description: "In this article reCAPTCHA Two-Factor Authentication (2FA) Not receiving your token Disable 2FA You can login to Gumroad here with an Email address, Twitter, or "
+  description: "In this article reCAPTCHA Two-Factor Authentication (2FA) Not receiving your token Disable 2FA You can login to Gumroad here with an Email address, a Google account, an X (Twitter) account, or a "
   category_id: <%= HelpCenter::Category::OPEN_AN_ACCOUNT.id %>
 - id: 295
   slug: "295-external-integration"
@@ -639,4 +639,49 @@
   slug: "353-custom-product-landing-pages"
   title: "Custom product landing pages"
   description: "A custom landing page replaces one product's page with your own design, written as HTML by an AI agent. This covers what it replaces, how to build it, keeping the page buyable, what the page is allowed to do, and how to update or remove it."
+  category_id: <%= HelpCenter::Category::ADD_A_PRODUCT.id %>
+- id: 354
+  slug: "354-reporting-piracy"
+  title: "Reporting piracy of your products"
+  description: "If a page on another site offers your product without your permission, we can send the site a takedown notice that you sign. This covers who can report, how to report, what each status means, what you sign, and what to do if someone disputes your notice."
+  category_id: <%= HelpCenter::Category::START_SELLING.id %>
+- id: 355
+  slug: "355-connect-ai-assistants-to-gumroad"
+  title: "Connecting AI assistants to your Gumroad store"
+  description: "Gumroad runs an MCP server, so an AI assistant that supports MCP can read your products, sales, and payouts and create product drafts from your chat. This covers which assistants work today, how to connect Claude, the permissions you grant, and how to revoke access."
+  category_id: <%= HelpCenter::Category::ADVANCED.id %>
+- id: 356
+  slug: "356-selling-browser-games-and-web-apps"
+  title: "Selling games and web apps that play in the browser"
+  description: "Sell a web app, such as a game or an interactive course, that your buyers open on Gumroad with their progress saved. This covers what you can sell, how to add your web app and release new versions, how to go back to an earlier version, how saving works, and what a web app can't do."
+  category_id: <%= HelpCenter::Category::ADD_A_PRODUCT.id %>
+- id: 357
+  slug: "357-sell-an-ebook"
+  title: "How to sell an ebook online"
+  description: "Sell an ebook online with Gumroad. Upload a PDF or EPUB, set a price, and publish. Buyers read it in their browser, in the Gumroad app, or on a Kindle."
+  category_id: <%= HelpCenter::Category::ADD_A_PRODUCT.id %>
+- id: 358
+  slug: "358-sell-notion-templates"
+  title: "How to sell Notion templates"
+  description: "Sell Notion templates on Gumroad. Put your template link in a digital product, and buyers duplicate it into their own Notion workspace after they pay."
+  category_id: <%= HelpCenter::Category::ADD_A_PRODUCT.id %>
+- id: 359
+  slug: "359-sell-procreate-brushes"
+  title: "How to sell Procreate brushes"
+  description: "You can sell Procreate brushes on Gumroad. Upload your .brushset files to a digital product, set a price, and share the link with your buyers."
+  category_id: <%= HelpCenter::Category::ADD_A_PRODUCT.id %>
+- id: 360
+  slug: "360-artstation-migration"
+  title: "Moving your ArtStation listings to Gumroad"
+  description: "ArtStation's marketplace is moving to Gumroad. Open the link ArtStation sends you, set a payout method, then check each product draft and publish it."
+  category_id: <%= HelpCenter::Category::GET_PAID.id %>
+- id: 361
+  slug: "361-your-first-5-dollar-product"
+  title: "Make and sell your first $5 product"
+  description: "Start on Gumroad by selling one small thing for $5. Pick something you already have, create the product, share your link, and get your first buyer."
+  category_id: <%= HelpCenter::Category::START_SELLING.id %>
+- id: 362
+  slug: "362-sell-an-online-course"
+  title: "How to sell an online course"
+  description: "Set your price, add your lessons, and publish your course. Give students all the lessons at once or email one each week."
   category_id: <%= HelpCenter::Category::ADD_A_PRODUCT.id %>

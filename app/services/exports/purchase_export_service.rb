@@ -35,6 +35,9 @@ class Exports::PurchaseExportService
     CardType::IDEAL => "iDEAL",
     CardType::BANCONTACT => "Bancontact",
     CardType::PIX => "Pix",
+    CardType::BLIK => "BLIK",
+    CardType::MULTIBANCO => "Multibanco",
+    CardType::MB_WAY => "MB WAY",
     CardType::KLARNA => "Klarna",
     CardType::ALIPAY => "Alipay",
   }.freeze
@@ -120,21 +123,15 @@ class Exports::PurchaseExportService
     # chart buckets by the seller's own clock, and the CSV it promises has to cover the same
     # sales the chart failed to draw.
     time_zone = (ActiveSupport::TimeZone[seller.timezone] if in_seller_time_zone) || ActiveSupport::TimeZone["UTC"]
-    start_time = Date.parse(filters[:start_time]).in_time_zone(time_zone).beginning_of_day if filters[:start_time].present?
-    if filters[:end_time].present?
-      last_date = Date.parse(filters[:end_time])
-      # `created_before` is a strict `lt` serialized to whole seconds, so `end_of_day` drops the
-      # last second of the range. Analytics covers everything up to the next date's start on the
-      # seller's clock, so the seller-clock export matches that. Resolve it from the next date
-      # rather than adding a day: where DST skips midnight, the last date's start is already 01:00
-      # and adding a day would leak that hour of the next day in. Same trap as
-      # CreatorAnalytics::Web#hourly_buckets. The default keeps the boundary #4553 established.
-      end_time = if in_seller_time_zone
-        (last_date + 1).in_time_zone(time_zone)
-      else
-        last_date.in_time_zone(time_zone).end_of_day
-      end
-    end
+    # The controllers reject an unparseable date with a 400 before this point, so a value that will
+    # not parse here is a bug, never a caller mistake: raise rather than answer a request for one
+    # date range with a CSV of every sale ever.
+    start_date = DateParamParsing.parse!(filters[:start_time])
+    start_time = start_date.in_time_zone(time_zone).beginning_of_day if start_date
+    # `created_before` is exclusive and serialized to whole seconds. Resolve the
+    # next date's midnight to include the final second, including across DST gaps.
+    end_date = DateParamParsing.parse!(filters[:end_time])
+    end_time = (end_date + 1).in_time_zone(time_zone) if end_date
 
     search_service = PurchaseSearchService.new(
       seller:,
@@ -215,8 +212,8 @@ class Exports::PurchaseExportService
         "Discover?" => purchase.was_product_recommended? ? 1 : 0,
         "Cancellation Date" => purchase.subscription&.user_requested_cancellation_at&.to_s,
         "Subscription End Date" => purchase.subscription&.termination_date&.to_s,
-        "Rating" => main_or_giftee_purchase&.original_product_review&.rating,
-        "Review" => main_or_giftee_purchase&.original_product_review&.message,
+        "Rating" => main_or_giftee_purchase&.alive_original_product_review&.rating,
+        "Review" => main_or_giftee_purchase&.alive_original_product_review&.message,
         "License Key" => main_or_giftee_purchase&.license_key,
         "License Key Activation Count" => main_or_giftee_purchase&.license&.uses,
         "License Key Enabled?" => main_or_giftee_purchase&.license&.then { |l| l.disabled? ? 0 : 1 },

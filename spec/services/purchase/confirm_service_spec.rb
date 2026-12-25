@@ -60,6 +60,48 @@ describe Purchase::ConfirmService, :vcr do
     end
   end
 
+  context "when a paid purchase reaches confirmation with only a setup intent" do
+    # gp#2437: a multi-seller India cart used to finalize such purchases as paid with no
+    # PaymentIntent — receipt and balance booked, no money moved.
+    it "refuses to finalize and fails the purchase instead" do
+      indian_card = CreditCard.create!(
+        card_type: CardType::VISA,
+        visual: "**** **** **** 4242",
+        stripe_fingerprint: "unfunded_confirm_fp",
+        stripe_customer_id: "cus_unfunded_confirm",
+        expiry_month: 12,
+        expiry_year: 5.years.from_now.year,
+        charge_processor_id: StripeChargeProcessor.charge_processor_id,
+        card_country: "IN"
+      )
+      # :purchase stamps a fake stripe_transaction_id; clear it so the unfunded SI-only guard fires.
+      purchase = create(:purchase_in_progress, credit_card: indian_card,
+                                               processor_setup_intent_id: "seti_unfunded_confirm",
+                                               stripe_transaction_id: nil)
+
+      error_message = Purchase::ConfirmService.new(purchase:, params: {}).perform
+
+      expect(error_message).to eq("There is a temporary problem, please try again (your card was not charged).")
+      expect(purchase.reload.purchase_state).to eq("failed")
+    end
+
+    it "still finalizes a free trial purchase registered on a setup intent" do
+      purchase = create(:free_trial_membership_purchase, purchase_state: "in_progress",
+                                                         processor_setup_intent_id: "seti_free_trial_confirm")
+      # Factory merchant_account can be nil; confirm needs one to resolve the SetupIntent.
+      purchase.update!(merchant_account: create(:merchant_account, user: purchase.seller))
+      allow(ChargeProcessor).to receive(:get_setup_intent)
+        .and_return(instance_double(StripeSetupIntent, succeeded?: true))
+      service = Purchase::ConfirmService.new(purchase:, params: {})
+      allow(service).to receive(:handle_purchase_success)
+
+      error_message = service.perform
+
+      expect(error_message).to be_nil
+      expect(service).to have_received(:handle_purchase_success)
+    end
+  end
+
   context "when purchase has been marked as failed" do
     # Sometimes we mark a purchase failed before the confirmation request comes from the UI,
     # if time to complete SCA expired or a parallel purchase has been made.
@@ -216,6 +258,38 @@ describe Purchase::ConfirmService, :vcr do
         expect(@subscription.stripe_mandate_id).to eq("mandate_prior_plan")
       ensure
         Feature.deactivate_user(StripeChargeProcessor::INDIA_CARD_MANDATE_RELIABILITY_FEATURE, @product.user)
+      end
+
+      it "reports the browser error with the purchase", vcr: { cassette_name: "Purchase_ConfirmService/when_SCA_fails/for_a_membership_upgrade_purchase/reverts_the_subscription_to_old_tier_and_returns_an_error_message" } do
+        allow(ErrorNotifier).to receive(:notify)
+        params = {
+          stripe_error: {
+            type: "invalid_request_error",
+            message: "We are unable to authenticate your payment method."
+          }
+        }
+
+        Purchase::ConfirmService.new(purchase: @membership_upgrade_purchase, params:).perform
+
+        expect(ErrorNotifier).to have_received(:notify).with(
+          "Subscription confirm browser error",
+          purchase_id: @membership_upgrade_purchase.id,
+          subscription_id: @subscription.id,
+          stripe_error_type: "invalid_request_error",
+          stripe_error_code: "",
+          stripe_error_decline_code: "",
+          stripe_error_message: "We are unable to authenticate your payment method."
+        ).once
+      end
+
+      it "returns the payment error when the report fails", vcr: { cassette_name: "Purchase_ConfirmService/when_SCA_fails/for_a_membership_upgrade_purchase/reverts_the_subscription_to_old_tier_and_returns_an_error_message" } do
+        allow(ErrorNotifier).to receive(:notify).and_raise(StandardError, "Sentry is down")
+        params = { stripe_error: { message: "We are unable to authenticate your payment method." } }
+
+        error_message = Purchase::ConfirmService.new(purchase: @membership_upgrade_purchase, params:).perform
+
+        expect(error_message).to eq("We are unable to authenticate your payment method.")
+        expect(@membership_upgrade_purchase.reload.purchase_state).to eq("failed")
       end
     end
 
@@ -427,6 +501,7 @@ describe Purchase::ConfirmService, :vcr do
         expect(@subscription.alive?).to be(true)
         allow_any_instance_of(Purchase).to receive(:confirm_charge_intent!).and_return true
         expect(@subscription).to receive(:send_restart_notifications!)
+        expect(@subscription).to receive(:log_indian_card_mandate_restart)
         expect(@subscription).to receive(:handle_purchase_success)
 
         error_message = Purchase::ConfirmService.new(purchase: @membership_restart_purchase, params: {}).perform

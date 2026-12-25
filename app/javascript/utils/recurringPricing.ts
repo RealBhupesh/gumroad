@@ -74,3 +74,27 @@ export const formatRecurrenceWithDuration = (recurrenceId: RecurrenceId, product
   }
   return `${baseFormattedLabel} x ${(productDuration / numberOfMonths).toFixed(0)}`;
 };
+
+const formatDays = (days: number) => `${days} ${days === 1 ? "day" : "days"}`;
+
+// Lead times come from BasePrice::Recurrence via `recurrences.enabled[].renewal_reminder_days`. A free trial's
+// first charge gets only the trial-ending email (`free_trial_reminder_days`). The trial is conditional on the product
+// page because a line that restarts a lapsed membership is charged at once with no trial; the checkout quotes such a
+// line without one (`restarts_lapsed_membership`).
+export const renewalReminderNotice = (
+  recurrences: {
+    enabled: { recurrence: RecurrenceId; renewal_reminder_days?: number[] }[];
+    free_trial_reminder_days?: number | null;
+  } | null,
+  recurrence: RecurrenceId | null,
+  { freeTrial = false }: { freeTrial?: boolean } = {},
+): string | null => {
+  const days = recurrences?.enabled.find((price) => price.recurrence === recurrence)?.renewal_reminder_days;
+  if (!days || days.length === 0) return null;
+  const leadTimes = days.map(formatDays).join(" and ");
+  if (!freeTrial) return `We'll email you a reminder ${leadTimes} before each renewal.`;
+
+  const trialDays = recurrences.free_trial_reminder_days;
+  if (!trialDays) return null;
+  return `If this purchase starts your free trial, we'll email you a reminder ${formatDays(trialDays)} before it ends. We'll also email you ${leadTimes} before each renewal after your first payment.`;
+};

@@ -16,12 +16,15 @@ describe Checkout::StripePaymentPresenter do
                            native_type: product.native_type, buyer_currency_display: nil, ppp_details: nil,
                            pwyw: product.customizable_price? ? { suggested_price_cents: product.suggested_price_cents } : nil,
                            options: product.options, option_id: nil,
-                           is_tiered_membership: product.is_tiered_membership)
+                           is_tiered_membership: product.is_tiered_membership,
+                           restarts_lapsed_membership: false, force_new_subscription: false)
     {
       product: {
+        id: product.external_id,
         creator: { id: product.user.external_id },
         is_preorder:,
         free_trial: free_trial ? { duration: { unit: "day", amount: 1 } } : nil,
+        restarts_lapsed_membership:,
         native_type:,
         buyer_currency_display:,
         ppp_details:,
@@ -53,6 +56,7 @@ describe Checkout::StripePaymentPresenter do
       # The tier the buyer selected, set by CheckoutPresenter#checkout_product from the accepted
       # upsell variant or the cart item's option. nil for a product with no options to pick.
       option_id:,
+      force_new_subscription:,
     }
   end
 
@@ -71,8 +75,8 @@ describe Checkout::StripePaymentPresenter do
     checkout_product_for(product, **overrides)
   end
 
-  def card_element_fallback(reason, request_apple_pay_merchant_tokens: false, india_card_mandate_reliability: false)
-    { integration: described_class::STRIPE_CARD_ELEMENT_INTEGRATION, fallback_reason: reason, disable_wallets: false, request_apple_pay_merchant_tokens:, india_card_mandate_reliability:, payment_element_wallets: false, flat_payment_methods: false, elements_options: nil }
+  def card_element_fallback(reason, request_apple_pay_merchant_tokens: false, india_card_mandate_reliability: false, stripe_link_enabled: true)
+    { integration: described_class::STRIPE_CARD_ELEMENT_INTEGRATION, fallback_reason: reason, disable_wallets: false, request_apple_pay_merchant_tokens:, india_card_mandate_reliability:, payment_element_wallets: false, flat_payment_methods: false, stripe_link_enabled:, elements_options: nil }
   end
 
   # The Element's Link toggle and the intent's method list derive from the same resolver output, so
@@ -101,6 +105,8 @@ describe Checkout::StripePaymentPresenter do
           (currency == "usd" ? nil : { currency:, subunit_to_unit: 100 }),
         payment_method_types:,
         inr_local_methods:,
+        payment_method_max_amount_cents: { "upi" => 100_000_00, "klarna" => 4_000_00, "multibanco" => 99_999_00, "mb_way" => 5_000_00 },
+        payment_method_min_amount_cents: { "klarna" => 1_00, "multibanco" => 50, "mb_way" => 50 },
         # The presenter signs the list it mounted, so the fixture pins the post-strip list: a
         # region or amount strip that failed to reach the issuer would show up here.
         payment_method_list_token: "issued:#{payment_method_types.join(",")}",
@@ -133,8 +139,8 @@ describe Checkout::StripePaymentPresenter do
     }
   end
 
-  def stripe_payment_props(cart: nil, add_products: [], clear_cart: false, saved_credit_card: nil, ip: nil)
-    described_class.new(cart:, add_products:, clear_cart:, saved_credit_card:, ip:).props
+  def stripe_payment_props(cart: nil, add_products: [], clear_cart: false, saved_credit_card: nil, ip: nil, buyer: nil)
+    described_class.new(cart:, add_products:, clear_cart:, saved_credit_card:, ip:, buyer:).props
   end
 
   def stub_geoip_country(ip, country_name)
@@ -148,6 +154,21 @@ describe Checkout::StripePaymentPresenter do
     Feature.activate_user(described_class::STRIPE_PAYMENT_ELEMENT_CHECKOUT_FEATURE_NAME, seller)
 
     expect(stripe_payment_props(add_products: [checkout_product_for(product)])).to eq(payment_element_props)
+  end
+
+  it "tells the method resolver when a cart product has a sales cap, so no voucher method is offered" do
+    seller = create(:user)
+    capped = create(:product, user: seller, price_cents: 1234, max_purchase_count: 5)
+    uncapped = create(:product, user: seller, price_cents: 1234)
+    Feature.activate_user(described_class::STRIPE_PAYMENT_ELEMENT_CHECKOUT_FEATURE_NAME, seller)
+    Feature.activate_user(described_class::STRIPE_PAYMENT_ELEMENT_CLIENT_CONFIRM_FEATURE_NAME, seller)
+    allow(Checkout::PaymentMethodResolver).to receive(:new).and_call_original
+
+    stripe_payment_props(add_products: [checkout_product_for(uncapped)])
+    expect(Checkout::PaymentMethodResolver).to have_received(:new).with(hash_including(limited_inventory: false)).at_least(:once)
+
+    stripe_payment_props(add_products: [checkout_product_for(capped)])
+    expect(Checkout::PaymentMethodResolver).to have_received(:new).with(hash_including(limited_inventory: true)).at_least(:once)
   end
 
   it "exposes the India mandate flag for one eligible seller" do
@@ -437,6 +458,7 @@ describe Checkout::StripePaymentPresenter do
       india_card_mandate_reliability: false,
       payment_element_wallets: false,
       flat_payment_methods: false,
+      stripe_link_enabled: true,
       elements_options: nil,
     )
   ensure
@@ -660,6 +682,38 @@ describe Checkout::StripePaymentPresenter do
     expect(stripe_payment_props(cart:)).to eq(payment_element_props)
   end
 
+  it "drops Link from the element's method list for a seller who switched it off in checkout settings" do
+    seller = create(:user, link_disabled: true)
+    product = create(:product, user: seller, price_cents: 1234)
+    Feature.activate_user(described_class::STRIPE_PAYMENT_ELEMENT_CHECKOUT_FEATURE_NAME, seller)
+
+    expect(stripe_payment_props(add_products: [checkout_product_for(product)]))
+      .to eq(payment_element_props(stripe_link_enabled: false))
+  end
+
+  it "switches Link off on the CardElement lane too, where Link renders the save-info block" do
+    seller = create(:user, link_disabled: true)
+    product = create(:product, user: seller, price_cents: 1234)
+
+    expect(stripe_payment_props(add_products: [checkout_product_for(product)]))
+      .to eq(card_element_fallback("stripe_payment_element_flag_disabled", stripe_link_enabled: false))
+  end
+
+  it "keeps Link for a cart where only one seller switched it off — the opt-out is seller-complete" do
+    cart = create(:cart, :guest)
+    opt_out_seller = create(:user, link_disabled: true)
+    products = [
+      create(:product, user: opt_out_seller, price_cents: 100),
+      create(:product, user: create(:user), price_cents: 200),
+    ]
+    products.each do |product|
+      Feature.activate_user(described_class::STRIPE_PAYMENT_ELEMENT_CHECKOUT_FEATURE_NAME, product.user)
+      create(:cart_product, cart:, product:)
+    end
+
+    expect(stripe_payment_props(cart:)).to eq(payment_element_props)
+  end
+
   it "falls back to CardElement for a multi-seller cart when any seller is not flagged" do
     cart = create(:cart, :guest)
     products = [
@@ -699,6 +753,37 @@ describe Checkout::StripePaymentPresenter do
 
   it "selects Stripe Payment Element SetupIntent mode for a free-trial product" do
     expect(stripe_payment_props(add_products: [flagged_seller_product(free_trial: true, recurrence: "monthly")]))
+      .to eq(payment_element_props(stripe_elements_mode: described_class::STRIPE_ELEMENTS_MODE_FOR_SETUP_INTENT))
+  end
+
+  it "keeps SetupIntent for a buyer who starts a new trial instead of restarting a lapsed membership" do
+    product = flagged_seller_product(free_trial: true, recurrence: "monthly", restarts_lapsed_membership: true,
+                                     force_new_subscription: true)
+
+    expect(stripe_payment_props(add_products: [product]))
+      .to eq(payment_element_props(stripe_elements_mode: described_class::STRIPE_ELEMENTS_MODE_FOR_SETUP_INTENT))
+  end
+
+  it "uses PaymentIntent for a lapsed membership restart without a trial" do
+    product = flagged_seller_product(free_trial: true, recurrence: "monthly", restarts_lapsed_membership: true)
+
+    expect(stripe_payment_props(add_products: [product])).to eq(payment_element_props)
+  end
+
+  it "uses PaymentIntent for a saved cart line quoted as a lapsed membership restart" do
+    seller = create(:user)
+    buyer = create(:user)
+    product = create(:membership_product, :with_free_trial_enabled, user: seller)
+    subscription = create(:subscription, link: product, user: buyer, cancelled_at: 1.day.ago, deactivated_at: 1.day.ago, free_trial_ends_at: 1.day.ago)
+    create(:free_trial_membership_purchase, link: product, purchaser: buyer, subscription:)
+    cart = create(:cart, :guest)
+    create(:cart_product, cart:, product:, price: 1234)
+    Feature.activate_user(described_class::STRIPE_PAYMENT_ELEMENT_CHECKOUT_FEATURE_NAME, seller)
+
+    expect(stripe_payment_props(cart:, buyer:)).to eq(payment_element_props)
+
+    new_plan = checkout_product_for(product, price: 1234, recurrence: "monthly", force_new_subscription: true)
+    expect(stripe_payment_props(cart:, buyer:, add_products: [new_plan]))
       .to eq(payment_element_props(stripe_elements_mode: described_class::STRIPE_ELEMENTS_MODE_FOR_SETUP_INTENT))
   end
 
@@ -795,13 +880,9 @@ describe Checkout::StripePaymentPresenter do
   end
 
   # A product that genuinely cannot be paid for must keep falling back, but "free and not
-  # pay-what-you-want" is not that product: Product::Prices#set_customizable_price forces
-  # customizable_price to true on any $0 product, so CheckoutPresenter never emits that
-  # combination — measured across 39,875 recent production products, zero of which are $0
-  # with customizable_price false. Pinning it would assert on a hash production cannot
-  # produce. The reachable shape is line 64's escape hatch: a $0 base product whose alive
-  # variants carry a positive price_difference_cents keeps customizable_price false, and the
-  # buyer pays the variant's price rather than naming their own.
+  # pay-what-you-want" is not that product: set_customizable_price forces the flag true on a $0
+  # base without priced versions (zero of 39,875 measured production products are $0 with it
+  # false), and with priced versions the seller's choice stands.
   it "still falls back to CardElement for a free non-pay-what-you-want product priced by its variants" do
     seller = create(:user)
     Feature.activate_user(described_class::STRIPE_PAYMENT_ELEMENT_CHECKOUT_FEATURE_NAME, seller)
@@ -809,8 +890,8 @@ describe Checkout::StripePaymentPresenter do
     category = create(:variant_category, link: variant_priced_product)
     create(:variant, variant_category: category, price_difference_cents: 500)
     # create(:product) already ran the callback while the product had no variants, forcing
-    # customizable_price true. Clear it and re-run now that the priced variant exists, which
-    # is the order a real seller produces: add the variant, then save.
+    # customizable_price true. Clear it and re-run now that the priced variant exists, which is
+    # the state the seller saves by switching PWYW off on a $0 product that has versions.
     variant_priced_product.update_column(:customizable_price, false)
     variant_priced_product.send(:set_customizable_price)
 
@@ -1470,6 +1551,10 @@ describe Checkout::StripePaymentPresenter do
       Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::FEATURE_NAME, seller)
     end
 
+    # iDEAL/Bancontact are offered to eurozone buyers only, so examples without an explicit IP
+    # model a Dutch buyer.
+    before { stub_geoip_country(nil, "Netherlands") }
+
     it "mounts the Payment Element in EUR with the listed amount and the EUR method tabs for an EUR-priced product in test mode with the flags on" do
       seller, product = buyer_currency_seller_with_product(price_cents: 1500)
       activate_buyer_currency_flags(seller)
@@ -1698,6 +1783,59 @@ describe Checkout::StripePaymentPresenter do
           disable_wallets: true,
         )
       )
+    ensure
+      if seller
+        Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
+        deactivate_buyer_currency_flags(seller)
+      end
+    end
+
+    it "mounts and displays a EUR listing in EUR for a Bulgarian card buyer in the direct-listed ramp" do
+      seller, product = buyer_currency_seller_with_product(price_currency_type: Currency::EUR, price_cents: 1500)
+      activate_buyer_currency_flags(seller)
+      Feature.activate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
+      allow(Stripe).to receive(:api_key).and_return("sk_live_currency")
+      stub_geoip_country("203.0.113.50", "Bulgaria")
+      platform_merchant_account
+
+      expect(stripe_payment_props(add_products: [checkout_product_for(product)], ip: "203.0.113.50")).to eq(
+        payment_element_client_confirm_props(
+          currency: Currency::EUR,
+          presentment_amount_cents: 1500,
+          direct_listed_card: true,
+          disable_wallets: true,
+        )
+      )
+    ensure
+      if seller
+        Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
+        deactivate_buyer_currency_flags(seller)
+      end
+    end
+
+    it "keeps that EUR listing on the USD element for a Bulgarian buyer while the direct-listed ramp is off" do
+      seller, product = buyer_currency_seller_with_product(price_currency_type: Currency::EUR, price_cents: 1500)
+      activate_buyer_currency_flags(seller)
+      allow(Stripe).to receive(:api_key).and_return("sk_live_currency")
+      stub_geoip_country("203.0.113.50", "Bulgaria")
+
+      expect(stripe_payment_props(add_products: [checkout_product_for(product)], ip: "203.0.113.50"))
+        .to eq(payment_element_client_confirm_props)
+    ensure
+      deactivate_buyer_currency_flags(seller) if seller
+    end
+
+    it "keeps that EUR listing on the USD element for a Bulgarian buyer when the seller has hidden local-currency display" do
+      seller, product = buyer_currency_seller_with_product(price_currency_type: Currency::EUR, price_cents: 1500)
+      seller.update!(disable_buyer_local_currency: true)
+      activate_buyer_currency_flags(seller)
+      Feature.activate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
+      allow(Stripe).to receive(:api_key).and_return("sk_live_currency")
+      stub_geoip_country("203.0.113.50", "Bulgaria")
+      platform_merchant_account
+
+      expect(stripe_payment_props(add_products: [checkout_product_for(product)], ip: "203.0.113.50"))
+        .to eq(payment_element_client_confirm_props)
     ensure
       if seller
         Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
@@ -2158,6 +2296,132 @@ describe Checkout::StripePaymentPresenter do
       deactivate_buyer_currency_flags(seller) if seller
     end
 
+    context "with both wallet flags on" do
+      def activate_wallet_flags(seller)
+        Feature.activate_user(described_class::PAYMENT_ELEMENT_WALLETS_FEATURE_NAME, seller)
+        Feature.activate_user(described_class::BUYER_CURRENCY_WALLETS_FEATURE_NAME, seller)
+      end
+
+      def deactivate_wallet_flags(seller)
+        Feature.deactivate_user(described_class::PAYMENT_ELEMENT_WALLETS_FEATURE_NAME, seller)
+        Feature.deactivate_user(described_class::BUYER_CURRENCY_WALLETS_FEATURE_NAME, seller)
+      end
+
+      it "enables wallets on a client-confirm quote remount" do
+        seller, product = buyer_currency_seller_with_product(price_currency_type: "usd", price_cents: 1500)
+        activate_buyer_currency_flags(seller)
+        activate_wallet_flags(seller)
+        allow(Stripe).to receive(:api_key).and_return("sk_test_currency")
+        stub_geoip_country("203.0.113.50", "Bulgaria")
+        add_products = [checkout_product_for(product, buyer_currency_display: { display_mode: "buyer_local", buyer_currency_shown: Currency::EUR })]
+
+        expect(stripe_payment_props(add_products:, ip: "203.0.113.50")).to eq(
+          payment_element_client_confirm_props(buyer_currency_presentment: true, payment_element_wallets: true)
+        )
+      ensure
+        if seller
+          deactivate_wallet_flags(seller)
+          deactivate_buyer_currency_flags(seller)
+        end
+      end
+
+      it "keeps wallets off on a quote remount when only the general wallet flag is on" do
+        seller, product = buyer_currency_seller_with_product(price_currency_type: "usd", price_cents: 1500)
+        activate_buyer_currency_flags(seller)
+        Feature.activate_user(described_class::PAYMENT_ELEMENT_WALLETS_FEATURE_NAME, seller)
+        allow(Stripe).to receive(:api_key).and_return("sk_test_currency")
+        stub_geoip_country("203.0.113.50", "Bulgaria")
+        add_products = [checkout_product_for(product, buyer_currency_display: { display_mode: "buyer_local", buyer_currency_shown: Currency::EUR })]
+
+        props = stripe_payment_props(add_products:, ip: "203.0.113.50")
+
+        expect(props[:elements_options][:buyer_currency_presentment]).to be(true)
+        expect(props[:disable_wallets]).to be(true)
+      ensure
+        if seller
+          deactivate_wallet_flags(seller)
+          deactivate_buyer_currency_flags(seller)
+        end
+      end
+
+      it "enables wallets on a direct-listed EUR card Element" do
+        seller, product = buyer_currency_seller_with_product(price_currency_type: Currency::EUR, price_cents: 1500)
+        activate_buyer_currency_flags(seller)
+        activate_wallet_flags(seller)
+        Feature.activate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
+        allow(Stripe).to receive(:api_key).and_return("sk_live_currency")
+        stub_geoip_country("203.0.113.50", "Bulgaria")
+        platform_merchant_account
+
+        expect(stripe_payment_props(add_products: [checkout_product_for(product)], ip: "203.0.113.50")).to eq(
+          payment_element_client_confirm_props(
+            currency: Currency::EUR,
+            presentment_amount_cents: 1500,
+            direct_listed_card: true,
+            payment_element_wallets: true,
+          )
+        )
+      ensure
+        if seller
+          Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
+          deactivate_wallet_flags(seller)
+          deactivate_buyer_currency_flags(seller)
+        end
+      end
+
+      it "keeps wallets off on a method-forced EUR Element" do
+        seller, product = buyer_currency_seller_with_product(price_cents: 1500)
+        activate_buyer_currency_flags(seller)
+        activate_wallet_flags(seller)
+        allow(Stripe).to receive(:api_key).and_return("sk_test_currency")
+
+        props = stripe_payment_props(add_products: [checkout_product_for(product)])
+
+        expect(props[:integration]).to eq(described_class::STRIPE_PAYMENT_ELEMENT_CLIENT_CONFIRM_INTEGRATION)
+        expect(props[:elements_options][:currency]).to eq(Currency::EUR)
+        expect(props[:elements_options][:direct_listed_card]).to be_nil
+        expect(props[:disable_wallets]).to be(true)
+      ensure
+        if seller
+          deactivate_wallet_flags(seller)
+          deactivate_buyer_currency_flags(seller)
+        end
+      end
+    end
+
+    it "selects client-confirm quote presentment for a Bulgarian buyer of a single USD-priced product with the flags on" do
+      seller, product = buyer_currency_seller_with_product(price_currency_type: "usd", price_cents: 1500)
+      activate_buyer_currency_flags(seller)
+      allow(Stripe).to receive(:api_key).and_return("sk_test_currency")
+      stub_geoip_country("203.0.113.50", "Bulgaria")
+      add_products = [
+        checkout_product_for(
+          product,
+          buyer_currency_display: {
+            display_mode: "buyer_local",
+            buyer_currency_shown: Currency::EUR,
+          }
+        )
+      ]
+
+      expect(stripe_payment_props(add_products:, ip: "203.0.113.50")).to eq(
+        payment_element_client_confirm_props(buyer_currency_presentment: true, disable_wallets: true)
+      )
+    ensure
+      deactivate_buyer_currency_flags(seller) if seller
+    end
+
+    it "keeps a Bulgarian buyer of a single USD-priced product on the canonical USD element when the seller is not enabled for buyer currency" do
+      _seller, product = buyer_currency_seller_with_product(price_currency_type: "usd", price_cents: 1500)
+      allow(Stripe).to receive(:api_key).and_return("sk_test_currency")
+      stub_geoip_country("203.0.113.50", "Bulgaria")
+
+      props = stripe_payment_props(add_products: [checkout_product_for(product)], ip: "203.0.113.50")
+
+      expect(props.dig(:elements_options, :currency)).to eq(described_class::CLIENT_CONFIRM_CURRENCY)
+      expect(props.dig(:elements_options, :buyer_currency_presentment)).to be(false)
+    end
+
     it "advertises UPI on a real Indian buyer-local client-confirm remount" do
       seller, product = buyer_currency_seller_with_product(price_currency_type: "usd", price_cents: 1500)
       activate_buyer_currency_flags(seller)
@@ -2258,13 +2522,49 @@ describe Checkout::StripePaymentPresenter do
       end
     end
 
-    it "drops the US-locked methods (Cash App Pay, ACH) from the forced-currency element for a US buyer" do
+    it "keeps a US buyer of a EUR product on the USD element, without the EUR-forced methods" do
       seller, product = buyer_currency_seller_with_product(price_cents: 1500)
       activate_buyer_currency_flags(seller)
       allow(Stripe).to receive(:api_key).and_return("sk_test_currency")
+      platform_merchant_account
       stub_geoip_country("104.28.0.1", "United States")
 
       props = stripe_payment_props(add_products: [checkout_product_for(product)], ip: "104.28.0.1")
+
+      expect(props[:elements_options][:currency]).to eq(described_class::CLIENT_CONFIRM_CURRENCY)
+      expect(props[:elements_options][:presentment_amount_cents]).to be_nil
+      expect(props[:elements_options][:payment_method_types]).not_to include("ideal", "bancontact")
+    ensure
+      deactivate_buyer_currency_flags(seller) if seller
+    end
+
+    it "keeps a buyer GeoIP cannot place on the listed EUR element" do
+      seller, product = buyer_currency_seller_with_product(price_cents: 1500)
+      activate_buyer_currency_flags(seller)
+      allow(Stripe).to receive(:api_key).and_return("sk_test_currency")
+      platform_merchant_account
+      allow(GeoIp).to receive(:lookup).with("10.9.9.9").and_return(nil)
+
+      props = stripe_payment_props(add_products: [checkout_product_for(product)], ip: "10.9.9.9")
+
+      expect(props).to eq(
+        payment_element_client_confirm_props(
+          currency: "eur",
+          presentment_amount_cents: 1500,
+          payment_method_types: %w[card link ideal bancontact],
+          disable_wallets: true,
+        )
+      )
+    ensure
+      deactivate_buyer_currency_flags(seller) if seller
+    end
+
+    it "drops the US-locked methods (Cash App Pay, ACH) from the forced-currency element" do
+      seller, product = buyer_currency_seller_with_product(price_cents: 1500)
+      activate_buyer_currency_flags(seller)
+      allow(Stripe).to receive(:api_key).and_return("sk_test_currency")
+
+      props = stripe_payment_props(add_products: [checkout_product_for(product)])
 
       expect(props[:elements_options][:currency]).to eq("eur")
       expect(props[:elements_options][:payment_method_types]).not_to include("cashapp", "us_bank_account")
@@ -2436,6 +2736,77 @@ describe Checkout::StripePaymentPresenter do
       deactivate_buyer_currency_flags(seller) if seller
     end
 
+    describe "same-currency membership on the server-confirm element" do
+      def listed_membership_seller
+        seller = create(:user, disable_buyer_local_currency: false)
+        product = create(:membership_product, user: seller, price_currency_type: Currency::EUR, price_cents: 1500)
+        Feature.activate_user(described_class::STRIPE_PAYMENT_ELEMENT_CHECKOUT_FEATURE_NAME, seller)
+        Feature.activate_user(described_class::STRIPE_PAYMENT_ELEMENT_CLIENT_CONFIRM_FEATURE_NAME, seller)
+        activate_buyer_currency_flags(seller)
+        Feature.activate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
+        Feature.activate_user(Checkout::BuyerCurrencyEligibility::SUBSCRIPTION_FEATURE_NAME, seller)
+        allow(Stripe).to receive(:api_key).and_return("sk_live_currency")
+        stub_geoip_country("203.0.113.50", "Bulgaria")
+        platform_merchant_account
+        [seller, product]
+      end
+
+      def cleanup_listed_membership(seller)
+        return unless seller
+
+        Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::SUBSCRIPTION_FEATURE_NAME, seller)
+        Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::LISTED_CURRENCY_DIRECT_CHARGE_FEATURE_NAME, seller)
+        deactivate_buyer_currency_flags(seller)
+      end
+
+      it "mounts the server-confirm element in the listed currency with a signed rate token and no wallets" do
+        seller, product = listed_membership_seller
+        props = stripe_payment_props(add_products: [checkout_product_for(product, price: 1500, recurrence: "monthly")], ip: "203.0.113.50")
+        options = props[:elements_options]
+
+        expect(props[:integration]).to eq(described_class::STRIPE_PAYMENT_ELEMENT_INTEGRATION)
+        expect(props[:disable_wallets]).to be(true)
+        expect(options[:currency]).to eq(Currency::EUR)
+        expect(options[:direct_listed_membership]).to be(true)
+        expect(options[:presentment_amount_cents]).to eq(1500)
+        expect(options[:listed_currency_display]).to eq(currency: Currency::EUR, subunit_to_unit: 100)
+        expect(options[:direct_listed_currency_rate]).to be > 0
+        expect(options[:payment_method_list_token]).to be_present
+      ensure
+        cleanup_listed_membership(seller)
+      end
+
+      it "keeps the USD element when the subscription ramp is off for the seller" do
+        seller, product = listed_membership_seller
+        Feature.deactivate_user(Checkout::BuyerCurrencyEligibility::SUBSCRIPTION_FEATURE_NAME, seller)
+        props = stripe_payment_props(add_products: [checkout_product_for(product, price: 1500, recurrence: "monthly")], ip: "203.0.113.50")
+
+        expect(props[:elements_options][:currency]).to eq("usd")
+        expect(props[:elements_options]).not_to have_key(:direct_listed_membership)
+      ensure
+        cleanup_listed_membership(seller)
+      end
+
+      it "keeps the USD element for a membership with a free trial" do
+        seller, product = listed_membership_seller
+        props = stripe_payment_props(add_products: [checkout_product_for(product, price: 1500, recurrence: "monthly", free_trial: true)], ip: "203.0.113.50")
+
+        expect(props[:elements_options]&.dig(:direct_listed_membership)).to be_nil
+      ensure
+        cleanup_listed_membership(seller)
+      end
+
+      it "keeps the USD element when the buyer's IP currency is not the listed currency" do
+        seller, product = listed_membership_seller
+        stub_geoip_country("203.0.113.51", "Canada")
+        props = stripe_payment_props(add_products: [checkout_product_for(product, price: 1500, recurrence: "monthly")], ip: "203.0.113.51")
+
+        expect(props[:elements_options]&.dig(:direct_listed_membership)).to be_nil
+      ensure
+        cleanup_listed_membership(seller)
+      end
+    end
+
     it "mounts the buyer-currency element for an EUR-priced product when the client-confirm flag is off" do
       seller = create(:user, disable_buyer_local_currency: false)
       product = create(:product, user: seller, price_currency_type: "eur", price_cents: 1500)
@@ -2583,6 +2954,7 @@ describe Checkout::StripePaymentPresenter do
       # always seed it. Without this the cart is not method-forced at all and the example would
       # assert client-confirm for the wrong reason. Inlined rather than shared because the
       # equivalent `let` lives in the method-forced describe block above.
+      stub_geoip_country(nil, "Netherlands")
       MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id)&.tap do |account|
         account.update!(charge_processor_merchant_id: "acct_gumroad", currency: Currency::USD)
       end ||

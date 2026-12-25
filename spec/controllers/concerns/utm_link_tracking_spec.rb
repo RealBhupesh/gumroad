@@ -64,6 +64,59 @@ describe UtmLinkTracking, type: :controller do
       expect(UpdateUtmLinkStatsJob).to have_enqueued_sidekiq_job(utm_link.id)
     end
 
+    [Redis::TimeoutError, RedisClient::ReadTimeoutError].each do |error_class|
+      it "preserves the visit and renders the page when the stats enqueue raises #{error_class}" do
+        error = error_class.new("Redis unavailable")
+        expect(UpdateUtmLinkStatsJob).to receive(:perform_async).with(utm_link.id).and_raise(error)
+        expect(ErrorNotifier).to receive(:notify).with(error, hash_including(source: "utm_stats_enqueue"))
+
+        expect do
+          get :action, params: { utm_source: utm_link.utm_source, utm_medium: utm_link.utm_medium, utm_campaign: utm_link.utm_campaign }
+        end.to change { utm_link.utm_link_visits.count }.by(1)
+
+        expect(response).to be_successful
+        expect(utm_link.reload.first_click_at).to be_present
+        expect(utm_link.last_click_at).to be_present
+        expect(utm_link.total_clicks).to eq(0)
+
+        allow(UpdateUtmLinkStatsJob).to receive(:perform_async).and_call_original
+        Sidekiq::Testing.inline! do
+          get :action, params: { utm_source: utm_link.utm_source, utm_medium: utm_link.utm_medium, utm_campaign: utm_link.utm_campaign }
+        end
+        expect(utm_link.reload.total_clicks).to eq(2)
+      end
+    end
+
+    it "renders the page when reporting a failed stats enqueue also fails" do
+      allow(UpdateUtmLinkStatsJob).to receive(:perform_async).and_raise(RedisClient::ReadTimeoutError)
+      allow(ErrorNotifier).to receive(:notify).and_raise(StandardError, "reporting unavailable")
+
+      get :action, params: { utm_source: utm_link.utm_source, utm_medium: utm_link.utm_medium, utm_campaign: utm_link.utm_campaign }
+
+      expect(response).to be_successful
+      expect(utm_link.utm_link_visits.count).to eq(1)
+    end
+
+    it "renders the page when the visit write hits a read-only primary" do
+      read_only_error = Mysql2::Error.new("The MySQL server is running with the --read-only option so it cannot execute this statement", nil, 1290)
+      statement_error = ActiveRecord::StatementInvalid.new(read_only_error.message)
+      allow(statement_error).to receive(:cause).and_return(read_only_error)
+      allow_any_instance_of(UtmLinkVisitRecorder).to receive(:record).and_raise(statement_error)
+      expect(ErrorNotifier).to receive(:notify).with(statement_error, hash_including(:utm_params))
+
+      get :action, params: { utm_source: utm_link.utm_source, utm_medium: utm_link.utm_medium, utm_campaign: utm_link.utm_campaign }
+
+      expect(response).to be_successful
+    end
+
+    it "still raises other statement failures" do
+      allow_any_instance_of(UtmLinkVisitRecorder).to receive(:record).and_raise(ActiveRecord::StatementInvalid, "Unknown column 'utm_links.foo'")
+
+      expect do
+        get :action, params: { utm_source: utm_link.utm_source, utm_medium: utm_link.utm_medium, utm_campaign: utm_link.utm_campaign }
+      end.to raise_error(ActiveRecord::StatementInvalid, /Unknown column/)
+    end
+
     it "does nothing for non-GET requests" do
       expect do
         post :action, params: { utm_source: utm_link.utm_source, utm_medium: utm_link.utm_medium, utm_campaign: utm_link.utm_campaign, utm_content: utm_link.utm_content, utm_term: utm_link.utm_term }
@@ -144,6 +197,44 @@ describe UtmLinkTracking, type: :controller do
           get :action, params: utm_params.merge(id: product.unique_permalink)
         end.to change(UtmLink.alive, :count).by(1)
       end.to change(UtmLinkVisit, :count).by(1)
+
+      expect(response).to be_successful
+      expect(UtmLink.alive.last.id).not_to eq(utm_link.id)
+    end
+  end
+
+  context "when a soft-deleted UTM link holds the same UTM parameters on a page with no NULL in the key" do
+    # Every column of the unique index is set here. With a NULL anywhere MySQL treats the
+    # two rows as distinct, so only this shape reproduces the production failure: the
+    # deleted row kept its key and every later visit was reported and dropped.
+    let(:product) { create(:product, user: seller) }
+    let!(:utm_link) do
+      create(:utm_link, seller:, target_resource_type: "product_page", target_resource_id: product.id,
+                        utm_source: "facebook", utm_medium: "social", utm_campaign: "sleeping-book",
+                        utm_term: "muhsin", utm_content: "product-page", deleted_at: 1.day.ago)
+    end
+    let(:utm_params) do
+      {
+        utm_source: utm_link.utm_source,
+        utm_medium: utm_link.utm_medium,
+        utm_campaign: utm_link.utm_campaign,
+        utm_content: utm_link.utm_content,
+        utm_term: utm_link.utm_term
+      }
+    end
+
+    before do
+      allow(controller).to receive(:short_link_path).and_return("/l/#{product.unique_permalink}")
+      request.host = "#{seller.subdomain}"
+      request.path = "/l/#{product.unique_permalink}"
+    end
+
+    it "auto-creates a fresh UTM link and records the visit instead of dropping it" do
+      expect do
+        expect do
+          get :action, params: utm_params.merge(id: product.unique_permalink)
+        end.to change(UtmLinkVisit, :count).by(1)
+      end.to change(UtmLink.alive, :count).by(1)
 
       expect(response).to be_successful
       expect(UtmLink.alive.last.id).not_to eq(utm_link.id)

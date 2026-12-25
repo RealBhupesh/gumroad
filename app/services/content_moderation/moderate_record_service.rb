@@ -39,7 +39,9 @@ class ContentModeration::ModerateRecordService
   end
   private_constant :StorageCheckBudget
 
-  CheckResult = Struct.new(:passed, :reasons, keyword_init: true)
+  # `empty_storefront`: a spam flag blocked a page or post only because the seller has no
+  # published product or sale behind it, so the fix is to list something, not to reword.
+  CheckResult = Struct.new(:passed, :reasons, :empty_storefront, keyword_init: true)
 
   CATEGORY_LABELS = {
     "harassment" => "harassment",
@@ -97,10 +99,12 @@ class ContentModeration::ModerateRecordService
 
   # `title` names the specific record in the error (e.g. which email of a
   # 17-email workflow was flagged) so sellers don't have to guess what to fix.
-  def self.seller_message(reasons, noun, title: nil)
+  def self.seller_message(reasons, noun, title: nil, empty_storefront: false)
     rs = Array(reasons)
     transient = ContentModeration::Strategies::ClassifierStrategy::UNAVAILABLE_REASON
     unsupported = ContentModeration::Strategies::ClassifierStrategy::UNSUPPORTED_IMAGE_REASON
+    unfetchable = ContentModeration::Strategies::ClassifierStrategy::UNFETCHABLE_IMAGE_REASON
+    endpoint_failure = ContentModeration::Strategies::ClassifierStrategy::ENDPOINT_FAILURE_IMAGE_REASON
     if rs.any? && rs.all? { |r| r.to_s.include?(transient) }
       "We couldn’t review this #{noun} just now (a temporary issue on our end). Please try again in a few minutes."
     elsif rs.any? && rs.all? { |r| r.to_s.include?(unsupported) }
@@ -108,6 +112,20 @@ class ContentModeration::ModerateRecordService
       # download limit differ, so one number would be wrong for the other case.
       "This #{noun} includes an image we can’t review, because the format is unsupported (such as an SVG data URL) " \
       "or the file is too large. Replace it with a smaller PNG, JPEG, GIF, or WebP and try again."
+    elsif rs.any? && rs.all? { |r| r.to_s.include?(unfetchable) }
+      # The image is at a URL that no longer resolves for us, so this must not
+      # read as a passing outage the seller waits out: the fix is at the image.
+      # Not "its link is broken" either — a host that is merely down right now
+      # would make that false, and the seller can see the same thing we can.
+      "This #{noun} includes an image we couldn’t download from its link, so we couldn’t review it. " \
+      "Replace that image with a new upload and save again."
+    elsif rs.any? && rs.all? { |r| r.to_s.include?(endpoint_failure) }
+      # The endpoint refused this image while serving the rest of the save, so
+      # this is the image, not the clock. Naming the cause would be a guess (a
+      # failure comes back with no code), so ask for the change that alters the
+      # bytes rather than promising a retry that cannot help.
+      "This #{noun} includes an image we couldn’t review. Replace it with a fresh export of the same image " \
+      "(a JPEG usually works) and save again."
     elsif rs.any? { |r| r.to_s.start_with?(TOO_MANY_IMAGES_REASON_PREFIX) }
       "This #{noun} has more images than we can review, so we can’t publish it as is. " \
       "Reduce it to at most #{ContentModeration::ContentExtractor::MAX_PAGE_IMAGE_URLS} images " \
@@ -120,6 +138,15 @@ class ContentModeration::ModerateRecordService
       # reason we withheld, so both are reported at once.
       others = rs.reject { |r| off_platform_fulfillment_reason?(r) }
       others.any? ? "#{message} It also looks like this #{noun} contains #{humanize_reasons(others)}." : message
+    elsif empty_storefront && rs.any? { |r| r.to_s.start_with?("spam:") }
+      # Rewording can't clear this block (the check re-reads the whole page on every save),
+      # so name the missing storefront; any other flag still needs a content change.
+      subject = title.present? ? "The #{noun} \"#{title}\"" : "This #{noun}"
+      message = "#{subject} can’t be saved yet. It reads as promotional, and your account doesn’t have a published product " \
+                "or a sale yet, so we can’t publish promotional #{noun}s for it. Publish a product first, then save this #{noun} again."
+      # Other reasons get their own message so an image block keeps its "replace the image" fix.
+      others = rs.reject { |r| r.to_s.start_with?("spam:") }
+      others.any? ? "#{message} #{seller_message(others, noun)}" : message
     else
       subject = title.present? ? "The #{noun} \"#{title}\"" : "This #{noun}"
       "#{subject} can’t be saved because it looks like it contains #{humanize_reasons(reasons)}. Please update the content to follow our content guidelines."
@@ -128,6 +155,12 @@ class ContentModeration::ModerateRecordService
 
   def self.check(record, entity_type, skip_images: false)
     new(record, entity_type, skip_images:).check
+  end
+
+  def publish_deliverable_status
+    content_owners = record.has_product_level_rich_content? ? [record] : record.alive_variants
+    present = product_has_substantive_deliverable?(content_owners:) { return :unchecked }
+    present ? :present : :missing
   end
 
   def self.off_platform_fulfillment_reason?(reason)
@@ -199,7 +232,10 @@ class ContentModeration::ModerateRecordService
 
     if reasons.any?
       leave_admin_comment(reasons)
-      CheckResult.new(passed: false, reasons: reasons)
+      # A page/post spam flag still standing here survived `spam_flag_should_not_block?`,
+      # which for those types means the seller has no storefront.
+      empty_storefront = entity_type.in?(%i[page post]) && reasons.any? { |r| spam_reason?(r) }
+      CheckResult.new(passed: false, reasons: reasons, empty_storefront: empty_storefront)
     else
       CheckResult.new(passed: true, reasons: [])
     end
@@ -240,52 +276,76 @@ class ContentModeration::ModerateRecordService
 
     # Spam preset keys on info-product STYLE, not actual spam. A listing that
     # delivers something publishes with a review note; empty ones still block
-    # (gumroad-private#1358). Pages use the seller's storefront as stand-in;
-    # posts have no deliverable, so a spam flag always blocks.
+    # (gumroad-private#1358). Pages and posts use the seller's storefront as
+    # stand-in: a seller with live products or real sales is writing to an
+    # audience they already have (gumroad-private#2755), and a post from an
+    # account that has never published a product or sold anything still blocks.
     def spam_flag_should_not_block?
-      return seller_has_storefront? if entity_type == :page
+      return seller_has_storefront? if entity_type.in?(%i[page post])
 
-      entity_type == :product && product_has_substantive_deliverable?
+      return false unless entity_type == :product
+      return tip_jar_from_established_seller? if record.native_type == Link::NATIVE_TYPE_COFFEE
+
+      product_has_substantive_deliverable?
+    end
+
+    # A tip jar has no deliverable by design, so the seller's other live products stand in.
+    def tip_jar_from_established_seller?
+      return false if user.blank?
+
+      user.links.alive.not_draft.where.not(id: record.id).exists? || user.sales.successful.exists?
     end
 
     # Why an admin is reading a downgraded spam flag rather than a block.
     def spam_downgrade_note_reason
-      entity_type == :page ? "not blocked: seller has a live storefront" : "not blocked: listing has content attached"
+      return "not blocked: seller has a live storefront" if entity_type.in?(%i[page post]) || record.native_type == Link::NATIVE_TYPE_COFFEE
+
+      "not blocked: listing has content attached"
     end
 
     # Kept to two indexed existence checks: this runs inside a save.
     def seller_has_storefront?
       return false if user.blank?
 
-      user.links.alive.exists? || user.sales.successful.exists?
+      # `alive` does not exclude drafts, so a product the seller never published must be
+      # filtered out: an empty storefront is the link-farm shape this carve-out excludes.
+      user.links.alive.not_draft.exists? || user.sales.successful.exists?
     end
 
     # Stricter than product_has_deliverable? (that one only gates a model
     # question). Title-only pages, empty bundles, tips, unfinished uploads,
     # and Zoom/Calendar plumbing do not count; Circle/Discord invites do.
-    def product_has_substantive_deliverable?
+    def product_has_substantive_deliverable?(content_owners: nil)
       return true if record.is_physical?
       return true if record.is_bundle? && record.bundle_products.alive.any?
       return true if record.native_type.in?([Link::NATIVE_TYPE_CALL, Link::NATIVE_TYPE_COMMISSION])
       return true if gumroad_fulfilled_community_integration?
 
+      # Publishing checks only the pages buyers receive. Check text before any storage calls.
+      return true if content_owners&.any? { |owner| has_readable_body_content?(owner) }
+
       # One budget for the whole product, not one per file list — otherwise the worst case
       # multiplies by the number of variants a single save can contain.
       budget = StorageCheckBudget.new(seconds: STORAGE_CHECK_TIME_BUDGET_SECONDS)
 
-      found_file = has_deliverable_file?(record, budget:) ||
-        record.alive_variants.any? { |variant| has_deliverable_file?(variant, budget:) }
+      has_deliverable =
+        if content_owners
+          content_owners.any? { |owner| has_deliverable_file?(owner, budget:, require_confirmation: true) }
+        else
+          has_deliverable_file?(record, budget:) ||
+            record.alive_variants.any? { |variant| has_deliverable_file?(variant, budget:) } ||
+            has_readable_body_content?(record) ||
+            record.alive_variants.any? { |variant| has_readable_body_content?(variant) }
+        end
 
-      has_deliverable = found_file || has_readable_body_content?(record)
-
-      # After the content check so a product that ran out of file budget but
-      # passed on page content does not log a failure-shaped warning.
       if !has_deliverable && budget.unchecked_file_count.positive?
+        reason = budget.spent? ? "budget spent" : "incomplete"
         Rails.logger.warn(
-          "ContentModeration: storage check budget spent with " \
+          "ContentModeration: storage check #{reason} with " \
           "#{budget.unchecked_file_count} unverifiable file(s) left unchecked on " \
           "#{record.class.name} ##{record.id}"
         )
+        yield if block_given?
       end
 
       has_deliverable
@@ -296,7 +356,7 @@ class ContentModeration::ModerateRecordService
     # TIME, not count — the caller controls the list and can pad past any slice.
     # Newest-first usually answers first. Exhausted budget fails on purpose:
     # "we don't know" must not pass.
-    def has_deliverable_file?(owner, budget:)
+    def has_deliverable_file?(owner, budget:, require_confirmation: false)
       unverifiable_from_row = []
 
       owner.alive_product_files.each do |file|
@@ -314,8 +374,13 @@ class ContentModeration::ModerateRecordService
           break
         end
 
+        present = require_confirmation ? file.stored_file_present?(on_storage_error: nil) : file.stored_file_present?
+        if present.nil?
+          budget.record_skipped_files([file])
+          next
+        end
         budget.record_checked_file(file)
-        return true if file.stored_file_present?
+        return true if present
       end
 
       false
@@ -324,13 +389,10 @@ class ContentModeration::ModerateRecordService
     # Ignore title-only pages and blocks that deliver nothing (empty posts,
     # missing fileEmbed, recommendations/upsells/forms). Attached files are
     # covered by product_has_substantive_deliverable?.
-    def has_readable_body_content?(product)
-      has_own_body_content = ->(rich_content) do
+    def has_readable_body_content?(owner)
+      owner.alive_rich_contents.any? do |rich_content|
         rich_content.has_body_content?(excluding_node_types: RichContent::NODE_TYPES_WITHOUT_OWN_CONTENT)
       end
-
-      product.alive_rich_contents.any?(&has_own_body_content) ||
-        product.alive_variants.any? { |variant| variant.alive_rich_contents.any?(&has_own_body_content) }
     end
 
     # An integration whose invite IS what the buyer receives, and which Gumroad
@@ -390,6 +452,9 @@ class ContentModeration::ModerateRecordService
           # A page's images are arbitrary URLs the seller wrote into a public
           # document, so every accepted one gets a moderation attempt.
           max_images: entity_type == :page ? :all : ContentModeration::Strategies::ClassifierStrategy::MAX_IMAGES_TO_MODERATE,
+          # A page's custom_html and a post's message ARE the storage, so an
+          # image URL inside them is never re-signed by a later save.
+          image_urls_are_stored: %i[page post].include?(entity_type),
         ),
         # `corroborate_judgment_flags` makes a spam, off-platform-fulfillment, or
         # text-only adult-content flag block only when it reproduces on resampling;

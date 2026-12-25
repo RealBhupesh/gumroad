@@ -36,6 +36,119 @@ describe ProductReviewsController do
         expect(review.rating).to eq(2)
       end
 
+      it "saves the buyer's choice to review anonymously and lets them undo it" do
+        purchaser.update!(name: nil, username: "yacobyte")
+
+        put :set, params: valid_params.merge(anonymous: true)
+        expect(response.parsed_body["success"]).to eq(true)
+        expect(response.parsed_body["review"]["anonymous"]).to eq(true)
+        review = purchase.reload.product_review
+        expect(review.anonymous).to eq(true)
+        expect(review.rater_name).to eq("Anonymous")
+
+        put :set, params: valid_params.merge(anonymous: false)
+        expect(response.parsed_body["success"]).to eq(true)
+        expect(review.reload.anonymous).to eq(false)
+        expect(review.rater_name).to eq("yacobyte")
+      end
+
+      it "publishes the account identity when the buyer sends no choice" do
+        purchaser.update!(name: nil, username: "yacobyte")
+
+        put :set, params: valid_params
+
+        expect(response.parsed_body["success"]).to eq(true)
+        expect(purchase.reload.product_review.rater_name).to eq("yacobyte")
+      end
+
+      it "leaves the checkout name untouched when the buyer reviews anonymously" do
+        purchase.update!(full_name: "Checkout Name")
+
+        put :set, params: valid_params.merge(anonymous: true)
+
+        expect(purchase.reload.full_name).to eq("Checkout Name")
+        expect(purchase.rater_identity_name).to eq(purchaser.name.presence || "Checkout Name")
+      end
+
+      # A review stays public after its purchase becomes ineligible, so the buyer must still be able
+      # to take their name off it. `before_update` on ProductReview only guards a rating change, so
+      # an identity-only edit gets through.
+      it "lets a buyer go Anonymous after the purchase becomes ineligible" do
+        purchaser.update!(name: nil, username: "yacobyte")
+        put :set, params: valid_params
+        review = purchase.reload.product_review
+        expect(review.rater_name).to eq("yacobyte")
+
+        purchase.update!(stripe_refunded: true)
+        expect(purchase.reload.allows_review_to_be_counted?).to be(false)
+
+        put :set, params: valid_params.merge(anonymous: true)
+
+        expect(response.parsed_body["success"]).to eq(true)
+        expect(review.reload.anonymous).to eq(true)
+        expect(review.rater_name).to eq("Anonymous")
+      end
+
+      it "freezes the message once the purchase is ineligible" do
+        put :set, params: valid_params
+        review = purchase.reload.product_review
+        purchase.update!(stripe_refunded: true)
+
+        put :set, params: valid_params.merge(message: "Rewritten after the refund")
+
+        expect(response.parsed_body).to include(
+          "success" => false,
+          "message" => "You can no longer change this review, but you can still show it as Anonymous."
+        )
+        expect(review.reload.message).to eq("This is my review")
+      end
+
+      it "keeps a hidden name hidden when a client omits the anonymity choice" do
+        purchaser.update!(name: nil, username: "yacobyte")
+        put :set, params: valid_params.merge(anonymous: true)
+        review = purchase.reload.product_review
+        expect(review.rater_name).to eq("Anonymous")
+
+        purchase.update!(stripe_refunded: true)
+
+        put :set, params: valid_params
+
+        expect(response.parsed_body["success"]).to eq(true)
+        expect(review.reload.anonymous).to eq(true)
+        expect(review.rater_name).to eq("Anonymous")
+      end
+
+      it "lets a buyer show their name again after the purchase becomes ineligible" do
+        purchaser.update!(name: nil, username: "yacobyte")
+        put :set, params: valid_params.merge(anonymous: true)
+        review = purchase.reload.product_review
+        expect(review.rater_name).to eq("Anonymous")
+
+        purchase.update!(stripe_refunded: true)
+
+        put :set, params: valid_params.merge(anonymous: false)
+
+        expect(response.parsed_body["success"]).to eq(true)
+        expect(review.reload.anonymous).to eq(false)
+        expect(review.rater_name).to eq("yacobyte")
+      end
+
+      # A client deployed before the identity choice existed omits the parameter. Casting that to
+      # false would republish the name of a buyer who had chosen Anonymous — on any purchase, not
+      # only an ineligible one.
+      it "keeps the buyer Anonymous when an eligible purchase's request omits the choice" do
+        purchaser.update!(name: nil, username: "yacobyte")
+        put :set, params: valid_params.merge(anonymous: true)
+        review = purchase.reload.product_review
+        expect(review.anonymous).to eq(true)
+        expect(review.rater_name).to eq("Anonymous")
+
+        put :set, params: valid_params
+
+        expect(review.reload.anonymous).to eq(true)
+        expect(review.rater_name).to eq("Anonymous")
+      end
+
       it "allows saving the same rating" do
         put :set, params: valid_params
         expect(response.parsed_body["success"]).to eq(true)
@@ -47,7 +160,8 @@ describe ProductReviewsController do
       end
 
       context "video review" do
-        let(:video_url) { "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/video.mp4" }
+        let(:video_url) { "#{S3_BASE_URL}attachments/#{purchaser.external_id}/abc/original/video.mp4" }
+        let(:other_user) { create(:user) }
         let(:blob) do
           ActiveStorage::Blob.create_and_upload!(
             io: fixture_file_upload("test-small.jpg"),
@@ -82,6 +196,20 @@ describe ProductReviewsController do
 
           expect(response.parsed_body["success"]).to eq(true)
           expect(video.reload.deleted?).to eq(true)
+        end
+
+        it "rejects a video URL under another account's storage folder" do
+          foreign_url = "#{S3_BASE_URL}attachments/#{other_user.external_id}/abc/original/theirs.mp4"
+
+          expect do
+            put :set, params: valid_params.merge(
+              video_options: { create: { url: foreign_url, thumbnail_signed_id: blob.signed_id } }
+            )
+          end.not_to change { ProductReviewVideo.count }
+
+          expect(response.parsed_body["success"]).to eq(false)
+          expect(response.parsed_body["message"]).to include("Please provide a valid file URL.")
+          expect(purchase.reload.product_review).to be_nil
         end
       end
     end
@@ -123,7 +251,7 @@ describe ProductReviewsController do
         put :set, params: valid_params
 
         expect(response.parsed_body["success"]).to eq(false)
-        expect(response.parsed_body["message"]).to eq("Sorry, something went wrong.")
+        expect(response.parsed_body["message"]).to eq("This purchase is no longer eligible for a review.")
         expect(purchase.reload.product_review).to be_nil
       end
     end
@@ -280,6 +408,70 @@ describe ProductReviewsController do
       expect(response.parsed_body["reviews"]).to eq([])
       expect(response.parsed_body["pagination"]).to include("pages" => 2, "page" => 99)
     end
+
+    it "omits purchase external ids from the public payload" do
+      get :index, params: { product_id: product.external_id }
+
+      expect(response.parsed_body["reviews"].map { _1["purchase_id"] }).to all(be_nil)
+    end
+
+    it "does not query the reviewers' avatars once per review" do
+      reviewed_product = create(:product, display_product_reviews: true)
+      3.times do |i|
+        create(:product_review, link: reviewed_product, rating: i + 1,
+                                purchase: create(:purchase, link: reviewed_product, purchaser: create(:user)))
+      end
+
+      avatar_queries_for = lambda do |per_page|
+        stub_const("ProductReviewsController::PER_PAGE", per_page)
+        count = 0
+        counter = lambda do |_name, _start, _finish, _id, payload|
+          count += 1 if payload[:sql].include?("active_storage_attachments")
+        end
+        ActiveSupport::Notifications.subscribed(counter, "sql.active_record") do
+          get :index, params: { product_id: reviewed_product.external_id }
+        end
+        expect(response.parsed_body["reviews"].size).to eq(per_page)
+        count
+      end
+
+      # The page renders three reviews; avatar loading must not scale with them.
+      expect(avatar_queries_for.call(3)).to eq(avatar_queries_for.call(1))
+    end
+
+    it "includes purchase external ids for the product's seller" do
+      sign_in product.user
+      get :index, params: { product_id: product.external_id }
+
+      expect(response.parsed_body["reviews"].map { _1["purchase_id"] })
+        .to eq(reviews.reverse.first(2).map { _1.purchase.external_id })
+    end
+
+    it "includes purchase external id only for the buyer's own review" do
+      buyer = create(:user)
+      # rating-desc page 1 is the two highest ratings; reviews.last (rating 3) is on it
+      own = reviews.last
+      own.purchase.update!(purchaser: buyer)
+      sign_in buyer
+      get :index, params: { product_id: product.external_id }
+
+      returned = response.parsed_body["reviews"]
+      own_review = returned.find { _1["id"] == own.external_id }
+      other_reviews = returned.reject { _1["id"] == own.external_id }
+
+      expect(own_review["purchase_id"]).to eq(own.purchase.external_id)
+      expect(other_reviews.map { _1["purchase_id"] }).to all(be_nil)
+    end
+
+    it "does not expose purchase external id for another buyer" do
+      buyer = create(:user)
+      other_buyer = create(:user)
+      reviews.last.purchase.update!(purchaser: buyer)
+      sign_in other_buyer
+      get :index, params: { product_id: product.external_id }
+
+      expect(response.parsed_body["reviews"].map { _1["purchase_id"] }).to all(be_nil)
+    end
   end
 
   describe "#show" do
@@ -352,9 +544,31 @@ describe ProductReviewsController do
       get :show, params: { id: review.external_id }
 
       expect(response).to be_successful
-      expect(response.parsed_body["review"].deep_symbolize_keys).to eq(
-        ProductReviewPresenter.new(review).product_review_props
-      )
+      expect(response.parsed_body["review"]["purchase_id"]).to be_nil
+    end
+
+    it "includes purchase external id for the product's seller" do
+      sign_in product.user
+      get :show, params: { id: review.external_id }
+
+      expect(response.parsed_body["review"]["purchase_id"]).to eq(review.purchase.external_id)
+    end
+
+    it "includes purchase external id for the review's buyer" do
+      buyer = create(:user)
+      review.purchase.update!(purchaser: buyer)
+      sign_in buyer
+      get :show, params: { id: review.external_id }
+
+      expect(response.parsed_body["review"]["purchase_id"]).to eq(review.purchase.external_id)
+    end
+
+    it "does not expose purchase external id for another buyer" do
+      other_buyer = create(:user)
+      sign_in other_buyer
+      get :show, params: { id: review.external_id }
+
+      expect(response.parsed_body["review"]["purchase_id"]).to be_nil
     end
   end
 end

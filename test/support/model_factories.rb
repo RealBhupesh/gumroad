@@ -902,7 +902,10 @@ module ModelFactories
     public_file = PublicFile.new({
       original_file_name: "test-#{unique_suffix}.mp3",
       display_name: "Test audio",
-      public_id: PublicFile.generate_public_id,
+      # Digits only: tests embed this id in a product description, and a random
+      # alphanumeric id can spell an adult keyword (e.g. "3joi7") that fails
+      # Link's content_has_no_adult_keywords validation.
+      public_id: SecureRandom.random_number(10**16).to_s.rjust(16, "0"),
       resource:,
     }.merge(attrs))
     if with_audio
@@ -1349,7 +1352,7 @@ module ModelFactories
     user ||= create_user
     create_tos_agreement(user:)
     create_user_compliance_info(user:)
-    merchant_account = StripeMerchantAccountManager.create_account(user, passphrase: GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD"))
+    merchant_account = StripeMerchantAccountManager.create_account(user)
     StripeMerchantAccountHelper.upload_verification_document(merchant_account.charge_processor_merchant_id)
     StripeMerchantAccountHelper.ensure_charges_enabled(merchant_account.charge_processor_merchant_id)
     merchant_account
@@ -1434,7 +1437,7 @@ module ModelFactories
     user ||= create_user
     create_tos_agreement(user:)
     create_user_compliance_info_korea(user:)
-    merchant_account = StripeMerchantAccountManager.create_account(user, passphrase: GlobalConfig.get("STRONGBOX_GENERAL_PASSWORD"))
+    merchant_account = StripeMerchantAccountManager.create_account(user)
     StripeMerchantAccountHelper.upload_verification_document(merchant_account.charge_processor_merchant_id)
     StripeMerchantAccountHelper.ensure_charges_enabled(merchant_account.charge_processor_merchant_id)
     merchant_account

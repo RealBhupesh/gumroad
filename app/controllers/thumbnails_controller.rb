@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 class ThumbnailsController < Sellers::BaseController
-  before_action :find_product
+  before_action :fetch_product_and_enforce_access
 
   def create
     authorize Thumbnail
@@ -12,8 +12,13 @@ class ThumbnailsController < Sellers::BaseController
 
     thumbnail = @product.thumbnail || @product.build_thumbnail
 
-    if permitted_params[:signed_blob_id].present?
-      thumbnail.file.attach(permitted_params[:signed_blob_id])
+    signed_blob_id = permitted_params[:signed_blob_id]
+    if signed_blob_id.present?
+      unless signed_blob_id.is_a?(String) && (blob = ActiveStorage::Blob.find_signed(signed_blob_id))
+        return render(json: { success: false, error: "Invalid signed_blob_id." }, status: :bad_request)
+      end
+
+      thumbnail.file.attach(blob)
       Timeout.timeout(30) { thumbnail.file.analyze }
       thumbnail.unsplash_url = nil
     end
@@ -44,10 +49,6 @@ class ThumbnailsController < Sellers::BaseController
   end
 
   private
-    def find_product
-      @product = Link.fetch(params[:link_id], user: current_seller) || e404
-    end
-
     def permitted_params
       params.require(:thumbnail).permit(:signed_blob_id)
     end

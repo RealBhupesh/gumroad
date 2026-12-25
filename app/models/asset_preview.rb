@@ -14,10 +14,22 @@ class AssetPreview < ApplicationRecord
   # downloading and processing them, blowing the 120-second request timeout
   # and locking the seller out of their own product editor.
   MAX_IMAGE_FILE_SIZE = 50.megabytes
+  # Video covers play inline on the product page, so a multi-GB file is never
+  # a sensible cover; the browser also hashes the whole file before the first
+  # byte is sent, which reads as a hang. Large videos belong in the product's
+  # content, which has its own multipart uploader.
+  MAX_VIDEO_FILE_SIZE = 500.megabytes
   # Covers render at most RETINA_DISPLAY_WIDTH (1005px) wide, so anything
   # bigger than this is wasted pixels; images above the limit are resized
   # down in the background (see resize_oversized_image!).
   MAX_IMAGE_DIMENSION = 4096
+
+  # The URL cover fetch runs on the request thread, inside the 120s Rack::Timeout, so it has to fail
+  # well inside that budget. Net::HTTP's 60s connect and 60s read defaults, times the gem's 10
+  # redirect hops, let a stalled host hold the Puma worker until the timeout kills it.
+  FETCH_OPEN_TIMEOUT_SECONDS = 5
+  FETCH_READ_TIMEOUT_SECONDS = 10
+  FETCH_MAX_REDIRECTS = 3
 
   after_commit :invalidate_product_cache
   # Kick off poster-frame extraction right away so the poster is usually
@@ -34,10 +46,12 @@ class AssetPreview < ApplicationRecord
   before_create :set_position
   serialize :oembed, coder: YAML
   validate :url_or_file
+  validate :analyzable_cover?
   validate :height_and_width_presence
   validate :duration_presence_for_video
   validate :max_preview_count, on: :create
   validate :image_file_size_within_limit, on: :create
+  validate :video_file_size_within_limit, on: :create
   validate :oembed_has_width_and_height
   validate :oembed_url_presence, on: :create, if: -> { oembed.present? }
   validates :link, presence: :true
@@ -358,8 +372,9 @@ class AssetPreview < ApplicationRecord
 
       enqueue_retina_variant_process
 
-      # Inline workers finish during enqueue. Re-read so this call and the
-      # next one return the same URL.
+      # Inline workers finish during enqueue. Drop the preloaded variant rows and
+      # re-read so this call and the next one return the same URL.
+      file.blob.variant_records.reset
       variant = retina_variant
       if variant && variant_processed?(variant)
         Rails.cache.fetch("attachment_#{file.id}_retina_url") { variant.url }
@@ -390,6 +405,9 @@ class AssetPreview < ApplicationRecord
     new_uri = URI.parse(new_url)
     raise URI::InvalidURIError.new("URL '#{new_url}' is not a web url") unless new_uri.scheme.in?(["http", "https"])
     raise URI::InvalidURIError.new("URL must include a valid host") if new_uri.host.blank?
+    # The host goes to the resolver below, which raises for a name the DNS wire format cannot
+    # carry; that is a bad URL, not a fetch that failed.
+    raise URI::InvalidURIError.new("URL host is not a valid DNS name") unless DnsHostname.valid?(new_uri.hostname)
     new_url = new_uri.to_s
     embeddable = OEmbedFinder.embeddable_from_url(new_url)
 
@@ -399,25 +417,45 @@ class AssetPreview < ApplicationRecord
     else
       self.oembed = nil
 
-      response = SsrfFilter.get(new_url)
+      response = SsrfFilter.get(
+        new_url,
+        max_redirects: FETCH_MAX_REDIRECTS,
+        http_options: {
+          open_timeout: FETCH_OPEN_TIMEOUT_SECONDS,
+          read_timeout: FETCH_READ_TIMEOUT_SECONDS,
+        }
+      )
+      # Otherwise an error page is stored as the cover, and validation then blames the file type.
+      # By status code: the test suites swap in HTTParty, whose response is not a Net::HTTPSuccess.
+      raise OpenURI::HTTPError.new("#{response.code} #{response.message}", response) unless response.code.to_i.between?(200, 299)
       tempfile = Tempfile.new(binmode: true)
       tempfile.write(response.body)
       tempfile.rewind
+      # Only the path names the file: a signed URL's query string is easily over a kilobyte, and it
+      # rides along as the object's Content-Disposition, which S3 counts toward its metadata limit.
+      filename = File.basename(new_uri.path)
+      filename = "cover" if filename.blank? || filename == "/"
       blob = ActiveStorage::Blob.create_and_upload!(io: tempfile,
-                                                    filename: File.basename(new_url),
+                                                    filename: filename,
                                                     content_type: response.content_type)
       self.file.attach(blob.signed_id)
-      self.file.analyze
+      analyze_attached_file
     end
   end
 
   def analyze_file
-    if file.attached? && !file.analyzed?
-      file.analyze
-    end
+    analyze_attached_file if file.attached? && !file.analyzed?
   end
 
   private
+    # ffprobe prints no JSON — only its complaint to stderr — for a file it cannot parse at all,
+    # so VideoAnalyzer's JSON.parse raises instead of returning empty metadata.
+    def analyze_attached_file
+      file.analyze
+    rescue JSON::ParserError
+      @analysis_failed = true
+    end
+
     def video_poster_cache_key
       "attachment_#{file.id}_poster_url"
     end
@@ -427,7 +465,12 @@ class AssetPreview < ApplicationRecord
     def variant_processed?(variant)
       return false unless ActiveStorage.track_variants
 
-      variant.blob.variant_records.exists?(variation_digest: variant.variation.digest)
+      records = variant.blob.variant_records
+      if records.loaded?
+        records.any? { |record| record.variation_digest == variant.variation.digest }
+      else
+        records.exists?(variation_digest: variant.variation.digest)
+      end
     end
     alias_method :resized_poster_exists?, :variant_processed?
 
@@ -441,6 +484,13 @@ class AssetPreview < ApplicationRecord
       return unless file.attached? && should_post_process?
 
       ProcessAssetPreviewRetinaWorker.perform_async(id)
+    rescue *REDIS_TRANSPORT_ERRORS => e
+      # url_from_file serves the original and retries missing variants on later reads.
+      begin
+        ErrorNotifier.notify(e, source: "retina_variant_enqueue", asset_preview_id: id)
+      rescue StandardError => reporting_error
+        Rails.logger.warn("Retina variant enqueue reporting failed: #{reporting_error.class}")
+      end
     end
 
     def enqueue_oversized_image_resize
@@ -478,11 +528,25 @@ class AssetPreview < ApplicationRecord
       errors.add(:base, "Cover images must be smaller than #{MAX_IMAGE_FILE_SIZE / 1.megabyte} MB. Please resize or compress the image and try again.")
     end
 
+    def video_file_size_within_limit
+      return if deleted?
+      return unless file.attached? && file.video?
+      return if file.blob.byte_size.to_i <= MAX_VIDEO_FILE_SIZE
+
+      errors.add(:base, "Cover videos must be smaller than #{MAX_VIDEO_FILE_SIZE / 1.megabyte} MB. To share a larger video, add it in the Content tab.")
+    end
+
     def valid_file_type?
       return true unless file.attached?
       return true if file.video?
 
       file.image? && content_type.match?(SUPPORTED_IMAGE_CONTENT_TYPES)
+    end
+
+    def analyzable_cover?
+      return unless file.attached? && @analysis_failed
+
+      errors.add(:base, "Could not analyze cover. Please check the uploaded file.")
     end
 
     def height_and_width_presence

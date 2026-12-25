@@ -1,7 +1,7 @@
 import * as React from "react";
-import typia from "typia";
 
 import { assert } from "$app/utils/assert";
+import { cast } from "$app/utils/cast";
 
 export type TeamMembership = {
   id: string;
@@ -74,10 +74,6 @@ type Policies = {
     index: boolean;
     create: boolean;
   };
-  user: {
-    view_store_agent: boolean;
-    use_store_agent: boolean;
-  };
 };
 
 export type LoggedInUser = {
@@ -89,6 +85,8 @@ export type LoggedInUser = {
   teamMemberships: TeamMembership[];
   canCreateBrandAccount: boolean;
   hasPayoutSetupToPort: boolean;
+  canPortBankPayoutSetup: boolean;
+  willCopyBankPayout: boolean;
   policies: Policies;
   /**
    * Dashboard nav destinations this user has earned (see DashboardNav). Anything not listed here and
@@ -100,12 +98,22 @@ export type LoggedInUser = {
    * It should be removed once lazy loading is fully rolled out.
    */
   lazyLoadOffscreenDiscoverImages: boolean;
+  /** The dashboard's horizontal header, on trial beside the sidebar (the dashboard_header_nav flag). */
+  headerNav: boolean;
+  /**
+   * What is kept of the top bar trial (the dashboard_omnibar flag): the phone bar with the wordmark
+   * and a create menu, and the one-step "Getting started" guide on Home.
+   */
+  dashboardTrial?: boolean;
+  /** AI assistants the user has connected to Gumroad that the search bar can hand a question to. */
+  askAgents?: AskAgent[];
 };
+export type AskAgent = "claude" | "chatgpt";
 
 const Context = React.createContext<LoggedInUser | null | undefined>(undefined);
 
 export const parseLoggedInUser = (data: unknown): LoggedInUser | null => {
-  const parsed = typia.assert<{
+  const parsed = cast<{
     id: string;
     email: string | null;
     name: string | null;
@@ -113,10 +121,15 @@ export const parseLoggedInUser = (data: unknown): LoggedInUser | null => {
     team_memberships: TeamMembership[];
     can_create_brand_account: boolean;
     has_payout_setup_to_port: boolean;
+    can_port_bank_payout_setup: boolean;
+    will_copy_bank_payout: boolean;
     policies: Policies;
     promoted_nav_items: string[];
     confirmed: boolean;
     lazy_load_offscreen_discover_images: boolean;
+    header_nav: boolean;
+    dashboard_trial?: boolean;
+    ask_agents?: AskAgent[];
   } | null>(data);
   if (parsed == null) return null;
   return {
@@ -128,11 +141,19 @@ export const parseLoggedInUser = (data: unknown): LoggedInUser | null => {
     teamMemberships: parsed.team_memberships,
     canCreateBrandAccount: parsed.can_create_brand_account,
     hasPayoutSetupToPort: parsed.has_payout_setup_to_port,
+    canPortBankPayoutSetup: parsed.can_port_bank_payout_setup,
+    willCopyBankPayout: parsed.will_copy_bank_payout,
     policies: parsed.policies,
     promotedNavItems: parsed.promoted_nav_items,
     lazyLoadOffscreenDiscoverImages: parsed.lazy_load_offscreen_discover_images,
+    headerNav: parsed.header_nav,
+    dashboardTrial: parsed.dashboard_trial ?? false,
+    askAgents: parsed.ask_agents ?? [],
   };
 };
+
+// For a component that also renders with no provider around it (a page header in a test or an embed).
+export const useDashboardTrial = (): boolean => !!React.useContext(Context)?.dashboardTrial;
 
 export const useLoggedInUser = (): LoggedInUser | null => {
   const value = React.useContext(Context);

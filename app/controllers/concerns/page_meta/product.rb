@@ -6,9 +6,17 @@ module PageMeta::Product
   include PageMeta::Base
   include CurrencyHelper
 
+  # 4:3 leaves room for the demo page's bar above the game.
+  DEMO_PLAYER_CARD_WIDTH = 640
+  DEMO_PLAYER_CARD_HEIGHT = 480
+
   private
     def set_product_page_meta(product)
       product_description = product.description.present? ? product.plaintext_description : "Available on Gumroad"
+      # Descriptions can run to thousands of characters; crawlers cut the snippet to ~160 chars,
+      # so the rest is pure head weight. SnippetText caps it on a word boundary — this same
+      # string is the og/twitter description that link previews show verbatim.
+      product_description = SnippetText.truncate(product_description)
 
       # On a seller's own domain the page must point search engines at that domain, not at
       # the *.gumroad.com subdomain Link#long_url defaults to — otherwise Search Console
@@ -27,7 +35,14 @@ module PageMeta::Product
       # The currency can be NULL on legacy rows, and a price can survive a
       # blank currency when a stale Price row's currency is NULL too — skip
       # both tags rather than crash or publish an amount with no currency.
-      price_cents = product.price_cents
+      #
+      # A tiered membership stores its price on each tier's VariantPrices and
+      # keeps the Link column at 0 (Product::Prices#associate_price returns
+      # early for it), so product.price_cents reads 0 on a paid membership.
+      # Publish the price the page shows — the lowest open tier at the default
+      # recurrence, as the product card, the crawl fallback and the JSON-LD
+      # Offer do — instead of the unused column.
+      price_cents = product.is_tiered_membership? ? product.display_price_cents(for_default_duration: true) : product.price_cents
       currency = product.price_currency_type
       unless price_cents.nil? || currency.blank?
         # JPY is stored in major units (unit_scaling_factor == 1); a hardcoded 100
@@ -42,6 +57,13 @@ module PageMeta::Product
 
       product.display_asset_previews.select { |asset| asset.file.image? }.each do |asset|
         set_meta_tag(tag_name: "link", rel: "preload", as: "image", href: asset.url)
+      end
+
+      # The page imports the calendar after it mounts, where it would wait behind the description's
+      # editor. Only call products show a calendar, so only they fetch it with the page's scripts.
+      if product.native_type == Link::NATIVE_TYPE_CALL
+        set_meta_tag(tag_name: "link", rel: "modulepreload", crossorigin: "anonymous",
+                     href: helpers.vite_asset_path("components/ui/Calendar.tsx"), head_key: "call-calendar")
       end
 
       set_meta_tag(tag_name: "link", rel: "canonical", href: canonical_url, head_key: "canonical")
@@ -90,11 +112,30 @@ module PageMeta::Product
       set_meta_tag(property: "og:image:alt", content: "")
     end
 
+    # The X player card tags that play the product's public demo, or nil when it has none. X shows the
+    # image until the card plays, so a product without one keeps its usual card. The flag goes first so
+    # a seller without it skips the build query.
+    def demo_player_card_meta(product, image:)
+      return if image.blank? || !Feature.active?(ProductBuild::DEMO_FEATURE, product.user)
+      return unless ProductBuild.demo_for(product)
+
+      {
+        "twitter:card" => "player",
+        "twitter:image" => image,
+        "twitter:player" => product_build_demo_url(product.external_id, host: DOMAIN, protocol: PROTOCOL),
+        "twitter:player:width" => DEMO_PLAYER_CARD_WIDTH,
+        "twitter:player:height" => DEMO_PLAYER_CARD_HEIGHT,
+      }
+    end
+
     # Equivalent to `twitter_product_card(product, product_description:).html_safe`
     def set_twitter_meta(product, product_description:)
       set_meta_tag(property: "twitter:title", content: product.name)
 
-      if product.preview_image_path?
+      demo_card = demo_player_card_meta(product, image: product.social_share_image)
+      if demo_card
+        demo_card.each { |property, content| set_meta_tag(property:, content:) }
+      elsif product.preview_image_path?
         set_meta_tag(property: "twitter:card", content: "summary_large_image")
         set_meta_tag(property: "twitter:image", content: product.preview_url)
         set_meta_tag(property: "twitter:image:alt", content: "")

@@ -30,11 +30,12 @@ import {
   getReusablePaymentRequestPaymentMethodResult,
   SelectedPaymentMethod,
 } from "$app/data/payment_method_result";
-import { createBillingAgreement, createBillingAgreementToken } from "$app/data/paypal";
+import { createBillingAgreement, createBillingAgreementToken, createOneTimeOrder } from "$app/data/paypal";
 import { PurchasePaymentMethod } from "$app/data/purchase";
 import { assert, assertDefined } from "$app/utils/assert";
 import { classNames } from "$app/utils/classNames";
 import { checkEmailForTypos as checkEmailForTyposUtil } from "$app/utils/email";
+import { IN_APP_BROWSER_NOTICE, isInAppBrowser } from "$app/utils/inAppBrowser";
 import { asyncVoid } from "$app/utils/promise";
 
 import { Button } from "$app/components/Button";
@@ -46,39 +47,52 @@ import { CustomFields } from "$app/components/Checkout/CustomFields";
 import { resolveHeldWalletPayment, type HeldWalletPayment } from "$app/components/Checkout/heldWalletPayment";
 import {
   addressFields,
+  canUsePaypalOneTimeOrder,
   canUseStripePaymentElement,
   canUseStripePaymentElementClientConfirm,
   getErrors,
   getStripePaymentElementAmount,
   getStripePaymentElementMountCurrency,
   getChargeTodayPrice,
+  getShippingCountryCodes,
   getTotalPrice,
+  getUnshippableProducts,
   hasShipping,
   isCardReadyToPay,
   isProcessing,
   isSubmitDisabled,
   PaymentMethodType,
+  Product as CheckoutProduct,
+  type State,
   paypalBillingAddressChangesTaxLocation,
+  normalizePayPalCountryCode,
   paymentElementCollectsFullBillingDetails,
   requiresPaymentElementReusablePaymentMethod,
   requiresReusablePaymentMethodForCardCollection,
+  quoteWillBeFree,
   requiresPayment,
   requiresReusablePaymentMethod,
   shouldSuppressClientConfirmWallets,
+  clientConfirmSignedTotalWalletsAllowed,
+  BUYER_CURRENCY_QUOTE_REFRESH_MESSAGE,
+  PayRecapContext,
   usePayLabel,
   useState,
 } from "$app/components/Checkout/payment";
 import { getPaymentElementApplePayOption } from "$app/components/Checkout/paymentElementApplePayOption";
 import { PaymentElementController, PaymentElementInput } from "$app/components/Checkout/PaymentElementInput";
 import { applyWalletBillingAddressToCheckout } from "$app/components/Checkout/walletBillingAddress";
+import { needsWithdrawalConsent } from "$app/components/Checkout/withdrawalConsent";
+import { WithdrawalConsentField } from "$app/components/Checkout/WithdrawalConsentField";
 import { LoadingSpinner } from "$app/components/LoadingSpinner";
 import { useLoggedInUser } from "$app/components/LoggedInUser";
 import { Popover, PopoverAnchor, PopoverContent } from "$app/components/Popover";
 import { showAlert } from "$app/components/server-components/Alert";
+import { Skeleton } from "$app/components/Skeleton";
 import { Alert } from "$app/components/ui/Alert";
 import { Card, CardContent } from "$app/components/ui/Card";
 import { Checkbox } from "$app/components/ui/Checkbox";
-import { Fieldset, FieldsetTitle } from "$app/components/ui/Fieldset";
+import { Fieldset, FieldsetDescription, FieldsetTitle } from "$app/components/ui/Fieldset";
 import { Input } from "$app/components/ui/Input";
 import { Label } from "$app/components/ui/Label";
 import { LinkButton } from "$app/components/ui/LinkButton";
@@ -86,6 +100,7 @@ import { Radio } from "$app/components/ui/Radio";
 import { Select } from "$app/components/ui/Select";
 import { useOnChangeSync } from "$app/components/useOnChange";
 import {
+  RECAPTCHA_CANCELLED_MESSAGE,
   RECAPTCHA_UNAVAILABLE_MESSAGE,
   RecaptchaCancelledError,
   RecaptchaDisclosure,
@@ -100,28 +115,25 @@ import { Product } from "./cartState";
 const CountryInput = () => {
   const [state, dispatch] = useState();
   const uid = React.useId();
-  const shippingCountryCodes = React.useMemo(
-    () =>
-      new Set<string>(
-        state.products.filter((product) => product.requireShipping).flatMap((product) => product.shippableCountryCodes),
-      ),
-    [state.products],
-  );
+  const errors = getErrors(state);
+  const shippingCountryCodes = React.useMemo(() => getShippingCountryCodes(state), [state.products]);
+  const unshippableProducts = getUnshippableProducts(state);
 
-  React.useEffect(() => {
-    if (!shippingCountryCodes.has(state.country)) {
-      const result = shippingCountryCodes.values().next();
-      if (!result.done) dispatch({ type: "set-value", country: result.value });
-    }
-  }, [state.country, shippingCountryCodes]);
+  // UnshippableProductsAlert explains this at the top of the shipping card.
+  if (unshippableProducts.length > 0) return null;
+
+  const unshippableCountryName =
+    state.country === "" && state.unshippableCountry ? state.countries[state.unshippableCountry] : undefined;
 
   return (
-    <Fieldset>
+    <Fieldset state={errors.has("country") ? "danger" : undefined}>
       <FieldsetTitle>
         <Label htmlFor={`${uid}country`}>Country</Label>
       </FieldsetTitle>
       <Select
         id={`${uid}country`}
+        aria-invalid={errors.has("country")}
+        aria-describedby={unshippableCountryName ? `${uid}country-unshippable` : undefined}
         value={state.country}
         onChange={(e) =>
           dispatch({
@@ -132,6 +144,11 @@ const CountryInput = () => {
         }
         disabled={isProcessing(state)}
       >
+        {state.country === "" ? (
+          <option value="" disabled>
+            Choose a country
+          </option>
+        ) : null}
         {(shippingCountryCodes.size > 0 ? [...shippingCountryCodes] : Object.keys(state.countries)).map(
           (countryCode) => (
             <option key={state.countries[countryCode]} value={countryCode}>
@@ -140,7 +157,47 @@ const CountryInput = () => {
           ),
         )}
       </Select>
+      {unshippableCountryName ? (
+        // Muted text is below 4.5:1 and this is the only explanation of why the country was cleared.
+        // Conditional because classNames merges, so it would also override the danger color.
+        <FieldsetDescription
+          id={`${uid}country-unshippable`}
+          className={errors.has("country") ? undefined : "text-inherit"}
+        >
+          This order can't be shipped to your country ({unshippableCountryName}). Choose the country you're shipping to.
+        </FieldsetDescription>
+      ) : null}
     </Fieldset>
+  );
+};
+
+const UnshippableProductsAlert = () => {
+  const [state] = useState();
+  const unshippableProducts = getUnshippableProducts(state);
+  if (unshippableProducts.length === 0) return null;
+
+  return (
+    <Alert variant="danger">
+      {unshippableProducts.map((product) => product.name).join(", ")} can't be shipped to any country right now.
+      {unshippableProducts.length < state.products.length
+        ? ` Remove ${unshippableProducts.length === 1 ? "it" : "them"} from your cart to buy the rest.`
+        : null}
+    </Alert>
+  );
+};
+
+// Physical orders to these countries are taxed at checkout (or have no import step). Everywhere
+// else the carrier may collect import VAT/duty on delivery, which Gumroad doesn't remit (gp#3730).
+const COUNTRIES_WITHOUT_IMPORT_CHARGES = new Set(["US", "CA", "GB"]);
+
+const ImportChargesNotice = () => {
+  const [state] = useState();
+  if (!state.country || COUNTRIES_WITHOUT_IMPORT_CHARGES.has(state.country)) return null;
+
+  return (
+    <Alert role="status" variant="info">
+      Import taxes and duties may be charged by the carrier on delivery. They aren't included in this price.
+    </Alert>
   );
 };
 
@@ -224,7 +281,9 @@ const ZipCodeInput = () => {
   );
 };
 
-const SharedInputs = () => {
+// `awaitingFreeQuote` is set while a cart that can only total zero waits for its quote, when
+// requiresPayment cannot know yet; it keeps the payment-only fields from showing and then leaving.
+const SharedInputs = ({ awaitingFreeQuote = false }: { awaitingFreeQuote?: boolean }) => {
   const uid = React.useId();
   const loggedInUser = useLoggedInUser();
   const [state, dispatch] = useState();
@@ -363,8 +422,9 @@ const SharedInputs = () => {
   // field would force the buyer to retype it — PR #6191 review) and tokenization passes the
   // form's name alongside.
   const elementCollectsFullBillingDetails = paymentElementCollectsFullBillingDetails(state);
-  const showCountryInput = !(hasShipping(state) || !requiresPayment(state)) && !elementCollectsFullBillingDetails;
-  const showFullNameInput = requiresPayment(state) && !hasShipping(state);
+  const payable = requiresPayment(state) && !awaitingFreeQuote;
+  const showCountryInput = !(hasShipping(state) || !payable) && !elementCollectsFullBillingDetails;
+  const showFullNameInput = payable && !hasShipping(state);
 
   // These fields render inside the same box as the "Pay with" section (one card: email address,
   // then the payment methods right below) rather than a separate "Contact information" card, so
@@ -425,7 +485,7 @@ const SharedInputs = () => {
           }}
         >
           <CountryInput />
-          {state.country === "US" ? <ZipCodeInput /> : null}
+          {state.country === "US" || state.country === "ES" ? <ZipCodeInput /> : null}
           {state.country === "CA" ? <StateInput /> : null}
         </div>
       ) : null}
@@ -482,7 +542,7 @@ const PaymentMethodRadioRow = ({
         disabled={disabled}
       />
       {icon}
-      <span className="font-medium">{label}</span>
+      <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{label}</span>
     </Label>
   );
 };
@@ -490,7 +550,10 @@ const PaymentMethodRadioRow = ({
 const useFail = () => {
   const [_, dispatch] = useState();
   return () => {
-    showAlert("Sorry, something went wrong. You were not charged.", "error");
+    showAlert(
+      `Sorry, something went wrong. You were not charged.${isInAppBrowser() ? ` ${IN_APP_BROWSER_NOTICE}` : ""}`,
+      "error",
+    );
     dispatch({ type: "cancel" });
   };
 };
@@ -516,6 +579,7 @@ const CustomerDetails = ({ className }: { className?: string }) => {
           <div className={className}>
             <div className="flex grow flex-col gap-4">
               <h4 className="text-base sm:text-lg">Shipping information</h4>
+              <UnshippableProductsAlert />
               <Fieldset state={errors.has("fullName") ? "danger" : undefined}>
                 <FieldsetTitle>
                   <Label htmlFor={`${uid}fullName`}>Full name</Label>
@@ -560,6 +624,7 @@ const CustomerDetails = ({ className }: { className?: string }) => {
                 <ZipCodeInput />
               </div>
               <CountryInput />
+              <ImportChargesNotice />
               {isLoggedIn ? (
                 <Label>
                   <Checkbox
@@ -575,11 +640,18 @@ const CustomerDetails = ({ className }: { className?: string }) => {
           </div>
         </Card>
       ) : null}
-      {state.warning ? (
+      {state.warning || (state.surcharges.type === "error" && state.buyerCurrencyRemint) ? (
         <Card>
           <div className={className}>
             <Alert role="status" variant="warning" className="grow">
-              {state.warning}
+              <div className="flex flex-col items-start gap-2">
+                <span>{state.warning ?? BUYER_CURRENCY_QUOTE_REFRESH_MESSAGE}</span>
+                {state.surcharges.type === "error" && state.buyerCurrencyRemint ? (
+                  <Button onClick={() => dispatch({ type: "refresh-expired-buyer-currency-quote" })}>
+                    Retry price update
+                  </Button>
+                ) : null}
+              </div>
             </Alert>
           </div>
         </Card>
@@ -604,8 +676,8 @@ const PayButton = ({
   const [state, dispatch] = useState();
   const payLabel = usePayLabel();
 
-  if (state.paymentMethod === "paypal" || state.paymentMethod === "stripePaymentRequest") return null;
-
+  // Only the free layout renders this and it shows no payment methods, so the selected lane must
+  // not hide its one submit button (a saved-PayPal membership opens on the PayPal lane).
   const content = (
     <div className={`${className} flex-col !items-stretch gap-4`}>
       <Button
@@ -702,11 +774,18 @@ const CreditCardContent = ({
   const useStripePaymentElementClientConfirm = canUseStripePaymentElementClientConfirm(state);
   const usesPaymentElement = useStripePaymentElement || useStripePaymentElementClientConfirm;
   const stripePaymentElementConfig = usesPaymentElement ? state.checkoutPayment.elements_options : null;
+  // CardElement renders Link's inline "save my information" signup under the card fields; a seller
+  // can switch that off in checkout settings. Lanes with no card_element config (the element lane
+  // when the buyer picks their saved card) keep Link on, as they always have.
+  const cardElementLinkEnabled =
+    state.checkoutPayment.integration === "card_element"
+      ? state.checkoutPayment.stripe_link_enabled
+      : state.checkoutPayment.elements_options.stripe_link_enabled;
   const suppressClientConfirmWallets = shouldSuppressClientConfirmWallets(state);
   const paymentElementWalletsEnabled =
     state.checkoutPayment.payment_element_wallets &&
     !suppressClientConfirmWallets &&
-    (getStripePaymentElementMountCurrency(state) ?? "usd") === "usd";
+    ((getStripePaymentElementMountCurrency(state) ?? "usd") === "usd" || clientConfirmSignedTotalWalletsAllowed(state));
 
   // When the Payment Element renders Apple Pay, describe the cart's recurring agreement on the
   // sheet so Apple issues a device-independent merchant token (MPAN) — the exact same declaration
@@ -882,6 +961,10 @@ const CreditCardContent = ({
         });
         if (tokenResult.status === "error") {
           setCardError(true);
+          // Stripe handles inline validation and wallet-dismissal errors itself.
+          if (tokenResult.stripe_error.type !== "validation_error" && tokenResult.stripe_error.message) {
+            showAlert(tokenResult.stripe_error.message, "error");
+          }
           return dispatch({ type: "cancel" });
         }
         // A wallet paid through the Payment Element: adopt the wallet sheet's billing address as
@@ -1098,6 +1181,9 @@ const CreditCardContent = ({
     heldWalletPaymentRef.current = null;
     if (resolution.type === "continue") {
       dispatch({ type: "set-payment-method", paymentMethod: resolution.paymentMethod });
+    } else if (resolution.type === "confirm-delivery") {
+      dispatch({ type: "cancel" });
+      dispatch({ type: "validate" });
     } else if (resolution.type === "re-confirm") {
       dispatch({ type: "cancel" });
       showAlert(
@@ -1177,7 +1263,7 @@ const CreditCardContent = ({
           useSavedCard={useSavedCard}
           setUseSavedCard={setUseSavedCard}
           onChange={(evt) => setCardError(!!evt.error)}
-          enableLink
+          enableLink={cardElementLinkEnabled}
         />
       )}
       {paymentMethodsAppendix}
@@ -1191,6 +1277,29 @@ const CreditCardContent = ({
           Save card for future purchases
         </Label>
       ) : null}
+    </div>
+  );
+};
+
+// Names each paid item when the cart mixes free and paid lines, so a free download can't carry a charge unnoticed.
+const PayRecapLines = () => {
+  const recap = React.useContext(PayRecapContext);
+  if (!recap || recap.paidLines.length === 0) return null;
+  const pending = recap.paidLines.some((line) => line.price == null);
+  return (
+    <div className="text-sm" data-checkout-pay-recap="true" aria-busy={pending}>
+      You are paying for:{" "}
+      {recap.paidLines.map((line, index) => (
+        <React.Fragment key={index}>
+          {index > 0 ? ", " : null}
+          {line.name}{" "}
+          {line.price != null ? (
+            `(${line.price})`
+          ) : (
+            <Skeleton className="inline-block w-10 align-middle" aria-hidden="true" />
+          )}
+        </React.Fragment>
+      ))}
     </div>
   );
 };
@@ -1211,10 +1320,12 @@ const CreditCardPayButtonContent = ({
 
   return (
     <div className="flex flex-col gap-4">
+      <PayRecapLines />
       <Button
         color="primary"
         onClick={() => {
-          onPayClick?.();
+          // Without a quote this click only requests a new one, so it must not open a wallet sheet.
+          if (state.surcharges.type === "loaded") onPayClick?.();
           dispatch({ type: "offer" });
         }}
         disabled={disabled || isSubmitDisabled(state)}
@@ -1240,8 +1351,10 @@ const BraintreePayPal = ({ token }: { token: string }) => {
   useRunOnce(
     asyncVoid(async () => {
       const client = await BraintreeClient.create({ authorization: token });
-      const paypal = await BraintreePaypal.create({ client });
-      const dataCollector = await BraintreeDataCollector.create({ client, paypal: true });
+      const [paypal, dataCollector] = await Promise.all([
+        BraintreePaypal.create({ client }),
+        BraintreeDataCollector.create({ client, paypal: true }),
+      ]);
       setBraintree({ paypal, dataCollector });
     }),
   );
@@ -1290,14 +1403,46 @@ const BraintreePayPal = ({ token }: { token: string }) => {
   }, [state.status.type]);
 
   return (
-    <Button color="paypal" onClick={() => dispatch({ type: "offer" })} disabled={isSubmitDisabled(state)}>
-      <Paypal pack="brands" className="size-5" />
-      {payLabel}
-    </Button>
+    <div className="flex flex-col gap-4">
+      <PayRecapLines />
+      <Button color="paypal" onClick={() => dispatch({ type: "offer" })} disabled={isSubmitDisabled(state)}>
+        <Paypal pack="brands" className="size-5" />
+        {payLabel}
+      </Button>
+    </div>
   );
 };
 
-const NativePayPal = ({ implementation }: { implementation: PayPalNamespace }) => {
+type PayPalButtonsOptions = Parameters<NonNullable<PayPalNamespace["Buttons"]>>[0];
+
+const paypalOrderRequest = (state: State) => {
+  const product = state.products[0];
+  assert(product != null, "One-time PayPal order requires a product");
+  return {
+    permalink: product.permalink,
+    priceCents: product.price,
+    quantity: product.quantity,
+    country: state.country,
+    state: state.state,
+    postalCode: state.zipCode,
+    vatId: state.vatId,
+    affiliateId: product.affiliateId,
+    recommendedBy: product.recommended_by,
+  };
+};
+
+const paypalOrderKey = (state: State) =>
+  JSON.stringify([state.products[0]?.paypalOrderMerchantId, paypalOrderRequest(state)]);
+
+const NativePayPal = ({
+  implementation,
+  oneTimeOrder,
+  onOneTimeOrderFailed,
+}: {
+  implementation: PayPalNamespace;
+  oneTimeOrder: boolean;
+  onOneTimeOrderFailed: (state: State) => void;
+}) => {
   const [state, dispatch] = useState();
   const fail = useFail();
   const shouldInvert = useShouldInvertNativePayPalButton();
@@ -1324,68 +1469,133 @@ const NativePayPal = ({ implementation }: { implementation: PayPalNamespace }) =
 
   useRunOnce(() => {
     if (!ref.current) return;
-    void implementation
-      .Buttons?.({
-        style: { color: "black", label: "pay", tagline: false },
-        createBillingAgreement: () => createBillingAgreementToken({ shipping: hasShipping(state) }),
-        onApprove: async (data) => {
-          assert(data.billingToken != null, "Billing token missing");
-          const result = await createBillingAgreement(data.billingToken);
-          const billingAddress = {
-            country: result.payer.payer_info.billing_address.country_code,
-            zipCode: result.payer.payer_info.billing_address.postal_code,
-            state: result.payer.payer_info.billing_address.state,
-          };
-          const taxLocationChanged = paypalBillingAddressChangesTaxLocation(billingAddress, stateRef.current);
-          dispatch({
-            type: "set-paypal-billing-address",
-            ...billingAddress,
-            fullName: `${result.payer.payer_info.first_name ?? ""} ${result.payer.payer_info.last_name ?? ""}`,
-            ...(stateRef.current.email ? {} : { email: result.payer.payer_info.email }),
-          });
-          if (result.shipping_address) {
-            const address = result.shipping_address;
-            dispatch({
-              type: "set-value",
-              country: address.country_code,
-              state: address.state || address.city,
+    const buttonsOptions: PayPalButtonsOptions = oneTimeOrder
+      ? {
+          style: { color: "black", label: "pay", tagline: false },
+          createOrder: async () => {
+            const current = stateRef.current;
+            let order: Awaited<ReturnType<typeof createOneTimeOrder>>;
+            try {
+              order = await createOneTimeOrder(paypalOrderRequest(current));
+            } catch (error) {
+              onOneTimeOrderFailed(current);
+              throw error;
+            }
+            if (order.totalCents !== getChargeTodayPrice(stateRef.current)) {
+              onOneTimeOrderFailed(current);
+              throw new Error("PayPal order total does not match the checkout total");
+            }
+            return order.id;
+          },
+          onApprove: async (data, actions) => {
+            const current = stateRef.current;
+            const order = await actions.order?.get();
+            const payer = order?.payment_source?.paypal ?? order?.payer;
+            const address = payer?.address ?? order?.payer?.address;
+            if (!address?.country_code) {
+              onOneTimeOrderFailed(current);
+              throw new Error("PayPal did not return a billing address");
+            }
+            const billingAddress = {
+              country: normalizePayPalCountryCode(address.country_code),
               zipCode: address.postal_code,
-              city: address.city,
-              fullName: address.recipient_name,
-              address: address.line1 + (address.line2 ?? ""),
+              state: address.admin_area_1,
+            };
+            const taxLocationChanged = paypalBillingAddressChangesTaxLocation(billingAddress, stateRef.current);
+            dispatch({
+              type: "set-paypal-billing-address",
+              ...billingAddress,
+              fullName: `${payer?.name?.given_name ?? ""} ${payer?.name?.surname ?? ""}`.trim(),
+              ...(stateRef.current.email ? {} : payer?.email_address == null ? {} : { email: payer.email_address }),
             });
-          }
-          if (taxLocationChanged) {
-            setPaymentMethod(null);
-            return;
-          }
-          const selectedPaymentMethod: SelectedPaymentMethod = {
-            type: "paypal-native",
-            info: {
-              kind: "billingAgreement",
-              billingToken: data.billingToken,
-              agreementId: result.id,
-              email: result.payer.payer_info.email,
-              country: result.payer.payer_info.billing_address.country_code,
-            },
-            keepOnFile: null,
-          };
+            // Same rule as the billing-agreement flow: a different tax location invalidates the
+            // total the buyer approved, so drop the payment and let them review it.
+            if (taxLocationChanged) {
+              setPaymentMethod(null);
+              return;
+            }
+            const selectedPaymentMethod: SelectedPaymentMethod = {
+              type: "paypal-native",
+              info: {
+                kind: "oneTime",
+                orderId: data.orderID,
+                email: payer?.email_address ?? "",
+                country: normalizePayPalCountryCode(address.country_code),
+              },
+              keepOnFile: null,
+            };
 
-          setPaymentMethod(
-            await (requiresReusablePaymentMethod(state)
-              ? getReusablePaymentMethodResult(selectedPaymentMethod, { products: state.products })
-              : getPaymentMethodResult(selectedPaymentMethod)),
-          );
-        },
-        onError: fail,
-        onCancel: () => dispatch({ type: "cancel" }),
-        onClick: (_, actions) =>
-          new Promise<void>((resolve, reject) => {
-            setPayPromise({ resolve, reject });
-            dispatch({ type: "offer" });
-          }).then(actions.resolve, actions.reject),
-      })
-      .render(ref.current);
+            setPaymentMethod(await getPaymentMethodResult(selectedPaymentMethod));
+          },
+          onError: fail,
+          onCancel: () => dispatch({ type: "cancel" }),
+          onClick: (_, actions) =>
+            new Promise<void>((resolve, reject) => {
+              setPayPromise({ resolve, reject });
+              dispatch({ type: "offer" });
+            }).then(actions.resolve, actions.reject),
+        }
+      : {
+          style: { color: "black", label: "pay", tagline: false },
+          createBillingAgreement: () => createBillingAgreementToken({ shipping: hasShipping(state) }),
+          onApprove: async (data) => {
+            assert(data.billingToken != null, "Billing token missing");
+            const result = await createBillingAgreement(data.billingToken);
+            const billingAddress = {
+              country: normalizePayPalCountryCode(result.payer.payer_info.billing_address.country_code),
+              zipCode: result.payer.payer_info.billing_address.postal_code,
+              state: result.payer.payer_info.billing_address.state,
+            };
+            const taxLocationChanged = paypalBillingAddressChangesTaxLocation(billingAddress, stateRef.current);
+            dispatch({
+              type: "set-paypal-billing-address",
+              ...billingAddress,
+              fullName: `${result.payer.payer_info.first_name ?? ""} ${result.payer.payer_info.last_name ?? ""}`,
+              ...(stateRef.current.email ? {} : { email: result.payer.payer_info.email }),
+            });
+            if (result.shipping_address) {
+              const address = result.shipping_address;
+              dispatch({
+                type: "set-value",
+                country: normalizePayPalCountryCode(address.country_code),
+                state: address.state || address.city,
+                zipCode: address.postal_code,
+                city: address.city,
+                fullName: address.recipient_name,
+                address: address.line1 + (address.line2 ?? ""),
+              });
+            }
+            if (taxLocationChanged) {
+              setPaymentMethod(null);
+              return;
+            }
+            const selectedPaymentMethod: SelectedPaymentMethod = {
+              type: "paypal-native",
+              info: {
+                kind: "billingAgreement",
+                billingToken: data.billingToken,
+                agreementId: result.id,
+                email: result.payer.payer_info.email,
+                country: normalizePayPalCountryCode(result.payer.payer_info.billing_address.country_code),
+              },
+              keepOnFile: null,
+            };
+
+            setPaymentMethod(
+              await (requiresReusablePaymentMethod(state)
+                ? getReusablePaymentMethodResult(selectedPaymentMethod, { products: state.products })
+                : getPaymentMethodResult(selectedPaymentMethod)),
+            );
+          },
+          onError: fail,
+          onCancel: () => dispatch({ type: "cancel" }),
+          onClick: (_, actions) =>
+            new Promise<void>((resolve, reject) => {
+              setPayPromise({ resolve, reject });
+              dispatch({ type: "offer" });
+            }).then(actions.resolve, actions.reject),
+        };
+    void implementation.Buttons?.(buttonsOptions).render(ref.current);
   });
 
   return (
@@ -1402,13 +1612,36 @@ const NativePayPal = ({ implementation }: { implementation: PayPalNamespace }) =
 
 const usePayPalImplementation = () => {
   const [state] = useState();
-  const [nativePaypal, setNativePaypal] = React.useState<PayPalNamespace | null>(null);
-  useRunOnce(
-    asyncVoid(async () => {
-      if (!state.paypalClientId) return;
-      setNativePaypal(await loadPaypal({ clientId: state.paypalClientId, vault: true }));
+  const cardFundingDisabled =
+    state.products.length > 0 && state.products.every((product: CheckoutProduct) => product.paypalCardFundingDisabled);
+  const [refusedOrderKey, setRefusedOrderKey] = React.useState<string | null>(null);
+  const merchantId =
+    canUsePaypalOneTimeOrder(state) && paypalOrderKey(state) !== refusedOrderKey
+      ? state.products[0]?.paypalOrderMerchantId
+      : null;
+  const onOneTimeOrderFailed = React.useCallback((state: State) => setRefusedOrderKey(paypalOrderKey(state)), []);
+  const options = React.useMemo(
+    () => ({
+      clientId: state.paypalClientId ?? "",
+      vault: !merchantId,
+      ...(merchantId ? { merchantId } : {}),
+      ...(cardFundingDisabled ? { disableFunding: "card" as const } : {}),
     }),
+    [state.paypalClientId, merchantId, cardFundingDisabled],
   );
+  const [loaded, setLoaded] = React.useState<{ options: typeof options; paypal: PayPalNamespace | null } | null>(null);
+  React.useEffect(() => {
+    if (!options.clientId) return;
+    let cancelled = false;
+    asyncVoid(async () => {
+      const paypal = await loadPaypal(options);
+      if (!cancelled) setLoaded({ options, paypal });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [options]);
+  const nativePaypal = loaded?.options === options ? loaded.paypal : null;
   const braintreeToken = useBraintreeToken(true);
   const implementation = state.products.reduce<Product["supports_paypal"]>((impl, item) => {
     if (impl === "native" && item.supportsPaypal === "native" && nativePaypal) return "native";
@@ -1416,12 +1649,17 @@ const usePayPalImplementation = () => {
     return null;
   }, "native");
 
-  return { implementation, nativePaypal, braintreeToken };
+  return { implementation, nativePaypal, braintreeToken, oneTimeOrder: !!merchantId, onOneTimeOrderFailed };
 };
 
-const PayPalContent = () => {
+const PayPalContent = ({
+  implementation,
+  nativePaypal,
+  braintreeToken,
+  oneTimeOrder,
+  onOneTimeOrderFailed,
+}: ReturnType<typeof usePayPalImplementation>) => {
   const [state, dispatch] = useState();
-  const { implementation, nativePaypal, braintreeToken } = usePayPalImplementation();
 
   React.useEffect(() => {
     if (!implementation) return;
@@ -1454,18 +1692,18 @@ const PayPalContent = () => {
 
   return (
     <div className="flex flex-col items-center gap-4">
+      {nativePaypal && implementation === "native" ? <PayRecapLines /> : null}
       {nativePaypal && implementation === "native" ? (
-        <NativePayPal implementation={nativePaypal} />
+        <NativePayPal
+          implementation={nativePaypal}
+          oneTimeOrder={oneTimeOrder}
+          onOneTimeOrderFailed={onOneTimeOrderFailed}
+        />
       ) : braintreeToken.type === "available" ? (
         <BraintreePayPal token={braintreeToken.token} />
       ) : null}
     </div>
   );
-};
-
-const useIsPayPalAvailable = () => {
-  const { implementation } = usePayPalImplementation();
-  return !!implementation;
 };
 
 const useStripePaymentRequest = (disabled: boolean) => {
@@ -1540,7 +1778,11 @@ const useStripePaymentRequest = (disabled: boolean) => {
       dispatch({ type: "set-value", ...getAddress(e.shippingAddress) });
       setShippingAddressChangeEvent(e);
     });
-    paymentRequest.on("cancel", () => dispatch({ type: "cancel" }));
+    paymentRequest.on("cancel", () => {
+      // Apple Pay throws if a closed sheet gets an answer, so a quote that loads later must not send one.
+      setShippingAddressChangeEvent(null);
+      dispatch({ type: "cancel" });
+    });
     paymentRequest.on("paymentmethod", (e) =>
       (async () => {
         const state = stateRef.current;
@@ -1552,6 +1794,18 @@ const useStripePaymentRequest = (disabled: boolean) => {
           applyWalletBillingAddressToCheckout(e.paymentMethod.billing_details.address, state, dispatch);
         }
         dispatch({ type: "set-value", fullName: e.payerName, ...(state.email ? {} : { email: e.payerEmail }) });
+        // The wallet's country can require consent boxes that weren't on the page when the buyer pressed Pay.
+        const country = hasShipping(state)
+          ? e.shippingAddress?.country
+          : e.paymentMethod.billing_details.address?.country;
+        if (needsWithdrawalConsent({ ...state, country: country ?? state.country })) {
+          e.complete("fail");
+          // The browser may show the sheet again after a failure, on top of the boxes.
+          if (paymentRequest.isShowing()) paymentRequest.abort();
+          dispatch({ type: "cancel" });
+          dispatch({ type: "validate" });
+          return;
+        }
         setPaymentMethodEvent(e);
         const selectedPaymentMethod = preparePaymentRequestPaymentMethodData(e);
         const shippingAddress = hasShipping(state) && e.shippingAddress ? getAddress(e.shippingAddress) : null;
@@ -1609,6 +1863,11 @@ const useStripePaymentRequest = (disabled: boolean) => {
   React.useEffect(() => {
     if (!paymentRequest) return;
     if (shippingAddressChangeEvent) {
+      // Checkout clears a country the cart can't ship to and never requests a quote for it, so waiting
+      // would leave the sheet unanswered until Stripe's 30-second limit.
+      const awaitingQuote =
+        state.country !== "" && (state.surcharges.type === "pending" || state.surcharges.type === "loading");
+      if (awaitingQuote) return;
       shippingAddressChangeEvent.updateWith(
         state.surcharges.type === "loaded"
           ? {
@@ -1676,6 +1935,7 @@ const StripePaymentRequestContent = () => {
 
   return (
     <div className="flex flex-col gap-4">
+      <PayRecapLines />
       <Button color="primary" onClick={() => dispatch({ type: "offer" })} disabled={isSubmitDisabled(state)}>
         {payLabel}
       </Button>
@@ -1743,14 +2003,23 @@ const FlatPayPalRow = () => {
   );
 };
 
-const PaymentMethodsSection = ({
-  isPayPalAvailable,
-  isTestPurchase,
-}: {
-  isPayPalAvailable: boolean;
-  isTestPurchase: boolean;
-}) => {
+// Keeping the saved account submits no new payment method, so the subscription goes on charging
+// its existing billing agreement — the same path a saved card takes.
+const SavedPayPalPayButtonContent = ({ isTestPurchase }: { isTestPurchase: boolean }) => {
+  const [state, dispatch] = useState();
+
+  React.useEffect(() => {
+    if (state.status.type === "starting" && state.paymentMethod === "paypal")
+      dispatch({ type: "set-payment-method", paymentMethod: { type: "saved" } });
+  }, [state.status.type]);
+
+  return <CreditCardPayButtonContent isTestPurchase={isTestPurchase} />;
+};
+
+const PaymentMethodsSection = ({ isTestPurchase }: { isTestPurchase: boolean }) => {
   const [state] = useState();
+  const paypal = usePayPalImplementation();
+  const isPayPalAvailable = !!paypal.implementation;
   const suppressClientConfirmWallets = shouldSuppressClientConfirmWallets(state);
   // The Payment Request Button is disabled when the Payment Element renders wallets itself
   // (payment_element_wallets — see antiwork/gumroad#5768): showing both would give the buyer two
@@ -1769,9 +2038,15 @@ const PaymentMethodsSection = ({
   const walletClickSubmitRef = React.useRef<(() => void) | null>(null);
   const handleCardPayClick = React.useCallback(() => walletClickSubmitRef.current?.(), []);
 
-  const hasMultiplePaymentMethods = isPayPalAvailable || canPay;
+  const [useSavedPayPal, setUseSavedPayPal] = React.useState(true);
+  // The saved account needs no PayPal SDK, so it stays selectable while the SDK loads or is
+  // unavailable; only switching to a different account needs PayPal's button.
+  const showPayPal = isPayPalAvailable || !!state.savedPayPal;
+  const payWithSavedPayPal = !!state.savedPayPal && (useSavedPayPal || !isPayPalAvailable);
+  const hasMultiplePaymentMethods = showPayPal || canPay;
   const usesPaymentElement = canUseStripePaymentElement(state) || canUseStripePaymentElementClientConfirm(state);
-  const cardPayDisabled = usesPaymentElement && !paymentElementReady;
+  // The element can't mount before a first quote, so after a failed one Pay must not wait for it.
+  const cardPayDisabled = usesPaymentElement && !paymentElementReady && state.surcharges.type !== "error";
 
   // Flat payment-methods list (flat_payment_methods, server-owned): the element's accordion IS
   // the payment-method selector — Card (plus wallets and local methods where enabled) renders
@@ -1791,7 +2066,7 @@ const PaymentMethodsSection = ({
           flatPaymentMethodsList
           paymentMethodsAppendix={isPayPalAvailable ? <FlatPayPalRow /> : null}
         />
-        {state.paymentMethod === "paypal" ? <PayPalContent /> : null}
+        {state.paymentMethod === "paypal" ? <PayPalContent {...paypal} /> : null}
         {state.paymentMethod === "card" ? (
           <CreditCardPayButtonContent
             disabled={cardPayDisabled}
@@ -1840,18 +2115,31 @@ const PaymentMethodsSection = ({
             />
           </div>
         ) : null}
-        {isPayPalAvailable ? (
+        {showPayPal ? (
           <div className="border-t border-border">
             <PaymentMethodRadioRow
               paymentMethod="paypal"
-              label="PayPal"
-              icon={<Paypal pack="brands" className="size-5" />}
+              label={state.savedPayPal ? `PayPal · ${state.savedPayPal.visual || "saved account"}` : "PayPal"}
+              icon={<Paypal pack="brands" className="size-5 shrink-0" />}
             />
+            {state.paymentMethod === "paypal" && state.savedPayPal && isPayPalAvailable ? (
+              <div className="bg-body px-4 pb-4">
+                <LinkButton disabled={isProcessing(state)} onClick={() => setUseSavedPayPal(!useSavedPayPal)}>
+                  {useSavedPayPal ? "Use a different PayPal account" : "Keep the saved PayPal account"}
+                </LinkButton>
+              </div>
+            ) : null}
           </div>
         ) : null}
         <StripePaymentRequestRadioOption canPay={canPay} isGooglePay={isGooglePay} />
       </div>
-      {state.paymentMethod === "paypal" ? <PayPalContent /> : null}
+      {state.paymentMethod === "paypal" ? (
+        payWithSavedPayPal ? (
+          <SavedPayPalPayButtonContent isTestPurchase={isTestPurchase} />
+        ) : (
+          <PayPalContent {...paypal} />
+        )
+      ) : null}
       {state.paymentMethod === "card" ? (
         <CreditCardPayButtonContent
           disabled={cardPayDisabled}
@@ -1889,6 +2177,9 @@ export const PaymentForm = ({
   const loggedInUser = useLoggedInUser();
   const isTestPurchase = loggedInUser && state.products.find((product) => product.testPurchase);
   const isFreePurchase = isTestPurchase || !requiresPayment(state);
+  // Without a quote the total reads as unknown, so a free cart would show the card form and then
+  // collapse to the free one when the quote lands (and again on every re-quote).
+  const showFreeLayout = isFreePurchase || (state.surcharges.type !== "loaded" && quoteWillBeFree(state));
 
   const recaptcha = useRecaptcha({
     siteKey: state.recaptchaKey,
@@ -1944,8 +2235,14 @@ export const PaymentForm = ({
             // strands them with no way to complete checkout (see gumroad-private#927).
             if (e instanceof RecaptchaUnavailableError) {
               showAlert(RECAPTCHA_UNAVAILABLE_MESSAGE, "error");
+            } else if (e instanceof RecaptchaCancelledError) {
+              // The buyer closed the image challenge. By now a new card may already be saved
+              // (the setup step runs before the check), so a silent reset looks like the payment
+              // went through or was declined, when nothing was sent (gumroad-private#5742).
+              showAlert(RECAPTCHA_CANCELLED_MESSAGE, "warning");
             } else {
-              assert(e instanceof RecaptchaCancelledError);
+              // A provider exception must not strand checkout after the wallet sheet closes.
+              showAlert("We couldn't complete the security check. Please try again to finish your purchase.", "error");
             }
             dispatch({ type: "cancel" });
           });
@@ -1953,13 +2250,12 @@ export const PaymentForm = ({
     }
   }, [state.status.type]);
 
-  const isPayPalAvailable = useIsPayPalAvailable();
-
   return (
     <div className={`flex flex-col gap-6 ${className}`} aria-label="Payment form" ref={paymentFormRef}>
       {showCustomFields ? <CustomFields className="p-4 sm:p-5" /> : null}
+      <WithdrawalConsentField className="p-4 sm:p-5" />
       <CustomerDetails className="flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5" />
-      {!isFreePurchase ? (
+      {!showFreeLayout ? (
         // One box for the whole payment step: the buyer's email address (plus name/country when
         // the selected payment method doesn't collect them) sits directly above "Pay with", so
         // contact details and payment methods read as a single flow instead of two cards.
@@ -1969,7 +2265,7 @@ export const PaymentForm = ({
               <SharedInputs />
               <h4 className="text-base sm:text-lg">Pay with</h4>
               <StripeElementsProvider>
-                <PaymentMethodsSection isPayPalAvailable={isPayPalAvailable} isTestPurchase={!!isTestPurchase} />
+                <PaymentMethodsSection isTestPurchase={!!isTestPurchase} />
               </StripeElementsProvider>
             </div>
           </CardContent>
@@ -1987,7 +2283,7 @@ export const PaymentForm = ({
         <Card borderless={borderless}>
           <CardContent className="sm:p-5">
             <div className="flex grow flex-col gap-4">
-              <SharedInputs />
+              <SharedInputs awaitingFreeQuote={!isFreePurchase} />
               <PayButton className="flex" card={false} isTestPurchase={!!isTestPurchase} />
             </div>
           </CardContent>

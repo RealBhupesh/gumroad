@@ -579,6 +579,75 @@ describe Purchase::CreateService, :vcr do
     expect(purchase.total_transaction_cents).to eq(10_00)
   end
 
+  it "accepts a tip_cents the client serialized as a string" do
+    user.update!(tipping_enabled: true)
+    usd_product = create(:product, user:, price_currency_type: Currency::USD, price_cents: 10_00)
+
+    purchase, error = described_class.new(
+      product: usd_product,
+      params: {
+        purchase: base_params.fetch(:purchase).merge(perceived_price_cents: 11_00),
+        tip_cents: "100",
+        is_part_of_combined_charge: true,
+      },
+      buyer:
+    ).perform
+
+    expect(error).to be_nil
+    expect(purchase.tip.value_cents).to eq(1_00)
+  end
+
+  it "treats a string tip_cents of \"0\" as no tip" do
+    user.update!(tipping_enabled: true)
+    usd_product = create(:product, user:, price_currency_type: Currency::USD, price_cents: 10_00)
+
+    purchase, error = described_class.new(
+      product: usd_product,
+      params: {
+        purchase: base_params.fetch(:purchase).merge(perceived_price_cents: 10_00),
+        tip_cents: "0",
+        is_part_of_combined_charge: true,
+      },
+      buyer:
+    ).perform
+
+    expect(error).to be_nil
+    expect(purchase.tip).to be_nil
+  end
+
+  it "converts a string tip_cents on a listed-currency product at the quote's locked rate" do
+    user.update!(tipping_enabled: true)
+    eur_product = create(:product, user:, price_currency_type: Currency::EUR, price_cents: 10_00)
+    quote = signed_buyer_currency_quote(
+      seller: user,
+      product: eur_product,
+      rate: "0.8",
+      canonical_components: {
+        price_cents: 12_50,
+        tip_cents: 1_26,
+        seller_tax_cents: 0,
+        gumroad_tax_cents: 0,
+        shipping_cents: 0,
+      }
+    )
+
+    purchase, error = described_class.new(
+      product: eur_product,
+      params: {
+        purchase: base_params.fetch(:purchase).merge(perceived_price_cents: 11_00),
+        tip_cents: "100",
+        buyer_currency_quote: quote,
+        is_part_of_combined_charge: true,
+      },
+      buyer:
+    ).perform
+
+    expect(error).to be_nil
+    expect(purchase.tip.value_cents).to eq(1_00)
+    expect(purchase.reload.tip.value_usd_cents).to eq(1_26)
+    expect(purchase.total_transaction_cents).to eq(13_76)
+  end
+
   it "fails closed when repeated permalink rows cannot be bound by uid" do
     user.update!(tipping_enabled: true)
     eur_product = create(:product, user:, price_currency_type: Currency::EUR, price_cents: 10_00)
@@ -830,6 +899,46 @@ describe Purchase::CreateService, :vcr do
     expect(purchase.purchaser).to eq buyer
   end
 
+  describe "attaching a guest purchase to the account with the same email" do
+    let(:free_product) { create(:product, user:, price_cents: 0) }
+    let(:guest_params) do
+      {
+        purchase: {
+          email: account.email,
+          quantity: 1,
+          perceived_price_cents: 0,
+          ip_address: "0.0.0.0",
+          session_id: "a107d0b7ab5ab3c1eeb7d3aaf9792977",
+          is_mobile: false,
+          browser_guid:,
+        }
+      }
+    end
+
+    context "when the account has confirmed the email" do
+      let(:account) { create(:user) }
+
+      it "attaches the purchase to the account" do
+        purchase, error = Purchase::CreateService.new(product: free_product, params: guest_params).perform
+
+        expect(error).to be_nil
+        expect(purchase.purchaser).to eq account
+      end
+    end
+
+    context "when the account has not confirmed the email" do
+      let(:account) { create(:unconfirmed_user) }
+
+      it "leaves the purchase unattached" do
+        purchase, error = Purchase::CreateService.new(product: free_product, params: guest_params).perform
+
+        expect(error).to be_nil
+        expect(purchase).to be_successful
+        expect(purchase.purchaser).to be_nil
+      end
+    end
+  end
+
   context "when the product has a product refund policy enabled" do
     before do
       product.user.update!(refund_policy_enabled: false)
@@ -992,13 +1101,14 @@ describe Purchase::CreateService, :vcr do
       end
 
       it "returns an error" do
-        _, error = Purchase::CreateService.new(
+        purchase, error = Purchase::CreateService.new(
           product:,
           params:,
           buyer:
         ).perform
 
         expect(error).to eq("Sorry, this offer is no longer available.")
+        expect(purchase.error_code).to eq(PurchaseErrorCode::ACCEPTED_OFFER_UNAVAILABLE)
       end
     end
 
@@ -1008,12 +1118,13 @@ describe Purchase::CreateService, :vcr do
       end
 
       it "returns an error" do
-        _, error = Purchase::CreateService.new(
+        purchase, error = Purchase::CreateService.new(
           product:,
           params:,
           buyer:
         ).perform
         expect(error).to eq("The upsell purchase must have an associated upsell variant.")
+        expect(purchase.error_code).to eq(PurchaseErrorCode::ACCEPTED_OFFER_UNAVAILABLE)
       end
     end
   end
@@ -1101,13 +1212,14 @@ describe Purchase::CreateService, :vcr do
       end
 
       it "returns an error" do
-        _, error = Purchase::CreateService.new(
+        purchase, error = Purchase::CreateService.new(
           product:,
           params:,
           buyer:
         ).perform
 
         expect(error).to eq("The cart does not have any products to which the upsell applies.")
+        expect(purchase.error_code).to eq(PurchaseErrorCode::ACCEPTED_OFFER_UNAVAILABLE)
       end
 
       context "when the cross-sell is a replacement cross-sell" do
@@ -1206,6 +1318,23 @@ describe Purchase::CreateService, :vcr do
       end
 
       it "returns an error" do
+        _, error = Purchase::CreateService.new(
+          product:,
+          params:,
+          buyer:
+        ).perform
+
+        expect(error).to eq("The bundle's contents have changed. Please refresh the page!")
+      end
+    end
+
+    context "when the client does not submit the bundle contents" do
+      before do
+        params[:purchase][:perceived_price_cents] = 100
+        params.delete(:bundle_products)
+      end
+
+      it "returns an error instead of raising" do
         _, error = Purchase::CreateService.new(
           product:,
           params:,
@@ -1317,6 +1446,97 @@ describe Purchase::CreateService, :vcr do
         expect(purchase.offer_code).to eq(offer_code)
         expect(purchase.link).to eq(product1)
         expect(error).to be_nil
+      end
+    end
+
+    context "when an ineligible option leaves the cart below the minimum amount" do
+      let(:category) { create(:variant_category, link: product1) }
+      let(:eligible_option) { create(:variant, variant_category: category) }
+      let(:ineligible_option) { create(:variant, variant_category: category) }
+
+      before do
+        offer_code.update!(minimum_amount_cents: 200, variants: [eligible_option])
+        params[:purchase][:perceived_price_cents] = 0
+        params[:purchase][:discount_code] = offer_code.code
+        params[:cart_items] = [
+          {
+            permalink: product1.unique_permalink,
+            price_cents: 100,
+            variants: [eligible_option.external_id],
+          },
+          {
+            permalink: product1.unique_permalink,
+            price_cents: 100,
+            variants: [ineligible_option.external_id],
+          }
+        ]
+      end
+
+      it "refuses the code instead of counting the ineligible option's spend" do
+        _, error = Purchase::CreateService.new(
+          product: product1,
+          params:,
+          buyer:
+        ).perform
+
+        expect(error).to eq("Sorry, you have not met the offer code's minimum amount.")
+      end
+    end
+
+    context "when a universal code's cart holds another seller's products" do
+      let(:other_seller) { create(:user) }
+      let(:other_product) { create(:product, name: "Other seller's product", user: other_seller, price_cents: 1_000) }
+      let(:universal_offer_code) { create(:universal_offer_code, user: seller, minimum_amount_cents: 200) }
+
+      before do
+        params[:purchase][:perceived_price_cents] = 0
+        params[:purchase][:discount_code] = universal_offer_code.code
+        params[:cart_items] = [
+          {
+            permalink: product1.unique_permalink,
+            price_cents: 100,
+          },
+          {
+            permalink: other_product.unique_permalink,
+            price_cents: 1_000,
+          }
+        ]
+      end
+
+      it "refuses the code instead of counting another creator's spend toward the minimum" do
+        _, error = Purchase::CreateService.new(
+          product: product1,
+          params:,
+          buyer:
+        ).perform
+
+        expect(error).to eq("Sorry, you have not met the offer code's minimum amount.")
+      end
+
+      it "accepts the code once the seller's own items reach the minimum" do
+        params[:cart_items] = [
+          {
+            permalink: product1.unique_permalink,
+            price_cents: 100,
+          },
+          {
+            permalink: product3.unique_permalink,
+            price_cents: 100,
+          },
+          {
+            permalink: other_product.unique_permalink,
+            price_cents: 1_000,
+          }
+        ]
+
+        purchase, error = Purchase::CreateService.new(
+          product: product1,
+          params:,
+          buyer:
+        ).perform
+
+        expect(error).to be_nil
+        expect(purchase.offer_code).to eq(universal_offer_code)
       end
     end
 
@@ -2444,6 +2664,22 @@ describe Purchase::CreateService, :vcr do
         expect(error).to eq "The creator cannot ship the product to the country you have selected."
       end
 
+      it "returns an error message and fails purchase if the seller excludes the buyer's country" do
+        product.shipping_destinations.destroy_all
+        product.shipping_destinations << ShippingDestination.new(
+          country_code: ShippingDestination::Destinations::ELSEWHERE,
+          one_item_rate_cents: 10_00,
+          multiple_items_rate_cents: 5_00
+        )
+        product.shipping_exclusions.create!(country_code: "US")
+        shipping_params[:purchase][:country] = "US"
+
+        purchase, error = Purchase::CreateService.new(product:, params: shipping_params).perform
+
+        expect(purchase.failed?).to be true
+        expect(error).to eq "The creator cannot ship the product to the country you have selected."
+      end
+
       it "returns an error message if the shipping address is in a sanctioned region of a country we sell to" do
         shipping_params[:purchase][:country] = "UA"
         shipping_params[:purchase][:state] = "43" # Crimea
@@ -2958,6 +3194,20 @@ describe Purchase::CreateService, :vcr do
     let(:country_field) { create(:custom_field, products: [product], name: "country") }
     let(:zip_field) { create(:custom_field, products: [product], name: "zip") }
 
+    it "rejects the purchase when is_gift is set without any gift fields" do
+      # A chargeable would build a Stripe payment method the guard never reaches.
+      purchase, error = Purchase::CreateService.new(
+        product:,
+        params: {
+          is_gift: "true",
+          purchase: { email:, quantity: 1, perceived_price_cents: price, ip_address: "0.0.0.0", session_id: "a107d0b7ab5ab3c1eeb7d3aaf9792977", is_mobile: false, browser_guid: },
+        }
+      ).perform
+
+      expect(purchase).to be_nil
+      expect(error).to eq("This gift is missing the recipient details. Please refresh the page and try again.")
+    end
+
     let(:gift_params) do
       params[:is_gift] = "true"
       params[:gift] = {
@@ -2981,6 +3231,7 @@ describe Purchase::CreateService, :vcr do
       expect(gift.gift_note).to eq "Happy birthday!"
       expect(gift.giftee_email).to eq "giftee@gumroad.com"
       expect(gift.gifter_email).to eq "gifter@gumroad.com"
+      expect(gift.is_gifter_hidden).to eq false
 
       giftee_purchase = gift.giftee_purchase
       expect(giftee_purchase.quantity).to eq 1
@@ -3037,6 +3288,21 @@ describe Purchase::CreateService, :vcr do
       expect(gift.gifter_purchase).to be_successful
       expect(gift.giftee_purchase.gift_receiver_purchase_successful?).to be true
       expect(gift.giftee_purchase.purchaser_id).to eq user.id
+    end
+
+    it "leaves the giftee purchase unattached until the account with giftee email is confirmed" do
+      user = create(:unconfirmed_user, email: gift_params[:gift][:giftee_email])
+
+      purchase, _ = Purchase::CreateService.new(product:, params: gift_params).perform
+
+      giftee_purchase = purchase.gift_given.giftee_purchase
+      expect(giftee_purchase.gift_receiver_purchase_successful?).to be true
+      expect(giftee_purchase.purchaser_id).to be_nil
+
+      user.confirm
+      AttachPastPurchasesToUserWorker.drain
+
+      expect(giftee_purchase.reload.purchaser_id).to eq user.id
     end
 
     it "creates a giftee and a gifter purchase successfully if user with giftee email doesn't exist" do
@@ -3367,6 +3633,15 @@ describe Purchase::CreateService, :vcr do
       end
     end
 
+    it "hides the gifter from the recipient when hide_gifter is set" do
+      gift_params[:gift][:hide_gifter] = true
+
+      purchase, _ = Purchase::CreateService.new(product:, params: gift_params).perform
+
+      expect(purchase.gift.is_gifter_hidden).to eq true
+      expect(purchase.gift.giftee_purchase.gifter_hidden_from_recipient?).to eq true
+    end
+
     context "but is missing giftee email" do
       it "returns an error message" do
         gift_params[:gift][:giftee_email] = nil
@@ -3515,6 +3790,127 @@ describe Purchase::CreateService, :vcr do
         expect(error).to eq "You have chosen a quantity that exceeds what is available."
       end
     end
+
+    # The receiver's row of a gift is a $0 row on the gifter's ip_address. Guests behind the same
+    # NAT who took the product for free too often have already written a product/ip_address block,
+    # and that block used to refuse the receiver's row and so fail a paid gift before the charge.
+    context "when guest free downloads have blocked the product on the gifter's ip_address" do
+      let(:blocked_ip_address) { "0.0.0.0" }
+      let!(:free_download_code) { create(:offer_code, products: [product], amount_cents: nil, amount_percentage: 100) }
+
+      def guest_free_download(email)
+        guest_params = {
+          purchase: {
+            email:,
+            quantity: 1,
+            perceived_price_cents: 0,
+            discount_code: free_download_code.code,
+            ip_address: blocked_ip_address,
+            session_id: "a107d0b7ab5ab3c1eeb7d3aaf9792977",
+            is_mobile: false,
+            browser_guid: SecureRandom.uuid,
+          }
+        }
+        Purchase::CreateService.new(product:, params: guest_params).perform
+      end
+
+      # A successful paid row must carry a merchant account (Purchase#financial_transaction_validation),
+      # and the charge path falls back to the seeded Gumroad Stripe account, which an unseeded test
+      # database lacks. Same guard as the model spec's paid-gifter fixture.
+      before do
+        MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id) ||
+          create(:merchant_account, user: nil, charge_processor_id: StripeChargeProcessor.charge_processor_id)
+      end
+
+      before do
+        3.times do |index|
+          purchase, error = guest_free_download("guest-#{index}@example.com")
+
+          expect(error).to be_nil
+          expect(purchase).to be_successful
+          expect(purchase.price_cents).to eq 0
+          expect(purchase.purchaser).to be_nil
+        end
+
+        expect(PlatformBlock.product_ip_address.active.find_by(object_value: "#{product.id}:#{blocked_ip_address}")).to be_present
+        expect(PlatformBlock.ip_address.active).to be_empty
+        expect(PlatformBlock.product.active).to be_empty
+      end
+
+      it "still refuses a fourth guest free download from that ip_address" do
+        purchase, error = guest_free_download("guest-3@example.com")
+
+        expect(error).to eq "The transaction could not complete."
+        expect(purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+        expect(purchase.owner_sign_in_lifts_product_block?).to be true
+        expect(purchase).not_to be_successful
+      end
+
+      # The only example here that reaches Stripe. It is the baseline `gift_params` charge, so it
+      # replays that example's cassette instead of recording a new one.
+      it "completes a paid gift from that ip_address, including the receiver's free row, without refreshing the block",
+         vcr: { cassette_name: "Purchase_CreateService/when_purchase_is_a_gift/creates_a_giftee_and_a_gifter_purchase_successfully_if_user_with_giftee_email_doesn_t_exist" } do
+        expect(gift_params[:purchase][:ip_address]).to eq blocked_ip_address
+        block = PlatformBlock.product_ip_address.active.find_by!(object_value: "#{product.id}:#{blocked_ip_address}")
+        blocked_at = block.blocked_at
+
+        purchase, error = Purchase::CreateService.new(product:, params: gift_params).perform
+
+        expect(error).to be_nil
+        expect(purchase).to be_successful
+        expect(purchase.price_cents).to eq price
+        expect(purchase.ip_address).to eq blocked_ip_address
+
+        gift = purchase.gift_given
+        expect(gift).to be_successful
+
+        giftee_purchase = gift.giftee_purchase
+        expect(giftee_purchase.purchase_state).to eq "gift_receiver_purchase_successful"
+        expect(giftee_purchase.ip_address).to eq blocked_ip_address
+        expect(giftee_purchase.price_cents).to eq 0
+        expect(giftee_purchase.error_code).to be_nil
+
+        expect(block.reload.blocked_at).to eq blocked_at
+        expect(PlatformBlock.product_ip_address.active.count).to eq 1
+      end
+
+      it "still refuses a gift taken for free with the 100%-off code from that ip_address" do
+        # Built standalone, like `guest_free_download`, rather than from `gift_params`: evaluating
+        # `gift_params` evaluates `params`, whose chargeable calls Stripe and would need a cassette.
+        free_gift_params = {
+          purchase: {
+            email: "gifter@gumroad.com",
+            quantity: 1,
+            perceived_price_cents: 0,
+            discount_code: free_download_code.code,
+            ip_address: blocked_ip_address,
+            session_id: "a107d0b7ab5ab3c1eeb7d3aaf9792977",
+            is_mobile: false,
+            browser_guid: SecureRandom.uuid,
+          },
+          is_gift: "true",
+          gift: {
+            gifter_email: "gifter@gumroad.com",
+            giftee_email: "giftee@gumroad.com",
+            gift_note: "Happy birthday!",
+          },
+          custom_fields: [
+            { id: country_field.external_id, value: "Brazil" },
+            { id: zip_field.external_id, value: "123456" }
+          ]
+        }
+
+        purchase, error = Purchase::CreateService.new(product:, params: free_gift_params).perform
+
+        expect(error).to eq "The transaction could not complete."
+        expect(purchase.price_cents).to eq 0
+        expect(purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+        expect(purchase.owner_sign_in_lifts_product_block?).to be false
+        expect(purchase).not_to be_successful
+        expect(purchase.gift_given.state).to eq "failed"
+        expect(purchase.gift_given.giftee_purchase.purchase_state).to eq "gift_receiver_purchase_failed"
+      end
+    end
   end
 
   context "when purchase is a test purchase" do
@@ -3529,6 +3925,96 @@ describe Purchase::CreateService, :vcr do
         expect(purchase.purchase_state).to eq "test_successful"
         expect(purchase.succeeded_at).to be_present
       end.to change { Purchase.count }.by 1
+    end
+  end
+
+  # The counting rule in #block_fraudulent_free_purchases! already exempts the seller's own signed-in
+  # downloads, but enforcement used to hold them anyway once GUESTS on the same ip_address armed the
+  # block — refusing a seller checking delivery of their own $0 product from a shared network.
+  context "when guest free downloads have blocked the seller's free product on the seller's ip_address" do
+    let(:free_product) { create(:product, user:, price_cents: 0) }
+    let(:shared_ip_address) { "0.0.0.0" }
+
+    def free_download_params(email:)
+      {
+        purchase: {
+          email:,
+          quantity: 1,
+          perceived_price_cents: 0,
+          ip_address: shared_ip_address,
+          session_id: "a107d0b7ab5ab3c1eeb7d3aaf9792977",
+          is_mobile: false,
+          browser_guid: SecureRandom.uuid,
+        }
+      }
+    end
+
+    before do
+      3.times do |index|
+        purchase, error = Purchase::CreateService.new(product: free_product, params: free_download_params(email: "guest-#{index}@example.com")).perform
+
+        expect(error).to be_nil
+        expect(purchase).to be_successful
+        expect(purchase.purchaser).to be_nil
+      end
+
+      expect(PlatformBlock.product_ip_address.active.find_by(object_value: "#{free_product.id}:#{shared_ip_address}")).to be_present
+      expect(PlatformBlock.ip_address.active).to be_empty
+      expect(PlatformBlock.product.active).to be_empty
+    end
+
+    it "still refuses a fourth guest free download from that ip_address" do
+      purchase, error = Purchase::CreateService.new(product: free_product, params: free_download_params(email: "guest-3@example.com")).perform
+
+      expect(error).to eq "The transaction could not complete."
+      expect(purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+      expect(purchase.owner_sign_in_lifts_product_block?).to be true
+      expect(purchase).not_to be_successful
+    end
+
+    it "still refuses a guest free download that types in the seller's own email" do
+      purchase, error = Purchase::CreateService.new(product: free_product, params: free_download_params(email: user.email)).perform
+
+      expect(error).to eq "The transaction could not complete."
+      expect(purchase.purchaser).to be_nil
+      expect(purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+      expect(purchase.owner_sign_in_lifts_product_block?).to be true
+      expect(purchase).not_to be_successful
+    end
+
+    it "still refuses a guest free download that types in an existing non-seller account's email, and that account becomes the purchaser" do
+      other_user = create(:user)
+
+      purchase, error = Purchase::CreateService.new(product: free_product, params: free_download_params(email: other_user.email)).perform
+
+      expect(error).to eq "The transaction could not complete."
+      expect(purchase.purchaser).to eq other_user
+      expect(purchase.error_code).to eq PurchaseErrorCode::TEMPORARILY_BLOCKED_PRODUCT
+      expect(purchase.owner_sign_in_lifts_product_block?).to be true
+      expect(purchase).not_to be_successful
+    end
+
+    it "lets the signed-in seller download their own free product from that ip_address" do
+      purchase, error = Purchase::CreateService.new(product: free_product, params: free_download_params(email: user.email), buyer: user).perform
+
+      expect(error).to be_nil
+      expect(purchase.purchaser).to eq user
+      expect(purchase.ip_address).to eq shared_ip_address
+      expect(purchase.price_cents).to eq 0
+      expect(purchase.error_code).to be_nil
+      expect(purchase.purchase_state).to eq "test_successful"
+    end
+
+    it "does not refresh the block when letting the signed-in seller download" do
+      block = PlatformBlock.product_ip_address.active.find_by!(object_value: "#{free_product.id}:#{shared_ip_address}")
+      blocked_at = block.blocked_at
+
+      purchase, error = Purchase::CreateService.new(product: free_product, params: free_download_params(email: user.email), buyer: user).perform
+
+      expect(error).to be_nil
+      expect(purchase.purchase_state).to eq "test_successful"
+      expect(block.reload.blocked_at).to eq blocked_at
+      expect(PlatformBlock.product_ip_address.active.count).to eq 1
     end
   end
 
@@ -3659,6 +4145,173 @@ describe Purchase::CreateService, :vcr do
       expect(purchase.error_code).to eq "offer_code_invalid"
       expect(purchase.offer_code).to be_nil
       expect(purchase.purchase_offer_code_discount).to be_nil
+    end
+
+    describe "on a gift checkout" do
+      let(:ownership_product) { create(:product, user:) }
+      let(:free_gift_params) do
+        gift_params = base_params.deep_dup
+        gift_params[:is_gift] = "true"
+        gift_params[:gift] = { gifter_email: email, giftee_email: "giftee@example.com" }
+        gift_params[:purchase][:perceived_price_cents] = 0
+        gift_params
+      end
+
+      before do
+        create(:purchase, purchaser: buyer, link: ownership_product, seller: user, price_cents: ownership_product.price_cents).update_column(:created_at, 2.months.ago)
+      end
+
+      it "rejects an existing-customer discount even for a qualifying buyer" do
+        offer_code = create(:offer_code, products: [product], ownership_products: [ownership_product],
+                                         existing_customers_only: true, amount_cents: nil, amount_percentage: 100)
+        free_gift_params[:purchase][:discount_code] = offer_code.code
+
+        purchase, error = Purchase::CreateService.new(product:, params: free_gift_params, buyer:).perform
+
+        expect(error).to eq "Sorry, this discount code is for existing customers and can't be used on a gift."
+        expect(purchase.purchase_state).to eq "failed"
+        expect(purchase.error_code).to eq "offer_code_invalid"
+        expect(purchase.offer_code).to be_nil
+        expect(purchase.purchase_offer_code_discount).to be_nil
+        expect(Gift.where(link: product).successful).to be_empty
+      end
+
+      it "prices a tiered discount at its zero-month tier, not the buyer's ownership tier" do
+        offer_code = create(:tiered_offer_code, products: [product], ownership_products: [ownership_product],
+                                                ownership_duration_tiers: [{ "months" => 0, "amount_percentage" => 50 }, { "months" => 1, "amount_percentage" => 100 }])
+        free_gift_params[:purchase][:discount_code] = offer_code.code
+
+        purchase, error = Purchase::CreateService.new(product:, params: free_gift_params, buyer:).perform
+
+        # The owner tier would make the gift free; the zero-month tier prices it at half, so the
+        # free checkout the client asked for is refused as a price change.
+        expect(error).to eq "The price just changed! Refresh the page for the updated price."
+        expect(purchase.price_cents).to eq 300
+        expect(purchase.purchase_offer_code_discount.offer_code_amount).to eq 50
+      end
+
+      it "still applies a code that is open to everyone" do
+        offer_code = create(:offer_code, products: [product], amount_cents: nil, amount_percentage: 100)
+        free_gift_params[:purchase][:discount_code] = offer_code.code
+
+        purchase, error = Purchase::CreateService.new(product:, params: free_gift_params, buyer:).perform
+
+        expect(error).to be_nil
+        expect(purchase).to be_successful
+        expect(purchase.is_gift_sender_purchase).to be true
+        expect(purchase.price_cents).to eq 0
+        expect(purchase.offer_code).to eq offer_code
+      end
+    end
+
+    it "applies a new-customers-only discount for an authenticated buyer with no purchase history" do
+      offer_code = create(:offer_code,
+                          products: [product],
+                          new_customers_only: true,
+                          amount_cents: nil,
+                          amount_percentage: 100)
+      free_params = base_params.deep_dup
+
+      free_params[:purchase].merge!(
+        email: buyer.email,
+        discount_code: offer_code.code,
+        perceived_price_cents: 0,
+      )
+
+      purchase, _ = Purchase::CreateService.new(product:, params: free_params, buyer:).perform
+
+      expect(purchase).to be_successful
+      expect(purchase.price_cents).to eq 0
+      expect(purchase.offer_code).to eq offer_code
+      expect(purchase.purchase_offer_code_discount.offer_code_amount).to eq 100
+      expect(purchase.purchase_offer_code_discount.offer_code_is_percent).to eq true
+    end
+
+    it "rejects a new-customers-only discount for an authenticated buyer who has already purchased" do
+      prior_product = create(:product, user:, price_cents: 100)
+      create(:purchase, purchaser: buyer, link: prior_product, seller: user, purchase_state: "not_charged",
+                        price_cents: prior_product.price_cents)
+      offer_code = create(:offer_code,
+                          products: [product],
+                          new_customers_only: true,
+                          amount_cents: nil,
+                          amount_percentage: 100)
+      free_params = base_params.deep_dup
+
+      free_params[:purchase].merge!(
+        email: buyer.email,
+        discount_code: offer_code.code,
+        perceived_price_cents: 0,
+      )
+
+      purchase, error = Purchase::CreateService.new(product:, params: free_params, buyer:).perform
+
+      expect(error).to eq "This code is only for new customers of this store. The account or email used for this order has a previous purchase."
+      expect(purchase.purchase_state).to eq "failed"
+      expect(purchase.error_code).to eq "offer_code_invalid"
+      expect(purchase.offer_code).to be_nil
+      expect(purchase.purchase_offer_code_discount).to be_nil
+    end
+
+    context "when the buyer checks out as a guest" do
+      let(:email) { "first.time@example.com" }
+      let(:offer_code) { create(:offer_code, :for_new_customers, products: [product], amount_cents: nil, amount_percentage: 100) }
+      let(:free_params) do
+        base_params.deep_dup.tap { _1[:purchase].merge!(discount_code: offer_code.code, perceived_price_cents: 0) }
+      end
+
+      it "applies a new-customers-only discount for an email that has never bought from the seller" do
+        purchase, error = Purchase::CreateService.new(product:, params: free_params).perform
+
+        expect(error).to be_nil
+        expect(purchase).to be_successful
+        expect(purchase.offer_code).to eq offer_code
+        expect(purchase.price_cents).to eq 0
+      end
+
+      it "rejects an email that bought another product from the seller, whatever its case" do
+        create(:purchase, link: create(:product, user:), purchaser: nil, email: "First.Time@Example.com")
+
+        purchase, error = Purchase::CreateService.new(product:, params: free_params).perform
+
+        expect(error).to eq "This code is only for new customers of this store. The account or email used for this order has a previous purchase."
+        expect(purchase.purchase_state).to eq "failed"
+        expect(purchase.error_code).to eq "offer_code_invalid"
+      end
+
+      it "does not count the seller's other customers or other sellers' sales" do
+        create(:purchase, link: create(:product, user:), purchaser: nil, email: "someone.else@example.com")
+        create(:purchase, link: create(:product), purchaser: nil, email:)
+
+        purchase, error = Purchase::CreateService.new(product:, params: free_params).perform
+
+        expect(error).to be_nil
+        expect(purchase).to be_successful
+      end
+    end
+
+    it "rejects a signed-in buyer whose account already bought from the seller under another checkout email" do
+      signed_in_buyer = create(:user, email: "account.holder@example.com")
+      create(:purchase, link: create(:product, user:), purchaser: signed_in_buyer, email: "old.inbox@example.com")
+      offer_code = create(:offer_code, :for_new_customers, products: [product], amount_cents: nil, amount_percentage: 100)
+      free_params = base_params.deep_dup
+      free_params[:purchase].merge!(email: "fresh.inbox@example.com", discount_code: offer_code.code, perceived_price_cents: 0)
+
+      _purchase, error = Purchase::CreateService.new(product:, params: free_params, buyer: signed_in_buyer).perform
+
+      expect(error).to eq "This code is only for new customers of this store. The account or email used for this order has a previous purchase."
+    end
+
+    it "rejects a signed-in buyer whose checkout email already bought from the seller as a guest" do
+      signed_in_buyer = create(:user, email: "account.holder@example.com")
+      create(:purchase, link: create(:product, user:), purchaser: nil, email: "Guest.Inbox@Example.com")
+      offer_code = create(:offer_code, :for_new_customers, products: [product], amount_cents: nil, amount_percentage: 100)
+      free_params = base_params.deep_dup
+      free_params[:purchase].merge!(email: "guest.inbox@example.com", discount_code: offer_code.code, perceived_price_cents: 0)
+
+      _purchase, error = Purchase::CreateService.new(product:, params: free_params, buyer: signed_in_buyer).perform
+
+      expect(error).to eq "This code is only for new customers of this store. The account or email used for this order has a previous purchase."
     end
 
     it "allows purchases with offer codes in different currencies" do
@@ -3897,6 +4550,152 @@ describe Purchase::CreateService, :vcr do
 
         expect(error).to eq "You have already paid for this product. It has been emailed to you. Do you want to buy it again?"
       end.not_to change { Purchase.count }
+    end
+
+    context "when an earlier attempt is unfinished with no processor status" do
+      def create_prior(purchase_state:, created_at:)
+        create(:purchase, link: product, email:, ip_address: "0.0.0.0", purchase_state:, stripe_status: nil, created_at:)
+      end
+
+      it "blocks a retry past the 3-minute window" do
+        create_prior(purchase_state: "in_progress", created_at: 5.minutes.ago)
+
+        expect do
+          _, error = Purchase::CreateService.new(product:, params:).perform
+
+          expect(error).to eq "You have already attempted to purchase this product. We will email you shortly if the purchase is successful."
+        end.not_to change { Purchase.successful.count }
+      end
+
+      it "still blocks it when the buyer confirms a repeat purchase" do
+        create_prior(purchase_state: "in_progress", created_at: 14.minutes.ago)
+        params[:purchase][:confirmed_duplicate_purchase] = true
+
+        _, error = Purchase::CreateService.new(product:, params:).perform
+
+        expect(error).to eq "You have already attempted to purchase this product. We will email you shortly if the purchase is successful."
+      end
+
+      it "allows the purchase once #{"15 minutes"} have passed" do
+        create_prior(purchase_state: "in_progress", created_at: 16.minutes.ago)
+
+        expect do
+          _, error = Purchase::CreateService.new(product:, params:).perform
+
+          expect(error).to be_nil
+        end.to change { Purchase.successful.count }.by(1)
+      end
+
+      it "keeps the 3-minute window for a successful prior" do
+        create_prior(purchase_state: "successful", created_at: 5.minutes.ago)
+
+        expect do
+          _, error = Purchase::CreateService.new(product:, params:).perform
+
+          expect(error).to be_nil
+        end.to change { Purchase.successful.count }.by(1)
+      end
+    end
+
+    context "when an unfinished earlier attempt has a payment intent" do
+      let(:in_progress_error) { "You have already attempted to purchase this product. We will email you shortly if the purchase is successful." }
+      let!(:prior) do
+        purchase = create(:purchase, link: product, email:, ip_address: "0.0.0.0", purchase_state: "in_progress",
+                                     stripe_transaction_id: nil, merchant_account: MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id),
+                                     charge_processor_id: StripeChargeProcessor.charge_processor_id, created_at: 5.minutes.ago)
+        purchase.create_processor_payment_intent!(intent_id: "pi_prior")
+        purchase
+      end
+
+      def stub_intent(status:, last_payment_error: nil, next_action: nil)
+        payment_intent = Stripe::PaymentIntent.construct_from(id: "pi_prior", status:, last_payment_error:, next_action:)
+        allow(ChargeProcessor).to receive(:get_charge_intent).and_call_original
+        allow(ChargeProcessor).to receive(:get_charge_intent).with(anything, "pi_prior")
+                                                             .and_return(instance_double(StripeChargeIntent, payment_intent:))
+      end
+
+      it "fails a prior whose intent was declined, records the decline, cancels the intent, and lets the retry through" do
+        stub_intent(status: "requires_payment_method", last_payment_error: { type: "invalid_request_error", code: "payment_intent_authentication_failure" })
+        expect(ChargeProcessor).to receive(:cancel_payment_intent!).with(prior.merchant_account, "pi_prior")
+
+        expect do
+          _, error = Purchase::CreateService.new(product:, params:).perform
+
+          expect(error).to be_nil
+        end.to change { Purchase.successful.count }.by(1)
+
+        expect(prior.reload).to be_failed
+        expect(prior.stripe_error_code).to eq "payment_intent_authentication_failure"
+      end
+
+      it "fails the other purchases funded by the same declined cart intent" do
+        sibling = create(:purchase, email:, purchase_state: "in_progress", stripe_transaction_id: nil,
+                                    merchant_account: prior.merchant_account, charge_processor_id: StripeChargeProcessor.charge_processor_id)
+        sibling.create_processor_payment_intent!(intent_id: "pi_prior")
+        charge = create(:charge, merchant_account: prior.merchant_account, stripe_payment_intent_id: "pi_prior", client_confirmed: true)
+        charge.purchases << prior << sibling
+        stub_intent(status: "requires_payment_method", last_payment_error: { type: "card_error", code: "card_declined", decline_code: "generic_decline" })
+        allow(ChargeProcessor).to receive(:cancel_payment_intent!)
+
+        _, error = Purchase::CreateService.new(product:, params:).perform
+
+        expect(error).to be_nil
+        expect(prior.reload).to be_failed
+        expect(sibling.reload).to be_failed
+        expect(sibling.stripe_error_code).to eq "card_declined_generic_decline"
+      end
+
+      it "keeps blocking while the intent awaits authentication" do
+        stub_intent(status: "requires_action", next_action: { type: "use_stripe_sdk" }, last_payment_error: { type: "card_error", code: "card_declined" })
+        expect(ChargeProcessor).not_to receive(:cancel_payment_intent!)
+
+        _, error = Purchase::CreateService.new(product:, params:).perform
+
+        expect(error).to eq in_progress_error
+        expect(prior.reload).to be_in_progress
+      end
+
+      it "keeps blocking while the intent is processing" do
+        stub_intent(status: "processing", last_payment_error: { type: "card_error", code: "card_declined" })
+        expect(ChargeProcessor).not_to receive(:cancel_payment_intent!)
+
+        _, error = Purchase::CreateService.new(product:, params:).perform
+
+        expect(error).to eq in_progress_error
+        expect(prior.reload).to be_in_progress
+      end
+
+      it "keeps blocking a requires_payment_method intent that was never attempted" do
+        stub_intent(status: "requires_payment_method")
+        expect(ChargeProcessor).not_to receive(:cancel_payment_intent!)
+
+        _, error = Purchase::CreateService.new(product:, params:).perform
+
+        expect(error).to eq in_progress_error
+        expect(prior.reload).to be_in_progress
+      end
+
+      it "keeps blocking when the intent cannot be read" do
+        allow(ChargeProcessor).to receive(:get_charge_intent).and_call_original
+        allow(ChargeProcessor).to receive(:get_charge_intent).with(anything, "pi_prior")
+                                                             .and_raise(ChargeProcessorUnavailableError)
+
+        _, error = Purchase::CreateService.new(product:, params:).perform
+
+        expect(error).to eq in_progress_error
+        expect(prior.reload).to be_in_progress
+      end
+
+      it "keeps blocking when the declined intent cannot be canceled" do
+        stub_intent(status: "requires_payment_method", last_payment_error: { type: "card_error", code: "card_declined" })
+        allow(ChargeProcessor).to receive(:cancel_payment_intent!).and_raise(ChargeProcessorInvalidRequestError)
+
+        _, error = Purchase::CreateService.new(product:, params:).perform
+
+        expect(error).to eq in_progress_error
+        expect(prior.reload).to be_in_progress
+        expect(prior.stripe_error_code).to be_nil
+      end
     end
   end
 
@@ -4596,6 +5395,11 @@ describe Purchase::CreateService, :vcr do
   end
 
   describe "existing subscription handling" do
+    # Cassettes recorded by existing examples in this block. Examples that make the same requests replay
+    # them rather than carrying their own copy: a lone payment-method request, or a new membership charge.
+    setup_cassette = "Purchase_CreateService/existing_subscription_handling/when_buyer_has_a_restartable_subscription/restarts_the_subscription_and_returns_the_original_purchase"
+    new_purchase_cassette = "Purchase_CreateService/existing_subscription_handling/when_buyer_has_an_abandoned_in-progress_membership_purchase/allows_the_purchase"
+
     let(:membership_product) { create(:membership_product, user:, price_cents: price) }
     let(:membership_params) do
       bp = base_params.deep_dup
@@ -4694,15 +5498,102 @@ describe Purchase::CreateService, :vcr do
         )
       end
 
+      let(:restart_params) { membership_params.merge(restart_intent: Checkout::RestartIntentToken.issue(product: membership_product, buyer:)) }
+
+      %i[signed_in guest].each do |mode|
+        it "stops a free trial checkout before a paid restart (#{mode})", vcr: { cassette_name: setup_cassette } do
+          travel 2.months
+          expect(subscription).to be_overdue_for_charge
+          membership_product.update!(free_trial_enabled: true, free_trial_duration_amount: 1, free_trial_duration_unit: :week)
+          customer = buyer if mode == :signed_in
+          params = membership_params.merge(
+            restart_intent: Checkout::RestartIntentToken.issue(product: membership_product, buyer: customer),
+            perceived_free_trial_duration: { amount: 1, unit: "week" }
+          )
+          expect(Subscription::RestartAtCheckoutService).not_to receive(:new)
+
+          if mode == :guest
+            buyer.update_column(:email, "other@example.com")
+            mail = instance_double(ActionMailer::MessageDelivery)
+            expect(CustomerMailer).to receive(:subscription_magic_link).with(subscription.id, subscription.original_purchase.email).and_return(mail)
+            expect(mail).to receive(:deliver_later).with(queue: "critical")
+          else
+            expect(CustomerMailer).not_to receive(:subscription_magic_link)
+          end
+
+          purchase, error = described_class.new(product: membership_product, params:, buyer: customer).perform
+
+          expect(purchase).to be_nil
+          expect(error).to include("You weren't charged for this membership.")
+          expect(error).to include("Check your email to review the price and restart.") if mode == :guest
+          expect(error).not_to include(subscription.external_id)
+          expect(subscription.reload.token_expires_at).to be_future if mode == :guest
+          expect(subscription.reload).not_to be_alive
+        end
+      end
+
       it "restarts the subscription and returns the original purchase" do
         updater_service = instance_double(Subscription::UpdaterService)
         allow(Subscription::UpdaterService).to receive(:new).and_return(updater_service)
         allow(updater_service).to receive(:perform).and_return({ success: true, success_message: "Membership restarted" })
 
-        purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params, buyer:).perform
+        purchase, error = Purchase::CreateService.new(product: membership_product, params: restart_params, buyer:).perform
 
         expect(error).to be_nil
         expect(purchase).to eq(subscription.original_purchase)
+      end
+
+      context "without a restart intent" do
+        it "refuses the line before restarting or creating a new subscription", vcr: { cassette_name: setup_cassette } do
+          expect(Subscription::UpdaterService).not_to receive(:new)
+
+          expect do
+            purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params, buyer:).perform
+
+            expect(purchase).to be_nil
+            expect(error).to eq(Purchase::CreateService.restart_not_requested_message(membership_product))
+          end.not_to change { [Purchase.count, Subscription.count] }
+
+          expect(subscription.reload.deactivated_at).to be_present
+        end
+
+        it "logs the refusal without reporting to Sentry", vcr: { cassette_name: setup_cassette } do
+          expect(ErrorNotifier).not_to receive(:notify)
+          allow(Rails.logger).to receive(:info).and_call_original
+
+          Purchase::CreateService.new(product: membership_product, params: membership_params, buyer:).perform
+
+          expect(Rails.logger).to have_received(:info).with(/Refused cart checkout of lapsed membership: subscription_id=#{subscription.id} product_id=#{membership_product.id}/)
+        end
+
+        it "still buys a new subscription when the buyer explicitly asks for one", vcr: { cassette_name: new_purchase_cassette } do
+          expect(Subscription::UpdaterService).not_to receive(:new)
+
+          purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params.merge(force_new_subscription: true), buyer:).perform
+
+          expect(error).to be_nil
+          expect(purchase).to be_present
+          expect(purchase.subscription).not_to eq(subscription)
+        end
+      end
+
+      it "refuses an intent from before the subscription was cancelled", vcr: { cassette_name: setup_cassette } do
+        stale_intent = travel_to(3.days.ago) { Checkout::RestartIntentToken.issue(product: membership_product, buyer:) }
+        expect(Subscription::UpdaterService).not_to receive(:new)
+
+        purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params.merge(restart_intent: stale_intent), buyer:).perform
+
+        expect(purchase).to be_nil
+        expect(error).to eq(Purchase::CreateService.restart_not_requested_message(membership_product))
+      end
+
+      it "refuses an intent issued to a different buyer", vcr: { cassette_name: setup_cassette } do
+        other_buyers_intent = Checkout::RestartIntentToken.issue(product: membership_product, buyer: create(:user))
+        expect(Subscription::UpdaterService).not_to receive(:new)
+
+        _, error = Purchase::CreateService.new(product: membership_product, params: membership_params.merge(restart_intent: other_buyers_intent), buyer:).perform
+
+        expect(error).to eq(Purchase::CreateService.restart_not_requested_message(membership_product))
       end
 
       it "returns SCA data when the restart requires card action" do
@@ -4715,7 +5606,7 @@ describe Purchase::CreateService, :vcr do
                                                                  purchase: { id: "ext_id", stripe_connect_account_id: "acct_123" }
                                                                })
 
-        purchase, error, sca_response = Purchase::CreateService.new(product: membership_product, params: membership_params, buyer:).perform
+        purchase, error, sca_response = Purchase::CreateService.new(product: membership_product, params: restart_params, buyer:).perform
 
         expect(purchase).to be_nil
         expect(error).to be_nil
@@ -4724,6 +5615,147 @@ describe Purchase::CreateService, :vcr do
           client_secret: "pi_123_secret_456",
           purchase: { id: "ext_id", stripe_connect_account_id: "acct_123" }
         )
+      end
+
+      context "when the product has a free trial" do
+        let(:trial_params) { { perceived_free_trial_duration: { unit: "week", amount: 1 } } }
+
+        before { membership_product.update!(free_trial_enabled: true, free_trial_duration_amount: 1, free_trial_duration_unit: :week) }
+
+        it "rejects a quote without a trial when the buyer still has paid time", vcr: { cassette_name: setup_cassette } do
+          expect(subscription).not_to be_overdue_for_charge
+          expect(Subscription::UpdaterService).not_to receive(:new)
+
+          _, error = Purchase::CreateService.new(product: membership_product, params: restart_params, buyer:).perform
+
+          expect(error).to eq("Invalid free trial information provided. Please try again.")
+        end
+
+        it "restarts at once from a checkout that quoted the restart without the trial", vcr: { cassette_name: setup_cassette } do
+          travel 2.months
+          expect(subscription).to be_overdue_for_charge
+          updater_service = instance_double(Subscription::UpdaterService)
+          allow(Subscription::UpdaterService).to receive(:new).and_return(updater_service)
+          allow(updater_service).to receive(:perform).and_return({ success: true, success_message: "Membership restarted" })
+
+          purchase, error = Purchase::CreateService.new(product: membership_product, params: restart_params, buyer:).perform
+
+          expect(error).to be_nil
+          expect(purchase).to eq(subscription.original_purchase)
+        end
+
+        it "still requires the trial quote from a buyer whose lapsed membership cannot be restarted", vcr: { cassette_name: setup_cassette } do
+          subscription.update!(cancelled_by_admin: true)
+
+          _, error = Purchase::CreateService.new(product: membership_product, params: restart_params, buyer:).perform
+
+          expect(error).to eq("Invalid free trial information provided. Please try again.")
+        end
+      end
+    end
+
+    context "when the only subscription is not restartable" do
+      def refused_and_nothing_charged(params)
+        expect(Subscription::UpdaterService).not_to receive(:new)
+
+        expect do
+          purchase, error = Purchase::CreateService.new(product: membership_product, params:, buyer:).perform
+
+          expect(purchase).to be_nil
+          expect(error).to eq(Purchase::CreateService.restart_not_requested_message(membership_product))
+        end.not_to change { [Purchase.count, Subscription.count] }
+      end
+
+      context "because it ended" do
+        let!(:subscription) { create_subscription_for(product: membership_product, purchaser: buyer, email: email, ended_at: 1.day.ago, deactivated_at: 1.day.ago) }
+
+        it "refuses a stale line instead of buying a new subscription", vcr: { cassette_name: setup_cassette } do
+          refused_and_nothing_charged(membership_params)
+        end
+
+        it "lets the buyer start a new subscription from the product page", vcr: { cassette_name: new_purchase_cassette } do
+          intent = Checkout::RestartIntentToken.issue(product: membership_product, buyer:)
+
+          purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params.merge(restart_intent: intent), buyer:).perform
+
+          expect(error).to be_nil
+          expect(purchase.subscription).not_to eq(subscription)
+        end
+
+        it "lets a signed-in buyer pick a new subscription explicitly with force_new_subscription", vcr: { cassette_name: new_purchase_cassette } do
+          purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params.merge(force_new_subscription: true), buyer:).perform
+
+          expect(error).to be_nil
+          expect(purchase.subscription).not_to eq(subscription)
+        end
+
+        it "refuses an intent issued before the subscription ended", vcr: { cassette_name: setup_cassette } do
+          subscription.update!(ended_at: 1.minute.ago, deactivated_at: 1.minute.ago)
+          intent = travel_to(1.hour.ago) { Checkout::RestartIntentToken.issue(product: membership_product, buyer:) }
+
+          refused_and_nothing_charged(membership_params.merge(restart_intent: intent))
+        end
+      end
+
+      context "because an admin cancelled it" do
+        let!(:subscription) { create_subscription_for(product: membership_product, purchaser: buyer, email: email, cancelled_at: 1.day.ago, cancelled_by_admin: true, deactivated_at: 1.day.ago) }
+
+        it "refuses a stale line instead of buying a new subscription", vcr: { cassette_name: setup_cassette } do
+          refused_and_nothing_charged(membership_params)
+        end
+
+        it "never restarts the barred subscription even with a fresh intent", vcr: { cassette_name: new_purchase_cassette } do
+          expect(Subscription::UpdaterService).not_to receive(:new)
+          intent = Checkout::RestartIntentToken.issue(product: membership_product, buyer:)
+
+          Purchase::CreateService.new(product: membership_product, params: membership_params.merge(restart_intent: intent), buyer:).perform
+
+          expect(subscription.reload.deactivated_at).to be_present
+          expect(subscription.cancelled_by_admin?).to be true
+        end
+      end
+
+      context "for a logged-out email" do
+        let!(:subscription) { create_subscription_for(product: membership_product, purchaser: create(:user), email: email, ended_at: 1.day.ago, deactivated_at: 1.day.ago) }
+
+        it "refuses a stale line, even with force_new_subscription", vcr: { cassette_name: setup_cassette } do
+          expect(Subscription::UpdaterService).not_to receive(:new)
+
+          purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params.merge(force_new_subscription: true)).perform
+
+          expect(purchase).to be_nil
+          expect(error).to eq(Purchase::CreateService.restart_not_requested_message(membership_product))
+        end
+      end
+    end
+
+    context "when a newer subscription is active and an older one is deactivated" do
+      let!(:old_subscription) { create_subscription_for(product: membership_product, purchaser: buyer, email: email, cancelled_at: 3.days.ago, deactivated_at: 3.days.ago) }
+      let!(:active_subscription) { create_subscription_for(product: membership_product, purchaser: buyer, email: email) }
+
+      it "returns the already-subscribed error, not the stale-line refusal, and never restarts the old one", vcr: { cassette_name: setup_cassette } do
+        expect(Subscription::UpdaterService).not_to receive(:new)
+
+        purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params, buyer:).perform
+
+        expect(purchase).to be_nil
+        expect(error).to eq("You already have an active subscription to this membership. Visit your Library to manage it.")
+      end
+    end
+
+    context "when an older subscription is restartable and a newer one ended after the buyer arrived" do
+      let!(:restartable) { create_subscription_for(product: membership_product, purchaser: buyer, email: email, cancelled_at: 5.days.ago, deactivated_at: 5.days.ago) }
+
+      it "refuses the restart because the intent predates the latest deactivation", vcr: { cassette_name: setup_cassette } do
+        intent = Checkout::RestartIntentToken.issue(product: membership_product, buyer:)
+        travel_to(1.minute.from_now) do
+          create_subscription_for(product: membership_product, purchaser: buyer, email: email, ended_at: Time.current, deactivated_at: Time.current)
+          expect(Subscription::UpdaterService).not_to receive(:new)
+
+          _, error = Purchase::CreateService.new(product: membership_product, params: membership_params.merge(restart_intent: intent), buyer:).perform
+
+          expect(error).to eq(Purchase::CreateService.restart_not_requested_message(membership_product))
+        end
       end
     end
 
@@ -4790,11 +5822,58 @@ describe Purchase::CreateService, :vcr do
         updater_service = instance_double(Subscription::UpdaterService)
         allow(Subscription::UpdaterService).to receive(:new).and_return(updater_service)
         allow(updater_service).to receive(:perform).and_return({ success: true, success_message: "Membership restarted" })
+        restart_intent = Checkout::RestartIntentToken.issue(product: membership_product, buyer: nil)
 
-        purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params).perform
+        purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params.merge(restart_intent:)).perform
 
         expect(error).to be_nil
         expect(purchase).to eq(subscription.original_purchase)
+      end
+
+      it "refuses the restart without a restart intent", vcr: { cassette_name: setup_cassette } do
+        expect(Subscription::UpdaterService).not_to receive(:new)
+
+        purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params).perform
+
+        expect(purchase).to be_nil
+        expect(error).to eq(Purchase::CreateService.restart_not_requested_message(membership_product))
+      end
+
+      it "refuses the restart even when force_new_subscription is sent, because only a signed-in buyer can skip the check", vcr: { cassette_name: setup_cassette } do
+        expect(Subscription::UpdaterService).not_to receive(:new)
+
+        purchase, error = Purchase::CreateService.new(product: membership_product, params: membership_params.merge(force_new_subscription: true)).perform
+
+        expect(purchase).to be_nil
+        expect(error).to eq(Purchase::CreateService.restart_not_requested_message(membership_product))
+      end
+
+      it "refuses a signed-in buyer's intent when the checkout is a guest checkout", vcr: { cassette_name: setup_cassette } do
+        expect(Subscription::UpdaterService).not_to receive(:new)
+        signed_in_intent = Checkout::RestartIntentToken.issue(product: membership_product, buyer: create(:user))
+
+        _, error = Purchase::CreateService.new(product: membership_product, params: membership_params.merge(restart_intent: signed_in_intent)).perform
+
+        expect(error).to eq(Purchase::CreateService.restart_not_requested_message(membership_product))
+      end
+
+      context "when the product has a free trial" do
+        let(:guest_trial_params) do
+          membership_params.merge(
+            restart_intent: Checkout::RestartIntentToken.issue(product: membership_product, buyer: nil),
+            perceived_free_trial_duration: { unit: "week", amount: 1 }
+          )
+        end
+
+        before { membership_product.update!(free_trial_enabled: true, free_trial_duration_amount: 1, free_trial_duration_unit: :week) }
+
+        it "refuses a guest checkout that left out the trial quote", vcr: { cassette_name: setup_cassette } do
+          expect(Subscription::UpdaterService).not_to receive(:new)
+
+          _, error = Purchase::CreateService.new(product: membership_product, params: guest_trial_params.except(:perceived_free_trial_duration)).perform
+
+          expect(error).to eq("Invalid free trial information provided. Please try again.")
+        end
       end
     end
 
@@ -4897,6 +5976,80 @@ describe Purchase::CreateService, :vcr do
     end
   end
 
+  # A $0-base product with a priced version can carry pay-what-you-want: the amount box floor
+  # is the SELECTED version's total (`minimum_paid_price_cents` = base + that variant's
+  # price_difference_cents), so a $0 name cannot buy the priced version.
+  describe "pay what you want on a $0-base product with a priced version" do
+    let(:pwyw_product) do
+      product = create(:product, price_cents: 0)
+      category = create(:variant_category, title: "versions", link: product)
+      category.variants.create!(name: "Free Version", price_difference_cents: 0)
+      category.variants.create!(name: "Full Version", price_difference_cents: 10_00)
+      # What the editor saves when the seller flips the switch: nothing rewrites the column
+      # on save any more, so the seller's word is what checkout sees.
+      product.update_column(:customizable_price, true)
+      product.reload
+    end
+    let(:free_version) { pwyw_product.alive_variants.find_by!(name: "Free Version") }
+    let(:priced_version) { pwyw_product.alive_variants.find_by!(name: "Full Version") }
+
+    def name_a_price(product, variant, named_price_cents)
+      params = {
+        purchase: {
+          email: "buyer@gumroad.com",
+          quantity: 1,
+          perceived_price_cents: named_price_cents,
+          price_range: format("%.2f", named_price_cents / 100.0),
+          ip_address: "0.0.0.0",
+          session_id: "a107d0b7ab5ab3c1eeb7d3aaf9792977",
+          is_mobile: false,
+        },
+        variants: [variant.external_id],
+      }
+      Purchase::CreateService.new(product:, params:).perform
+    end
+
+    it "floors the named price at the selected version's total" do
+      purchase = build(:purchase, link: pwyw_product, seller: pwyw_product.user)
+      purchase.variant_attributes = [priced_version]
+      expect(purchase.minimum_paid_price_cents).to eq 10_00
+
+      purchase = build(:purchase, link: pwyw_product, seller: pwyw_product.user)
+      purchase.variant_attributes = [free_version]
+      expect(purchase.minimum_paid_price_cents).to eq 0
+    end
+
+    it "rejects a $0 name on the priced version" do
+      purchase, error = name_a_price(pwyw_product, priced_version, 0)
+
+      expect(error).to eq "Please enter an amount greater than or equal to the minimum."
+      expect(purchase.error_code).to eq PurchaseErrorCode::PRICE_CENTS_TOO_LOW
+      expect(purchase.purchase_state).to eq "failed"
+    end
+
+    it "rejects a name below the priced version's total" do
+      purchase, _error = name_a_price(pwyw_product, priced_version, 5_00)
+
+      expect(purchase.error_code).to eq PurchaseErrorCode::PRICE_CENTS_TOO_LOW
+    end
+
+    it "lets a name at the priced version's total through the floor" do
+      purchase, _error = name_a_price(pwyw_product, priced_version, 10_00)
+
+      expect(purchase.displayed_price_cents).to eq 10_00
+      # Only the missing card stops it, which is the proof the floor admitted the amount.
+      expect(purchase.error_code).to eq PurchaseErrorCode::CREDIT_CARD_NOT_PROVIDED
+    end
+
+    it "still takes a $0 name on the free version" do
+      purchase, error = name_a_price(pwyw_product, free_version, 0)
+
+      expect(error).to be_nil
+      expect(purchase.purchase_state).to eq "successful"
+      expect(purchase.price_cents).to eq 0
+    end
+  end
+
   describe "payment flow analytics recording" do
     let(:payment_flow_params) do
       # `payment_details_source` + a Stripe payment param make
@@ -4938,6 +6091,32 @@ describe Purchase::CreateService, :vcr do
         expect(purchase.purchase_payment_flow).to be_nil
         expect(error).to be_present
       end
+    end
+  end
+
+  describe ".restart_not_requested_message" do
+    let(:membership_product) { create(:membership_product, user:) }
+
+    def anchors_in(message) = Nokogiri::HTML.fragment(message).css("a")
+
+    it "leads with the money result and links this product's canonical page" do
+      message = described_class.restart_not_requested_message(membership_product)
+
+      expect(Nokogiri::HTML.fragment(message).text).to eq("You weren't charged for this membership. To rejoin, visit its product page.")
+      expect(anchors_in(message).map { [_1.text, _1["href"], _1["target"], _1["rel"]] })
+        .to eq([["product page", membership_product.long_url, "_blank", "noopener noreferrer"]])
+    end
+
+    it "escapes the URL so it cannot add markup" do
+      hostile_url = %(https://seller.example.com/l/x?q="><script>alert(1)</script>&a=b)
+      allow(membership_product).to receive(:long_url).and_return(hostile_url)
+
+      message = described_class.restart_not_requested_message(membership_product)
+
+      expect(message).not_to include("<script")
+      expect(message).not_to include('"><')
+      expect(anchors_in(message).sole["href"]).to eq(hostile_url)
+      expect(Nokogiri::HTML.fragment(message).css("script")).to be_empty
     end
   end
 end

@@ -41,7 +41,10 @@ import {
   DeleteOfferCode,
   GetOfferCode,
   GetOfferCodes,
+  GetStoreOfferCode,
+  GetStoreOfferCodes,
   UpdateOfferCode,
+  UpdateStoreOfferCode,
 } from "$app/components/ApiDocumentation/Endpoints/OfferCodes";
 import { GetPayout, GetPayouts, GetUpcomingPayouts } from "$app/components/ApiDocumentation/Endpoints/Payouts";
 import { GetProductReviews } from "$app/components/ApiDocumentation/Endpoints/ProductReviews";
@@ -62,6 +65,7 @@ import {
   CreateResourceSubscription,
   DeleteResourceSubscription,
   GetResourceSubscriptions,
+  TestResourceSubscription,
 } from "$app/components/ApiDocumentation/Endpoints/ResourceSubscriptions";
 import {
   MarkSaleAsShipped,
@@ -77,10 +81,12 @@ import { GetTaxForms, DownloadTaxForm } from "$app/components/ApiDocumentation/E
 import { CreateThumbnail, DeleteThumbnail } from "$app/components/ApiDocumentation/Endpoints/Thumbnails";
 import {
   GetUser,
+  UpdateUser,
   GetUserCustomHtml,
   UpdateUserCustomHtml,
   PreviewUserCustomHtml,
 } from "$app/components/ApiDocumentation/Endpoints/User";
+import { GetUtmLinks } from "$app/components/ApiDocumentation/Endpoints/UtmLinks";
 import {
   CreateVariant,
   CreateVariantCategory,
@@ -208,11 +214,18 @@ export default function Api() {
               </ApiResource>
 
               <ApiResource name="Offer codes" id="offer-codes">
+                <GetStoreOfferCodes />
+                <GetStoreOfferCode />
+                <UpdateStoreOfferCode />
                 <GetOfferCodes />
                 <GetOfferCode />
                 <CreateOfferCode />
                 <UpdateOfferCode />
                 <DeleteOfferCode />
+              </ApiResource>
+
+              <ApiResource name="UTM links" id="utm-links">
+                <GetUtmLinks />
               </ApiResource>
 
               <ApiResource name="Emails" id="emails">
@@ -242,6 +255,7 @@ export default function Api() {
 
               <ApiResource name="User" id="user">
                 <GetUser />
+                <UpdateUser />
                 <GetUserCustomHtml />
                 <UpdateUserCustomHtml />
                 <PreviewUserCustomHtml />
@@ -259,6 +273,7 @@ export default function Api() {
               <ApiResource name="Resource subscriptions" id="resource-subscriptions">
                 <CreateResourceSubscription />
                 <GetResourceSubscriptions />
+                <TestResourceSubscription />
                 <DeleteResourceSubscription />
               </ApiResource>
 

@@ -236,7 +236,7 @@ describe("Checkout discounts page", type: :system, js: true) do
           click_on "New discount"
 
           find(:label, "Products").click
-          expect(page).to have_combo_box "Products", options: ["Product 2", "Membership"]
+          expect(page).to have_combo_box "Products", options: ["Product 2", "Membership", "Membership (First Tier)", "Membership (Second Tier)"]
         end
       end
 
@@ -394,7 +394,7 @@ describe("Checkout discounts page", type: :system, js: true) do
           choose "Fixed amount"
 
           find(:label, "Products").click
-          expect(page).to have_combo_box "Products", options: ["Product 1", "Product 2", "Membership", "Product 3"]
+          expect(page).to have_combo_box "Products", options: ["Product 1", "Product 2", "Membership", "Membership (First Tier)", "Membership (Second Tier)", "Product 3"]
           select_combo_box_option "Product 1", from: "Products"
           find(:label, "Products").click
           expect(page).to have_combo_box "Products", options: ["Product 2", "Membership", "Product 3"]
@@ -442,7 +442,7 @@ describe("Checkout discounts page", type: :system, js: true) do
           within_modal "Discount" do
             click_on "Edit"
           end
-          expect(page).to have_select("Currency", selected: "£", visible: false)
+          expect(page).to have_select("Currency", selected: "£ (British Pounds)", visible: false)
 
           expect(OfferCode.last.currency_type).to eq("gbp")
         end
@@ -538,6 +538,134 @@ describe("Checkout discounts page", type: :system, js: true) do
     end
 
     describe "ownership-based discounts" do
+      it "keeps a deleted option the buyer must have purchased when the picker changes" do
+        category = create(:variant_category, link: product2, title: "Edition")
+        signed = create(:variant, variant_category: category, name: "Signed")
+        retired = create(:variant, variant_category: category, name: "Retired")
+        offer_code2.update!(existing_customers_only: true, ownership_variants: [signed, retired])
+        retired.mark_deleted!
+
+        visit checkout_discounts_path
+        within(find(:table_row, { "Discount" => "Discount 2" })) { click_on "Edit" }
+
+        expect(page).to have_text("Product 2 (Signed)")
+        expect(page).to have_text("Product 2 (Retired, deleted)")
+        expect(page).to have_text("Buyers of a deleted option still qualify. Once removed, a deleted option can't be added back.")
+        select_combo_box_option "Product 1", from: "Must have purchased"
+        page.scroll_to find_button("Save changes"), align: :center
+        click_on "Save changes"
+        expect(page).to have_alert(text: "Successfully updated discount!")
+
+        offer_code2.reload
+        expect(offer_code2.ownership_products).to eq([product1])
+        expect(offer_code2.ownership_variants).to contain_exactly(signed, retired)
+      end
+
+      it "names each saved ownership option, removes one chip at a time, and clears every scope only from clear-all" do
+        edition = create(:variant_category, link: product2, title: "Edition")
+        signed = create(:variant, variant_category: edition, name: "Signed")
+        retired = create(:variant, variant_category: edition, name: "Retired")
+        oak = create(:variant, variant_category: create(:variant_category, link: product2, title: "Frame"), name: "Oak")
+        old_print = create(:product, name: "Old print", user: seller)
+        first_run = create(:variant, variant_category: create(:variant_category, link: old_print), name: "First run")
+        offer_code2.update!(existing_customers_only: true, ownership_variants: [signed, retired, oak, first_run])
+        retired.mark_deleted!
+        old_print.mark_deleted!
+
+        visit checkout_discounts_path
+        within(find(:table_row, { "Discount" => "Discount 2" })) { click_on "Edit" }
+        picker = find_field("Must have purchased").find(:xpath, "ancestor::fieldset[1]")
+        within(picker) do
+          expect(page).to have_button("Product 2 (Signed)")
+          expect(page).to have_button("Product 2 (Retired, deleted)")
+          # Oak is alive but in a second category, which the products' option lists leave out.
+          expect(page).to have_button("Product 2 (Oak)")
+          expect(page).to have_button("Deleted product (First run, deleted)")
+          expect(page).not_to have_text("deleted options")
+          click_on "Product 2 (Signed)"
+          expect(page).not_to have_button("Product 2 (Signed)")
+          expect(page).to have_button("Product 2 (Retired, deleted)")
+          expect(page).to have_button("Product 2 (Oak)")
+        end
+        page.scroll_to find_button("Save changes"), align: :center
+        click_on "Save changes"
+        expect(page).to have_alert(text: "Successfully updated discount!")
+        expect(offer_code2.reload.ownership_variants).to contain_exactly(retired, oak, first_run)
+
+        visit checkout_discounts_path
+        within(find(:table_row, { "Discount" => "Discount 2" })) { click_on "Edit" }
+        picker = find_field("Must have purchased").find(:xpath, "ancestor::fieldset[1]")
+        within(picker) do
+          expect(page).to have_button("Product 2 (Retired, deleted)")
+          expect(page).to have_button("Product 2 (Oak)")
+          expect(page).to have_button("Deleted product (First run, deleted)")
+          click_on "Clear value"
+          expect(page).not_to have_button("Product 2 (Retired, deleted)")
+          expect(page).not_to have_button("Product 2 (Oak)")
+          expect(page).not_to have_text("Buyers of a deleted option still qualify")
+        end
+        select_combo_box_option "Product 1", from: "Must have purchased"
+        page.scroll_to find_button("Save changes"), align: :center
+        click_on "Save changes"
+        expect(page).to have_alert(text: "Successfully updated discount!")
+        offer_code2.reload
+        expect(offer_code2.ownership_products).to eq([product1])
+        expect(offer_code2.ownership_variants).to be_empty
+      end
+
+      it "keeps the clear-all control pinned to the field's top-right corner, apart from wrapped option chips" do
+        edition = create(:variant_category, link: product2, title: "Edition")
+        signed = create(:variant, variant_category: edition, name: "Signed and numbered by the artist")
+        unsigned = create(:variant, variant_category: edition, name: "Unsigned open edition")
+        retired = create(:variant, variant_category: edition, name: "Retired")
+        offer_code2.update!(existing_customers_only: true, ownership_variants: [signed, unsigned, retired])
+        retired.mark_deleted!
+
+        visit checkout_discounts_path
+        within(find(:table_row, { "Discount" => "Discount 2" })) { click_on "Edit" }
+        expect(page).to have_button("Product 2 (Unsigned open edition)")
+        picker = find_field("Must have purchased").find(:xpath, "ancestor::fieldset[1]")
+
+        measured = [[1440, false], [390, true], [320, true]].map do |width, mobile|
+          page.driver.browser.execute_cdp("Emulation.setDeviceMetricsOverride", width:, height: 844, deviceScaleFactor: 1, mobile:)
+          page.execute_script("arguments[0].scrollIntoView({ block: 'center' })", picker)
+          geometry = page.evaluate_script(<<~JS, picker)
+            ((fieldset) => {
+              const clear = fieldset.querySelector('button[aria-label="Clear value"]');
+              let control = clear.parentElement;
+              while (getComputedStyle(control).display === "contents" || !control.contains(fieldset.querySelector("input"))) control = control.parentElement;
+              const box = (el) => el.getBoundingClientRect();
+              const hit = (r) => document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest("button");
+              const c = box(clear), k = box(control);
+              const chips = [...control.querySelectorAll("button")].filter((b) => b !== clear).map((b) => {
+                const r = box(b), x = box(b.querySelector("svg"));
+                const dx = Math.max(0, c.left - r.right, r.left - c.right), dy = Math.max(0, c.top - r.bottom, r.top - c.bottom);
+                return { gap: Math.hypot(dx, dy), top: Math.round(r.top), xHitsChip: hit(x) === b,
+                         iconDistance: Math.hypot(x.left + x.width / 2 - (c.left + c.width / 2), x.top + x.height / 2 - (c.top + c.height / 2)) };
+              });
+              return { clearHitsClear: hit(c) === clear, fromTop: c.top - k.top, fromRight: k.right - c.right, controlHeight: k.height,
+                       rows: new Set(chips.map(({ top }) => top)).size, chips };
+            })(arguments[0])
+          JS
+          [width, mobile, geometry]
+        end
+
+        aggregate_failures do
+          measured.each do |width, mobile, geometry|
+            expect(geometry["clearHitsClear"]).to eq(true), "#{width}px: #{geometry}"
+            expect(geometry["chips"].map { _1["xHitsChip"] }).to all(eq(true)), "#{width}px: #{geometry}"
+            expect(geometry["fromTop"]).to be_between(10, 18), "#{width}px: #{geometry}"
+            expect(geometry["fromRight"]).to be <= 20, "#{width}px: #{geometry}"
+            expect(geometry["chips"].map { _1["gap"] }.min).to be >= 12, "#{width}px: #{geometry}"
+            expect(geometry["chips"].map { _1["iconDistance"] }.min).to be >= 32, "#{width}px: #{geometry}"
+            expect(geometry["rows"]).to be > 1, "#{width}px: #{geometry}" if mobile
+          end
+        end
+      ensure
+        # The emulation override outlives the session reset, so later examples would keep this phone viewport.
+        page.driver.browser.execute_cdp("Emulation.clearDeviceMetricsOverride")
+      end
+
       it "persists ownership products and tiers when combining both toggles, hiding the top-level Type input" do
         visit checkout_discounts_path
         click_on "New discount"
@@ -688,10 +816,176 @@ describe("Checkout discounts page", type: :system, js: true) do
                                                                         { "months" => 12, "amount_percentage" => 25 },
                                                                       ])
       end
+
+      it "creates a discount limited to new customers" do
+        visit checkout_discounts_path
+        click_on "New discount"
+
+        fill_in "Name", with: "Welcome offer"
+        find(:label, "Products").click
+        select_combo_box_option "Product 1", from: "Products"
+
+        check "Limit to new customers"
+        click_on "Add discount"
+        expect(page).to have_alert(text: "Successfully created discount!")
+
+        offer_code = OfferCode.where(name: "Welcome offer").last
+        expect(offer_code.new_customers_only?).to eq(true)
+        expect(offer_code.existing_customers_only?).to eq(false)
+      end
+
+      it "rehydrates a new-customer code and blocks the settings it can't be combined with" do
+        create(:offer_code,
+               user: seller,
+               products: [product1],
+               new_customers_only: true,
+               amount_cents: nil,
+               amount_percentage: 20,
+               currency_type: nil,
+               code: "welcome",
+               name: "Welcome offer")
+
+        visit checkout_discounts_path
+        within(find(:table_row, { "Discount" => "Welcome offer" })) { click_on "Edit" }
+
+        expect(page).to have_checked_field("Limit to new customers")
+        expect(page).to have_field("Limit to existing customers", checked: false, disabled: true)
+        expect(page).to have_field("Tier discount by ownership duration", checked: false, disabled: true)
+        expect(page).to have_text("Turn off “Limit to new customers” to use this setting.", count: 2)
+
+        uncheck "Limit to new customers"
+        check "Limit to existing customers"
+        expect(page).to have_field("Limit to new customers", checked: false, disabled: true)
+        expect(page).to have_text("To use this setting, turn off “Limit to existing customers”.")
+        select_combo_box_option "Product 2", from: "Must have purchased"
+        page.scroll_to find_button("Save changes"), align: :center
+        click_on "Save changes"
+        expect(page).to have_alert(text: "Successfully updated discount!")
+
+        offer_code = OfferCode.find_by!(code: "welcome")
+        expect(offer_code.new_customers_only?).to eq(false)
+        expect(offer_code.existing_customers_only?).to eq(true)
+        expect(offer_code.ownership_products).to eq([product2])
+      end
+
+      it "keeps existing customers and ownership tiers combinable while new customers stays blocked" do
+        visit checkout_discounts_path
+        click_on "New discount"
+
+        check "Tier discount by ownership duration"
+        expect(page).to have_field("Limit to new customers", checked: false, disabled: true)
+        expect(page).to have_text("To use this setting, turn off “Tier discount by ownership duration”.")
+        check "Limit to existing customers"
+        expect(page).to have_checked_field("Tier discount by ownership duration")
+        expect(page).to have_text("To use this setting, turn off “Limit to existing customers” and “Tier discount by ownership duration”.")
+      end
+
+      it "drops a hidden automatic application so it can't lock the new-customer limit across an All products roundtrip" do
+        visit checkout_discounts_path
+        click_on "New discount"
+        fill_in "Name", with: "Roundtrip"
+        fill_in "Percentage", with: "10"
+
+        check "All products"
+        check "Apply automatically on product pages"
+        uncheck "All products"
+        check "Limit to new customers"
+        check "All products"
+
+        expect(page).to have_field("Apply automatically on product pages", checked: false, disabled: true)
+        expect(page).to have_field("Limit to new customers", checked: true, disabled: false)
+
+        page.scroll_to find_button("Add discount"), align: :center
+        click_on "Add discount"
+        expect(page).to have_alert(text: "Successfully created discount!")
+
+        offer_code = OfferCode.find_by!(name: "Roundtrip")
+        expect(offer_code).to have_attributes(universal: true, new_customers_only: true, auto_apply: false)
+      end
+
+      it "lets the seller undo a stored pair of limits that can't be combined" do
+        offer_code = create(:offer_code, user: seller, products: [product2], ownership_products: [product1], existing_customers_only: true,
+                                         amount_cents: nil, amount_percentage: 20, currency_type: nil, code: "conflicted", name: "Conflicted")
+        # Written around validation, as only legacy or out-of-band data could be.
+        offer_code.update_columns(new_customers_only: true)
+
+        visit checkout_discounts_path
+        within(find(:table_row, { "Discount" => "Conflicted" })) { click_on "Edit" }
+
+        expect(page).to have_field("Limit to existing customers", checked: true, disabled: false)
+        expect(page).to have_field("Limit to new customers", checked: true, disabled: false)
+        uncheck "Limit to new customers"
+        page.scroll_to find_button("Save changes"), align: :center
+        click_on "Save changes"
+        expect(page).to have_alert(text: "Successfully updated discount!")
+
+        expect(offer_code.reload).to have_attributes(existing_customers_only: true, new_customers_only: false)
+      end
+
+      it "names every setting the seller has to turn off before limiting to new customers" do
+        visit checkout_discounts_path
+        click_on "New discount"
+        check "All products"
+        check "Apply automatically on product pages"
+        check "Limit to existing customers"
+        check "Tier discount by ownership duration"
+
+        expect(page).to have_field("Limit to new customers", checked: false, disabled: true)
+        expect(page).to have_text("To use this setting, turn off “Limit to existing customers”, “Tier discount by ownership duration”, and “Apply automatically on product pages”.")
+
+        uncheck "Limit to existing customers"
+        uncheck "Tier discount by ownership duration"
+        expect(page).to have_text("To use this setting, turn off “Apply automatically on product pages”.")
+        uncheck "Apply automatically on product pages"
+        expect(page).to have_field("Limit to new customers", checked: false, disabled: false)
+        expect(page).to have_text("Only buyers who haven't purchased from your store before can use this code.")
+      end
+
+      it "blocks automatic application and new customers from being combined in either order" do
+        visit checkout_discounts_path
+        click_on "New discount"
+        check "All products"
+
+        check "Limit to new customers"
+        expect(page).to have_field("Apply automatically on product pages", checked: false, disabled: true)
+        expect(page).to have_text("Turn off “Limit to new customers” to use this setting.")
+
+        uncheck "Limit to new customers"
+        check "Apply automatically on product pages"
+        expect(page).to have_field("Limit to new customers", checked: false, disabled: true)
+        expect(page).to have_text("To use this setting, turn off “Apply automatically on product pages”.")
+      end
     end
   end
 
   describe "editing offer codes" do
+    it "saves a valid seller datetime during the browser's DST gap" do
+      seller.update!(timezone: "UTC")
+      visit checkout_discounts_path
+      original_time_zone = get_client_time_zone
+      page.driver.browser.execute_cdp("Emulation.setTimezoneOverride", timezoneId: "America/New_York")
+      expect(get_client_time_zone).to eq("America/New_York")
+
+      within find(:table_row, { "Discount" => "Discount 2" }) do
+        click_on "Edit"
+      end
+      date = find_field("Valid from")
+      date.set(Time.utc(2027, 3, 14, 2, 30))
+      date.send_keys(:tab)
+      click_on "Save changes"
+
+      expect(page).to have_alert(text: "Successfully updated discount!")
+      expect(offer_code2.reload.valid_at).to eq(Time.utc(2027, 3, 14, 2, 30))
+
+      refresh
+      within find(:table_row, { "Discount" => "Discount 2" }) do
+        click_on "Edit"
+      end
+      expect(page).to have_field("Valid from", with: "2027-03-14T02:30")
+    ensure
+      page.driver.browser.execute_cdp("Emulation.setTimezoneOverride", timezoneId: original_time_zone) if original_time_zone
+    end
+
     it "updates the offer code" do
       # Allows us to test editing an offer code that already has `valid_at`
       # set with fewer date picker interactions
@@ -717,7 +1011,7 @@ describe("Checkout discounts page", type: :system, js: true) do
       expect(page).to have_field("Fixed amount", with: "2")
       expect(page).to have_unchecked_field("All products")
       find("label", text: "Products").click
-      expect(page).to have_combo_box("Products", options: ["Membership"])
+      expect(page).to have_combo_box("Products", options: ["Membership", "Membership (First Tier)", "Membership (Second Tier)"])
       expect(page).to have_checked_field("Limit quantity")
       expect(page).to have_field("Quantity", with: "20")
       expect(page).to have_field("Valid from", with: offer_code2.valid_at.in_time_zone(seller.timezone).iso8601[0..15])
@@ -891,11 +1185,46 @@ describe("Checkout discounts page", type: :system, js: true) do
         end
 
         find(:label, "Products").click
-        expect(page).to have_combo_box "Products", options: ["Product 1", "Product 2", "Membership"]
+        expect(page).to have_combo_box "Products", options: ["Membership (First Tier)", "Membership (Second Tier)"]
 
         click_on "Save changes"
 
         expect(offer_code1.reload.products).to eq([product1, product2, membership])
+      end
+    end
+
+    context "when a selected product has options" do
+      let(:icon_library) { create(:product, name: "Icon library", user: seller, price_cents: 2000) }
+      let(:license) { create(:variant_category, link: icon_library, title: "License") }
+      let!(:single_user) { create(:variant, variant_category: license, name: "Single-user") }
+      let!(:team) { create(:variant, variant_category: license, name: "Team") }
+      let!(:launch_code) { create(:percentage_offer_code, name: "Launch", code: "launch", products: [icon_library], user: seller) }
+
+      it "limits the discount to the options picked in the products field" do
+        visit checkout_discounts_path
+        find(:table_row, { "Discount" => "Launch" }).click
+        within_modal("Launch") { click_on "Edit" }
+
+        select_combo_box_option "Icon library (Single-user)", from: "Products"
+        click_on "Save changes"
+
+        within find(:table_row, { "Discount" => "Launch" }) do
+          expect(page).to have_text("off of Icon library (Single-user)")
+        end
+        expect(launch_code.reload.products).to eq([icon_library])
+        expect(launch_code.variants).to eq([single_user])
+
+        find(:table_row, { "Discount" => "Launch" }).click
+        within_modal("Launch") { click_on "Edit" }
+
+        select_combo_box_option "Icon library", from: "Products"
+        click_on "Save changes"
+
+        within find(:table_row, { "Discount" => "Launch" }) do
+          expect(page).to have_no_text("Icon library (Single-user)")
+        end
+        expect(launch_code.reload.products).to eq([icon_library])
+        expect(launch_code.variants).to be_empty
       end
     end
   end
@@ -952,7 +1281,7 @@ describe("Checkout discounts page", type: :system, js: true) do
     expect(page).to have_field("Percentage", with: "50")
     expect(page).to have_unchecked_field("All products")
     find("label", text: "Products").click
-    expect(page).to have_combo_box("Products", options: ["Product 1", "Product 2"])
+    expect(page).to have_combo_box("Products", options: ["Membership (First Tier)", "Membership (Second Tier)"])
     find("body").native.send_key("escape") # to dismiss the combo box so the limit quantity checkbox is visible
     expect(page).to have_checked_field("Limit quantity")
     expect(page).to have_field("Quantity", with: "12")
@@ -1218,6 +1547,44 @@ describe("Checkout discounts page", type: :system, js: true) do
       expect(offer_code.code).to eq("BLACKFRIDAY2025")
       expect(offer_code.amount_percentage).to eq(25)
       expect(offer_code.universal).to eq(true)
+    end
+  end
+
+  describe "automatic sales" do
+    it "turns automatic application on with a label and off again" do
+      visit checkout_discounts_path
+
+      find(:table_row, { "Discount" => "Discount 3" }).click
+      within_modal("Discount 3") { click_on "Edit" }
+      check "Apply automatically on product pages"
+      fill_in "Sale label (optional)", with: "Spring sale"
+      click_on "Save changes"
+
+      expect(page).to have_alert(text: "Successfully updated discount!")
+      expect(offer_code3.reload).to have_attributes(auto_apply: true, sale_label: "Spring sale")
+
+      find(:table_row, { "Discount" => "Discount 3" }).click
+      within_modal "Discount 3" do
+        expect(page).to have_text("On product pages (Spring sale)")
+        click_on "Edit"
+      end
+      uncheck "Apply automatically on product pages"
+      expect(page).to have_no_field("Sale label (optional)")
+      click_on "Save changes"
+
+      find(:table_row, { "Discount" => "Discount 3" }).click
+      within_modal("Discount 3") { expect(page).to have_no_text("Applied automatically") }
+      expect(offer_code3.reload).to have_attributes(auto_apply: false, sale_label: nil)
+    end
+
+    it "starts a duplicate of an automatic sale with automatic application off" do
+      offer_code3.update!(auto_apply: true, sale_label: "Spring sale")
+      visit checkout_discounts_path
+
+      find(:table_row, { "Discount" => "Discount 3" }).click
+      within_modal("Discount 3") { click_on "Duplicate" }
+
+      expect(page).to have_unchecked_field("Apply automatically on product pages")
     end
   end
 end
