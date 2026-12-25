@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import * as React from "react";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -59,6 +59,31 @@ describe("PriceInput", () => {
     const input = screen.getByLabelText<HTMLInputElement>("Amount");
     expect(input.disabled).toBe(false);
     expect(input.value).toBe("9.99");
+  });
+
+  it("reports the amount when it is typed without a leading zero", () => {
+    let latestCents: number | null = null;
+    const ControlledPriceInput = () => {
+      const [cents, setCents] = React.useState<number | null>(null);
+      latestCents = cents;
+      return <PriceInput currencyCode="usd" cents={cents} ariaLabel="Amount" onChange={setCents} />;
+    };
+    render(<ControlledPriceInput />);
+
+    const input = screen.getByLabelText<HTMLInputElement>("Amount");
+    const enter = (value: string) => fireEvent.change(input, { target: { value } });
+
+    enter(".");
+    expect(input.value).toBe(".");
+    expect(latestCents).toBeNull();
+
+    enter(".9");
+    expect(input.value).toBe(".9");
+    expect(latestCents).toBe(90);
+
+    enter(".99");
+    expect(input.value).toBe("0.99");
+    expect(latestCents).toBe(99);
   });
 
   // The currency selector is an invisible <select> stretched over the currency pill. CSS opacity

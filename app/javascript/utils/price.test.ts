@@ -50,6 +50,19 @@ describe("parseUnitStringToPriceCents", () => {
     expect(parseUnitStringToPriceCents("$1.50", false)).toBe(150);
   });
 
+  it.each([
+    [".99", 99],
+    [".5", 50],
+    ["$.50", 50],
+    [",50", 50],
+  ])("parses %s, which has no digit before the decimal separator, into cents", (input, cents) => {
+    expect(parseUnitStringToPriceCents(input, false)).toBe(cents);
+  });
+
+  it("returns null for a decimal separator with no digits", () => {
+    expect(parseUnitStringToPriceCents(".", false)).toBeNull();
+  });
+
   it("returns NaN for non-numeric input that strips to an empty string", () => {
     // Characterization: "abc" strips to "", which parseFloat turns into NaN
     // rather than the null path used for locale-ambiguous input. Pinned to
