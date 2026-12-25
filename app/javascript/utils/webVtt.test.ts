@@ -38,6 +38,34 @@ describe("toWebVtt", () => {
       );
     });
 
+    it("splits cues separated by a line that only contains whitespace", () => {
+      const srt = "1\n00:00:01,000 --> 00:00:02,000\nFirst\n \n2\n00:00:03,000 --> 00:00:04,000\nSecond\n\t \n\n3\n00:00:05,000 --> 00:00:06,000\nThird\n";
+
+      expect(toWebVtt(srt)).toBe(
+        [
+          "WEBVTT",
+          "",
+          "00:00:01.000 --> 00:00:02.000 align:center position:50%",
+          "First",
+          "",
+          "00:00:03.000 --> 00:00:04.000 align:center position:50%",
+          "Second",
+          "",
+          "00:00:05.000 --> 00:00:06.000 align:center position:50%",
+          "Third",
+          "",
+        ].join("\n"),
+      );
+    });
+
+    it("keeps the text after a whitespace-only line inside a cue", () => {
+      const srt = "1\n00:00:01,000 --> 00:00:02,000\nLine one\n \nLine two\n\n2\n00:00:03,000 --> 00:00:04,000\nSecond\n";
+
+      const result = toWebVtt(srt);
+      expect(result).toContain("position:50%\nLine one\n \nLine two\n\n00:00:03.000");
+      expect(result.match(/align:center position:50%/gu)).toHaveLength(2);
+    });
+
     it("converts the repo's sample SRT fixture", () => {
       expect(toWebVtt(fixture("sample.srt"))).toBe(
         [

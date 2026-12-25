@@ -28,6 +28,10 @@ class SubtitleToVttService
   # settings so already-positioned cues are left untouched.
   TIMING_LINE = /\A\s*(?<from>(?:\d{1,2}:)?\d{1,2}:\d{1,2}[.,]\d{1,3})\s*-->\s*(?<to>(?:\d{1,2}:)?\d{1,2}:\d{1,2}[.,]\d{1,3})(?<settings>.*)\z/
 
+  # Separator lines that look blank but may hold stray spaces or tabs. Only matches when a cue
+  # follows, so a whitespace-only line inside a cue's text doesn't cut that cue short.
+  CUE_SEPARATOR = /\n(?:[[:blank:]]*\n)+(?=(?:.*\n)?.*-->)/
+
   def initialize(content)
     @content = content
   end
@@ -35,7 +39,7 @@ class SubtitleToVttService
   # Returns the file as a WebVTT string. Always returns at least a valid header,
   # even for empty or fully-malformed input.
   def perform
-    text = normalize(@content.to_s)
+    text = normalize(@content.to_s).gsub(CUE_SEPARATOR, "\n\n")
     blocks = text.split(/\n{2,}/).map(&:rstrip).reject(&:empty?)
 
     if blocks.first&.start_with?("WEBVTT")
